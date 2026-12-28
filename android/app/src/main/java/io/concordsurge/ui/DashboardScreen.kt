@@ -58,6 +58,7 @@ fun DashboardScreen(
     onToggleVpn: () -> Unit,
     onImportYaml: () -> Unit,
     onOpenEditor: () -> Unit,
+    onOpenProfilesManager: () -> Unit,
     onSelectMode: (ProxyMode) -> Unit,
     onReleaseMemory: () -> Unit,
     onToggleMitmCapture: (Boolean) -> Unit,
@@ -191,6 +192,7 @@ fun DashboardScreen(
                 shape = RoundedCornerShape(14.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+                modifier = Modifier.clickable(onClick = onOpenProfilesManager),
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Row(
@@ -199,11 +201,19 @@ fun DashboardScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "当前配置",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = "当前配置（点击管理订阅与多配置）",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Icon(
+                                    imageVector = Icons.Outlined.ChevronRight,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
                             Spacer(Modifier.height(2.dp))
                             Text(
                                 text = state.status.profileName,

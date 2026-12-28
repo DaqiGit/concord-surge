@@ -7,6 +7,7 @@ import io.concordsurge.data.AppInfoCache
 import io.concordsurge.data.CaExporter
 import io.concordsurge.data.CoreRepository
 import io.concordsurge.shared.model.CoreStatus
+import io.concordsurge.shared.model.DecodeLinksResult
 import io.concordsurge.shared.model.DnsFilterMode
 import io.concordsurge.shared.model.DnsPage
 import io.concordsurge.shared.model.DnsProbeResult
@@ -18,11 +19,15 @@ import io.concordsurge.shared.model.MitmExchangeDetail
 import io.concordsurge.shared.model.MitmExchangeSummary
 import io.concordsurge.shared.model.MitmQueryPage
 import io.concordsurge.shared.model.MitmTrustStatus
+import io.concordsurge.shared.model.NodeEditData
+import io.concordsurge.shared.model.ProfileItem
 import io.concordsurge.shared.model.ProfileMeta
 import io.concordsurge.shared.model.ProxyMode
+import io.concordsurge.shared.model.ProxyOverview
 import io.concordsurge.shared.model.RequestFilterMode
 import io.concordsurge.shared.model.RequestPage
 import io.concordsurge.shared.model.RequestRecord
+import io.concordsurge.shared.model.RulesOverview
 import io.concordsurge.shared.model.TrafficSnapshot
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -31,11 +36,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.Json
+import java.util.UUID
 
 enum class AppTab(val label: String) {
     DASHBOARD("仪表盘"),
@@ -50,14 +53,14 @@ sealed class OverlayScreen {
     data class RequestDetail(val requestId: Long) : OverlayScreen()
     data object MitmManager : OverlayScreen()
     data class ExchangeDetail(val exchangeId: Long, val returnTo: OverlayScreen) : OverlayScreen()
-}
+    data class NodeEditor(
+        val originalName: String?,
+        val initialYamlMode: Boolean = false,
+    ) : OverlayScreen()
 
-data class ProxyGroupPreview(
-    val name: String,
-    val type: String,
-    val now: String,
-    val all: List<String>,
-)
+    data object RulesManager : OverlayScreen()
+    data object ProfilesManager : OverlayScreen()
+}
 
 data class MainUiState(
     val selectedTab: AppTab = AppTab.DASHBOARD,
@@ -109,9 +112,34 @@ data class MainUiState(
     val exchangeResponseBody: MitmBodyPayload? = null,
     val exchangeBodyLoading: Boolean = false,
 
-    // Proxies & YAML editor
-    val proxyGroups: List<ProxyGroupPreview> = emptyList(),
+    // Stage 3: Proxies, streaming delay tests, node editor, link import
+    val proxyOverview: ProxyOverview = ProxyOverview(),
+    val liveDelays: Map<String, Int> = emptyMap(),
+    val testingProxies: Set<String> = emptySet(),
+    val activeDelayRunId: String? = null,
+    val sortByDelay: Boolean = false,
+
+    val nodeEditData: NodeEditData = NodeEditData(),
+    val nodeEditLoading: Boolean = false,
+    val nodeSaving: Boolean = false,
+    val nodeSaveError: String? = null,
+
+    val linkImportOpen: Boolean = false,
+    val linkImportLoading: Boolean = false,
+    val decodeLinksResult: DecodeLinksResult? = null,
+
+    // Stage 3: Rules manager
+    val rulesOverview: RulesOverview = RulesOverview(),
+    val rulesSaving: Boolean = false,
+
+    // Stage 3: Multi-profile & subscriptions
+    val profiles: List<ProfileItem> = emptyList(),
+    val activeProfileId: String = "",
+    val profilesBusy: Boolean = false,
+
+    // Full YAML editor dialog (for active profile or selected profile in ProfilesScreen)
     val editorOpen: Boolean = false,
+    val editorProfileId: String? = null,
     val editorProfileName: String = "default.yaml",
     val editorYaml: String = "",
     val busyMessage: String? = null,
@@ -152,6 +180,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         viewModelScope.launch {
+            repository.delayUpdates.collect { ev ->
+                _uiState.update { cur ->
+                    if (cur.activeDelayRunId != null && ev.runId != cur.activeDelayRunId) {
+                        return@update cur
+                    }
+                    if (ev.done) {
+                        cur.copy(activeDelayRunId = null, testingProxies = emptySet())
+                    } else {
+                        cur.copy(
+                            liveDelays = cur.liveDelays + (ev.proxyName to ev.delayMs),
+                            testingProxies = cur.testingProxies - ev.proxyName,
+                        )
+                    }
+                }
+            }
+        }
+
+        viewModelScope.launch {
             repository.observabilityTick.collectLatest {
                 val cur = _uiState.value
                 when (cur.overlay) {
@@ -183,6 +229,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        _uiState.value.activeDelayRunId?.let(repository::cancelDelayRun)
         repository.unbind()
         super.onCleared()
     }
@@ -198,11 +245,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(selectedTab = tab, overlay = OverlayScreen.None) }
         viewModelScope.launch {
             when (tab) {
-                AppTab.DASHBOARD -> refreshMemory()
+                AppTab.DASHBOARD -> {
+                    refreshMemory()
+                    refreshProfiles()
+                }
+
                 AppTab.REQUESTS -> if (!_uiState.value.requestsPaused) refreshRequests()
                 AppTab.DNS -> refreshDns()
                 AppTab.PROXIES -> refreshProxies()
-                AppTab.MORE -> refreshMitmState()
+                AppTab.MORE -> {
+                    refreshMitmState()
+                    refreshProfiles()
+                    refreshRules()
+                }
             }
         }
     }
@@ -224,7 +279,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(overlay = OverlayScreen.None, detailRequest = null)
             }
 
-            OverlayScreen.MitmManager -> _uiState.update {
+            is OverlayScreen.NodeEditor -> _uiState.update {
+                it.copy(overlay = OverlayScreen.None, nodeSaveError = null)
+            }
+
+            OverlayScreen.MitmManager,
+            OverlayScreen.RulesManager,
+            OverlayScreen.ProfilesManager,
+            -> _uiState.update {
                 it.copy(overlay = OverlayScreen.None)
             }
         }
@@ -235,6 +297,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             refreshMitmState()
             refreshMemory()
+        }
+    }
+
+    fun openRulesManager() {
+        _uiState.update { it.copy(overlay = OverlayScreen.RulesManager) }
+        viewModelScope.launch { refreshRules() }
+    }
+
+    fun openProfilesManager() {
+        _uiState.update { it.copy(overlay = OverlayScreen.ProfilesManager) }
+        viewModelScope.launch { refreshProfiles() }
+    }
+
+    fun openNodeEditor(originalName: String?, initialYamlMode: Boolean = false) {
+        _uiState.update {
+            it.copy(
+                overlay = OverlayScreen.NodeEditor(originalName, initialYamlMode),
+                nodeEditLoading = true,
+                nodeSaveError = null,
+                nodeEditData = NodeEditData(
+                    availableGroups = it.proxyOverview.yamlGroupNames,
+                ),
+            )
+        }
+        viewModelScope.launch {
+            val data = if (originalName.isNullOrBlank()) {
+                val overview = repository.fetchProxyOverview()
+                val defaultGroup = overview.groups
+                    .firstOrNull { !it.name.equals("GLOBAL", true) && it.type.equals("select", true) }
+                    ?.name
+                    ?: overview.yamlGroupNames.firstOrNull()
+                NodeEditData(
+                    found = false,
+                    memberGroups = listOfNotNull(defaultGroup),
+                    availableGroups = overview.yamlGroupNames,
+                )
+            } else {
+                repository.getNodeEditData(originalName)
+            }
+            _uiState.update {
+                it.copy(
+                    nodeEditData = data,
+                    nodeEditLoading = false,
+                )
+            }
         }
     }
 
@@ -292,6 +399,374 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // ---- Stage 3: Policy Groups, Delay Testing & Lossless Node CRUD ----
+
+    fun toggleSortByDelay() {
+        _uiState.update { it.copy(sortByDelay = !it.sortByDelay) }
+    }
+
+    fun selectProxy(groupName: String, proxyName: String) {
+        viewModelScope.launch {
+            val res = repository.selectProxy(groupName, proxyName)
+            if (res.ok) {
+                refreshProxies()
+            } else {
+                _uiState.update { it.copy(snackbarMessage = res.message.ifBlank { "切换节点失败" }) }
+            }
+        }
+    }
+
+    fun testSingleProxy(proxyName: String, testUrl: String = "") {
+        viewModelScope.launch {
+            _uiState.update { it.copy(testingProxies = it.testingProxies + proxyName) }
+            val res = repository.testProxyDelay(proxyName, url = testUrl, timeoutMs = 5000)
+            val delayVal = res.data?.toIntOrNull() ?: -2
+            _uiState.update {
+                it.copy(
+                    liveDelays = it.liveDelays + (proxyName to delayVal),
+                    testingProxies = it.testingProxies - proxyName,
+                )
+            }
+        }
+    }
+
+    fun runBatchDelayTest(proxies: List<String>, testUrl: String = "") {
+        val clean = proxies.filterNot { it in setOf("DIRECT", "REJECT", "REJECT-DROP", "PASS") }.distinct()
+        if (clean.isEmpty()) return
+        viewModelScope.launch {
+            _uiState.value.activeDelayRunId?.let(repository::cancelDelayRun)
+            val runId = "delay-${UUID.randomUUID().toString().take(8)}"
+            _uiState.update {
+                it.copy(
+                    activeDelayRunId = runId,
+                    testingProxies = clean.toSet(),
+                )
+            }
+            val res = repository.startDelayRun(runId, clean, url = testUrl, timeoutMs = 5000)
+            if (!res.ok) {
+                _uiState.update {
+                    it.copy(
+                        activeDelayRunId = null,
+                        testingProxies = emptySet(),
+                        snackbarMessage = res.message.ifBlank { "并发测速启动失败" },
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelDelayTest() {
+        _uiState.value.activeDelayRunId?.let(repository::cancelDelayRun)
+        _uiState.update { it.copy(activeDelayRunId = null, testingProxies = emptySet()) }
+    }
+
+    fun saveNodeFromPatch(
+        originalName: String?,
+        patchJson: String,
+        removedKeys: List<String>,
+        targetGroups: List<String>,
+    ) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(nodeSaving = true, nodeSaveError = null) }
+            val res = repository.upsertNodeFromPatch(originalName, patchJson, removedKeys, targetGroups)
+            if (res.ok) {
+                refreshProxies()
+                refreshProfiles()
+                _uiState.update {
+                    it.copy(
+                        nodeSaving = false,
+                        overlay = OverlayScreen.None,
+                        snackbarMessage = res.message,
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(nodeSaving = false, nodeSaveError = res.message)
+                }
+            }
+        }
+    }
+
+    fun saveNodeFromYaml(
+        originalName: String?,
+        nodeYaml: String,
+        targetGroups: List<String>,
+    ) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(nodeSaving = true, nodeSaveError = null) }
+            val res = repository.upsertNodeFromYaml(originalName, nodeYaml, targetGroups)
+            if (res.ok) {
+                refreshProxies()
+                refreshProfiles()
+                _uiState.update {
+                    it.copy(
+                        nodeSaving = false,
+                        overlay = OverlayScreen.None,
+                        snackbarMessage = res.message,
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(nodeSaving = false, nodeSaveError = res.message)
+                }
+            }
+        }
+    }
+
+    fun duplicateNode(nodeName: String) {
+        viewModelScope.launch {
+            val res = repository.duplicateNode(nodeName)
+            if (res.ok) {
+                refreshProxies()
+                refreshProfiles()
+            }
+            _uiState.update { it.copy(snackbarMessage = res.message) }
+        }
+    }
+
+    fun deleteNode(nodeName: String) {
+        viewModelScope.launch {
+            val res = repository.deleteNode(nodeName)
+            if (res.ok) {
+                refreshProxies()
+                refreshProfiles()
+            }
+            _uiState.update { it.copy(snackbarMessage = res.message) }
+        }
+    }
+
+    fun encodeNodeShareLink(nodeName: String, onEncoded: (String) -> Unit) {
+        viewModelScope.launch {
+            val res = repository.encodeNodeLink(nodeName)
+            if (res.ok && !res.data.isNullOrBlank()) {
+                onEncoded(res.data!!)
+            } else {
+                _uiState.update { it.copy(snackbarMessage = res.message.ifBlank { "导出链接失败" }) }
+            }
+        }
+    }
+
+    fun openLinkImportDialog() {
+        _uiState.update {
+            it.copy(
+                linkImportOpen = true,
+                decodeLinksResult = null,
+                linkImportLoading = false,
+            )
+        }
+    }
+
+    fun closeLinkImportDialog() {
+        _uiState.update { it.copy(linkImportOpen = false, decodeLinksResult = null) }
+    }
+
+    fun decodeLinks(rawText: String) {
+        val lines = rawText.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+        viewModelScope.launch {
+            _uiState.update { it.copy(linkImportLoading = true) }
+            val res = repository.decodeShareLinks(lines)
+            _uiState.update { it.copy(linkImportLoading = false, decodeLinksResult = res) }
+        }
+    }
+
+    fun importSelectedDecodedProxies(rawJsonObjects: List<String>, targetGroups: List<String>) {
+        viewModelScope.launch {
+            val elements = rawJsonObjects.mapNotNull {
+                runCatching { json.parseToJsonElement(it) }.getOrNull()
+            }
+            val arrJson = JsonArray(elements).toString()
+            val res = repository.importDecodedNodes(arrJson, targetGroups)
+            if (res.ok) {
+                refreshProxies()
+                refreshProfiles()
+                _uiState.update {
+                    it.copy(
+                        linkImportOpen = false,
+                        decodeLinksResult = null,
+                        snackbarMessage = res.message,
+                    )
+                }
+            } else {
+                _uiState.update { it.copy(snackbarMessage = res.message) }
+            }
+        }
+    }
+
+    // ---- Stage 3: Rules ----
+
+    fun saveRulesList(rules: List<String>) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(rulesSaving = true) }
+            val res = repository.saveRulesList(rules)
+            if (res.ok) {
+                refreshRules()
+                refreshProfiles()
+            }
+            _uiState.update {
+                it.copy(
+                    rulesSaving = false,
+                    snackbarMessage = res.message,
+                )
+            }
+        }
+    }
+
+    // ---- Stage 3: Profiles & Subscriptions ----
+
+    fun createBlankProfile(name: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(profilesBusy = true) }
+            val res = repository.createBlankProfile(name)
+            refreshAfterProfileChange()
+            _uiState.update {
+                it.copy(
+                    profiles = res.profiles.ifEmpty { it.profiles },
+                    activeProfileId = res.activeId.ifEmpty { it.activeProfileId },
+                    profilesBusy = false,
+                    snackbarMessage = res.error ?: "已新建并应用配置",
+                )
+            }
+        }
+    }
+
+    fun importSubscription(name: String, url: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(profilesBusy = true) }
+            val res = repository.importSubscription(name, url)
+            refreshAfterProfileChange()
+            _uiState.update {
+                it.copy(
+                    profilesBusy = false,
+                    snackbarMessage = res.message,
+                )
+            }
+        }
+    }
+
+    fun updateSubscription(profileId: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(profilesBusy = true) }
+            val res = repository.updateSubscription(profileId)
+            refreshAfterProfileChange()
+            _uiState.update {
+                it.copy(
+                    profilesBusy = false,
+                    snackbarMessage = res.message,
+                )
+            }
+        }
+    }
+
+    fun importLocalProfile(name: String, yamlContent: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(profilesBusy = true) }
+            val res = repository.importLocalProfile(name, yamlContent)
+            refreshAfterProfileChange()
+            _uiState.update {
+                it.copy(
+                    profilesBusy = false,
+                    snackbarMessage = res.message,
+                )
+            }
+        }
+    }
+
+    fun switchProfile(profileId: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(profilesBusy = true) }
+            val res = repository.switchProfile(profileId)
+            refreshAfterProfileChange()
+            _uiState.update {
+                it.copy(
+                    profilesBusy = false,
+                    snackbarMessage = res.message,
+                )
+            }
+        }
+    }
+
+    fun renameProfile(profileId: String, newName: String) {
+        viewModelScope.launch {
+            val res = repository.renameProfile(profileId, newName)
+            refreshProfiles()
+            _uiState.update {
+                it.copy(snackbarMessage = res.error ?: "已重命名配置")
+            }
+        }
+    }
+
+    fun duplicateProfile(profileId: String) {
+        viewModelScope.launch {
+            val res = repository.duplicateProfile(profileId)
+            refreshProfiles()
+            _uiState.update {
+                it.copy(snackbarMessage = res.error ?: "已复制配置")
+            }
+        }
+    }
+
+    fun deleteProfile(profileId: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(profilesBusy = true) }
+            val res = repository.deleteProfile(profileId)
+            refreshAfterProfileChange()
+            _uiState.update {
+                it.copy(
+                    profilesBusy = false,
+                    snackbarMessage = res.message,
+                )
+            }
+        }
+    }
+
+    fun openYamlEditorForProfile(profileId: String?, profileName: String? = null) {
+        viewModelScope.launch {
+            val id = profileId?.takeIf { it.isNotBlank() }
+            val name = profileName ?: repository.fetchProfileMeta()?.name ?: _uiState.value.profileMeta.name
+            val content = repository.readProfileYamlById(id.orEmpty())
+            _uiState.update {
+                it.copy(
+                    editorOpen = true,
+                    editorProfileId = id,
+                    editorProfileName = name,
+                    editorYaml = content,
+                )
+            }
+        }
+    }
+
+    fun openYamlEditor() = openYamlEditorForProfile(null)
+
+    fun closeYamlEditor() {
+        _uiState.update { it.copy(editorOpen = false) }
+    }
+
+    fun updateEditorDraft(name: String, yaml: String) {
+        _uiState.update { it.copy(editorProfileName = name, editorYaml = yaml) }
+    }
+
+    fun saveEditorYaml() {
+        val state = _uiState.value
+        val targetId = state.editorProfileId
+        if (!targetId.isNullOrBlank()) {
+            viewModelScope.launch {
+                _uiState.update { it.copy(busyMessage = "正在校验并保存配置…", editorOpen = false) }
+                val res = repository.saveProfileYamlById(targetId, state.editorYaml)
+                if (res.ok && state.editorProfileName.isNotBlank()) {
+                    repository.renameProfile(targetId, state.editorProfileName)
+                }
+                refreshAfterProfileChange()
+                _uiState.update {
+                    it.copy(busyMessage = null, snackbarMessage = res.message)
+                }
+            }
+        } else {
+            applyProfile(state.editorProfileName, state.editorYaml)
+        }
+    }
+
+    // ---- Stage 1 & 2 Controls ----
+
     fun startVpn() {
         viewModelScope.launch {
             _uiState.update { it.copy(busyMessage = "正在启动 VPN…") }
@@ -335,38 +810,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun openYamlEditor() {
-        viewModelScope.launch {
-            val meta = repository.fetchProfileMeta() ?: _uiState.value.profileMeta
-            val content = repository.readActiveProfileYaml()
-            _uiState.update {
-                it.copy(
-                    editorOpen = true,
-                    editorProfileName = meta.name,
-                    editorYaml = content,
-                )
-            }
-        }
-    }
-
-    fun closeYamlEditor() {
-        _uiState.update { it.copy(editorOpen = false) }
-    }
-
-    fun updateEditorDraft(name: String, yaml: String) {
-        _uiState.update { it.copy(editorProfileName = name, editorYaml = yaml) }
-    }
-
     fun applyProfile(name: String, yamlContent: String) {
         viewModelScope.launch {
             _uiState.update { it.copy(busyMessage = "正在应用配置并热重载…", editorOpen = false) }
             val updated = repository.saveAndApplyProfile(name, yamlContent)
-            val meta = repository.fetchProfileMeta()
-            refreshProxies()
-            refreshMitmState()
+            refreshAfterProfileChange()
             _uiState.update {
                 it.copy(
-                    profileMeta = meta ?: it.profileMeta,
                     busyMessage = null,
                     snackbarMessage = if (updated?.lastError != null) {
                         "配置加载失败: ${updated.lastError}"
@@ -381,6 +831,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun addQuickRule(ruleLine: String) {
         viewModelScope.launch {
             val updated = repository.prependRuleAndApply(ruleLine)
+            refreshRules()
             val msg = if (updated?.lastError != null) {
                 "添加规则失败：${updated.lastError}"
             } else {
@@ -612,24 +1063,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun selectProxy(groupName: String, proxyName: String) {
-        viewModelScope.launch {
-            val params = """{"group":${jsonString(groupName)},"proxy":${jsonString(proxyName)}}"""
-            val res = repository.invokeRpc("proxy.select", params)
-            if (res.ok) {
-                refreshProxies()
-            } else {
-                _uiState.update { it.copy(snackbarMessage = res.errorMessage ?: "切换节点失败") }
-            }
-        }
-    }
-
     fun showToast(message: String) {
         _uiState.update { it.copy(snackbarMessage = message) }
     }
 
     fun consumeSnackbar() {
         _uiState.update { it.copy(snackbarMessage = null) }
+    }
+
+    private suspend fun refreshAfterProfileChange() {
+        val meta = repository.fetchProfileMeta()
+        if (meta != null) {
+            _uiState.update { it.copy(profileMeta = meta) }
+        }
+        refreshProfiles()
+        refreshProxies()
+        refreshRules()
+        refreshMitmState()
     }
 
     private suspend fun refreshAll() {
@@ -639,9 +1089,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(profileMeta = meta) }
         }
         refreshMemory()
+        refreshProfiles()
         refreshRequests()
         refreshDns()
         refreshProxies()
+        refreshRules()
         refreshMitmState()
     }
 
@@ -700,25 +1152,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun refreshProxies() {
-        val res = repository.invokeRpc("proxy.groups")
-        if (!res.ok || res.resultJson.isNullOrBlank()) return
-        val groups = runCatching {
-            val obj = json.parseToJsonElement(res.resultJson!!).jsonObject
-            val arr = obj["groups"] as? JsonArray ?: return@runCatching emptyList()
-            arr.mapNotNull { elem ->
-                val g = elem as? JsonObject ?: return@mapNotNull null
-                val name = g["name"]?.jsonPrimitive?.content ?: return@mapNotNull null
-                val type = g["type"]?.jsonPrimitive?.content ?: "select"
-                val now = g["now"]?.jsonPrimitive?.content ?: ""
-                val all = (g["all"] as? JsonArray)?.mapNotNull {
-                    runCatching { it.jsonPrimitive.content }.getOrNull()
-                } ?: emptyList()
-                ProxyGroupPreview(name = name, type = type, now = now, all = all)
+        val overview = repository.fetchProxyOverview()
+        _uiState.update { cur ->
+            val seededDelays = buildMap {
+                overview.nodes.forEach { n ->
+                    n.delayMs?.let { d -> put(n.name, d) }
+                }
+                putAll(cur.liveDelays)
             }
-        }.getOrDefault(emptyList())
-        _uiState.update { it.copy(proxyGroups = groups) }
+            cur.copy(proxyOverview = overview, liveDelays = seededDelays)
+        }
     }
 
-    private fun jsonString(value: String): String =
-        kotlinx.serialization.json.JsonPrimitive(value).toString()
+    private suspend fun refreshRules() {
+        val overview = repository.fetchRulesOverview()
+        _uiState.update { it.copy(rulesOverview = overview) }
+    }
+
+    private suspend fun refreshProfiles() {
+        val res = repository.listProfiles()
+        if (res.profiles.isNotEmpty()) {
+            _uiState.update {
+                it.copy(
+                    profiles = res.profiles,
+                    activeProfileId = res.activeId,
+                )
+            }
+        }
+    }
 }

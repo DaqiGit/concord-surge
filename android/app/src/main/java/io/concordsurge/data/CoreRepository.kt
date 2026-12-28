@@ -11,6 +11,7 @@ import io.concordsurge.core.ipc.CoreIpcService
 import io.concordsurge.shared.ipc.ICoreCallback
 import io.concordsurge.shared.ipc.ICoreService
 import io.concordsurge.shared.model.CoreStatus
+import io.concordsurge.shared.model.DecodeLinksResult
 import io.concordsurge.shared.model.DnsFilterMode
 import io.concordsurge.shared.model.DnsPage
 import io.concordsurge.shared.model.DnsProbeRecord
@@ -25,17 +26,25 @@ import io.concordsurge.shared.model.MitmExchangeSummary
 import io.concordsurge.shared.model.MitmQueryPage
 import io.concordsurge.shared.model.MitmRouteInfo
 import io.concordsurge.shared.model.MitmTrustStatus
+import io.concordsurge.shared.model.NodeEditData
+import io.concordsurge.shared.model.OperationResult
+import io.concordsurge.shared.model.ProfileListResult
 import io.concordsurge.shared.model.ProfileMeta
 import io.concordsurge.shared.model.ProxyMode
+import io.concordsurge.shared.model.ProxyOverview
 import io.concordsurge.shared.model.RequestFilterMode
 import io.concordsurge.shared.model.RequestPage
 import io.concordsurge.shared.model.RequestRecord
 import io.concordsurge.shared.model.RpcCallResult
+import io.concordsurge.shared.model.RulesOverview
 import io.concordsurge.shared.model.SharedJson
 import io.concordsurge.shared.model.TrafficSnapshot
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
@@ -49,11 +58,17 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+
+data class DelayUpdateEvent(
+    val runId: String,
+    val proxyName: String,
+    val delayMs: Int,
+    val done: Boolean,
+)
 
 /**
  * Main-process IPC repository communicating with `CoreIpcService` (`android:process=":core"`).
@@ -78,6 +93,9 @@ class CoreRepository(private val appContext: Context) {
     private val _observabilityTick = MutableStateFlow(0L)
     val observabilityTick: StateFlow<Long> = _observabilityTick.asStateFlow()
 
+    private val _delayUpdates = MutableSharedFlow<DelayUpdateEvent>(extraBufferCapacity = 256)
+    val delayUpdates: SharedFlow<DelayUpdateEvent> = _delayUpdates.asSharedFlow()
+
     private val callback = object : ICoreCallback.Stub() {
         override fun onStatusChanged(statusJson: String?) {
             if (statusJson.isNullOrBlank()) return
@@ -100,6 +118,17 @@ class CoreRepository(private val appContext: Context) {
                 )
             }
             _observabilityTick.value = System.nanoTime()
+        }
+
+        override fun onDelayResult(runId: String?, proxyName: String?, delayMs: Int, done: Boolean) {
+            _delayUpdates.tryEmit(
+                DelayUpdateEvent(
+                    runId = runId.orEmpty(),
+                    proxyName = proxyName.orEmpty(),
+                    delayMs = delayMs,
+                    done = done,
+                ),
+            )
         }
     }
 
@@ -165,9 +194,7 @@ class CoreRepository(private val appContext: Context) {
         runCatching { codec.decodeFromString<ProfileMeta>(raw) }.getOrNull()
     }
 
-    suspend fun readActiveProfileYaml(): String = withContext(Dispatchers.IO) {
-        runCatching { service?.readActiveProfileYaml() }.getOrNull().orEmpty()
-    }
+    suspend fun readActiveProfileYaml(): String = readProfileYamlById("")
 
     suspend fun saveAndApplyProfile(name: String, yamlContent: String): CoreStatus? =
         withContext(Dispatchers.IO) {
@@ -177,6 +204,195 @@ class CoreRepository(private val appContext: Context) {
                 _status.value = it
             }
         }
+
+    // ---- Stage 3 Multi-Profile & Subscription Management ----
+
+    suspend fun listProfiles(): ProfileListResult = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.listProfilesJson() }.getOrNull()
+            ?: return@withContext ProfileListResult(error = "Core IPC not connected")
+        runCatching { codec.decodeFromString<ProfileListResult>(raw) }
+            .getOrElse { ProfileListResult(error = it.message) }
+    }
+
+    suspend fun createBlankProfile(name: String): ProfileListResult = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.createBlankProfileJson(name) }.getOrNull()
+            ?: return@withContext ProfileListResult(error = "Core IPC not connected")
+        runCatching { codec.decodeFromString<ProfileListResult>(raw) }
+            .getOrElse { ProfileListResult(error = it.message) }
+    }
+
+    suspend fun importSubscription(name: String, url: String): OperationResult =
+        withContext(Dispatchers.IO) {
+            decodeOpResult(runCatching { service?.importSubscriptionJson(name, url) }.getOrNull())
+        }
+
+    suspend fun updateSubscription(profileId: String): OperationResult =
+        withContext(Dispatchers.IO) {
+            decodeOpResult(runCatching { service?.updateSubscriptionJson(profileId) }.getOrNull())
+        }
+
+    suspend fun importLocalProfile(name: String, yamlContent: String): OperationResult =
+        withContext(Dispatchers.IO) {
+            decodeOpResult(runCatching { service?.importLocalProfileJson(name, yamlContent) }.getOrNull())
+        }
+
+    suspend fun switchProfile(profileId: String): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.switchProfileJson(profileId) }.getOrNull())
+    }
+
+    suspend fun renameProfile(profileId: String, newName: String): ProfileListResult =
+        withContext(Dispatchers.IO) {
+            val raw = runCatching { service?.renameProfileJson(profileId, newName) }.getOrNull()
+                ?: return@withContext ProfileListResult(error = "Core IPC not connected")
+            runCatching { codec.decodeFromString<ProfileListResult>(raw) }
+                .getOrElse { ProfileListResult(error = it.message) }
+        }
+
+    suspend fun duplicateProfile(profileId: String): ProfileListResult = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.duplicateProfileJson(profileId) }.getOrNull()
+            ?: return@withContext ProfileListResult(error = "Core IPC not connected")
+        runCatching { codec.decodeFromString<ProfileListResult>(raw) }
+            .getOrElse { ProfileListResult(error = it.message) }
+    }
+
+    suspend fun deleteProfile(profileId: String): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.deleteProfileJson(profileId) }.getOrNull())
+    }
+
+    suspend fun readProfileYamlById(profileId: String): String = withContext(Dispatchers.IO) {
+        val pfd = runCatching { service?.readProfileYamlPipe(profileId) }.getOrNull()
+            ?: return@withContext ""
+        ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
+            input.readBytes().toString(Charsets.UTF_8)
+        }
+    }
+
+    suspend fun saveProfileYamlById(profileId: String, yamlContent: String): OperationResult =
+        withContext(Dispatchers.IO) {
+            decodeOpResult(runCatching { service?.saveProfileYamlById(profileId, yamlContent) }.getOrNull())
+        }
+
+    // ---- Stage 3 Policy Groups, Delay Testing & Lossless Node CRUD ----
+
+    suspend fun fetchProxyOverview(): ProxyOverview = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.getProxyOverviewJson() }.getOrNull()
+            ?: return@withContext ProxyOverview()
+        runCatching { codec.decodeFromString<ProxyOverview>(raw) }.getOrDefault(ProxyOverview())
+    }
+
+    suspend fun selectProxy(groupName: String, proxyName: String): OperationResult =
+        withContext(Dispatchers.IO) {
+            decodeOpResult(runCatching { service?.selectProxyJson(groupName, proxyName) }.getOrNull())
+        }
+
+    suspend fun testProxyDelay(
+        proxyName: String,
+        url: String = "",
+        timeoutMs: Int = 5000,
+    ): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.testProxyDelayJson(proxyName, url, timeoutMs) }.getOrNull())
+    }
+
+    suspend fun startDelayRun(
+        runId: String,
+        proxies: List<String>,
+        url: String = "",
+        timeoutMs: Int = 5000,
+    ): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(
+            runCatching {
+                service?.startDelayRun(runId, proxies.toTypedArray(), url, timeoutMs)
+            }.getOrNull(),
+        )
+    }
+
+    fun cancelDelayRun(runId: String) {
+        runCatching { service?.cancelDelayRun(runId) }
+    }
+
+    suspend fun getNodeEditData(nodeName: String): NodeEditData = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.getNodeEditDataJson(nodeName) }.getOrNull()
+            ?: return@withContext NodeEditData()
+        runCatching { codec.decodeFromString<NodeEditData>(raw) }.getOrDefault(NodeEditData())
+    }
+
+    suspend fun upsertNodeFromPatch(
+        originalName: String?,
+        patchJson: String,
+        removedKeys: List<String>,
+        targetGroups: List<String>,
+    ): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(
+            runCatching {
+                service?.upsertNodeFromPatchJson(
+                    originalName.orEmpty(),
+                    patchJson,
+                    removedKeys.toTypedArray(),
+                    targetGroups.toTypedArray(),
+                )
+            }.getOrNull(),
+        )
+    }
+
+    suspend fun upsertNodeFromYaml(
+        originalName: String?,
+        nodeYaml: String,
+        targetGroups: List<String>,
+    ): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(
+            runCatching {
+                service?.upsertNodeFromYamlJson(
+                    originalName.orEmpty(),
+                    nodeYaml,
+                    targetGroups.toTypedArray(),
+                )
+            }.getOrNull(),
+        )
+    }
+
+    suspend fun duplicateNode(nodeName: String): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.duplicateNodeJson(nodeName) }.getOrNull())
+    }
+
+    suspend fun deleteNode(nodeName: String): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.deleteNodeJson(nodeName) }.getOrNull())
+    }
+
+    suspend fun decodeShareLinks(lines: List<String>): DecodeLinksResult = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.decodeShareLinksJson(lines.toTypedArray()) }.getOrNull()
+            ?: return@withContext DecodeLinksResult(ok = false, error = "Core IPC not connected")
+        runCatching { codec.decodeFromString<DecodeLinksResult>(raw) }
+            .getOrElse { DecodeLinksResult(ok = false, error = it.message) }
+    }
+
+    suspend fun importDecodedNodes(
+        proxiesJsonArray: String,
+        targetGroups: List<String>,
+    ): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(
+            runCatching {
+                service?.importDecodedNodesJson(proxiesJsonArray, targetGroups.toTypedArray())
+            }.getOrNull(),
+        )
+    }
+
+    suspend fun encodeNodeLink(nodeName: String): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.encodeNodeLinkJson(nodeName) }.getOrNull())
+    }
+
+    // ---- Stage 3 Rules ----
+
+    suspend fun fetchRulesOverview(): RulesOverview = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.getRulesOverviewJson() }.getOrNull()
+            ?: return@withContext RulesOverview()
+        runCatching { codec.decodeFromString<RulesOverview>(raw) }.getOrDefault(RulesOverview())
+    }
+
+    suspend fun saveRulesList(rules: List<String>): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.saveRulesListJson(rules.toTypedArray()) }.getOrNull())
+    }
+
+    // ---- Stage 1 & 2 ----
 
     suspend fun prependRuleAndApply(ruleLine: String): CoreStatus? = withContext(Dispatchers.IO) {
         val raw = runCatching { service?.prependRuleAndApply(ruleLine) }.getOrNull()
@@ -467,6 +683,14 @@ class CoreRepository(private val appContext: Context) {
             runCatching { codec.decodeFromString<RpcCallResult>(text) }
                 .getOrElse { RpcCallResult(ok = false, errorKind = "decode", errorMessage = it.message) }
         }
+
+    private fun decodeOpResult(raw: String?): OperationResult {
+        if (raw.isNullOrBlank()) {
+            return OperationResult(ok = false, message = "Core IPC not connected")
+        }
+        return runCatching { codec.decodeFromString<OperationResult>(raw) }
+            .getOrElse { OperationResult(ok = false, message = it.message ?: "解码失败") }
+    }
 
     private fun parseDnsProbeRecords(arr: JsonArray?): List<DnsProbeRecord> {
         if (arr == null) return emptyList()

@@ -4,4 +4,5 @@ oneway interface ICoreCallback {
     void onStatusChanged(String statusJson);
     void onTrafficUpdated(String trafficJson);
     void onObservabilityChanged(int activeConnections, int recentRequests, int recentDns);
+    void onDelayResult(String runId, String proxyName, int delayMs, boolean done);
 }

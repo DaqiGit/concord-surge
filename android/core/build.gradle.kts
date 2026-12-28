@@ -29,6 +29,7 @@ dependencies {
     api(project(":shared"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.snakeyaml.engine)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

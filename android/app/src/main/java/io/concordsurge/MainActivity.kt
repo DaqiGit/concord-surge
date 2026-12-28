@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.ui.Alignment
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Dashboard
 import androidx.compose.material.icons.outlined.Dns
@@ -39,6 +38,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -50,14 +50,17 @@ import io.concordsurge.ui.DashboardScreen
 import io.concordsurge.ui.MainViewModel
 import io.concordsurge.ui.MorePreviewScreen
 import io.concordsurge.ui.OverlayScreen
-import io.concordsurge.ui.ProxiesPreviewScreen
 import io.concordsurge.ui.YamlEditorDialog
 import io.concordsurge.ui.dns.DnsProbeDialog
 import io.concordsurge.ui.dns.DnsScreen
 import io.concordsurge.ui.mitm.HttpExchangeDetailScreen
 import io.concordsurge.ui.mitm.MitmManagerScreen
+import io.concordsurge.ui.profiles.ProfilesScreen
+import io.concordsurge.ui.proxies.NodeEditorScreen
+import io.concordsurge.ui.proxies.ProxiesScreen
 import io.concordsurge.ui.requests.RequestDetailScreen
 import io.concordsurge.ui.requests.RequestsScreen
+import io.concordsurge.ui.rules.RulesScreen
 import io.concordsurge.ui.theme.ConcordSurgeTheme
 
 class MainActivity : ComponentActivity() {
@@ -120,7 +123,11 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
             }.getOrNull()
             if (!text.isNullOrBlank()) {
                 val fileName = resolveDisplayName(context, uri) ?: "imported.yaml"
-                viewModel.applyProfile(fileName, text)
+                if (state.overlay == OverlayScreen.ProfilesManager) {
+                    viewModel.importLocalProfile(fileName, text)
+                } else {
+                    viewModel.applyProfile(fileName, text)
+                }
             }
         }
     }
@@ -183,6 +190,51 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                     onBack = viewModel::navigateBack,
                     onLoadBody = viewModel::loadExchangeBody,
                     onCopied = viewModel::showToast,
+                )
+            }
+
+            is OverlayScreen.NodeEditor -> {
+                NodeEditorScreen(
+                    originalName = overlay.originalName,
+                    initialYamlMode = overlay.initialYamlMode,
+                    editData = state.nodeEditData,
+                    loading = state.nodeEditLoading,
+                    saving = state.nodeSaving,
+                    saveError = state.nodeSaveError,
+                    onBack = viewModel::navigateBack,
+                    onSavePatch = viewModel::saveNodeFromPatch,
+                    onSaveYaml = viewModel::saveNodeFromYaml,
+                )
+            }
+
+            OverlayScreen.RulesManager -> {
+                RulesScreen(
+                    overview = state.rulesOverview,
+                    saving = state.rulesSaving,
+                    onBack = viewModel::navigateBack,
+                    onSaveRules = viewModel::saveRulesList,
+                )
+            }
+
+            OverlayScreen.ProfilesManager -> {
+                ProfilesScreen(
+                    profiles = state.profiles,
+                    busy = state.profilesBusy,
+                    onBack = viewModel::navigateBack,
+                    onCreateBlank = viewModel::createBlankProfile,
+                    onImportSubscription = viewModel::importSubscription,
+                    onUpdateSubscription = viewModel::updateSubscription,
+                    onImportLocalFile = {
+                        importYamlLauncher.launch(
+                            arrayOf("text/*", "application/x-yaml", "application/yaml", "*/*"),
+                        )
+                    },
+                    onImportPastedYaml = viewModel::importLocalProfile,
+                    onSwitchProfile = viewModel::switchProfile,
+                    onEditFullYaml = { id, name -> viewModel.openYamlEditorForProfile(id, name) },
+                    onRenameProfile = viewModel::renameProfile,
+                    onDuplicateProfile = viewModel::duplicateProfile,
+                    onDeleteProfile = viewModel::deleteProfile,
                 )
             }
 
@@ -254,6 +306,7 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                                     )
                                 },
                                 onOpenEditor = viewModel::openYamlEditor,
+                                onOpenProfilesManager = viewModel::openProfilesManager,
                                 onSelectMode = viewModel::setMode,
                                 onReleaseMemory = viewModel::releaseMemory,
                                 onToggleMitmCapture = viewModel::setMitmCapture,
@@ -283,15 +336,31 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                                 onCopied = viewModel::showToast,
                             )
 
-                            AppTab.PROXIES -> ProxiesPreviewScreen(
+                            AppTab.PROXIES -> ProxiesScreen(
                                 state = state,
                                 onSelectProxy = viewModel::selectProxy,
+                                onTestSingleProxy = viewModel::testSingleProxy,
+                                onRunBatchDelayTest = viewModel::runBatchDelayTest,
+                                onCancelDelayTest = viewModel::cancelDelayTest,
+                                onToggleSortByDelay = viewModel::toggleSortByDelay,
+                                onOpenNodeEditor = viewModel::openNodeEditor,
+                                onDuplicateNode = viewModel::duplicateNode,
+                                onDeleteNode = viewModel::deleteNode,
+                                onEncodeNodeLink = viewModel::encodeNodeShareLink,
+                                onOpenLinkImport = viewModel::openLinkImportDialog,
+                                onCloseLinkImport = viewModel::closeLinkImportDialog,
+                                onDecodeLinks = viewModel::decodeLinks,
+                                onImportDecodedNodes = viewModel::importSelectedDecodedProxies,
+                                onToast = viewModel::showToast,
                             )
 
                             AppTab.MORE -> MorePreviewScreen(
                                 state = state,
+                                onOpenProfilesManager = viewModel::openProfilesManager,
+                                onOpenRulesManager = viewModel::openRulesManager,
                                 onOpenMitmManager = viewModel::openMitmManager,
                                 onReleaseMemory = viewModel::releaseMemory,
+                                onShowPlaceholder = viewModel::showToast,
                             )
                         }
                     }
@@ -315,7 +384,7 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
             yamlContent = state.editorYaml,
             onDraftChange = viewModel::updateEditorDraft,
             onDismiss = viewModel::closeYamlEditor,
-            onApply = { viewModel.applyProfile(state.editorProfileName, state.editorYaml) },
+            onApply = viewModel::saveEditorYaml,
         )
     }
 

@@ -1,0 +1,198 @@
+package io.concordsurge.core.config
+
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class LosslessYamlNodeEditorTest {
+
+    private val sampleYaml = """
+        # Top-level user comment
+        mixed-port: 7890
+        mode: rule
+        dns:
+          enable: true
+          enhanced-mode: fake-ip
+        proxies:
+          - name: HK-Snell
+            type: snell
+            server: hk.example.com
+            port: 10086
+            psk: old-psk
+            version: 5
+            udp: true
+            dialer-proxy: Relay-Group
+            smux:
+              enabled: true
+              protocol: h2mux
+            obfs-opts:
+              mode: tls
+              host: www.apple.com
+            x-custom-snell: keep-me
+          - name: JP-VLESS
+            type: vless
+            server: jp.example.com
+            port: 443
+            uuid: 11111111-1111-1111-1111-111111111111
+            tls: true
+            servername: www.microsoft.com
+            flow: xtls-rprx-vision
+            client-fingerprint: chrome
+            reality-opts:
+              public-key: pubkey-original
+              short-id: abcd1234
+            ws-opts:
+              path: /ws
+              headers:
+                Host: cdn.example.com
+            amnezia-wg-option:
+              jc: 4
+            dialer-proxy: Landing
+        proxy-groups:
+          - name: PROXY
+            type: select
+            proxies:
+              - Auto
+              - HK-Snell
+              - JP-VLESS
+              - DIRECT
+          - name: Auto
+            type: url-test
+            proxies:
+              - HK-Snell
+              - JP-VLESS
+        rules:
+          - GEOIP,CN,DIRECT
+          - MATCH,PROXY
+    """.trimIndent() + "\n"
+
+    @Test
+    fun editSnellNodePreservesUnknownAndAdvancedFieldsAndComments() {
+        val patch = buildJsonObject {
+            put("port", 20443)
+            put("psk", "new-strong-psk")
+        }
+        val (updatedYaml, updatedMap) = LosslessYamlNodeEditor.upsertNodeFromPatch(
+            yaml = sampleYaml,
+            originalName = "HK-Snell",
+            patch = patch,
+        )
+
+        assertEquals(20443, updatedMap["port"])
+        assertEquals("new-strong-psk", updatedMap["psk"])
+        // Untouched & unknown fields must survive verbatim
+        assertEquals("Relay-Group", updatedMap["dialer-proxy"])
+        assertEquals("keep-me", updatedMap["x-custom-snell"])
+        val smux = updatedMap["smux"] as? Map<*, *>
+        assertNotNull(smux)
+        assertEquals(true, smux!!["enabled"])
+        assertEquals("h2mux", smux["protocol"])
+        val obfs = updatedMap["obfs-opts"] as? Map<*, *>
+        assertEquals("tls", obfs?.get("mode"))
+        assertEquals("www.apple.com", obfs?.get("host"))
+
+        // Untouched sections & comments remain intact
+        assertTrue(updatedYaml.contains("# Top-level user comment"))
+        assertTrue(updatedYaml.contains("enhanced-mode: fake-ip"))
+        assertTrue(updatedYaml.contains("GEOIP,CN,DIRECT"))
+    }
+
+    @Test
+    fun editVlessNodePreservesRealityOptsWsOptsAndUnknownExtensions() {
+        val patch = buildJsonObject {
+            put("port", 8443)
+            put("uuid", "22222222-2222-2222-2222-222222222222")
+        }
+        val (updatedYaml, updatedMap) = LosslessYamlNodeEditor.upsertNodeFromPatch(
+            yaml = sampleYaml,
+            originalName = "JP-VLESS",
+            patch = patch,
+        )
+
+        assertEquals(8443, updatedMap["port"])
+        assertEquals("22222222-2222-2222-2222-222222222222", updatedMap["uuid"])
+        val reality = updatedMap["reality-opts"] as? Map<*, *>
+        assertEquals("pubkey-original", reality?.get("public-key"))
+        assertEquals("abcd1234", reality?.get("short-id"))
+        val ws = updatedMap["ws-opts"] as? Map<*, *>
+        assertEquals("/ws", ws?.get("path"))
+        assertEquals("Landing", updatedMap["dialer-proxy"])
+        assertNotNull(updatedMap["amnezia-wg-option"])
+
+        // Round-trip re-parse check
+        val reloaded = LosslessYamlNodeEditor.extractProxyNodes(updatedYaml).first { it.name == "JP-VLESS" }
+        assertEquals(8443, reloaded.port)
+        assertEquals("Landing", reloaded.rawMap["dialer-proxy"])
+    }
+
+    @Test
+    fun addRenameDuplicateAndDeleteSyncProxyGroupsCleanly() {
+        // 1. Add new node and attach to PROXY group
+        val addPatch = buildJsonObject {
+            put("name", "SG-HY2")
+            put("type", "hysteria2")
+            put("server", "sg.example.com")
+            put("port", 443)
+            put("password", "secret")
+        }
+        val (afterAdd, _) = LosslessYamlNodeEditor.upsertNodeFromPatch(
+            yaml = sampleYaml,
+            originalName = null,
+            patch = addPatch,
+            targetGroups = listOf("PROXY"),
+        )
+        val addedNode = LosslessYamlNodeEditor.extractProxyNodes(afterAdd).first { it.name == "SG-HY2" }
+        assertEquals(listOf("PROXY"), addedNode.memberGroups)
+
+        // 2. Rename HK-Snell -> HK-Snell-v5 and verify both PROXY and Auto updated
+        val (afterRename, _) = LosslessYamlNodeEditor.upsertNodeFromPatch(
+            yaml = afterAdd,
+            originalName = "HK-Snell",
+            patch = buildJsonObject { put("name", "HK-Snell-v5") },
+        )
+        val renamedNode = LosslessYamlNodeEditor.extractProxyNodes(afterRename).first { it.name == "HK-Snell-v5" }
+        assertEquals(listOf("PROXY", "Auto"), renamedNode.memberGroups)
+        assertFalse(afterRename.contains("HK-Snell\n"))
+
+        // 3. Duplicate SG-HY2
+        val (afterDup, copyName) = LosslessYamlNodeEditor.duplicateNode(afterRename, "SG-HY2")
+        assertEquals("SG-HY2 (Copy)", copyName)
+        val dupNode = LosslessYamlNodeEditor.extractProxyNodes(afterDup).first { it.name == copyName }
+        assertEquals(listOf("PROXY"), dupNode.memberGroups)
+
+        // 4. Delete HK-Snell-v5 and verify no dangling references remain
+        val afterDelete = LosslessYamlNodeEditor.deleteNode(afterDup, "HK-Snell-v5")
+        val remainingNames = LosslessYamlNodeEditor.extractProxyNodes(afterDelete).map { it.name }
+        assertFalse("HK-Snell-v5" in remainingNames)
+        assertFalse(afterDelete.contains("HK-Snell-v5"))
+    }
+
+    @Test
+    fun buildProfileFromConvertedProxiesWrapsIntoReadyToRunTemplate() {
+        val converted = listOf(
+            linkedMapOf<String, Any?>(
+                "name" to "US-01",
+                "type" to "vless",
+                "server" to "us.example.com",
+                "port" to 443,
+                "uuid" to "aaa",
+            ),
+            linkedMapOf<String, Any?>(
+                "name" to "US-01",
+                "type" to "trojan",
+                "server" to "us2.example.com",
+                "port" to 443,
+                "password" to "bbb",
+            ),
+        )
+        val yaml = LosslessYamlNodeEditor.buildProfileFromConvertedProxies(converted)
+        val nodes = LosslessYamlNodeEditor.extractProxyNodes(yaml)
+        assertEquals(listOf("US-01", "US-01 #2"), nodes.map { it.name })
+        assertTrue(nodes[0].memberGroups.containsAll(listOf("PROXY", "Auto")))
+        assertTrue(YamlRuleEditor.listRules(yaml).any { it.startsWith("MATCH,") })
+    }
+}
