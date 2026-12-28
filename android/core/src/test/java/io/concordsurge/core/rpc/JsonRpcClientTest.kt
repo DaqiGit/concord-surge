@@ -1,0 +1,158 @@
+package io.concordsurge.core.rpc
+
+import io.concordsurge.core.jni.ConcordFrameReceiver
+import io.concordsurge.core.jni.ConcordPlatformHost
+import io.concordsurge.core.jni.ConcordTransport
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+class JsonRpcClientTest {
+
+    private val json = Json { ignoreUnknownKeys = true }
+
+    private class FakeTransport(
+        private val onSend: (FakeTransport, JsonObject) -> Unit,
+    ) : ConcordTransport {
+        val sentFrames = CopyOnWriteArrayList<JsonObject>()
+        private val receiverRef = AtomicReference<ConcordFrameReceiver?>()
+
+        override fun start(): Int = 0
+        override fun setPlatformHost(host: ConcordPlatformHost?): Int = 0
+        override fun openCallback(receiver: ConcordFrameReceiver): Long {
+            receiverRef.set(receiver)
+            return 42L
+        }
+
+        override fun send(session: Long, data: ByteArray): Int {
+            val obj = Json.parseToJsonElement(data.toString(Charsets.UTF_8)).jsonObject
+            sentFrames.add(obj)
+            onSend(this, obj)
+            return 1
+        }
+
+        override fun close(session: Long) {
+            receiverRef.getAndSet(null)?.onClosed()
+        }
+
+        override fun adoptFd(fd: Int): Long = 100L
+
+        fun emit(payload: String) {
+            receiverRef.get()?.onFrame(payload.toByteArray(Charsets.UTF_8))
+        }
+    }
+
+    @Test
+    fun openAndHelloCorrelatesResponseAndPropagatesStructuredErrors() = runBlocking {
+        val transport = FakeTransport { fake, req ->
+            val id = req["id"]?.jsonPrimitive?.content ?: return@FakeTransport
+            when (req["method"]?.jsonPrimitive?.content) {
+                "core.hello" -> fake.emit("""{"id":$id,"result":{"protocol":1,"server":{"implementation":"concord"}}}""")
+                "config.patch" -> fake.emit("""{"id":$id,"error":{"code":-32602,"message":"bad mode","data":{"kind":"invalid_params"}}}""")
+            }
+        }
+        val client = JsonRpcClient(transport, dispatcher = Dispatchers.Default)
+        try {
+            val hello = client.openAndHello()
+            assertEquals(1, hello["protocol"]?.jsonPrimitive?.int)
+
+            val helloReq = transport.sentFrames.first()
+            assertEquals("core.hello", helloReq["method"]?.jsonPrimitive?.content)
+            assertEquals(1, helloReq["params"]?.jsonObject?.get("protocol")?.jsonObject?.get("min")?.jsonPrimitive?.int)
+
+            try {
+                client.call("config.patch", buildJsonObject { put("mode", "invalid") })
+                fail("Expected RpcException")
+            } catch (e: RpcException) {
+                assertEquals("invalid_params", e.kind)
+                assertEquals("bad mode", e.message)
+                assertEquals(-32602, e.code)
+            }
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun streamSubscribeDeliversSnapshotReplenishesCreditAndHandlesResyncAndCancel() = runBlocking {
+        val transport = FakeTransport { fake, req ->
+            val id = req["id"]?.jsonPrimitive?.content ?: return@FakeTransport
+            when (req["method"]?.jsonPrimitive?.content) {
+                "core.hello" -> fake.emit("""{"id":$id,"result":{"protocol":1}}""")
+                "connection.watch" -> fake.emit("""{"id":$id,"result":{"sub":7,"snapshot":{"connections":[{"id":1}]}}}""")
+                "dns.watch" -> fake.emit("""{"id":$id,"result":{"sub":8}}""")
+            }
+        }
+        val client = JsonRpcClient(transport, dispatcher = Dispatchers.Default)
+        try {
+            client.openAndHello()
+
+            val snapshots = CopyOnWriteArrayList<JsonElement?>()
+            val receivedEvents = CopyOnWriteArrayList<JsonElement>()
+            val resynced = AtomicBoolean(false)
+
+            val connHandle = client.subscribe(
+                method = "connection.watch",
+                params = buildJsonObject { put("counters", true) },
+                initialCredit = 4,
+                onSnapshot = { snapshots.add(it) },
+                onEvents = { events, _ -> receivedEvents.addAll(events) },
+                onResync = { resynced.set(true) },
+            )
+
+            assertEquals(1, snapshots.size)
+
+            // Push an $/event batch and verify automatic $/credit replenishment.
+            transport.emit("""{"method":"$/event","params":{"sub":7,"events":[{"opened":[{"id":2}]}],"dropped":0}}""")
+            waitUntil { receivedEvents.size == 1 && transport.sentFrames.any { it["method"]?.jsonPrimitive?.content == "$/credit" } }
+
+            val creditFrame = transport.sentFrames.first { it["method"]?.jsonPrimitive?.content == "$/credit" }
+            assertEquals(7, creditFrame["params"]?.jsonObject?.get("sub")?.jsonPrimitive?.int)
+            assertEquals(1, creditFrame["params"]?.jsonObject?.get("n")?.jsonPrimitive?.int)
+
+            // Push $/resync and verify callback fires.
+            transport.emit("""{"method":"$/resync","params":{"sub":7}}""")
+            waitUntil { resynced.get() }
+            assertTrue(resynced.get())
+
+            // Subscribe to dns.watch and cancel it; verify $/cancel is sent.
+            val dnsHandle = client.subscribe(
+                method = "dns.watch",
+                onEvents = { _, _ -> },
+            )
+            dnsHandle.cancel()
+            connHandle.cancel()
+            assertTrue(
+                transport.sentFrames.any {
+                    it["method"]?.jsonPrimitive?.content == "$/cancel" &&
+                        it["params"]?.jsonObject?.get("sub")?.jsonPrimitive?.int == 8
+                },
+            )
+        } finally {
+            client.close()
+        }
+    }
+
+    private suspend fun waitUntil(timeoutMs: Long = 2_000L, predicate: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (predicate()) return
+            delay(10L)
+        }
+    }
+}

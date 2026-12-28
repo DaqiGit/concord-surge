@@ -1,8 +1,10 @@
 # Gradle / Android build caches and local config
 .gradle/
+android/.gradle/
 build/
 **/build/
 local.properties
+android/local.properties
 *.iml
 .idea/
 .DS_Store
@@ -13,13 +15,17 @@ captures/
 # Rust build artifacts
 target/
 **/target/
+core-jni/target/
 
-# Large native shared libraries and build outputs (keep headers & schema contracts)
+# Large native shared libraries, APK outputs, and build caches (keep headers & schema contracts)
 *.so
 *.dylib
 *.dll
 *.a
+*.apk
+*.aab
 native/jniLibs/
+android/core/src/main/jniLibs/
 .cache/
 
 # Android signing / secrets
