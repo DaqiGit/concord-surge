@@ -21,7 +21,6 @@ import androidx.compose.material.icons.outlined.FolderCopy
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Terminal
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -48,7 +47,7 @@ fun MoreScreen(
     val perApp = settings?.perApp
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = ListBottomPadding),
         verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
         item {
@@ -71,8 +70,8 @@ fun MoreScreen(
                 MenuDivider()
                 MenuRow(
                     icon = Icons.Outlined.CloudSync,
-                    title = "Provider 资源",
-                    summary = "更新节点和规则集，检查节点健康",
+                    title = "Providers / 订阅集",
+                    summary = "更新代理集和规则集，检查节点健康",
                     onClick = onOpenProviders,
                 )
                 MenuDivider()
@@ -116,8 +115,8 @@ fun MoreScreen(
                 MenuRow(
                     icon = Icons.Outlined.Settings,
                     title = "系统设置",
-                    summary = "内存、DNS、IPv6、历史记录与关于",
-                    value = settings?.memoryBudget?.label.orEmpty(),
+                    summary = "外观、网络、内存、后台保活",
+                    value = "",
                     onClick = onOpenSettings,
                 )
             }
@@ -126,10 +125,7 @@ fun MoreScreen(
 }
 
 @Composable
-private fun MenuDivider() = HorizontalDivider(
-    modifier = Modifier.padding(start = 52.dp),
-    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
-)
+private fun MenuDivider() = ThinDivider(Modifier.padding(start = 52.dp))
 
 @Composable
 private fun MenuRow(

@@ -15,7 +15,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -37,15 +36,17 @@ import androidx.compose.ui.unit.dp
 import io.concordsurge.shared.model.ConnectionTiming
 import io.concordsurge.shared.model.TimingPhaseKey
 import io.concordsurge.shared.model.TimingWaterfall
+import io.concordsurge.ui.ThinDivider
+import io.concordsurge.ui.theme.extraColors
 
-private fun phaseColor(phase: TimingPhaseKey): Color =
-    when (phase) {
-        TimingPhaseKey.DNS -> Color(0xFF58A6FF)
-        TimingPhaseKey.ROUTE -> Color(0xFF8B949E)
-        TimingPhaseKey.TCP -> Color(0xFF3FB950)
-        TimingPhaseKey.TLS_HANDSHAKE -> Color(0xFFD29922)
-        TimingPhaseKey.MITM_DECRYPT -> Color(0xFFBC8CFF)
-    }
+@Composable
+private fun phaseColor(phase: TimingPhaseKey): Color = when (phase) {
+    TimingPhaseKey.DNS -> MaterialTheme.colorScheme.primary
+    TimingPhaseKey.ROUTE -> MaterialTheme.colorScheme.outline
+    TimingPhaseKey.TCP -> MaterialTheme.colorScheme.secondary
+    TimingPhaseKey.TLS_HANDSHAKE -> MaterialTheme.colorScheme.tertiary
+    TimingPhaseKey.MITM_DECRYPT -> MaterialTheme.extraColors.violet
+}
 
 @Composable
 fun TimingWaterfallSection(
@@ -159,7 +160,7 @@ fun TimingWaterfallSection(
 
         if (expanded && waterfall.milestones.isNotEmpty()) {
             Spacer(Modifier.height(10.dp))
-            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+            ThinDivider()
             Spacer(Modifier.height(8.dp))
             Text(
                 text = "各阶段相对连接建立的时间",

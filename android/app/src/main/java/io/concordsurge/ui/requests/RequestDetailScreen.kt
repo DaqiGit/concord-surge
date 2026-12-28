@@ -1,6 +1,5 @@
 package io.concordsurge.ui.requests
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -16,18 +15,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Http
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -44,7 +39,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -56,7 +50,13 @@ import io.concordsurge.data.AppVisualInfo
 import io.concordsurge.shared.model.DnsRecord
 import io.concordsurge.shared.model.MitmExchangeSummary
 import io.concordsurge.shared.model.RequestRecord
+import io.concordsurge.ui.ConcordCard
 import io.concordsurge.ui.Formatters
+import io.concordsurge.ui.ListBottomPadding
+import io.concordsurge.ui.MiniTag
+import io.concordsurge.ui.ThinDivider
+import io.concordsurge.ui.theme.ConcordShapes
+import io.concordsurge.ui.theme.extraColors
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -120,7 +120,7 @@ fun RequestDetailScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
-            contentPadding = PaddingValues(16.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = ListBottomPadding),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             // 1. Summary Header Card (Qualitative status, App, Endpoints, Traffic)
@@ -151,7 +151,7 @@ fun RequestDetailScreen(
                         }
                         val statusColor = strategyColor(record)
                         Surface(
-                            shape = RoundedCornerShape(8.dp),
+                            shape = ConcordShapes.tile,
                             color = statusColor.copy(alpha = 0.16f),
                         ) {
                             Text(
@@ -277,7 +277,7 @@ fun RequestDetailScreen(
                     TimingWaterfallSection(timing = record.timing)
 
                     Spacer(Modifier.height(12.dp))
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+                    ThinDivider()
                     Spacer(Modifier.height(10.dp))
 
                     Row(
@@ -317,7 +317,7 @@ fun RequestDetailScreen(
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             associatedDns.forEach { dns ->
                                 Surface(
-                                    shape = RoundedCornerShape(8.dp),
+                                    shape = ConcordShapes.tile,
                                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
@@ -363,7 +363,7 @@ fun RequestDetailScreen(
             item {
                 DetailCard {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Outlined.Http, null, Modifier.size(18.dp), tint = Color(0xFFBC8CFF))
+                        Icon(Icons.Outlined.Http, null, Modifier.size(18.dp), tint = MaterialTheme.extraColors.violet)
                         Spacer(Modifier.width(6.dp))
                         Text(
                             text = "MITM HTTP 交易 (${exchanges.size})",
@@ -415,7 +415,7 @@ fun MitmExchangeRowCard(
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
     Surface(
-        shape = RoundedCornerShape(10.dp),
+        shape = ConcordShapes.tile,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         modifier = Modifier
             .fillMaxWidth()
@@ -434,7 +434,7 @@ fun MitmExchangeRowCard(
                 )
                 if (exchange.rewritten) {
                     Spacer(Modifier.width(6.dp))
-                    MiniTag(text = "REWRITE", color = Color(0xFFBC8CFF))
+                    MiniTag(text = "REWRITE", color = MaterialTheme.extraColors.violet)
                 }
                 Spacer(Modifier.weight(1f))
                 Text(
@@ -470,12 +470,8 @@ fun MitmExchangeRowCard(
 
 @Composable
 private fun DetailCard(content: @Composable () -> Unit) {
-    Card(
-        shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
-    ) {
-        Column(modifier = Modifier.padding(14.dp)) {
+    ConcordCard {
+        Column(modifier = Modifier.padding(16.dp)) {
             content()
         }
     }

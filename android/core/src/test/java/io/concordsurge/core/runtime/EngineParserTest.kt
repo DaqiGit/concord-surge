@@ -84,10 +84,11 @@ class EngineParserTest {
             ) as JsonArray,
         )
         assertEquals(listOf(WarningLevel.WARN, WarningLevel.INFO, WarningLevel.INFO), warnings.map { it.level })
-        assertEquals("`proxies[3]`：节点无法加载，已单独停用（bad key）", warnings[0].friendlyText)
+        assertEquals("节点无法加载，已单独停用（bad key）", warnings[0].explanation)
         assertEquals("hk", warnings[0].subject)
-        assertEquals("`external-controller`：由客户端接管，已忽略配置中的值", warnings[1].friendlyText)
-        assertEquals("something else", warnings[2].friendlyText)
+        assertEquals(listOf("proxies[3]", "external-controller", "x"), warnings.map { it.location })
+        assertEquals("由客户端接管，已忽略配置中的值", warnings[1].explanation)
+        assertEquals("something else", warnings[2].explanation)
     }
 
     @Test

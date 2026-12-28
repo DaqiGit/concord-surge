@@ -90,6 +90,7 @@ interface ICoreService {
     String setPerAppConfig(in LargeText configJson);
     String setDnsMode(String mode);
     String setIpv6Mode(String mode);
+    String setThemeMode(String mode);
     String resetTraffic();
     void setLogWatch(boolean enabled);
     LargeText queryLogsJson(long afterSeq);

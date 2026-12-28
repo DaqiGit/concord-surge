@@ -2,13 +2,16 @@ package io.concordsurge.ui
 
 import android.app.Application
 import android.net.Uri
+import android.os.PowerManager
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import io.concordsurge.core.settings.SettingsStore
 import io.concordsurge.data.AppInfoCache
 import io.concordsurge.data.CaExporter
 import io.concordsurge.data.CoreRepository
 import io.concordsurge.data.InstalledApp
+import io.concordsurge.data.UiPrefs
 import io.concordsurge.shared.model.CoreStatus
 import io.concordsurge.shared.model.CoreWarning
 import io.concordsurge.shared.model.DecodeLinksResult
@@ -42,10 +45,16 @@ import io.concordsurge.shared.model.RequestPage
 import io.concordsurge.shared.model.RequestRecord
 import io.concordsurge.shared.model.RulesOverview
 import io.concordsurge.shared.model.SettingsState
+import io.concordsurge.shared.model.ThemeMode
 import io.concordsurge.shared.model.TrafficSnapshot
 import io.concordsurge.shared.model.VpnRunState
+import java.util.UUID
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -56,11 +65,12 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.Json
-import java.util.UUID
+import kotlinx.serialization.json.JsonArray
 
 private const val MAX_LOG_LINES = 500
+
+const val ALL_PROVIDERS = "*"
 
 enum class AppTab(val label: String) {
     DASHBOARD("仪表盘"),
@@ -86,16 +96,29 @@ sealed class OverlayScreen {
     data object PerAppProxy : OverlayScreen()
     data object Logs : OverlayScreen()
     data object Settings : OverlayScreen()
+    data class YamlEditor(val returnTo: OverlayScreen) : OverlayScreen()
 }
+
+/** The live counters of the core. They change all the time, so they are not part of [MainUiState]. */
+data class ActivityCounts(val active: Int = 0, val requests: Int = 0, val dns: Int = 0)
+
+data class MemoryUsage(val appPssKb: Int = 0, val core: MemorySnapshot = MemorySnapshot())
+
+/** What the full-screen editor starts from. The draft itself never leaves that screen. */
+data class EditorSource(
+    /** Null for the active profile. */
+    val profileId: String?,
+    val name: String,
+    val yaml: String,
+)
 
 data class MainUiState(
     val selectedTab: AppTab = AppTab.DASHBOARD,
     val overlay: OverlayScreen = OverlayScreen.None,
     val ipcConnected: Boolean = false,
+    /** Its counters stay at zero here: see [MainViewModel.counts]. */
     val status: CoreStatus = CoreStatus(),
-    val traffic: TrafficSnapshot = TrafficSnapshot(),
-    val memory: MemorySnapshot = MemorySnapshot(),
-    val appPssKb: Int = 0,
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val profileMeta: ProfileMeta = ProfileMeta(),
     /** Every warning, once asked for; the status carries only the first ones. */
     val allWarnings: List<CoreWarning>? = null,
@@ -103,6 +126,9 @@ data class MainUiState(
     // Starting the VPN or the local proxy
     val vpnConsentDenied: Boolean = false,
     val notificationsEnabled: Boolean = true,
+    /** True until the system says otherwise, so that the hint does not flash up at every start. */
+    val batteryUnrestricted: Boolean = true,
+    val batteryHintDismissed: Boolean = false,
     val localPortPrompt: Boolean = false,
     val localPortSaving: Boolean = false,
 
@@ -124,6 +150,7 @@ data class MainUiState(
     val dnsPage: DnsPage = DnsPage(),
     val dnsQuery: String = "",
     val dnsFilterMode: DnsFilterMode = DnsFilterMode.ALL,
+    val dnsHintDismissed: Boolean = false,
     val dnsProbeOpen: Boolean = false,
     val dnsProbeInitialDomain: String = "",
     val dnsProbeLoading: Boolean = false,
@@ -148,6 +175,8 @@ data class MainUiState(
 
     // Proxies, streaming delay tests, node editor, link import
     val proxyOverview: ProxyOverview = ProxyOverview(),
+    val proxiesLoaded: Boolean = false,
+    val expandedGroups: Set<String> = emptySet(),
     val liveDelays: Map<String, Int> = emptyMap(),
     val testingProxies: Set<String> = emptySet(),
     val activeDelayRunId: String? = null,
@@ -168,7 +197,8 @@ data class MainUiState(
 
     // Proxy and rule providers
     val providers: ProviderListResult? = null,
-    val providersBusy: Boolean = false,
+    /** The provider being updated or checked, [ALL_PROVIDERS] for every one, null when idle. */
+    val providerBusy: String? = null,
 
     // Multi-profile & subscriptions
     val profiles: List<ProfileItem> = emptyList(),
@@ -183,13 +213,10 @@ data class MainUiState(
     val logs: List<LogRecord> = emptyList(),
     val logsDropped: Long = 0L,
 
-    // Full YAML editor dialog (for active profile or selected profile in ProfilesScreen)
-    val editorOpen: Boolean = false,
-    val editorProfileId: String? = null,
-    val editorProfileName: String = "default.yaml",
-    val editorYaml: String = "",
+    // Full-screen YAML editor
+    val editor: EditorSource? = null,
+    val editorSaving: Boolean = false,
     val editorError: String? = null,
-    val busyMessage: String? = null,
     val snackbarMessage: String? = null,
 )
 
@@ -215,8 +242,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val appInfoCache = AppInfoCache(application.applicationContext)
     private val json = Json { ignoreUnknownKeys = true }
 
-    private val _uiState = MutableStateFlow(MainUiState())
+    private val prefs = UiPrefs(application)
+
+    private val _uiState = MutableStateFlow(
+        MainUiState(
+            // Asking `:core` would take until after the first frame.
+            themeMode = SettingsStore(SettingsStore.fileIn(application.filesDir)).get().themeMode,
+            batteryHintDismissed = prefs.batteryHintDismissed,
+            dnsHintDismissed = prefs.dnsHintDismissed,
+            expandedGroups = prefs.expandedGroups,
+        ),
+    )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
+
+    // Whatever ticks by itself has a flow of its own, collected by the card that shows it.
+    val traffic: StateFlow<TrafficSnapshot> = repository.traffic
+
+    private val _memory = MutableStateFlow(MemoryUsage())
+    val memory: StateFlow<MemoryUsage> = _memory.asStateFlow()
+
+    private val _counts = MutableStateFlow(ActivityCounts())
+    val counts: StateFlow<ActivityCounts> = _counts.asStateFlow()
+
+    private var refreshJob: Job? = null
 
     private val uiVisible = MutableStateFlow(false)
 
@@ -229,24 +277,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(ipcConnected = connected, activeDelayRunId = null, testingProxies = emptySet())
                 }
-                if (connected) {
-                    refreshAll()
-                }
+                if (connected) startRefresh()
             }
         }
 
         viewModelScope.launch {
-            repository.status.collect { status ->
+            repository.status.collect { live ->
+                _counts.value =
+                    ActivityCounts(live.activeConnections, live.recentRequestsCount, live.recentDnsCount)
+                val status = live.copy(activeConnections = 0, recentRequestsCount = 0, recentDnsCount = 0)
                 _uiState.update {
                     val sameWarnings = status.warnings == it.status.warnings && status.warningTotal == it.status.warningTotal
                     it.copy(status = status, allWarnings = it.allWarnings.takeIf { sameWarnings })
                 }
-            }
-        }
-
-        viewModelScope.launch {
-            repository.traffic.collect { traffic ->
-                _uiState.update { it.copy(traffic = traffic) }
             }
         }
 
@@ -337,7 +380,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         uiVisible.value = visible
         repository.setUiVisible(visible)
         if (visible) {
-            viewModelScope.launch { refreshAll() }
+            val power = getApplication<Application>().getSystemService(PowerManager::class.java)
+            val unrestricted = power.isIgnoringBatteryOptimizations(getApplication<Application>().packageName)
+            _uiState.update { it.copy(batteryUnrestricted = unrestricted) }
+            // Before the connection stands, the collector above does it.
+            if (repository.connected.value) startRefresh()
         }
     }
 
@@ -345,20 +392,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(selectedTab = tab, overlay = OverlayScreen.None) }
         viewModelScope.launch {
             when (tab) {
-                AppTab.DASHBOARD -> {
-                    refreshMemory()
-                    refreshProfiles()
-                }
+                // The memory figures are sampled by the loop that runs while this tab is shown.
+                AppTab.DASHBOARD -> refreshProfiles()
 
                 AppTab.REQUESTS -> if (!_uiState.value.requestsPaused) refreshRequests()
                 AppTab.DNS -> refreshDns()
                 AppTab.PROXIES -> refreshProxies()
-                AppTab.MORE -> {
-                    refreshSettings()
-                    refreshMitmState()
-                    refreshProfiles()
-                    refreshRules()
-                }
+                AppTab.MORE -> inParallel(::refreshSettings, ::refreshMitmState, ::refreshProfiles, ::refreshRules)
             }
         }
     }
@@ -384,6 +424,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(overlay = OverlayScreen.None, nodeSaveError = null)
             }
 
+            is OverlayScreen.YamlEditor -> _uiState.update {
+                it.copy(overlay = current.returnTo, editor = null, editorError = null)
+            }
+
             OverlayScreen.MitmManager,
             OverlayScreen.RulesManager,
             OverlayScreen.ProfilesManager,
@@ -399,10 +443,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openMitmManager() {
         _uiState.update { it.copy(overlay = OverlayScreen.MitmManager) }
-        viewModelScope.launch {
-            refreshMitmState()
-            refreshMemory()
-        }
+        viewModelScope.launch { inParallel(::refreshMitmState, ::refreshMemory) }
     }
 
     fun openRulesManager() {
@@ -425,21 +466,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(providers = res) }
     }
 
-    private fun changeProviders(operation: suspend () -> OperationResult) {
+    private fun changeProviders(target: String, operation: suspend () -> OperationResult) {
         viewModelScope.launch {
-            _uiState.update { it.copy(providersBusy = true) }
+            _uiState.update { it.copy(providerBusy = target) }
             val res = operation()
-            refreshProviders()
-            refreshProxies()
-            _uiState.update { it.copy(providersBusy = false, snackbarMessage = res.message) }
+            inParallel(::refreshProviders, ::refreshProxies)
+            _uiState.update { it.copy(providerBusy = null, snackbarMessage = res.message) }
         }
     }
 
-    fun updateProvider(name: String) = changeProviders { repository.updateProvider(name) }
+    fun updateProvider(name: String) = changeProviders(name) { repository.updateProvider(name) }
 
-    fun updateAllProviders() = changeProviders { repository.updateAllProviders() }
+    fun updateAllProviders() = changeProviders(ALL_PROVIDERS) { repository.updateAllProviders() }
 
-    fun healthCheckProvider(name: String) = changeProviders { repository.healthCheckProvider(name) }
+    fun healthCheckProvider(name: String) = changeProviders(name) { repository.healthCheckProvider(name) }
 
     fun showAllWarnings() {
         viewModelScope.launch {
@@ -483,6 +523,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setIpv6Mode(mode: Ipv6Mode) = changeSetting { repository.setIpv6Mode(mode) }
 
+    fun setThemeMode(mode: ThemeMode) {
+        // At once: waiting for `:core` would make the switch feel stuck.
+        _uiState.update { it.copy(themeMode = mode) }
+        viewModelScope.launch {
+            val res = repository.setThemeMode(mode)
+            if (!res.ok) showToast(res.message.ifBlank { "外观设置没有保存" })
+            refreshSettings()
+        }
+    }
+
+    fun setLocalPort(port: Int) = changeSetting { repository.setMixedPort(port) }
+
     fun setHistoryLimits(maxRequests: Int, maxDns: Int) =
         changeSetting { repository.setHistoryLimits(maxRequests, maxDns) }
 
@@ -520,7 +572,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun refreshSettings() {
         val loaded = repository.fetchSettings() ?: return
-        _uiState.update { it.copy(settings = loaded) }
+        _uiState.update { it.copy(settings = loaded, themeMode = loaded.settings.themeMode) }
     }
 
     fun openNodeEditor(originalName: String?, initialYamlMode: Boolean = false) {
@@ -619,6 +671,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // ---- Policy Groups, Delay Testing & Lossless Node CRUD ----
+
+    fun toggleGroup(name: String) {
+        val expanded = _uiState.value.expandedGroups.let { if (name in it) it - name else it + name }
+        prefs.expandedGroups = expanded
+        _uiState.update { it.copy(expandedGroups = expanded) }
+    }
 
     fun toggleSortByDelay() {
         _uiState.update { it.copy(sortByDelay = !it.sortByDelay) }
@@ -953,11 +1011,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             _uiState.update {
+                if (it.overlay is OverlayScreen.YamlEditor) return@update it
                 it.copy(
-                    editorOpen = true,
-                    editorProfileId = id,
-                    editorProfileName = name,
-                    editorYaml = content,
+                    overlay = OverlayScreen.YamlEditor(returnTo = it.overlay),
+                    editor = EditorSource(id, name, content),
                     editorError = null,
                 )
             }
@@ -966,35 +1023,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openYamlEditor() = openYamlEditorForProfile(null)
 
-    fun closeYamlEditor() {
-        _uiState.update { it.copy(editorOpen = false) }
+    fun clearEditorError() {
+        _uiState.update { it.copy(editorError = null) }
     }
 
-    fun updateEditorDraft(name: String, yaml: String) {
-        _uiState.update { it.copy(editorProfileName = name, editorYaml = yaml) }
-    }
-
-    fun saveEditorYaml() {
-        val state = _uiState.value
-        val name = state.editorProfileName.trim()
+    fun saveEditorYaml(yaml: String) {
+        val source = _uiState.value.editor ?: return
         viewModelScope.launch {
-            _uiState.update { it.copy(busyMessage = "正在校验并保存配置…") }
-            val targetId = state.editorProfileId
-            val (ok, message) = if (targetId.isNullOrBlank()) {
-                val updated = repository.saveAndApplyProfile(name, state.editorYaml)
+            _uiState.update { it.copy(editorSaving = true, editorError = null) }
+            val (ok, message) = if (source.profileId == null) {
+                val updated = repository.saveAndApplyProfile(source.name, yaml)
                 val error = if (updated == null) "核心服务未连接" else updated.lastError
                 (error == null) to (error ?: "配置已保存并生效")
             } else {
-                val res = repository.saveProfileYamlById(targetId, state.editorYaml)
-                if (res.ok && name.isNotEmpty()) repository.renameProfile(targetId, name)
+                val res = repository.saveProfileYamlById(source.profileId, yaml)
                 res.ok to res.message
             }
-            refreshAfterProfileChange()
+            _uiState.update { it.copy(editorSaving = false, editorError = message.takeIf { !ok }) }
             // A rejected profile keeps the editor open: closing it would throw the draft away.
-            _uiState.update {
-                it.copy(busyMessage = null, editorOpen = !ok, editorError = message.takeIf { !ok })
+            if (ok) {
+                if (_uiState.value.overlay is OverlayScreen.YamlEditor) navigateBack()
+                showToast(message)
             }
-            if (ok) showToast(message)
+            refreshAfterProfileChange()
         }
     }
 
@@ -1015,6 +1066,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setVpnConsentDenied(denied: Boolean) {
         _uiState.update { it.copy(vpnConsentDenied = denied) }
+    }
+
+    fun dismissBatteryHint() {
+        prefs.batteryHintDismissed = true
+        _uiState.update { it.copy(batteryHintDismissed = true) }
+    }
+
+    fun dismissDnsHint() {
+        prefs.dnsHintDismissed = true
+        _uiState.update { it.copy(dnsHintDismissed = true) }
     }
 
     fun setNotificationsEnabled(enabled: Boolean) {
@@ -1068,13 +1129,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val snap = repository.releaseMemory()
             val appPss = repository.readAppProcessPssKb()
-            _uiState.update {
-                it.copy(
-                    memory = snap ?: it.memory,
-                    appPssKb = appPss,
-                    snackbarMessage = "已释放核心内存",
-                )
-            }
+            _memory.update { MemoryUsage(appPss, snap ?: it.core) }
+            showToast(if (snap == null) "核心服务未连接" else "已释放核心内存")
         }
     }
 
@@ -1330,45 +1386,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(snackbarMessage = message) }
     }
 
-    fun consumeSnackbar() {
-        _uiState.update { it.copy(snackbarMessage = null) }
+    /** Leaves a newer message alone that came in while [shown] was on its way out. */
+    fun consumeSnackbar(shown: String) {
+        _uiState.update { if (it.snackbarMessage == shown) it.copy(snackbarMessage = null) else it }
     }
 
-    private suspend fun refreshAfterProfileChange() {
-        val meta = repository.fetchProfileMeta()
-        if (meta != null) {
-            _uiState.update { it.copy(profileMeta = meta) }
-        }
-        refreshProfiles()
-        refreshProxies()
-        refreshRules()
-        refreshMitmState()
+    /** Every call goes to `:core` over Binder and waits there, so one after the other adds up. */
+    private suspend fun inParallel(vararg calls: suspend () -> Unit) = coroutineScope {
+        calls.map { async { it() } }.awaitAll()
+        Unit
     }
 
-    private suspend fun refreshAll() {
-        repository.fetchStatus()
-        val meta = repository.fetchProfileMeta()
-        if (meta != null) {
-            _uiState.update { it.copy(profileMeta = meta) }
+    private suspend fun refreshAfterProfileChange() =
+        inParallel(::refreshProfileMeta, ::refreshProfiles, ::refreshProxies, ::refreshRules, ::refreshMitmState)
+
+    /** Becoming visible and getting connected happen together at a start; one refresh is enough. */
+    private fun startRefresh() {
+        if (refreshJob?.isActive == true) return
+        refreshJob = viewModelScope.launch {
+            inParallel(
+                { repository.fetchStatus() },
+                ::refreshProfileMeta,
+                ::refreshProfiles,
+                ::refreshSettings,
+                ::refreshRequests,
+                ::refreshDns,
+                ::refreshProxies,
+                ::refreshRules,
+                ::refreshMitmState,
+            )
         }
-        refreshMemory()
-        refreshProfiles()
-        refreshRequests()
-        refreshDns()
-        refreshProxies()
-        refreshRules()
-        refreshMitmState()
+    }
+
+    private suspend fun refreshProfileMeta() {
+        val meta = repository.fetchProfileMeta() ?: return
+        _uiState.update { it.copy(profileMeta = meta) }
     }
 
     private suspend fun refreshMemory() {
         val appPss = repository.readAppProcessPssKb()
-        val coreMem = repository.fetchMemorySnapshot()
-        _uiState.update {
-            it.copy(
-                appPssKb = appPss,
-                memory = coreMem ?: it.memory,
-            )
-        }
+        val core = repository.fetchMemorySnapshot()
+        _memory.update { MemoryUsage(appPss, core ?: it.core) }
     }
 
     private suspend fun refreshRequests() {
@@ -1424,7 +1482,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     overview.nodes.forEach { n -> n.delayMs?.let { d -> put(n.name, d) } }
                 }
             }
-            cur.copy(proxyOverview = overview, liveDelays = seededDelays)
+            cur.copy(proxyOverview = overview, proxiesLoaded = true, liveDelays = seededDelays)
         }
     }
 

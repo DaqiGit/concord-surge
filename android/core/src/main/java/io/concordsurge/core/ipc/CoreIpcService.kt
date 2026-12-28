@@ -34,6 +34,7 @@ import io.concordsurge.shared.model.RpcCallResult
 import io.concordsurge.shared.model.RulesOverview
 import io.concordsurge.shared.model.SettingsState
 import io.concordsurge.shared.model.SharedJson
+import io.concordsurge.shared.model.ThemeMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -391,6 +392,9 @@ class CoreIpcService : Service() {
 
         override fun setIpv6Mode(mode: String): String =
             operation { CoreRuntime.setIpv6Mode(Ipv6Mode.valueOf(mode)) }
+
+        override fun setThemeMode(mode: String): String =
+            operation { CoreRuntime.setThemeMode(ThemeMode.valueOf(mode)) }
 
         override fun resetTraffic(): String = operation { CoreRuntime.resetTraffic() }
 

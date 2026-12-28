@@ -1,6 +1,6 @@
 package io.concordsurge.ui.rules
 
-import androidx.compose.foundation.BorderStroke
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,63 +12,72 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.Rule
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.ArrowUpward
-import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
-import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.SearchOff
+import androidx.compose.material.icons.outlined.VerticalAlignTop
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import io.concordsurge.shared.model.RuleLine
 import io.concordsurge.shared.model.RulesOverview
+import io.concordsurge.ui.ConcordCard
+import io.concordsurge.ui.ConcordChip
+import io.concordsurge.ui.ConcordDialog
+import io.concordsurge.ui.ConcordMenu
+import io.concordsurge.ui.DetailTopBar
+import io.concordsurge.ui.DiscardChangesDialog
+import io.concordsurge.ui.EmptyState
+import io.concordsurge.ui.ListBottomPadding
+import io.concordsurge.ui.MiniTag
+import io.concordsurge.ui.MonoText
+import io.concordsurge.ui.SearchField
+import io.concordsurge.ui.SegmentedControl
 import io.concordsurge.ui.YamlErrorBanner
-import io.concordsurge.ui.requests.MiniTag
+import io.concordsurge.ui.theme.extraColors
 
-@OptIn(ExperimentalMaterial3Api::class)
+private enum class RulesPage { EDIT, ACTIVE }
+
 @Composable
 fun RulesScreen(
     overview: RulesOverview,
@@ -77,317 +86,138 @@ fun RulesScreen(
     onSaveRules: (rules: List<String>, baseDigest: String) -> Unit,
     onOpenEditor: () -> Unit,
 ) {
-    var segment by remember { mutableIntStateOf(0) } // 0 = 编辑规则, 1 = 当前生效规则
-    var query by remember { mutableStateOf("") }
+    var page by rememberSaveable { mutableStateOf(RulesPage.EDIT) }
+    var query by rememberSaveable { mutableStateOf("") }
     // Without the rules of the profile there is nothing an edit could be based on.
     val parseError = overview.yamlParseError
     val editable = parseError == null && !saving
 
-    val draftRules = remember { mutableStateListOf<String>() }
+    val draftRules = remember { mutableStateListOf<String>().apply { addAll(overview.yamlRules) } }
     LaunchedEffect(overview.yamlRules, parseError) {
         // A failed reload must not take the unsaved edits with it.
-        if (parseError != null) return@LaunchedEffect
+        if (parseError != null || draftRules.toList() == overview.yamlRules) return@LaunchedEffect
         draftRules.clear()
         draftRules.addAll(overview.yamlRules)
     }
-    val dirty = parseError == null && draftRules.toList() != overview.yamlRules
+    val dirty by remember(overview.yamlRules, parseError) {
+        derivedStateOf { parseError == null && draftRules.toList() != overview.yamlRules }
+    }
 
     fun save() = onSaveRules(draftRules.toList(), overview.rulesDigest)
 
+    fun move(from: Int, to: Int) = draftRules.add(to, draftRules.removeAt(from))
+
     var addDialogOpen by remember { mutableStateOf(false) }
     var editingIndex by remember { mutableStateOf<Int?>(null) }
+    var confirmLeave by remember { mutableStateOf(false) }
+    BackHandler(enabled = dirty) { confirmLeave = true }
 
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = { Text("规则管理", fontWeight = FontWeight.SemiBold) },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
-                    }
-                },
-                actions = {
-                    IconButton(onClick = { addDialogOpen = true }, enabled = editable) {
-                        Icon(Icons.Outlined.Add, contentDescription = "添加规则")
-                    }
-                    if (dirty) {
-                        Button(
-                            onClick = ::save,
-                            enabled = !saving,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            modifier = Modifier.padding(end = 8.dp),
-                        ) {
-                            Text(if (saving) "校验中…" else "保存生效")
-                        }
-                    }
-                },
-            )
+            DetailTopBar(title = "规则管理", onBack = { if (dirty) confirmLeave = true else onBack() }) {
+                IconButton(onClick = { addDialogOpen = true }, enabled = editable) {
+                    Icon(Icons.Outlined.Add, contentDescription = "添加规则")
+                }
+            }
         },
-    ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-        ) {
-            SingleChoiceSegmentedButtonRow(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 6.dp),
-            ) {
-                SegmentedButton(
-                    selected = segment == 0,
-                    onClick = { segment = 0 },
-                    shape = SegmentedButtonDefaults.itemShape(0, 2),
-                    label = { Text("编辑规则 (${draftRules.size})") },
-                )
-                SegmentedButton(
-                    selected = segment == 1,
-                    onClick = { segment = 1 },
-                    shape = SegmentedButtonDefaults.itemShape(1, 2),
-                    label = { Text("生效规则 (${overview.activeRules.size})") },
-                )
-            }
-
-            OutlinedTextField(
-                value = query,
-                onValueChange = { query = it },
-                placeholder = { Text("搜索规则类型、域名/IP 或目标策略") },
-                leadingIcon = { Icon(Icons.Outlined.Search, null, Modifier.size(18.dp)) },
-                trailingIcon = {
-                    if (query.isNotEmpty()) {
-                        IconButton(onClick = { query = "" }) {
-                            Icon(Icons.Outlined.Close, null, Modifier.size(16.dp))
-                        }
-                    }
-                },
-                singleLine = true,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 6.dp),
-            )
-
-            if (parseError != null) {
-                YamlErrorBanner(parseError, onOpenEditor, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
-            }
-
-            if (dirty && segment == 0) {
-                Surface(
-                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp),
-                    shape = RoundedCornerShape(10.dp),
-                ) {
+        bottomBar = {
+            if (dirty) {
+                Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
                             text = "规则有未保存的修改",
                             style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.tertiary,
                             modifier = Modifier.weight(1f),
                         )
-                        TextButton(
-                            onClick = ::save,
-                            enabled = !saving,
-                        ) {
-                            Text("立即应用")
-                        }
+                        Button(onClick = ::save, enabled = !saving) { Text(if (saving) "校验中…" else "保存并生效") }
                     }
                 }
             }
+        },
+    ) { innerPadding ->
+        Column(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+            SegmentedControl(
+                options = RulesPage.entries,
+                selected = page,
+                label = { if (it == RulesPage.EDIT) "可编辑 ${draftRules.size}" else "已生效 ${overview.activeRules.size}" },
+                modifier = Modifier.padding(horizontal = 16.dp),
+                onSelect = { page = it },
+            )
+            SearchField(
+                query = query,
+                placeholder = "搜索规则类型、内容或策略",
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                onChange = { query = it },
+            )
+            if (parseError != null) {
+                YamlErrorBanner(parseError, onOpenEditor, Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp))
+            }
 
-            if (segment == 0) {
-                val q = query.trim().lowercase()
-                val indexed = draftRules.mapIndexed { idx, line -> idx to line }
-                    .filter { (_, line) -> q.isEmpty() || line.lowercase().contains(q) }
-
-                if (indexed.isEmpty()) {
-                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text(
-                            text = when {
-                                parseError != null -> "规则没有读出来，可以在「生效规则」查看正在使用的规则"
-                                draftRules.isEmpty() -> "暂无规则，点右上角 + 添加规则"
-                                else -> "无匹配规则"
-                            },
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+            val needle = query.trim()
+            if (page == RulesPage.EDIT) {
+                val lines = draftRules.withIndex().filter { needle.isEmpty() || it.value.contains(needle, ignoreCase = true) }
+                if (lines.isEmpty()) {
+                    when {
+                        parseError != null -> EmptyState("规则没有读出来", "可以在「已生效」查看正在使用的规则")
+                        draftRules.isEmpty() -> EmptyState("暂无规则", "点右上角 + 添加规则", icon = Icons.AutoMirrored.Outlined.Rule)
+                        else -> NoMatch { query = "" }
                     }
                 } else {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        itemsIndexed(indexed, key = { _, pair -> "${pair.first}:${pair.second}" }) { _, (origIdx, ruleLine) ->
-                            val parsed = remember(ruleLine) { RuleLine.parse(ruleLine) }
-                            Card(
-                                shape = RoundedCornerShape(12.dp),
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)),
+                    RuleList {
+                        items(lines, key = { "${it.index}:${it.value}" }) { (index, line) ->
+                            val rule = remember(line) { RuleLine.parse(line) }
+                            RuleCard(
+                                index = index,
+                                type = rule.type,
+                                payload = rule.payload,
+                                target = rule.target,
+                                params = rule.params,
+                                onClick = if (editable) ({ editingIndex = index }) else null,
                             ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Text(
-                                                text = "#${origIdx + 1}",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontFamily = FontFamily.Monospace,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
-                                            Spacer(Modifier.width(6.dp))
-                                            MiniTag(text = parsed.type, color = MaterialTheme.colorScheme.primary)
-                                            if (parsed.target.isNotBlank()) {
-                                                Spacer(Modifier.width(6.dp))
-                                                MiniTag(
-                                                    text = parsed.target,
-                                                    color = when (parsed.target.uppercase()) {
-                                                        "DIRECT" -> MaterialTheme.colorScheme.secondary
-                                                        "REJECT", "REJECT-DROP" -> MaterialTheme.colorScheme.error
-                                                        else -> MaterialTheme.colorScheme.tertiary
-                                                    },
-                                                )
-                                            }
-                                        }
-                                        if (parsed.payload.isNotBlank()) {
-                                            Spacer(Modifier.height(4.dp))
-                                            Text(
-                                                text = (listOf(parsed.payload) + parsed.params).joinToString(","),
-                                                style = MaterialTheme.typography.bodySmall,
-                                                fontFamily = FontFamily.Monospace,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
-                                    }
-
-                                    // Reorder / Edit / Delete controls
-                                    if (q.isEmpty()) {
-                                        IconButton(
-                                            onClick = {
-                                                if (origIdx > 0) {
-                                                    val item = draftRules.removeAt(origIdx)
-                                                    draftRules.add(origIdx - 1, item)
-                                                }
-                                            },
-                                            enabled = editable && origIdx > 0,
-                                            modifier = Modifier.size(32.dp),
-                                        ) {
-                                            Icon(Icons.Outlined.ArrowUpward, "上移", Modifier.size(16.dp))
-                                        }
-                                        IconButton(
-                                            onClick = {
-                                                if (origIdx < draftRules.lastIndex) {
-                                                    val item = draftRules.removeAt(origIdx)
-                                                    draftRules.add(origIdx + 1, item)
-                                                }
-                                            },
-                                            enabled = editable && origIdx < draftRules.lastIndex,
-                                            modifier = Modifier.size(32.dp),
-                                        ) {
-                                            Icon(Icons.Outlined.ArrowDownward, "下移", Modifier.size(16.dp))
-                                        }
-                                    }
-                                    IconButton(
-                                        onClick = { editingIndex = origIdx },
-                                        enabled = editable,
-                                        modifier = Modifier.size(32.dp),
-                                    ) {
-                                        Icon(Icons.Outlined.Edit, "编辑", Modifier.size(16.dp))
-                                    }
-                                    IconButton(
-                                        onClick = {
-                                            draftRules.removeAt(origIdx)
-                                        },
-                                        enabled = editable,
-                                        modifier = Modifier.size(32.dp),
-                                    ) {
-                                        Icon(
-                                            Icons.Outlined.Delete,
-                                            "删除",
-                                            tint = MaterialTheme.colorScheme.error,
-                                            modifier = Modifier.size(16.dp),
-                                        )
-                                    }
-                                }
+                                RuleMenu(
+                                    enabled = editable,
+                                    // Places in a filtered list say nothing about the order.
+                                    canMoveUp = needle.isEmpty() && index > 0,
+                                    canMoveDown = needle.isEmpty() && index < draftRules.lastIndex,
+                                    onMoveUp = { move(index, index - 1) },
+                                    onMoveDown = { move(index, index + 1) },
+                                    onMoveToTop = { move(index, 0) },
+                                    onEdit = { editingIndex = index },
+                                    onDelete = { draftRules.removeAt(index) },
+                                )
                             }
                         }
                     }
                 }
             } else {
-                val q = query.trim().lowercase()
-                val active = overview.activeRules.filter { r ->
-                    q.isEmpty() ||
-                        r.type.lowercase().contains(q) ||
-                        r.payload.lowercase().contains(q) ||
-                        r.target.lowercase().contains(q)
-                }
-                if (active.isEmpty()) {
-                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text("暂无生效规则", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                val active = remember(overview.activeRules, needle) {
+                    overview.activeRules.filter { rule ->
+                        needle.isEmpty() ||
+                            listOf(rule.type, rule.payload, rule.target).any { it.contains(needle, ignoreCase = true) }
                     }
-                } else {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        itemsIndexed(active, key = { _, r -> "${r.index}:${r.type}:${r.payload}" }) { _, r ->
-                            Card(
-                                shape = RoundedCornerShape(12.dp),
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.28f)),
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Text(
-                                                text = "#${r.index + 1}",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontFamily = FontFamily.Monospace,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
-                                            Spacer(Modifier.width(6.dp))
-                                            MiniTag(text = r.type, color = MaterialTheme.colorScheme.primary)
-                                        }
-                                        if (r.payload.isNotBlank()) {
-                                            Spacer(Modifier.height(4.dp))
-                                            Text(
-                                                text = r.payload,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                fontFamily = FontFamily.Monospace,
-                                            )
-                                        }
-                                    }
-                                    Spacer(Modifier.width(8.dp))
-                                    MiniTag(
-                                        text = r.target,
-                                        color = when (r.target.uppercase()) {
-                                            "DIRECT" -> MaterialTheme.colorScheme.secondary
-                                            "REJECT", "REJECT-DROP" -> MaterialTheme.colorScheme.error
-                                            else -> MaterialTheme.colorScheme.tertiary
-                                        },
-                                    )
-                                }
-                            }
+                }
+                when {
+                    active.isNotEmpty() -> RuleList {
+                        items(active, key = { "${it.index}:${it.type}:${it.payload}" }) { rule ->
+                            RuleCard(rule.index, rule.type, rule.payload, rule.target, emptyList(), onClick = null)
                         }
                     }
+
+                    needle.isEmpty() -> EmptyState("暂无生效规则", icon = Icons.AutoMirrored.Outlined.Rule)
+                    else -> NoMatch { query = "" }
                 }
             }
         }
     }
+
+    if (confirmLeave) DiscardChangesDialog(onDismiss = { confirmLeave = false }, onDiscard = onBack)
 
     if (addDialogOpen) {
         RuleEditorDialog(
@@ -434,6 +264,121 @@ fun RulesScreen(
     }
 }
 
+@Composable
+private fun NoMatch(onClear: () -> Unit) = EmptyState(
+    title = "无匹配规则",
+    icon = Icons.Outlined.SearchOff,
+    action = { FilledTonalButton(onClick = onClear) { Text("清除搜索") } },
+)
+
+@Composable
+private fun RuleList(content: LazyListScope.() -> Unit) = LazyColumn(
+    modifier = Modifier.fillMaxSize(),
+    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = ListBottomPadding),
+    verticalArrangement = Arrangement.spacedBy(8.dp),
+    content = content,
+)
+
+@Composable
+private fun RuleCard(
+    index: Int,
+    type: String,
+    payload: String,
+    target: String,
+    params: List<String>,
+    onClick: (() -> Unit)?,
+    actions: @Composable () -> Unit = {},
+) {
+    ConcordCard(onClick = onClick) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "${index + 1}",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.End,
+                modifier = Modifier.widthIn(min = 22.dp),
+            )
+            Spacer(Modifier.width(12.dp))
+            Column(
+                modifier = Modifier.weight(1f).padding(vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                if (payload.isBlank()) {
+                    Text("其余全部流量", style = MaterialTheme.typography.bodySmall)
+                } else {
+                    MonoText(payload, maxLines = 3)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    MiniTag(type, MaterialTheme.colorScheme.primary)
+                    if (target.isNotBlank()) MiniTag(target, targetColor(target), Modifier.weight(1f, fill = false))
+                    params.forEach { MiniTag(it, MaterialTheme.colorScheme.onSurfaceVariant) }
+                }
+            }
+            actions()
+            Spacer(Modifier.width(4.dp))
+        }
+    }
+}
+
+@Composable
+private fun targetColor(target: String): Color = when (target.uppercase()) {
+    "DIRECT" -> MaterialTheme.colorScheme.secondary
+    "REJECT", "REJECT-DROP" -> MaterialTheme.colorScheme.error
+    else -> MaterialTheme.extraColors.violet
+}
+
+@Composable
+private fun RuleMenu(
+    enabled: Boolean,
+    canMoveUp: Boolean,
+    canMoveDown: Boolean,
+    onMoveUp: () -> Unit,
+    onMoveDown: () -> Unit,
+    onMoveToTop: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { open = true }, enabled = enabled) {
+            Icon(
+                Icons.Outlined.MoreVert,
+                contentDescription = "规则操作",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        ConcordMenu(expanded = open, onDismissRequest = { open = false }) {
+            @Composable
+            fun entry(text: String, icon: ImageVector, enabled: Boolean = true, onClick: () -> Unit) = DropdownMenuItem(
+                text = { Text(text) },
+                leadingIcon = { Icon(icon, contentDescription = null) },
+                enabled = enabled,
+                onClick = {
+                    open = false
+                    onClick()
+                },
+            )
+            entry("编辑", Icons.Outlined.Edit, onClick = onEdit)
+            entry("上移", Icons.Outlined.ArrowUpward, canMoveUp, onMoveUp)
+            entry("下移", Icons.Outlined.ArrowDownward, canMoveDown, onMoveDown)
+            entry("移到最前", Icons.Outlined.VerticalAlignTop, canMoveUp, onMoveToTop)
+            entry("删除", Icons.Outlined.Delete, onClick = onDelete)
+        }
+    }
+}
+
+/** What a rule made of other rules means, and how it is written. */
+private fun compositeHelp(type: String): String = when (type.uppercase()) {
+    "AND" -> "括号里的条件全部满足才命中：AND,((条件一),(条件二)),策略"
+    "OR" -> "括号里的条件满足任意一个就命中：OR,((条件一),(条件二)),策略"
+    "NOT" -> "括号里的条件不满足时命中，只能写一个：NOT,((条件)),策略"
+    "SUB-RULE" -> "满足条件后转到一组子规则：SUB-RULE,(条件),子规则名称"
+    else -> "这条规则含有逗号或引号，只能作为整行文本编辑"
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RuleEditorDialog(
@@ -461,104 +406,10 @@ private fun RuleEditorDialog(
         (availableTargets + listOfNotNull(parsed?.target?.ifBlank { null })).distinct()
     }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title) },
-        text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                // An existing nested rule keeps its type; switching it would lose the expression.
-                if (parsed?.textOnly != true) {
-                    Text("规则类型", style = MaterialTheme.typography.labelMedium)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        types.forEach { t ->
-                            FilterChip(
-                                selected = type.equals(t, ignoreCase = true),
-                                onClick = {
-                                    type = t
-                                    text = if (RuleLine.isComposite(t)) RuleLine.template(t, target) else null
-                                    if (!RuleLine.takesNoResolve(t)) params = params - "no-resolve"
-                                    if (!RuleLine.takesParams(t)) params = emptyList()
-                                },
-                                label = { Text(t) },
-                            )
-                        }
-                    }
-                }
-
-                val currentText = text
-                if (currentText != null) {
-                    OutlinedTextField(
-                        value = currentText,
-                        onValueChange = { text = it.replace("\n", "") },
-                        label = { Text("完整规则") },
-                        supportingText = { Text("组合规则只能作为文本编辑，保存时由核心校验") },
-                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                } else {
-                    if (!isMatch) {
-                        OutlinedTextField(
-                            value = payload,
-                            onValueChange = { payload = it },
-                            label = { Text("匹配值 (Payload，如 google.com / 192.168.0.0/16)") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-
-                    Text("目标策略", style = MaterialTheme.typography.labelMedium)
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        targets.forEach { tgt ->
-                            FilterChip(
-                                selected = target == tgt,
-                                onClick = { target = tgt },
-                                label = { Text(tgt) },
-                            )
-                        }
-                    }
-
-                    if (RuleLine.takesNoResolve(type)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text("附加 no-resolve", style = MaterialTheme.typography.bodySmall)
-                            Switch(
-                                checked = "no-resolve" in params,
-                                onCheckedChange = { params = if (it) params + "no-resolve" else params - "no-resolve" },
-                            )
-                        }
-                    }
-                    val others = params - "no-resolve"
-                    if (others.isNotEmpty()) {
-                        Text("其他参数会保留：${others.joinToString(",")}", style = MaterialTheme.typography.bodySmall)
-                    }
-                }
-
-                if (showPositionOption) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text("插入规则顶部（最高优先级）", style = MaterialTheme.typography.bodySmall)
-                        Switch(checked = atTop, onCheckedChange = { atTop = it })
-                    }
-                }
-            }
-        },
+    ConcordDialog(
+        title = title,
+        onDismiss = onDismiss,
+        dismissOnClickOutside = false,
         confirmButton = {
             val line = text?.trim() ?: RuleLine.format(type, payload, target, params)
             val valid = if (text != null) {
@@ -571,5 +422,92 @@ private fun RuleEditorDialog(
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("取消") }
         },
-    )
+    ) {
+        // An existing nested rule keeps its type; switching it would lose the expression.
+        if (parsed?.textOnly != true) {
+            Text("规则类型", style = MaterialTheme.typography.labelMedium)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                types.forEach { t ->
+                    ConcordChip(t, type.equals(t, ignoreCase = true)) {
+                            type = t
+                            text = if (RuleLine.isComposite(t)) RuleLine.template(t, target) else null
+                            if (!RuleLine.takesNoResolve(t)) params = params - "no-resolve"
+                            if (!RuleLine.takesParams(t)) params = emptyList()
+                    }
+                }
+            }
+        }
+
+        val currentText = text
+        if (currentText != null) {
+            OutlinedTextField(
+                value = currentText,
+                onValueChange = { text = it.replace("\n", "") },
+                label = { Text("完整规则") },
+                supportingText = { Text("${compositeHelp(RuleLine.parse(currentText).type)}。保存时由核心校验。") },
+                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        } else {
+            if (!isMatch) {
+                OutlinedTextField(
+                    value = payload,
+                    onValueChange = { payload = it },
+                    label = { Text("匹配内容") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            Text("目标策略", style = MaterialTheme.typography.labelMedium)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                targets.forEach { tgt ->
+                    ConcordChip(tgt, target == tgt) { target = tgt }
+                }
+            }
+
+            if (RuleLine.takesNoResolve(type)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("no-resolve", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = "目标是域名时不为这条规则解析 DNS",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = "no-resolve" in params,
+                        onCheckedChange = { params = if (it) params + "no-resolve" else params - "no-resolve" },
+                    )
+                }
+            }
+            val others = params - "no-resolve"
+            if (others.isNotEmpty()) {
+                Text("其他参数会保留：${others.joinToString(",")}", style = MaterialTheme.typography.bodySmall)
+            }
+        }
+
+        if (showPositionOption) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("插入规则顶部（最高优先级）", style = MaterialTheme.typography.bodySmall)
+                Switch(checked = atTop, onCheckedChange = { atTop = it })
+            }
+        }
+    }
 }

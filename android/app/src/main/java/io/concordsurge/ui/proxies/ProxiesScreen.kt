@@ -3,105 +3,111 @@ package io.concordsurge.ui.proxies
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.Sort
-import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
-import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.MoreVert
-import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.SearchOff
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.Tune
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.concordsurge.shared.model.DecodeLinksResult
+import io.concordsurge.shared.model.NodeReferences
 import io.concordsurge.shared.model.ProxyGroupItem
 import io.concordsurge.shared.model.ProxyNodeItem
+import io.concordsurge.ui.ChipRow
+import io.concordsurge.ui.ConcordCard
+import io.concordsurge.ui.ConcordChip
+import io.concordsurge.ui.ConcordDialog
+import io.concordsurge.ui.ConcordMenu
+import io.concordsurge.ui.ConcordSheet
+import io.concordsurge.ui.EmptyState
+import io.concordsurge.ui.ListBottomPadding
 import io.concordsurge.ui.MainUiState
-import io.concordsurge.shared.model.NodeReferences
+import io.concordsurge.ui.MiniTag
+import io.concordsurge.ui.MonoText
+import io.concordsurge.ui.SearchField
+import io.concordsurge.ui.SegmentedControl
+import io.concordsurge.ui.SheetRow
 import io.concordsurge.ui.YamlErrorBanner
-import io.concordsurge.ui.requests.MiniTag
+import io.concordsurge.ui.theme.ConcordShapes
+import io.concordsurge.ui.theme.extraColors
 
-private val LatencyGreen = Color(0xFF22C55E)
-private val LatencyAmber = Color(0xFFF59E0B)
-private val LatencyOrange = Color(0xFFF97316)
-private val LatencyRed = Color(0xFFEF4444)
+private enum class ProxyPage { GROUPS, NODES }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ProxiesScreen(
     state: MainUiState,
+    addSheetOpen: Boolean,
+    onAddSheetChange: (Boolean) -> Unit,
+    onOpenProviders: () -> Unit,
+    onToggleGroup: (groupName: String) -> Unit,
     onSelectProxy: (groupName: String, proxyName: String) -> Unit,
     onTestSingleProxy: (proxyName: String, testUrl: String) -> Unit,
     onRunBatchDelayTest: (proxies: List<String>, testUrl: String) -> Unit,
@@ -119,134 +125,89 @@ fun ProxiesScreen(
     onImportDecodedNodes: (List<String>, List<String>) -> Unit,
     onToast: (String) -> Unit,
 ) {
-    var segment by remember { mutableIntStateOf(0) } // 0 = 策略组, 1 = 全部节点
-    var addSheetOpen by remember { mutableStateOf(false) }
+    var page by rememberSaveable { mutableStateOf(ProxyPage.GROUPS) }
     var deleteConfirmNode by remember { mutableStateOf<String?>(null) }
 
     val context = LocalContext.current
-    val nodesByName = remember(state.proxyOverview.nodes) {
-        state.proxyOverview.nodes.associateBy { it.name }
-    }
+    val overview = state.proxyOverview
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            // Top segmented switch
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.weight(1f)) {
-                    SegmentedButton(
-                        selected = segment == 0,
-                        onClick = { segment = 0 },
-                        shape = SegmentedButtonDefaults.itemShape(0, 2),
-                        label = { Text("策略组 (${state.proxyOverview.groups.count { !it.hidden }})") },
-                    )
-                    SegmentedButton(
-                        selected = segment == 1,
-                        onClick = { segment = 1 },
-                        shape = SegmentedButtonDefaults.itemShape(1, 2),
-                        label = { Text("全部节点 (${state.proxyOverview.nodes.size})") },
-                    )
-                }
-            }
+    Column(modifier = Modifier.fillMaxSize()) {
+        val groupCount = overview.groups.count { !it.hidden }
+        SegmentedControl(
+            options = ProxyPage.entries,
+            selected = page,
+            label = { if (it == ProxyPage.GROUPS) "策略组 $groupCount" else "全部节点 ${overview.nodes.size}" },
+            modifier = Modifier.padding(horizontal = 16.dp),
+            onSelect = { page = it },
+        )
 
-            state.proxyOverview.yamlParseError?.let { error ->
-                YamlErrorBanner(error, onOpenEditor, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
-            }
-
-            if (segment == 0) {
-                PolicyGroupsView(
-                    state = state,
-                    nodesByName = nodesByName,
-                    onSelectProxy = onSelectProxy,
-                    onTestSingleProxy = onTestSingleProxy,
-                    onRunBatchDelayTest = onRunBatchDelayTest,
-                    onCancelDelayTest = onCancelDelayTest,
-                    onToggleSortByDelay = onToggleSortByDelay,
-                )
-            } else {
-                AllNodesView(
-                    state = state,
-                    onEditNode = { onOpenNodeEditor(it, false) },
-                    onTestSingleProxy = { onTestSingleProxy(it, "") },
-                    onRunBatchDelayTest = { names -> onRunBatchDelayTest(names, "") },
-                    onCancelDelayTest = onCancelDelayTest,
-                    onCopyLink = { name ->
-                        onEncodeNodeLink(name) { link ->
-                            copyText(context, "Proxy Link", link)
-                            onToast("已复制「$name」分享链接")
-                        }
-                    },
-                    onDuplicateNode = onDuplicateNode,
-                    onRequestDelete = { deleteConfirmNode = it },
-                )
-            }
+        overview.yamlParseError?.let { error ->
+            YamlErrorBanner(error, onOpenEditor, Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp))
         }
 
-        if (state.proxyOverview.yamlParseError == null) {
-            FloatingActionButton(
-                onClick = { addSheetOpen = true },
-                containerColor = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary,
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(16.dp),
-            ) {
-                Icon(Icons.Outlined.Add, contentDescription = "添加节点")
-            }
+        when {
+            !state.proxiesLoaded -> EmptyState("正在读取策略组", loading = true)
+
+            page == ProxyPage.GROUPS -> PolicyGroupsView(
+                state = state,
+                onOpenProviders = onOpenProviders,
+                onToggleGroup = onToggleGroup,
+                onSelectProxy = onSelectProxy,
+                onTestSingleProxy = onTestSingleProxy,
+                onRunBatchDelayTest = onRunBatchDelayTest,
+                onCancelDelayTest = onCancelDelayTest,
+                onToggleSortByDelay = onToggleSortByDelay,
+            )
+
+            else -> AllNodesView(
+                state = state,
+                onEditNode = { onOpenNodeEditor(it, false) },
+                onTestSingleProxy = { onTestSingleProxy(it, "") },
+                onRunBatchDelayTest = { names -> onRunBatchDelayTest(names, "") },
+                onCancelDelayTest = onCancelDelayTest,
+                onCopyLink = { name ->
+                    onEncodeNodeLink(name) { link ->
+                        copyText(context, "Proxy Link", link)
+                        onToast("已复制「$name」分享链接")
+                    }
+                },
+                onDuplicateNode = onDuplicateNode,
+                onRequestDelete = { deleteConfirmNode = it },
+            )
         }
     }
 
     if (addSheetOpen) {
-        ModalBottomSheet(onDismissRequest = { addSheetOpen = false }) {
-            Column(modifier = Modifier.padding(bottom = 24.dp)) {
-                Text(
-                    text = "添加节点",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-                )
-                ListItem(
-                    headlineContent = { Text("手动添加节点") },
-                    supportingContent = { Text("支持 Snell v1-6 / VLESS / Hysteria2 / Trojan / SS / VMess / TUIC / WireGuard / Naive / HTTP / SOCKS5") },
-                    leadingContent = { Icon(Icons.Outlined.Tune, null, tint = MaterialTheme.colorScheme.primary) },
-                    modifier = Modifier.clickable {
-                        addSheetOpen = false
-                        onOpenNodeEditor(null, false)
-                    },
-                )
-                ListItem(
-                    headlineContent = { Text("从剪贴板导入分享链接") },
-                    supportingContent = { Text("支持多行 vless://、ss://、trojan://、hy2://、vmess://、tuic:// 自动解析与勾选导入") },
-                    leadingContent = { Icon(Icons.Outlined.Link, null, tint = MaterialTheme.colorScheme.secondary) },
-                    modifier = Modifier.clickable {
-                        addSheetOpen = false
-                        onOpenLinkImport()
-                    },
-                )
-                ListItem(
-                    headlineContent = { Text("粘贴单节点 YAML") },
-                    supportingContent = { Text("直接进入单节点 YAML 编辑器，支持任意扩展字段与 Concord 预校验") },
-                    leadingContent = { Icon(Icons.Outlined.Code, null, tint = MaterialTheme.colorScheme.tertiary) },
-                    modifier = Modifier.clickable {
-                        addSheetOpen = false
-                        onOpenNodeEditor(null, true)
-                    },
-                )
-            }
+        fun choose(action: () -> Unit) {
+            onAddSheetChange(false)
+            action()
+        }
+        ConcordSheet(title = "添加节点", onDismiss = { onAddSheetChange(false) }) {
+            SheetRow(
+                icon = Icons.Outlined.Tune,
+                title = "手动填写",
+                summary = "Snell、VLESS、Hysteria2、Trojan、SS、VMess、TUIC、WireGuard、Naive、HTTP、SOCKS5",
+            ) { choose { onOpenNodeEditor(null, false) } }
+            SheetRow(
+                icon = Icons.Outlined.Link,
+                title = "导入分享链接",
+                summary = "一次可以粘贴多条，解析后再勾选",
+            ) { choose(onOpenLinkImport) }
+            SheetRow(
+                icon = Icons.Outlined.Code,
+                title = "粘贴节点 YAML",
+                summary = "可以使用表单里没有的字段，保存前先校验",
+            ) { choose { onOpenNodeEditor(null, true) } }
         }
     }
 
     if (state.linkImportOpen) {
         LinkImportDialog(
-            availableGroups = state.proxyOverview.yamlGroupNames,
-            defaultGroup = state.proxyOverview.groups
+            availableGroups = overview.yamlGroupNames,
+            defaultGroup = overview.groups
                 .firstOrNull { !it.name.equals("GLOBAL", true) && it.type.equals("select", true) }
                 ?.name
-                ?: state.proxyOverview.yamlGroupNames.firstOrNull(),
+                ?: overview.yamlGroupNames.firstOrNull(),
             loading = state.linkImportLoading,
             result = state.decodeLinksResult,
             onDismiss = onCloseLinkImport,
@@ -264,210 +225,229 @@ fun ProxiesScreen(
                 loaded = true
             }
         }
-        AlertDialog(
-            onDismissRequest = { deleteConfirmNode = null },
-            title = { Text("删除节点") },
-            text = {
-                Text(
-                    text = when {
-                        !loaded -> "正在检查引用…"
-                        else -> references?.let { describeDeletion(targetName, it) } ?: "无法读取配置，不能删除"
-                    },
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                )
-            },
+        ConcordDialog(
+            title = "删除节点",
+            onDismiss = { deleteConfirmNode = null },
             confirmButton = {
-                Button(
+                TextButton(
                     onClick = {
                         deleteConfirmNode = null
                         onDeleteNode(targetName)
                     },
                     enabled = references != null,
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
                 ) { Text("删除") }
             },
-            dismissButton = {
-                TextButton(onClick = { deleteConfirmNode = null }) { Text("取消") }
-            },
-        )
+            dismissButton = { TextButton(onClick = { deleteConfirmNode = null }) { Text("取消") } },
+        ) {
+            Text(
+                when {
+                    !loaded -> "正在检查引用…"
+                    else -> references?.let { describeDeletion(targetName, it) } ?: "无法读取配置，不能删除"
+                },
+            )
+        }
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+/** [names] with the fastest first, then those that failed and at last the untested ones. */
+internal fun sortByDelay(names: List<String>, delays: Map<String, Int>): List<String> = names.sortedBy { name ->
+    val delay = delays[name]
+    when {
+        delay == null -> Int.MAX_VALUE
+        delay <= 0 -> Int.MAX_VALUE - 1
+        else -> delay
+    }
+}
+
+/**
+ * Headers and rows of nodes are items of one lazy list, so an open group with hundreds of nodes
+ * costs no more than what is on screen.
+ */
 @Composable
 private fun PolicyGroupsView(
     state: MainUiState,
-    nodesByName: Map<String, ProxyNodeItem>,
+    onOpenProviders: () -> Unit,
+    onToggleGroup: (String) -> Unit,
     onSelectProxy: (String, String) -> Unit,
     onTestSingleProxy: (String, String) -> Unit,
     onRunBatchDelayTest: (List<String>, String) -> Unit,
     onCancelDelayTest: () -> Unit,
     onToggleSortByDelay: () -> Unit,
 ) {
-    val visibleGroups = remember(state.proxyOverview.groups) {
-        val nonHidden = state.proxyOverview.groups.filterNot { it.hidden }
-        val nonGlobal = nonHidden.filterNot { it.name.equals("GLOBAL", ignoreCase = true) }
-        val global = nonHidden.filter { it.name.equals("GLOBAL", ignoreCase = true) }
-        nonGlobal + global
+    val overview = state.proxyOverview
+    val groups = remember(overview.groups) {
+        overview.groups.filterNot { it.hidden }.sortedBy { it.name.equals("GLOBAL", ignoreCase = true) }
     }
-    val expandedState = remember { mutableStateMapOf<String, Boolean>() }
-
-    if (visibleGroups.isEmpty()) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(32.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("暂无策略组", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = "点右下角 + 添加节点，或在「更多 → 配置与订阅」中导入订阅或新建空白配置。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
-        return
-    }
+    val nodesByName = remember(overview.nodes) { overview.nodes.associateBy { it.name } }
+    val groupNames = remember(overview.groups) { overview.groups.map { it.name }.toSet() }
+    // Groups that share their members would all show the spinner, so the one that was tapped is kept.
+    var testedGroup by remember { mutableStateOf<String?>(null) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 88.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = ListBottomPadding),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        items(visibleGroups, key = { it.name }) { group ->
-            val defaultExpanded = !group.name.equals("GLOBAL", ignoreCase = true)
-            val expanded = expandedState[group.name] ?: defaultExpanded
-            val isGroupTesting = group.all.any { it in state.testingProxies }
-
-            Card(
-                shape = RoundedCornerShape(14.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+        item(key = "toolbar") {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(modifier = Modifier.padding(12.dp)) {
+                TextButton(onClick = onOpenProviders, contentPadding = PaddingValues(horizontal = 4.dp)) {
+                    Icon(Icons.Outlined.CloudSync, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Providers / 订阅集")
+                    Icon(Icons.Outlined.ChevronRight, contentDescription = null, modifier = Modifier.size(18.dp))
+                }
+                ConcordChip("按延迟排序", selected = state.sortByDelay, onClick = onToggleSortByDelay)
+            }
+        }
+
+        if (groups.isEmpty()) {
+            item(key = "empty") {
+                Box(Modifier.fillParentMaxHeight(0.7f)) {
+                    EmptyState(
+                        title = "暂无策略组",
+                        summary = "点右上角 + 添加节点，或在「更多 → 配置与订阅」中导入订阅",
+                        icon = Icons.Outlined.Hub,
+                    )
+                }
+            }
+        }
+
+        groups.forEach { group ->
+            val expanded = group.name in state.expandedGroups
+            item(key = "group:${group.name}", contentType = "group") {
+                GroupHeader(
+                    group = group,
+                    expanded = expanded,
+                    delayMs = state.liveDelays[group.now],
+                    testing = testedGroup == group.name && state.activeDelayRunId != null,
+                    onToggle = { onToggleGroup(group.name) },
+                    onTest = {
+                        testedGroup = group.name
+                        onRunBatchDelayTest(group.all, group.testUrl)
+                    },
+                    onCancelTest = onCancelDelayTest,
+                )
+            }
+            if (expanded) {
+                val members = if (state.sortByDelay) sortByDelay(group.all, state.liveDelays) else group.all
+                item(key = "hint:${group.name}", contentType = "hint") {
+                    Text(
+                        text = "点按切换，长按单独测速",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 4.dp),
+                    )
+                }
+                val rows = members.chunked(2)
+                items(rows.size, key = { "row:${group.name}:$it" }, contentType = { "row" }) { index ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { expandedState[group.name] = !expanded },
-                        verticalAlignment = Alignment.CenterVertically,
+                            .height(IntrinsicSize.Min)
+                            .padding(bottom = if (index == rows.lastIndex) 8.dp else 0.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    text = group.name,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                MiniTag(
-                                    text = group.type.uppercase(),
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    text = "${group.all.size}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            if (group.now.isNotBlank()) {
-                                Spacer(Modifier.height(2.dp))
-                                Text(
-                                    text = "当前：${group.now}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.secondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
+                        rows[index].forEach { name ->
+                            val node = nodesByName[name]
+                            ProxyTile(
+                                name = name,
+                                badge = node?.protocolBadge ?: builtinBadge(name, name in groupNames),
+                                selected = name == group.now,
+                                delayMs = state.liveDelays[name] ?: node?.delayMs,
+                                testing = name in state.testingProxies,
+                                onClick = { onSelectProxy(group.name, name) },
+                                onLongClick = { onTestSingleProxy(name, group.testUrl) },
+                                modifier = Modifier.weight(1f).fillMaxHeight(),
+                            )
                         }
+                        if (rows[index].size == 1) Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+    }
+}
 
-                        IconButton(onClick = onToggleSortByDelay, modifier = Modifier.size(34.dp)) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Outlined.Sort,
-                                contentDescription = "按延迟排序",
-                                tint = if (state.sortByDelay) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
-                        IconButton(
-                            onClick = {
-                                if (isGroupTesting) {
-                                    onCancelDelayTest()
-                                } else {
-                                    onRunBatchDelayTest(group.all, group.testUrl)
-                                }
-                            },
-                            modifier = Modifier.size(34.dp),
-                        ) {
-                            Icon(
-                                imageVector = if (isGroupTesting) Icons.Outlined.Stop else Icons.Outlined.Speed,
-                                contentDescription = if (isGroupTesting) "停止测速" else "并发测速",
-                                tint = if (isGroupTesting) LatencyRed else MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
+@Composable
+private fun GroupHeader(
+    group: ProxyGroupItem,
+    expanded: Boolean,
+    delayMs: Int?,
+    testing: Boolean,
+    onToggle: () -> Unit,
+    onTest: () -> Unit,
+    onCancelTest: () -> Unit,
+) {
+    ConcordCard(onClick = onToggle) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = if (expanded) Icons.Outlined.ExpandMore else Icons.Outlined.ChevronRight,
+                contentDescription = if (expanded) "收起" else "展开",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(20.dp),
+            )
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = group.name,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    MiniTag(groupTypeLabel(group.type), MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "${group.all.size}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (group.now.isNotBlank()) {
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = group.now,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (delayMs != null) {
+                Spacer(Modifier.width(8.dp))
+                LatencyBadge(delayMs, testing = false)
+            }
+            // Material's icon button is 48 dp wide and high.
+            IconButton(onClick = if (testing) onCancelTest else onTest) {
+                if (testing) {
+                    Box(contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.dp)
                         Icon(
-                            imageVector = if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            Icons.Outlined.Stop,
+                            contentDescription = "停止测速",
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(16.dp),
                         )
                     }
-
-                    AnimatedVisibility(visible = expanded) {
-                        val orderedMembers = remember(group.all, state.sortByDelay, state.liveDelays) {
-                            if (!state.sortByDelay) {
-                                group.all
-                            } else {
-                                group.all.sortedBy { name ->
-                                    val d = state.liveDelays[name]
-                                    when {
-                                        d != null && d > 0 -> d
-                                        d != null && d <= 0 -> Int.MAX_VALUE - 1
-                                        else -> Int.MAX_VALUE
-                                    }
-                                }
-                            }
-                        }
-
-                        Column(
-                            modifier = Modifier.padding(top = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            orderedMembers.chunked(2).forEach { pair ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    pair.forEach { memberName ->
-                                        val selected = memberName == group.now
-                                        val node = nodesByName[memberName]
-                                        val delayVal = state.liveDelays[memberName] ?: node?.delayMs
-                                        val testing = memberName in state.testingProxies
-
-                                        CompactProxyTile(
-                                            name = memberName,
-                                            protocolBadge = node?.protocolBadge ?: inferBuiltinBadge(memberName),
-                                            selected = selected,
-                                            delayMs = delayVal,
-                                            testing = testing,
-                                            onClick = { onSelectProxy(group.name, memberName) },
-                                            onLongClick = { onTestSingleProxy(memberName, group.testUrl) },
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                    }
-                                    if (pair.size == 1) {
-                                        Spacer(Modifier.weight(1f))
-                                    }
-                                }
-                            }
-                        }
-                    }
+                } else {
+                    Icon(
+                        Icons.Outlined.Speed,
+                        contentDescription = "测速整组",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(22.dp),
+                    )
                 }
             }
         }
@@ -476,9 +456,9 @@ private fun PolicyGroupsView(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun CompactProxyTile(
+private fun ProxyTile(
     name: String,
-    protocolBadge: String,
+    badge: String,
     selected: Boolean,
     delayMs: Int?,
     testing: Boolean,
@@ -486,48 +466,46 @@ private fun CompactProxyTile(
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val bgColor = if (selected) {
-        MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
-    } else {
-        MaterialTheme.colorScheme.surfaceContainerHigh
-    }
-    val borderColor = if (selected) {
-        MaterialTheme.colorScheme.primary
-    } else {
-        MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
-    }
-
+    val haptics = LocalHapticFeedback.current
     Surface(
-        shape = RoundedCornerShape(10.dp),
-        color = bgColor,
-        border = BorderStroke(if (selected) 1.5.dp else 1.dp, borderColor),
-        modifier = modifier.combinedClickable(
+        shape = ConcordShapes.tile,
+        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+        contentColor = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+        border = BorderStroke(
+            if (selected) 1.5.dp else 1.dp,
+            if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+        ),
+        modifier = modifier.clip(ConcordShapes.tile).combinedClickable(
+            onLongClickLabel = "单独测速",
+            onLongClick = {
+                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                onLongClick()
+            },
             onClick = onClick,
-            onLongClick = onLongClick,
         ),
     ) {
-        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp)) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.SpaceBetween,
+        ) {
             Text(
                 text = name,
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-            Spacer(Modifier.height(5.dp))
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = protocolBadge,
+                    text = badge,
                     style = MaterialTheme.typography.labelSmall,
-                    fontFamily = FontFamily.Monospace,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
                 LatencyBadge(delayMs = delayMs, testing = testing)
             }
@@ -535,7 +513,6 @@ private fun CompactProxyTile(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AllNodesView(
     state: MainUiState,
@@ -547,233 +524,190 @@ private fun AllNodesView(
     onDuplicateNode: (String) -> Unit,
     onRequestDelete: (String) -> Unit,
 ) {
-    var search by remember { mutableStateOf("") }
-    var selectedProto by remember { mutableStateOf<String?>(null) }
-
-    val availableProtos = remember(state.proxyOverview.nodes) {
-        state.proxyOverview.nodes.map { it.type.lowercase() }.filter { it.isNotBlank() }.distinct().sorted()
+    var search by rememberSaveable { mutableStateOf("") }
+    var protocol by rememberSaveable { mutableStateOf<String?>(null) }
+    val nodes = state.proxyOverview.nodes
+    val protocols = remember(nodes) {
+        nodes.map { it.type.lowercase() }.filter { it.isNotBlank() }.distinct().sorted()
     }
-
-    val filtered = remember(state.proxyOverview.nodes, search, selectedProto) {
-        val q = search.trim().lowercase()
-        state.proxyOverview.nodes.filter { node ->
-            val protoOk = selectedProto == null || node.type.equals(selectedProto, ignoreCase = true)
-            val queryOk = q.isEmpty() ||
-                node.name.lowercase().contains(q) ||
-                node.server.lowercase().contains(q) ||
-                node.type.lowercase().contains(q) ||
-                node.groups.any { it.lowercase().contains(q) }
-            protoOk && queryOk
+    val filtered = remember(nodes, search, protocol) {
+        val needle = search.trim()
+        nodes.filter { node ->
+            (protocol == null || node.type.equals(protocol, ignoreCase = true)) &&
+                (needle.isEmpty() || (node.groups + node.name + node.server + node.type).any { it.contains(needle, ignoreCase = true) })
         }
     }
-
-    val isTestingAny = state.activeDelayRunId != null || state.testingProxies.isNotEmpty()
+    val testing = state.activeDelayRunId != null || state.testingProxies.isNotEmpty()
 
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 4.dp),
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            OutlinedTextField(
-                value = search,
-                onValueChange = { search = it },
-                placeholder = { Text("搜索节点名、域名、协议或策略组") },
-                leadingIcon = { Icon(Icons.Outlined.Search, null, Modifier.size(18.dp)) },
-                trailingIcon = {
-                    if (search.isNotEmpty()) {
-                        IconButton(onClick = { search = "" }) {
-                            Icon(Icons.Outlined.Close, null, Modifier.size(16.dp))
-                        }
-                    }
-                },
-                singleLine = true,
+            SearchField(
+                query = search,
+                placeholder = "搜索节点、地址或策略组",
                 modifier = Modifier.weight(1f),
+                onChange = { search = it },
             )
-            OutlinedButton(
-                onClick = {
-                    if (isTestingAny) {
-                        onCancelDelayTest()
-                    } else {
-                        onRunBatchDelayTest(filtered.map { it.name })
-                    }
-                },
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp),
+            FilledTonalButton(
+                onClick = { if (testing) onCancelDelayTest() else onRunBatchDelayTest(filtered.map { it.name }) },
+                enabled = testing || filtered.isNotEmpty(),
+                shape = ConcordShapes.tile,
+                contentPadding = PaddingValues(horizontal = 14.dp),
+                modifier = Modifier.height(46.dp),
             ) {
                 Icon(
-                    imageVector = if (isTestingAny) Icons.Outlined.Stop else Icons.Outlined.Speed,
+                    imageVector = if (testing) Icons.Outlined.Stop else Icons.Outlined.Speed,
                     contentDescription = null,
                     modifier = Modifier.size(18.dp),
                 )
-                Spacer(Modifier.width(4.dp))
-                Text(if (isTestingAny) "停止" else "测速")
+                Spacer(Modifier.width(6.dp))
+                Text(if (testing) "停止" else "测速")
             }
         }
 
-        if (availableProtos.isNotEmpty()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+        if (protocols.size > 1) {
+            ChipRow {
+                ConcordChip("全部", protocol == null) { protocol = null }
+                protocols.forEach { type ->
+                    ConcordChip(type.uppercase(), protocol == type) { protocol = if (protocol == type) null else type }
+                }
+            }
+        } else {
+            Spacer(Modifier.height(8.dp))
+        }
+
+        if (nodes.isEmpty()) {
+            EmptyState("暂无节点", "点右上角 + 手动添加，或导入分享链接", icon = Icons.Outlined.Hub)
+        } else if (filtered.isEmpty()) {
+            EmptyState(
+                title = "无匹配节点",
+                icon = Icons.Outlined.SearchOff,
+                action = {
+                    FilledTonalButton(onClick = {
+                        search = ""
+                        protocol = null
+                    }) { Text("清除筛选") }
+                },
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = ListBottomPadding),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                FilterChip(
-                    selected = selectedProto == null,
-                    onClick = { selectedProto = null },
-                    label = { Text("全部 (${state.proxyOverview.nodes.size})") },
-                )
-                availableProtos.forEach { proto ->
-                    FilterChip(
-                        selected = selectedProto == proto,
-                        onClick = { selectedProto = if (selectedProto == proto) null else proto },
-                        label = { Text(proto.uppercase()) },
+                items(filtered, key = { it.name }) { node ->
+                    NodeCard(
+                        node = node,
+                        delayMs = state.liveDelays[node.name] ?: node.delayMs,
+                        testing = node.name in state.testingProxies,
+                        onEdit = { onEditNode(node.name) },
+                        onTest = { onTestSingleProxy(node.name) },
+                        onCopyLink = { onCopyLink(node.name) },
+                        onDuplicate = { onDuplicateNode(node.name) },
+                        onDelete = { onRequestDelete(node.name) },
                     )
                 }
             }
         }
+    }
+}
 
-        if (filtered.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(32.dp),
-                contentAlignment = Alignment.Center,
-            ) {
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun NodeCard(
+    node: ProxyNodeItem,
+    delayMs: Int?,
+    testing: Boolean,
+    onEdit: () -> Unit,
+    onTest: () -> Unit,
+    onCopyLink: () -> Unit,
+    onDuplicate: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    var menuOpen by remember { mutableStateOf(false) }
+    ConcordCard(onClick = if (node.editable) onEdit else null) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = if (state.proxyOverview.nodes.isEmpty()) "暂无节点，点击右下角 + 手动添加或导入链接" else "无匹配节点",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    text = node.name,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
+                if (node.server.isNotBlank()) {
+                    val color = MaterialTheme.colorScheme.onSurfaceVariant
+                    Row {
+                        MonoText(node.server, Modifier.weight(1f, fill = false), color, maxLines = 1)
+                        MonoText(":${node.port}", color = color, maxLines = 1)
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    MiniTag(node.protocolBadge, MaterialTheme.colorScheme.primary)
+                    node.provider?.takeIf { it.isNotBlank() }?.let {
+                        MiniTag("Provider · $it", MaterialTheme.colorScheme.tertiary)
+                    }
+                    node.groups.take(4).forEach { MiniTag(it, MaterialTheme.colorScheme.onSurfaceVariant) }
+                    if (node.groups.size > 4) {
+                        MiniTag("+${node.groups.size - 4}", MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
             }
-        } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 88.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+            Spacer(Modifier.width(4.dp))
+            // Tapping the figure measures it again.
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    .clip(ConcordShapes.chip)
+                    .clickable(enabled = !testing, onClickLabel = "测速", onClick = onTest),
             ) {
-                items(filtered, key = { it.name }) { node ->
-                    var menuOpen by remember { mutableStateOf(false) }
-                    val delayVal = state.liveDelays[node.name] ?: node.delayMs
-                    val testing = node.name in state.testingProxies
-
-                    Card(
-                        shape = RoundedCornerShape(12.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)),
-                        modifier = Modifier.clickable(enabled = node.editable) { onEditNode(node.name) },
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = node.name,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false),
-                                    )
-                                    Spacer(Modifier.width(6.dp))
-                                    MiniTag(
-                                        text = node.protocolBadge,
-                                        color = MaterialTheme.colorScheme.primary,
-                                    )
-                                    if (!node.provider.isNullOrBlank()) {
-                                        Spacer(Modifier.width(4.dp))
-                                        MiniTag(
-                                            text = node.provider!!,
-                                            color = MaterialTheme.colorScheme.tertiary,
-                                        )
-                                    }
-                                }
-                                Spacer(Modifier.height(3.dp))
-                                Text(
-                                    text = if (node.server.isNotBlank()) "${node.server}:${node.port}" else "Provider 节点",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                if (node.groups.isNotEmpty()) {
-                                    Spacer(Modifier.height(4.dp))
-                                    FlowRow(
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                                    ) {
-                                        node.groups.take(4).forEach { g ->
-                                            MiniTag(text = g, color = MaterialTheme.colorScheme.secondary)
-                                        }
-                                    }
-                                }
-                            }
-
-                            Spacer(Modifier.width(8.dp))
-                            LatencyBadge(delayMs = delayVal, testing = testing)
-
-                            Box {
-                                IconButton(onClick = { menuOpen = true }) {
-                                    Icon(Icons.Outlined.MoreVert, contentDescription = "节点操作")
-                                }
-                                DropdownMenu(
-                                    expanded = menuOpen,
-                                    onDismissRequest = { menuOpen = false },
-                                ) {
-                                    if (node.editable) {
-                                        DropdownMenuItem(
-                                            text = { Text("编辑节点") },
-                                            leadingIcon = { Icon(Icons.Outlined.Edit, null) },
-                                            onClick = {
-                                                menuOpen = false
-                                                onEditNode(node.name)
-                                            },
-                                        )
-                                    }
-                                    DropdownMenuItem(
-                                        text = { Text("立即测速") },
-                                        leadingIcon = { Icon(Icons.Outlined.Speed, null) },
-                                        onClick = {
-                                            menuOpen = false
-                                            onTestSingleProxy(node.name)
-                                        },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("复制分享链接") },
-                                        leadingIcon = { Icon(Icons.Outlined.Link, null) },
-                                        onClick = {
-                                            menuOpen = false
-                                            onCopyLink(node.name)
-                                        },
-                                    )
-                                    if (node.editable) {
-                                        DropdownMenuItem(
-                                            text = { Text("复制节点") },
-                                            leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) },
-                                            onClick = {
-                                                menuOpen = false
-                                                onDuplicateNode(node.name)
-                                            },
-                                        )
-                                        DropdownMenuItem(
-                                            text = { Text("删除节点", color = LatencyRed) },
-                                            leadingIcon = { Icon(Icons.Outlined.Delete, null, tint = LatencyRed) },
-                                            onClick = {
-                                                menuOpen = false
-                                                onRequestDelete(node.name)
-                                            },
-                                        )
-                                    }
-                                }
-                            }
-                        }
+                if (delayMs == null && !testing) {
+                    Icon(
+                        Icons.Outlined.Speed,
+                        contentDescription = "测速",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp),
+                    )
+                } else {
+                    LatencyBadge(delayMs, testing)
+                }
+            }
+            Box {
+                IconButton(onClick = { menuOpen = true }) {
+                    Icon(
+                        Icons.Outlined.MoreVert,
+                        contentDescription = "节点操作",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                ConcordMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    @Composable
+                    fun entry(text: String, icon: ImageVector, color: Color = MaterialTheme.colorScheme.onSurface, action: () -> Unit) =
+                        DropdownMenuItem(
+                            text = { Text(text, color = color) },
+                            leadingIcon = { Icon(icon, contentDescription = null, tint = color) },
+                            onClick = {
+                                menuOpen = false
+                                action()
+                            },
+                        )
+                    if (node.editable) entry("编辑节点", Icons.Outlined.Edit, action = onEdit)
+                    entry("立即测速", Icons.Outlined.Speed, action = onTest)
+                    entry("复制分享链接", Icons.Outlined.Link, action = onCopyLink)
+                    if (node.editable) {
+                        entry("复制节点", Icons.Outlined.ContentCopy, action = onDuplicate)
+                        entry("删除节点", Icons.Outlined.Delete, MaterialTheme.colorScheme.error, onDelete)
                     }
                 }
             }
@@ -784,27 +718,24 @@ private fun AllNodesView(
 @Composable
 private fun LatencyBadge(delayMs: Int?, testing: Boolean) {
     if (testing) {
-        CircularProgressIndicator(
-            modifier = Modifier.size(14.dp),
-            strokeWidth = 2.dp,
-            color = MaterialTheme.colorScheme.primary,
-        )
+        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
         return
     }
     val (label, color) = when {
         delayMs == null -> "—" to MaterialTheme.colorScheme.onSurfaceVariant
-        delayMs == -1 -> "超时" to LatencyRed
-        delayMs <= 0 -> "失败" to LatencyRed
-        delayMs < 150 -> "${delayMs}ms" to LatencyGreen
-        delayMs <= 400 -> "${delayMs}ms" to LatencyAmber
-        else -> "${delayMs}ms" to LatencyOrange
+        delayMs == -1 -> "超时" to MaterialTheme.colorScheme.error
+        delayMs <= 0 -> "失败" to MaterialTheme.colorScheme.error
+        delayMs < 150 -> "$delayMs ms" to MaterialTheme.colorScheme.secondary
+        delayMs <= 400 -> "$delayMs ms" to MaterialTheme.colorScheme.tertiary
+        else -> "$delayMs ms" to MaterialTheme.extraColors.slow
     }
     Text(
         text = label,
-        style = MaterialTheme.typography.labelSmall,
-        fontFamily = FontFamily.Monospace,
+        style = MaterialTheme.typography.labelMedium,
         fontWeight = FontWeight.SemiBold,
         color = color,
+        maxLines = 1,
+        softWrap = false,
     )
 }
 
@@ -832,103 +763,10 @@ private fun LinkImportDialog(
         }
     }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("导入分享链接") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(
-                    value = rawText,
-                    onValueChange = { rawText = it },
-                    label = { Text("每行一条分享链接 (vless://, ss://, trojan://, hy2://...)") },
-                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(110.dp),
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                        onClick = {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            val text = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-                            if (text.isNotBlank()) rawText = text
-                        },
-                    ) {
-                        Icon(Icons.Outlined.ContentPaste, null, Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("粘贴剪贴板")
-                    }
-                    Button(
-                        onClick = { onDecode(rawText) },
-                        enabled = !loading && rawText.isNotBlank(),
-                    ) {
-                        Text(if (loading) "解析中…" else "解析链接")
-                    }
-                }
-
-                if (result != null) {
-                    if (!result.ok || result.proxies.isEmpty()) {
-                        Text(
-                            text = result.error ?: "未解析出有效节点",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    } else {
-                        Text(
-                            text = "已解析 ${result.proxies.size} 个节点：",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        LazyColumn(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(150.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            items(result.proxies.indices.toList()) { idx ->
-                                val p = result.proxies[idx]
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { selectedIndices[idx] = !(selectedIndices[idx] ?: true) },
-                                ) {
-                                    Checkbox(
-                                        checked = selectedIndices[idx] ?: true,
-                                        onCheckedChange = { selectedIndices[idx] = it },
-                                    )
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(p.name, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        Text(
-                                            "${p.type.uppercase()} · ${p.server}:${p.port}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontFamily = FontFamily.Monospace,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        if (availableGroups.isNotEmpty()) {
-                            Text("加入策略组：", style = MaterialTheme.typography.labelMedium)
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                availableGroups.forEach { g ->
-                                    FilterChip(
-                                        selected = selectedGroups[g] == true,
-                                        onClick = { selectedGroups[g] = !(selectedGroups[g] == true) },
-                                        label = { Text(g) },
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        },
+    ConcordDialog(
+        title = "导入分享链接",
+        onDismiss = onDismiss,
+        dismissOnClickOutside = false,
         confirmButton = {
             val chosen = result?.proxies
                 ?.filterIndexed { idx, _ -> selectedIndices[idx] == true }
@@ -947,16 +785,106 @@ private fun LinkImportDialog(
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("取消") }
         },
-    )
+    ) {
+        OutlinedTextField(
+            value = rawText,
+            onValueChange = { rawText = it },
+            label = { Text("每行一条分享链接 (vless://, ss://, trojan://, hy2://...)") },
+            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(110.dp),
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    val text = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                    if (text.isNotBlank()) rawText = text
+                },
+            ) {
+                Icon(Icons.Outlined.ContentPaste, null, Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("粘贴剪贴板")
+            }
+            Button(
+                onClick = { onDecode(rawText) },
+                enabled = !loading && rawText.isNotBlank(),
+            ) {
+                Text(if (loading) "解析中…" else "解析链接")
+            }
+        }
+
+        if (result != null) {
+            if (!result.ok || result.proxies.isEmpty()) {
+                Text(
+                    text = result.error ?: "未解析出有效节点",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            } else {
+                Text(
+                    text = "已解析 ${result.proxies.size} 个节点：",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 200.dp)) {
+                    items(result.proxies.size) { idx ->
+                        val p = result.proxies[idx]
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { selectedIndices[idx] = !(selectedIndices[idx] ?: true) },
+                        ) {
+                            Checkbox(
+                                checked = selectedIndices[idx] ?: true,
+                                onCheckedChange = { selectedIndices[idx] = it },
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(p.name, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    "${p.type.uppercase()} · ${p.server}:${p.port}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (availableGroups.isNotEmpty()) {
+                    Text("加入策略组：", style = MaterialTheme.typography.labelMedium)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        availableGroups.forEach { g ->
+                            ConcordChip(g, selectedGroups[g] == true) { selectedGroups[g] = !(selectedGroups[g] == true) }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
-private fun inferBuiltinBadge(name: String): String =
-    when (name.uppercase()) {
-        "DIRECT" -> "DIRECT"
-        "REJECT", "REJECT-DROP" -> "REJECT"
-        "PASS" -> "PASS"
-        else -> "GROUP"
-    }
+private fun builtinBadge(name: String, isGroup: Boolean): String = when {
+    isGroup -> "策略组"
+    name.uppercase() in setOf("DIRECT", "PASS") -> "内置"
+    name.uppercase().startsWith("REJECT") -> "拒绝"
+    else -> ""
+}
+
+/** The core answers with Mihomo's names (`Selector`), profiles use others (`select`). */
+private fun groupTypeLabel(type: String): String = when (type.lowercase().replace("-", "")) {
+    "select", "selector" -> "手动"
+    "urltest" -> "自动测速"
+    "fallback" -> "故障转移"
+    "loadbalance" -> "负载均衡"
+    "relay" -> "链式"
+    else -> type.uppercase()
+}
 
 private fun copyText(context: Context, label: String, text: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return

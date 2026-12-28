@@ -3,29 +3,25 @@ package io.concordsurge.ui.settings
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Apps
+import androidx.compose.material.icons.outlined.SearchOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -44,9 +40,14 @@ import io.concordsurge.data.AppInfoCache
 import io.concordsurge.data.InstalledApp
 import io.concordsurge.shared.model.PerAppConfig
 import io.concordsurge.shared.model.PerAppMode
+import io.concordsurge.ui.ChipRow
+import io.concordsurge.ui.ConcordChip
 import io.concordsurge.ui.DetailTopBar
+import io.concordsurge.ui.DiscardChangesDialog
 import io.concordsurge.ui.EmptyState
 import io.concordsurge.ui.SearchField
+import io.concordsurge.ui.SegmentedControl
+import io.concordsurge.ui.theme.ConcordShapes
 
 enum class AppFilter(val label: String) { USER("用户应用"), SYSTEM("系统应用"), SELECTED("已选") }
 
@@ -98,7 +99,7 @@ fun PerAppProxyScreen(
         bottomBar = {
             Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                    modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
@@ -121,24 +122,24 @@ fun PerAppProxyScreen(
         },
     ) { padding ->
         Column(modifier = Modifier.fillMaxSize().padding(padding)) {
-            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-                PerAppMode.entries.forEachIndexed { index, item ->
-                    SegmentedButton(
-                        selected = mode == item,
-                        onClick = { mode = item },
-                        enabled = saved != null,
-                        shape = SegmentedButtonDefaults.itemShape(index, PerAppMode.entries.size),
-                        label = { Text(item.label, maxLines = 1) },
-                    )
-                }
-            }
+            SegmentedControl(
+                options = PerAppMode.entries,
+                selected = mode,
+                label = PerAppMode::label,
+                enabled = saved != null,
+                modifier = Modifier.padding(horizontal = 16.dp),
+                onSelect = { mode = it },
+            )
             Text(
                 text = mode.summary,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
             )
-            if (mode == PerAppMode.ALL) return@Column
+            if (mode == PerAppMode.ALL) {
+                EmptyState("所有应用都经过 VPN", "切换到另外两种模式后可以挑选应用", icon = Icons.Outlined.Apps)
+                return@Column
+            }
             if (apps == null || saved == null) {
                 EmptyState("正在读取应用列表", loading = true)
                 return@Column
@@ -152,19 +153,24 @@ fun PerAppProxyScreen(
                 modifier = Modifier.padding(horizontal = 16.dp),
                 onChange = { query = it },
             )
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+            val names = shown.map { it.packageName }.toSet()
+            val allSelected = names.isNotEmpty() && selected.containsAll(names)
+            ChipRow(Modifier.padding(top = 4.dp)) {
                 AppFilter.entries.forEach { item ->
-                    FilterChip(selected = filter == item, onClick = { filter = item }, label = { Text(item.label) })
+                    val label = if (item == AppFilter.SELECTED) "${item.label} ${selected.size}" else item.label
+                    ConcordChip(label, filter == item) { filter = item }
                 }
-                val names = shown.map { it.packageName }.toSet()
-                val allSelected = names.isNotEmpty() && selected.containsAll(names)
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "${shown.size} 个应用",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
                 TextButton(
                     onClick = { selected = if (allSelected) selected - names else selected + names },
                     enabled = names.isNotEmpty(),
@@ -174,7 +180,10 @@ fun PerAppProxyScreen(
                 }
             }
             if (shown.isEmpty()) {
-                EmptyState(if (filter == AppFilter.SELECTED && query.isBlank()) "还没有选择应用" else "没有匹配的应用")
+                EmptyState(
+                    title = if (filter == AppFilter.SELECTED && query.isBlank()) "还没有选择应用" else "没有匹配的应用",
+                    icon = Icons.Outlined.SearchOff,
+                )
             } else {
                 LazyColumn(modifier = Modifier.fillMaxSize()) {
                     items(shown, key = InstalledApp::packageName) { app ->
@@ -191,19 +200,7 @@ fun PerAppProxyScreen(
         }
     }
 
-    if (confirmLeave) {
-        AlertDialog(
-            onDismissRequest = { confirmLeave = false },
-            title = { Text("放弃未保存的修改？") },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmLeave = false
-                    onBack()
-                }) { Text("放弃") }
-            },
-            dismissButton = { TextButton(onClick = { confirmLeave = false }) { Text("继续编辑") } },
-        )
-    }
+    if (confirmLeave) DiscardChangesDialog(onDismiss = { confirmLeave = false }, onDiscard = onBack)
 }
 
 @Composable
@@ -215,7 +212,7 @@ private fun AppRow(app: InstalledApp, checked: Boolean, cache: AppInfoCache, onT
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onToggle)
-            .padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+            .padding(start = 16.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -225,7 +222,7 @@ private fun AppRow(app: InstalledApp, checked: Boolean, cache: AppInfoCache, onT
                 Image(bitmap = icon, contentDescription = null, modifier = Modifier.fillMaxSize())
             } else {
                 Surface(
-                    shape = RoundedCornerShape(8.dp),
+                    shape = ConcordShapes.tile,
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     modifier = Modifier.fillMaxSize(),
                 ) {}

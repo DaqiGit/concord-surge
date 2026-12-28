@@ -2,7 +2,6 @@ package io.concordsurge.ui.logs
 
 import android.content.ClipData
 import android.content.ClipboardManager
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -10,16 +9,15 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteSweep
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material.icons.outlined.SearchOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -41,11 +39,15 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import io.concordsurge.shared.model.LogLevel
 import io.concordsurge.shared.model.LogRecord
+import io.concordsurge.ui.ChipRow
+import io.concordsurge.ui.ConcordChip
 import io.concordsurge.ui.DetailTopBar
 import io.concordsurge.ui.EmptyState
 import io.concordsurge.ui.Formatters
+import io.concordsurge.ui.ListBottomPadding
+import io.concordsurge.ui.MiniTag
 import io.concordsurge.ui.SearchField
-import io.concordsurge.ui.requests.MiniTag
+import io.concordsurge.ui.ThinDivider
 
 /** Lines at or above [minLevel] that contain [query]. */
 fun filterLogs(logs: List<LogRecord>, minLevel: LogLevel, query: String): List<LogRecord> {
@@ -102,18 +104,12 @@ fun LogsScreen(
                 modifier = Modifier.padding(horizontal = 16.dp),
                 onChange = { query = it },
             )
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+            ChipRow {
                 LogLevel.entries.forEach { level ->
-                    FilterChip(
+                    ConcordChip(
+                        text = if (level == LogLevel.ERROR) level.label else "${level.label}+",
                         selected = minLevel == level,
                         onClick = { minLevel = level },
-                        label = { Text(if (level == LogLevel.ERROR) level.label else "${level.label} 及以上") },
                     )
                 }
             }
@@ -125,16 +121,20 @@ fun LogsScreen(
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                 )
             }
-            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+            ThinDivider()
             when {
                 !connected -> EmptyState("正在连接核心服务", loading = true)
                 logs.isEmpty() -> EmptyState("等待新日志", "核心启动后持续记录，最多保留 500 条。调试级别只在打开本页时接收")
-                shown.isEmpty() -> EmptyState("没有符合条件的日志", "换一个级别或搜索词试试")
+                shown.isEmpty() -> EmptyState(
+                    title = "没有符合条件的日志",
+                    summary = "换一个级别或搜索词试试",
+                    icon = Icons.Outlined.SearchOff,
+                )
                 else -> SelectionContainer {
                     LazyColumn(
                         state = listState,
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = ListBottomPadding),
                     ) {
                         items(shown, key = LogRecord::seq) { LogLine(it) }
                     }

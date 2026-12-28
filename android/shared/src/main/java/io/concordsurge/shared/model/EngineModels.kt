@@ -77,7 +77,7 @@ data class ProviderItem(
 )
 
 @Serializable
-enum class ProviderType(val label: String) { PROXY("节点"), RULE("规则") }
+enum class ProviderType(val label: String) { PROXY("代理集"), RULE("规则集") }
 
 @Serializable
 data class ProviderListResult(

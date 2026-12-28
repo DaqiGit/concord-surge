@@ -20,22 +20,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -43,7 +36,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -59,7 +51,14 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import io.concordsurge.core.config.LosslessYamlNodeEditor
 import io.concordsurge.shared.model.NodeEditData
+import io.concordsurge.ui.ConcordCard
+import io.concordsurge.ui.ConcordChip
+import io.concordsurge.ui.DetailTopBar
+import io.concordsurge.ui.EmptyState
+import io.concordsurge.ui.ListBottomPadding
 import io.concordsurge.ui.YamlErrorBanner
+import io.concordsurge.ui.theme.ConcordShapes
+import java.util.UUID
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 
@@ -163,78 +162,63 @@ fun NodeEditorScreen(
 
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = { Text(if (isEditing) "编辑节点" else "添加节点", fontWeight = FontWeight.SemiBold) },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
-                    }
-                },
-                actions = {
-                    TextButton(
-                        onClick = {
-                            switchError = null
-                            if (!yamlMode) {
-                                // Take the form's edits along; unknown fields stay in the text.
-                                val (patch, removed) = form.patch(isEditing || editedInYaml, protocol)
-                                runCatching {
-                                    LosslessYamlNodeEditor.patchNodeYaml(
-                                        nodeYaml = if (isEditing || editedInYaml) rawYamlText else "",
-                                        patch = patch,
-                                        removedKeys = removed.toSet(),
-                                    )
-                                }.onSuccess {
-                                    rawYamlText = it
-                                    yamlMode = true
-                                }.onFailure { switchError = it.message }
-                            } else {
-                                runCatching { LosslessYamlNodeEditor.nodeYamlToJson(rawYamlText) }
-                                    .onSuccess { node ->
-                                        val type = node.str("type")
-                                        val known = ProxyProtocol.fromWire(type)
-                                        unsupportedType = if (known == null) type ?: "未知" else null
-                                        if (known == null) {
-                                            switchError = "表单不支持 ${type ?: "未指定的"} 协议，请继续用 YAML 编辑"
-                                        } else {
-                                            protocol = known
-                                            form.load(node)
-                                            editedInYaml = true
-                                            yamlMode = false
-                                        }
+            DetailTopBar(title = if (isEditing) "编辑节点" else "添加节点", onBack = onBack) {
+                TextButton(
+                    onClick = {
+                        switchError = null
+                        if (!yamlMode) {
+                            // Take the form's edits along; unknown fields stay in the text.
+                            val (patch, removed) = form.patch(isEditing || editedInYaml, protocol)
+                            runCatching {
+                                LosslessYamlNodeEditor.patchNodeYaml(
+                                    nodeYaml = if (isEditing || editedInYaml) rawYamlText else "",
+                                    patch = patch,
+                                    removedKeys = removed.toSet(),
+                                )
+                            }.onSuccess {
+                                rawYamlText = it
+                                yamlMode = true
+                            }.onFailure { switchError = it.message }
+                        } else {
+                            runCatching { LosslessYamlNodeEditor.nodeYamlToJson(rawYamlText) }
+                                .onSuccess { node ->
+                                    val type = node.str("type")
+                                    val known = ProxyProtocol.fromWire(type)
+                                    unsupportedType = if (known == null) type ?: "未知" else null
+                                    if (known == null) {
+                                        switchError = "表单不支持 ${type ?: "未指定的"} 协议，请继续用 YAML 编辑"
+                                    } else {
+                                        protocol = known
+                                        form.load(node)
+                                        editedInYaml = true
+                                        yamlMode = false
                                     }
-                                    .onFailure { switchError = "YAML 无法解析，修正后才能切回表单：${it.message}" }
-                            }
-                        },
-                    ) {
-                        Icon(
-                            imageVector = if (yamlMode) Icons.Outlined.Tune else Icons.Outlined.Code,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text(if (yamlMode) "表单" else "YAML")
-                    }
-                    Button(
-                        onClick = ::handleSave,
-                        enabled = !loading && !saving && editData.yamlParseError == null,
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                        modifier = Modifier.padding(end = 8.dp),
-                    ) {
-                        Text(if (saving) "校验中…" else "保存")
-                    }
-                },
-            )
+                                }
+                                .onFailure { switchError = "YAML 无法解析，修正后才能切回表单：${it.message}" }
+                        }
+                    },
+                ) {
+                    Icon(
+                        imageVector = if (yamlMode) Icons.Outlined.Tune else Icons.Outlined.Code,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(if (yamlMode) "表单" else "YAML")
+                }
+                Button(
+                    modifier = Modifier.padding(end = 12.dp),
+                    onClick = ::handleSave,
+                    enabled = !loading && !saving && editData.yamlParseError == null,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                ) {
+                    Text(if (saving) "校验中…" else "保存")
+                }
+            }
         },
     ) { innerPadding ->
         if (loading) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding),
-                contentAlignment = Alignment.Center,
-            ) {
-                CircularProgressIndicator()
-            }
+            Box(Modifier.padding(innerPadding)) { EmptyState("正在读取节点", loading = true) }
             return@Scaffold
         }
 
@@ -242,7 +226,7 @@ fun NodeEditorScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
-            contentPadding = PaddingValues(16.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = ListBottomPadding),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             editData.yamlParseError?.let { error ->
@@ -252,7 +236,7 @@ fun NodeEditorScreen(
             if (!shownError.isNullOrBlank()) {
                 item {
                     Surface(
-                        shape = RoundedCornerShape(10.dp),
+                        shape = ConcordShapes.tile,
                         color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
                     ) {
@@ -270,12 +254,8 @@ fun NodeEditorScreen(
 
             if (yamlMode) {
                 item {
-                    Card(
-                        shape = RoundedCornerShape(14.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
-                    ) {
-                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ConcordCard {
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
                                 text = "节点 YAML",
                                 style = MaterialTheme.typography.titleSmall,
@@ -320,14 +300,10 @@ fun NodeEditorScreen(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             ProxyProtocol.entries.forEach { p ->
-                                FilterChip(
-                                    selected = protocol == p,
-                                    onClick = {
+                                ConcordChip(p.label, protocol == p) {
                                         form.switchProtocol(from = protocol, to = p)
                                         protocol = p
-                                    },
-                                    label = { Text(p.label) },
-                                )
+                                }
                             }
                         }
                     }
@@ -335,12 +311,8 @@ fun NodeEditorScreen(
 
                 // 2. Core fields card (6-8 fields)
                 item {
-                    Card(
-                        shape = RoundedCornerShape(14.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
-                    ) {
-                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    ConcordCard {
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Text("基本配置", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
 
                             EditorTextField("节点名称", fields["name"].orEmpty()) { setField("name", it) }
@@ -490,12 +462,8 @@ fun NodeEditorScreen(
 
                 // 3. Collapsible Advanced Options Card
                 item {
-                    Card(
-                        shape = RoundedCornerShape(14.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
-                    ) {
-                        Column(modifier = Modifier.padding(14.dp)) {
+                    ConcordCard {
+                        Column(modifier = Modifier.padding(16.dp)) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -664,23 +632,14 @@ fun NodeEditorScreen(
             // 4. Member Policy Groups multi-select chips (shared by Form & YAML modes)
             if (editData.availableGroups.isNotEmpty()) {
                 item {
-                    Card(
-                        shape = RoundedCornerShape(14.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
-                    ) {
-                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ConcordCard {
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text("所属策略组", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 editData.availableGroups.forEach { g ->
-                                    FilterChip(
-                                        selected = selectedGroups[g] == true,
-                                        onClick = { selectedGroups[g] = !(selectedGroups[g] == true) },
-                                        label = { Text(g) },
-                                    )
+                                    ConcordChip(g, selectedGroups[g] == true) { selectedGroups[g] = !(selectedGroups[g] == true) }
                                 }
                             }
                         }
@@ -742,11 +701,7 @@ private fun OptionChipsRow(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             options.forEach { opt ->
-                FilterChip(
-                    selected = selected.equals(opt, ignoreCase = true),
-                    onClick = { onSelect(opt) },
-                    label = { Text(opt) },
-                )
+                ConcordChip(opt, selected.equals(opt, ignoreCase = true)) { onSelect(opt) }
             }
         }
     }

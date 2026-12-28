@@ -54,6 +54,9 @@ enum class Ipv6Mode(val label: String, val summary: String) {
     }
 }
 
+@Serializable
+enum class ThemeMode(val label: String) { SYSTEM("跟随系统"), DARK("深色"), LIGHT("浅色") }
+
 /** Preferences owned and persisted by the `:core` process. */
 @Serializable
 data class CoreSettings(
@@ -67,6 +70,7 @@ data class CoreSettings(
     val ipv6Mode: Ipv6Mode = Ipv6Mode.FOLLOW_PROFILE,
     /** Kept so that capturing goes on after the system killed and restarted `:core`. */
     val mitmCapture: Boolean = false,
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
 ) {
     companion object {
         const val DEFAULT_HISTORY = 1000

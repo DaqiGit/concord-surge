@@ -4,14 +4,12 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -20,22 +18,19 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Apps
-import androidx.compose.material.icons.outlined.Clear
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
-import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material.icons.outlined.SearchOff
+import androidx.compose.material.icons.outlined.SwapVert
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -53,11 +48,19 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.concordsurge.data.AppInfoCache
-import io.concordsurge.data.AppVisualInfo
 import io.concordsurge.shared.model.RequestFilterMode
 import io.concordsurge.shared.model.RequestRecord
+import io.concordsurge.ui.ChipRow
+import io.concordsurge.ui.ConcordChip
+import io.concordsurge.ui.EmptyState
 import io.concordsurge.ui.Formatters
+import io.concordsurge.ui.ListBottomPadding
 import io.concordsurge.ui.MainUiState
+import io.concordsurge.ui.MiniTag
+import io.concordsurge.ui.SearchField
+import io.concordsurge.ui.ThinDivider
+import io.concordsurge.ui.theme.ConcordShapes
+import io.concordsurge.ui.theme.extraColors
 
 @Composable
 fun RequestsScreen(
@@ -76,30 +79,17 @@ fun RequestsScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Search + Pause/Resume + Clear bar
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            OutlinedTextField(
-                value = state.requestQuery,
-                onValueChange = onQueryChange,
-                placeholder = { Text("搜索请求", maxLines = 1) },
-                leadingIcon = { Icon(Icons.Outlined.Search, null, Modifier.size(18.dp)) },
-                trailingIcon = {
-                    if (state.requestQuery.isNotEmpty()) {
-                        IconButton(onClick = { onQueryChange("") }) {
-                            Icon(Icons.Outlined.Clear, "清除", Modifier.size(16.dp))
-                        }
-                    }
-                },
-                singleLine = true,
-                textStyle = MaterialTheme.typography.bodySmall,
+            SearchField(
+                query = state.requestQuery,
+                placeholder = "搜索域名、应用或策略",
                 modifier = Modifier.weight(1f),
+                onChange = onQueryChange,
             )
+            Spacer(Modifier.width(4.dp))
             IconButton(onClick = onTogglePause) {
                 Icon(
                     imageVector = if (state.requestsPaused) Icons.Outlined.PlayArrow else Icons.Outlined.Pause,
@@ -115,24 +105,13 @@ fun RequestsScreen(
             }
         }
 
-        // Filter chip row
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
+        ChipRow {
             RequestFilterMode.entries.forEach { mode ->
-                val label = if (mode == RequestFilterMode.ACTIVE) {
-                    "${mode.label} (${state.requestsPage.activeCount})"
-                } else {
-                    mode.label
-                }
-                FilterChip(
+                val active = state.requestsPage.activeCount
+                ConcordChip(
+                    text = if (mode == RequestFilterMode.ACTIVE && active > 0) "${mode.label} $active" else mode.label,
                     selected = state.requestFilterMode == mode,
                     onClick = { onFilterModeChange(mode) },
-                    label = { Text(label, style = MaterialTheme.typography.labelMedium) },
                 )
             }
         }
@@ -145,8 +124,8 @@ fun RequestsScreen(
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 4.dp),
-                shape = RoundedCornerShape(8.dp),
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                shape = ConcordShapes.tile,
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
@@ -175,31 +154,29 @@ fun RequestsScreen(
 
         Spacer(Modifier.height(4.dp))
 
-        if (displayedItems.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(32.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(
-                        text = "暂无匹配请求",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = "启动代理后，应用的连接会显示在这里",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
+        val filtered = state.requestQuery.isNotBlank() || state.requestFilterMode != RequestFilterMode.ALL
+        if (displayedItems.isEmpty() && filtered) {
+            EmptyState(
+                title = "暂无匹配请求",
+                summary = "换一个搜索词或筛选条件",
+                icon = Icons.Outlined.SearchOff,
+                action = {
+                    FilledTonalButton(onClick = {
+                        onQueryChange("")
+                        onFilterModeChange(RequestFilterMode.ALL)
+                    }) { Text("清除筛选") }
+                },
+            )
+        } else if (displayedItems.isEmpty()) {
+            EmptyState(
+                title = "暂无请求记录",
+                summary = "启动代理或打开本地代理端口后显示",
+                icon = Icons.Outlined.SwapVert,
+            )
         } else {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 16.dp),
+                contentPadding = PaddingValues(bottom = ListBottomPadding),
             ) {
                 items(displayedItems, key = { it.id }) { record ->
                     CompactRequestRow(
@@ -207,10 +184,7 @@ fun RequestsScreen(
                         appInfoCache = appInfoCache,
                         onClick = { onSelectRequest(record) },
                     )
-                    HorizontalDivider(
-                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.22f),
-                        thickness = 0.5.dp,
-                    )
+                    ThinDivider()
                 }
             }
         }
@@ -236,11 +210,11 @@ fun AppIconBadge(
             contentDescription = visual?.label,
             modifier = Modifier
                 .size(sizeDp.dp)
-                .clip(RoundedCornerShape(8.dp)),
+                .clip(ConcordShapes.tile),
         )
     } else {
         Surface(
-            shape = RoundedCornerShape(8.dp),
+            shape = ConcordShapes.tile,
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
             modifier = Modifier.size(sizeDp.dp),
         ) {
@@ -328,7 +302,7 @@ private fun CompactRequestRow(
                 )
                 if (record.mitm) {
                     Spacer(Modifier.width(4.dp))
-                    MiniTag(text = "MITM", color = Color(0xFFBC8CFF))
+                    MiniTag(text = "MITM", color = MaterialTheme.extraColors.violet)
                 }
                 if (record.isFakeIp) {
                     Spacer(Modifier.width(4.dp))
@@ -379,21 +353,6 @@ private fun CompactRequestRow(
                 )
             }
         }
-    }
-}
-
-@Composable
-fun MiniTag(text: String, color: Color) {
-    Surface(
-        shape = RoundedCornerShape(4.dp),
-        color = color.copy(alpha = 0.16f),
-    ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelSmall,
-            color = color,
-            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
-        )
     }
 }
 

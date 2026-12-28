@@ -1,10 +1,14 @@
 package io.concordsurge.ui
 
+import androidx.compose.ui.text.TextRange
 import io.concordsurge.data.InstalledApp
 import io.concordsurge.shared.model.CoreStatus
 import io.concordsurge.shared.model.LogLevel
 import io.concordsurge.shared.model.LogRecord
+import io.concordsurge.ui.editor.lineRange
+import io.concordsurge.ui.editor.yamlErrorLine
 import io.concordsurge.ui.logs.filterLogs
+import io.concordsurge.ui.proxies.sortByDelay
 import io.concordsurge.ui.settings.AppFilter
 import io.concordsurge.ui.settings.filterApps
 import io.concordsurge.ui.settings.versionLabel
@@ -39,6 +43,28 @@ class FiltersTest {
         assertEquals(listOf("com.a"), filterApps(apps, AppFilter.USER, emptySet(), "").map { it.packageName })
         assertEquals(listOf("com.android.b"), filterApps(apps, AppFilter.SYSTEM, emptySet(), "PHO").map { it.packageName })
         assertEquals(listOf("com.a"), filterApps(apps, AppFilter.SELECTED, setOf("com.a"), "微").map { it.packageName })
+    }
+
+    @Test
+    fun errorsOfTheParserAndOfTheCorePointAtALine() {
+        assertEquals(3, yamlErrorLine("配置 YAML 无法解析：found it（第 3 行，第 9 列）"))
+        assertEquals(12, yamlErrorLine("invalid type at line 12 column 5"))
+        assertEquals(null, yamlErrorLine("group `A` has no members"))
+    }
+
+    @Test
+    fun aLineIsSelectedWithoutItsBreak() {
+        val text = "ab\n\ncde"
+        assertEquals(TextRange(0, 2), lineRange(text, 1))
+        assertEquals(TextRange(3, 3), lineRange(text, 2))
+        assertEquals(TextRange(4, 7), lineRange(text, 3))
+        assertEquals(TextRange(7), lineRange(text, 9))
+    }
+
+    @Test
+    fun failedAndUntestedNodesComeLast() {
+        val delays = mapOf("timeout" to -1, "slow" to 300, "fast" to 40)
+        assertEquals(listOf("fast", "slow", "timeout", "new"), sortByDelay(listOf("new", "timeout", "slow", "fast"), delays))
     }
 
     @Test

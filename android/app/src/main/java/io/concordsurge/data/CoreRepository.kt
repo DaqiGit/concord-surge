@@ -48,6 +48,7 @@ import io.concordsurge.shared.model.RpcCallResult
 import io.concordsurge.shared.model.RulesOverview
 import io.concordsurge.shared.model.SettingsState
 import io.concordsurge.shared.model.SharedJson
+import io.concordsurge.shared.model.ThemeMode
 import io.concordsurge.shared.model.TrafficSnapshot
 import io.concordsurge.shared.model.VpnRunState
 import kotlinx.coroutines.Dispatchers
@@ -211,10 +212,9 @@ class CoreRepository(private val appContext: Context) {
         runCatching { service?.setUiVisible(visible) }
     }
 
-    fun readAppProcessPssKb(): Int {
-        val info = Debug.MemoryInfo()
-        Debug.getMemoryInfo(info)
-        return info.totalPss
+    /** Walks every mapping of the process, which is far too slow for the main thread. */
+    suspend fun readAppProcessPssKb(): Int = withContext(Dispatchers.IO) {
+        Debug.MemoryInfo().also(Debug::getMemoryInfo).totalPss
     }
 
     suspend fun fetchStatus(): CoreStatus? = withContext(Dispatchers.IO) {
@@ -794,6 +794,10 @@ class CoreRepository(private val appContext: Context) {
 
     suspend fun setIpv6Mode(mode: Ipv6Mode): OperationResult = withContext(Dispatchers.IO) {
         decodeOpResult(runCatching { service?.setIpv6Mode(mode.name) }.getOrNull())
+    }
+
+    suspend fun setThemeMode(mode: ThemeMode): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.setThemeMode(mode.name) }.getOrNull())
     }
 
     suspend fun resetTraffic(): OperationResult = withContext(Dispatchers.IO) {

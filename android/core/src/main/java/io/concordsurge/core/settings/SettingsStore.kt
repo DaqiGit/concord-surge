@@ -40,8 +40,11 @@ class SettingsStore(private val file: File) {
         ),
     )
 
-    private companion object {
-        const val MIN_HISTORY = 100
-        const val MAX_HISTORY = 5000
+    companion object {
+        private const val MIN_HISTORY = 100
+        private const val MAX_HISTORY = 5000
+
+        /** Written by `:core` only. The UI process reads it once, to start in the right theme. */
+        fun fileIn(filesDir: File) = File(filesDir, "concord/settings.json")
     }
 }

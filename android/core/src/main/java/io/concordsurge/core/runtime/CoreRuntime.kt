@@ -51,6 +51,7 @@ import io.concordsurge.shared.model.RpcCallResult
 import io.concordsurge.shared.model.RulesOverview
 import io.concordsurge.shared.model.SettingsState
 import io.concordsurge.shared.model.SubscriptionUsage
+import io.concordsurge.shared.model.ThemeMode
 import io.concordsurge.shared.model.TrafficSnapshot
 import io.concordsurge.shared.model.VpnRunState
 import io.concordsurge.shared.model.WarningLevel
@@ -211,7 +212,7 @@ object CoreRuntime {
 
     private fun requireSettingsStore(): SettingsStore =
         settingsStore ?: synchronized(this) {
-            settingsStore ?: SettingsStore(File(concordHomeDir(), "settings.json")).also { settingsStore = it }
+            settingsStore ?: SettingsStore(SettingsStore.fileIn(requireContext().filesDir)).also { settingsStore = it }
         }
 
     fun settings(): CoreSettings = requireSettingsStore().get()
@@ -1024,6 +1025,11 @@ object CoreRuntime {
         val saved = requireSettingsStore().update { it.copy(maxRequests = maxRequests, maxDns = maxDns) }
         updateCounts(observability.setLimits(saved.maxRequests, saved.maxDns))
         return OperationResult(ok = true, message = "历史记录上限已更新")
+    }
+
+    fun setThemeMode(mode: ThemeMode): OperationResult {
+        requireSettingsStore().update { it.copy(themeMode = mode) }
+        return OperationResult(ok = true, message = "外观已设为「${mode.label}」")
     }
 
     fun savePerAppConfig(config: PerAppConfig): CoreSettings =

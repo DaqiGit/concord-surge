@@ -5,6 +5,7 @@ import io.concordsurge.shared.model.Ipv6Mode
 import io.concordsurge.shared.model.MemoryBudget
 import io.concordsurge.shared.model.PerAppConfig
 import io.concordsurge.shared.model.PerAppMode
+import io.concordsurge.shared.model.ThemeMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Rule
@@ -41,6 +42,14 @@ class SettingsTest {
             PerAppPlan.Disallow(listOf(own, "a.b")),
             plan(PerAppMode.BYPASS_SELECTED, "gone", "a.b") { it != "gone" },
         )
+    }
+
+    @Test
+    fun theThemeIsReadBackFromTheFileTheUiProcessOpens() {
+        val file = SettingsStore.fileIn(folder.root)
+        assertEquals(ThemeMode.SYSTEM, SettingsStore(file).get().themeMode)
+        SettingsStore(file).update { it.copy(themeMode = ThemeMode.LIGHT) }
+        assertEquals(ThemeMode.LIGHT, SettingsStore(SettingsStore.fileIn(folder.root)).get().themeMode)
     }
 
     @Test

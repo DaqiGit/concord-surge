@@ -1,25 +1,21 @@
 package io.concordsurge.ui.profiles
 
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
+import android.util.Base64
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ContentPaste
@@ -30,25 +26,17 @@ import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -56,13 +44,25 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.concordsurge.shared.model.ProfileItem
+import io.concordsurge.ui.ConcordCard
+import io.concordsurge.ui.ConcordDialog
+import io.concordsurge.ui.ConcordMenu
+import io.concordsurge.ui.ConcordSheet
+import io.concordsurge.ui.ConfirmDialog
+import io.concordsurge.ui.DetailTopBar
+import io.concordsurge.ui.EmptyState
 import io.concordsurge.ui.Formatters
-import io.concordsurge.ui.requests.MiniTag
+import io.concordsurge.ui.ListBottomPadding
+import io.concordsurge.ui.MiniTag
+import io.concordsurge.ui.SheetRow
+import io.concordsurge.ui.SubscriptionUsageView
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -90,265 +90,76 @@ fun ProfilesScreen(
 
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = { Text("配置与订阅", fontWeight = FontWeight.SemiBold) },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
-                    }
-                },
-            )
-        },
-        floatingActionButton = {
-            FloatingActionButton(
-                onClick = { addSheetOpen = true },
-                containerColor = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary,
-            ) {
-                Icon(Icons.Outlined.Add, contentDescription = "新增配置")
+            DetailTopBar(title = "配置与订阅", onBack = onBack) {
+                IconButton(onClick = { addSheetOpen = true }) {
+                    Icon(Icons.Outlined.Add, contentDescription = "新增配置")
+                }
             }
         },
     ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-        ) {
-            if (busy) {
-                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        Column(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+            if (busy) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            if (profiles.isEmpty()) {
+                EmptyState("正在读取配置", loading = true)
+                return@Column
             }
-
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 88.dp),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = ListBottomPadding),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 items(profiles, key = { it.id }) { profile ->
-                    var menuOpen by remember { mutableStateOf(false) }
-                    val borderColor = if (profile.active) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
-                    }
-
-                    Card(
-                        shape = RoundedCornerShape(14.dp),
-                        colors = CardDefaults.cardColors(
-                            containerColor = if (profile.active) {
-                                MaterialTheme.colorScheme.primary.copy(alpha = 0.10f)
-                            } else {
-                                MaterialTheme.colorScheme.surfaceContainer
-                            },
-                        ),
-                        border = BorderStroke(if (profile.active) 1.5.dp else 1.dp, borderColor),
-                        modifier = Modifier.clickable(enabled = !profile.active && !busy) {
-                            onSwitchProfile(profile.id)
-                        },
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(start = 14.dp, top = 12.dp, bottom = 12.dp, end = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = profile.name,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false),
-                                    )
-                                    if (profile.active) {
-                                        Spacer(Modifier.width(6.dp))
-                                        MiniTag(text = "当前启用", color = MaterialTheme.colorScheme.primary)
-                                    }
-                                    if (!profile.sourceUrl.isNullOrBlank()) {
-                                        Spacer(Modifier.width(6.dp))
-                                        MiniTag(text = "订阅", color = MaterialTheme.colorScheme.secondary)
-                                    }
-                                }
-                                if (!profile.sourceUrl.isNullOrBlank()) {
-                                    Spacer(Modifier.height(3.dp))
-                                    Text(
-                                        text = profile.maskedSourceUrl,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                profile.subscription?.let(Formatters::formatUsage)?.let { usage ->
-                                    Spacer(Modifier.height(3.dp))
-                                    Text(
-                                        text = usage,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                profile.yamlParseError?.let { error ->
-                                    Spacer(Modifier.height(3.dp))
-                                    Text(
-                                        text = error,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.error,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                Spacer(Modifier.height(5.dp))
-                                val counts = if (profile.yamlParseError == null) {
-                                    "${profile.proxyCount} 节点 · ${profile.groupCount} 策略组 · ${profile.ruleCount} 规则 · "
-                                } else {
-                                    ""
-                                }
-                                Text(
-                                    text = "$counts${Formatters.formatBytes(profile.sizeBytes)} · ${Formatters.formatClock(profile.updatedAtMs)}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-
-                            if (!profile.sourceUrl.isNullOrBlank()) {
-                                IconButton(
-                                    onClick = { onUpdateSubscription(profile.id) },
-                                    enabled = !busy,
-                                ) {
-                                    Icon(Icons.Outlined.Refresh, contentDescription = "更新订阅")
-                                }
-                            }
-
-                            Box {
-                                IconButton(onClick = { menuOpen = true }) {
-                                    Icon(Icons.Outlined.MoreVert, contentDescription = "更多操作")
-                                }
-                                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                                    if (!profile.active) {
-                                        DropdownMenuItem(
-                                            text = { Text("切换并应用") },
-                                            onClick = {
-                                                menuOpen = false
-                                                onSwitchProfile(profile.id)
-                                            },
-                                        )
-                                    }
-                                    DropdownMenuItem(
-                                        text = { Text("编辑完整 YAML") },
-                                        leadingIcon = { Icon(Icons.Outlined.EditNote, null) },
-                                        onClick = {
-                                            menuOpen = false
-                                            onEditFullYaml(profile.id, profile.name)
-                                        },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("重命名") },
-                                        leadingIcon = { Icon(Icons.Outlined.DriveFileRenameOutline, null) },
-                                        onClick = {
-                                            menuOpen = false
-                                            renameTarget = profile
-                                        },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("复制配置") },
-                                        leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) },
-                                        onClick = {
-                                            menuOpen = false
-                                            onDuplicateProfile(profile.id)
-                                        },
-                                    )
-                                    if (profiles.size > 1) {
-                                        DropdownMenuItem(
-                                            text = { Text("删除配置", color = MaterialTheme.colorScheme.error) },
-                                            leadingIcon = {
-                                                Icon(
-                                                    Icons.Outlined.Delete,
-                                                    null,
-                                                    tint = MaterialTheme.colorScheme.error,
-                                                )
-                                            },
-                                            onClick = {
-                                                menuOpen = false
-                                                deleteTarget = profile
-                                            },
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    ProfileCard(
+                        profile = profile,
+                        busy = busy,
+                        deletable = profiles.size > 1,
+                        onSwitch = { onSwitchProfile(profile.id) },
+                        onUpdate = { onUpdateSubscription(profile.id) },
+                        onEdit = { onEditFullYaml(profile.id, profile.name) },
+                        onRename = { renameTarget = profile },
+                        onDuplicate = { onDuplicateProfile(profile.id) },
+                        onDelete = { deleteTarget = profile },
+                    )
                 }
             }
         }
     }
 
     if (addSheetOpen) {
-        ModalBottomSheet(onDismissRequest = { addSheetOpen = false }) {
-            Column(modifier = Modifier.padding(bottom = 24.dp)) {
-                Text(
-                    text = "新增配置",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-                )
-                ListItem(
-                    headlineContent = { Text("导入远程订阅 URL") },
-                    supportingContent = { Text("支持 Clash YAML 及 Base64 / 分享链接订阅（自动转换并套用基础规则）") },
-                    leadingContent = { Icon(Icons.Outlined.CloudDownload, null, tint = MaterialTheme.colorScheme.primary) },
-                    modifier = Modifier.clickable {
-                        addSheetOpen = false
-                        subDialogOpen = true
-                    },
-                )
-                ListItem(
-                    headlineContent = { Text("新建空白配置") },
-                    supportingContent = { Text("自带 PROXY / Auto 策略组与基础国内直连规则，手动加节点即刻可用") },
-                    leadingContent = { Icon(Icons.Outlined.Description, null, tint = MaterialTheme.colorScheme.secondary) },
-                    modifier = Modifier.clickable {
-                        addSheetOpen = false
-                        blankDialogOpen = true
-                    },
-                )
-                ListItem(
-                    headlineContent = { Text("导入本地 YAML 文件") },
-                    supportingContent = { Text("从系统文件管理器选择 .yaml / .yml") },
-                    leadingContent = { Icon(Icons.Outlined.FileOpen, null, tint = MaterialTheme.colorScheme.tertiary) },
-                    modifier = Modifier.clickable {
-                        addSheetOpen = false
-                        onImportLocalFile()
-                    },
-                )
-                ListItem(
-                    headlineContent = { Text("粘贴完整 YAML") },
-                    supportingContent = { Text("直接粘贴 Clash 配置正文并预校验") },
-                    leadingContent = { Icon(Icons.Outlined.ContentPaste, null) },
-                    modifier = Modifier.clickable {
-                        addSheetOpen = false
-                        pasteDialogOpen = true
-                    },
-                )
-            }
+        fun choose(action: () -> Unit) {
+            addSheetOpen = false
+            action()
+        }
+        ConcordSheet(title = "新增配置", onDismiss = { addSheetOpen = false }) {
+            SheetRow(
+                icon = Icons.Outlined.CloudDownload,
+                title = "导入远程订阅",
+                summary = "Clash YAML、Base64 或分享链接订阅，后两种会自动转换",
+            ) { choose { subDialogOpen = true } }
+            SheetRow(
+                icon = Icons.Outlined.FileOpen,
+                title = "导入本地 YAML 文件",
+                summary = "从系统文件管理器选择 .yaml 或 .yml",
+            ) { choose(onImportLocalFile) }
+            SheetRow(
+                icon = Icons.Outlined.ContentPaste,
+                title = "粘贴完整 YAML",
+                summary = "导入前先校验",
+            ) { choose { pasteDialogOpen = true } }
+            SheetRow(
+                icon = Icons.Outlined.Description,
+                title = "新建空白配置",
+                summary = "自带策略组和国内直连规则，加入节点就能用",
+            ) { choose { blankDialogOpen = true } }
         }
     }
 
     if (blankDialogOpen) {
         var name by remember { mutableStateOf("手动节点配置.yaml") }
-        AlertDialog(
-            onDismissRequest = { blankDialogOpen = false },
-            title = { Text("新建空白配置") },
-            text = {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text("配置名称") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            },
+        ConcordDialog(
+            title = "新建空白配置",
+            onDismiss = { blankDialogOpen = false },
+            dismissOnClickOutside = false,
             confirmButton = {
                 Button(
                     enabled = name.isNotBlank(),
@@ -361,33 +172,24 @@ fun ProfilesScreen(
             dismissButton = {
                 TextButton(onClick = { blankDialogOpen = false }) { Text("取消") }
             },
-        )
+        ) {
+            OutlinedTextField(
+                value = name,
+                onValueChange = { name = it },
+                label = { Text("配置名称") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
     }
 
     if (subDialogOpen) {
         var name by remember { mutableStateOf("") }
         var url by remember { mutableStateOf("") }
-        AlertDialog(
-            onDismissRequest = { subDialogOpen = false },
-            title = { Text("导入远程订阅") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = name,
-                        onValueChange = { name = it },
-                        label = { Text("配置名称（留空自动取域名）") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = url,
-                        onValueChange = { url = it },
-                        label = { Text("订阅链接 (https://...)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-            },
+        ConcordDialog(
+            title = "导入远程订阅",
+            onDismiss = { subDialogOpen = false },
+            dismissOnClickOutside = false,
             confirmButton = {
                 Button(
                     enabled = url.isNotBlank(),
@@ -400,35 +202,33 @@ fun ProfilesScreen(
             dismissButton = {
                 TextButton(onClick = { subDialogOpen = false }) { Text("取消") }
             },
-        )
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("配置名称（留空自动取域名）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = url,
+                    onValueChange = { url = it },
+                    label = { Text("订阅链接 (https://...)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
     }
 
     if (pasteDialogOpen) {
         var name by remember { mutableStateOf("粘贴配置.yaml") }
         var yaml by remember { mutableStateOf("") }
-        AlertDialog(
-            onDismissRequest = { pasteDialogOpen = false },
-            title = { Text("粘贴完整 Clash YAML") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = name,
-                        onValueChange = { name = it },
-                        label = { Text("配置名称") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = yaml,
-                        onValueChange = { yaml = it },
-                        label = { Text("YAML 正文") },
-                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(220.dp),
-                    )
-                }
-            },
+        ConcordDialog(
+            title = "粘贴完整 Clash YAML",
+            onDismiss = { pasteDialogOpen = false },
+            dismissOnClickOutside = false,
             confirmButton = {
                 Button(
                     enabled = yaml.isNotBlank(),
@@ -441,23 +241,34 @@ fun ProfilesScreen(
             dismissButton = {
                 TextButton(onClick = { pasteDialogOpen = false }) { Text("取消") }
             },
-        )
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("配置名称") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = yaml,
+                    onValueChange = { yaml = it },
+                    label = { Text("YAML 正文") },
+                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(220.dp),
+                )
+            }
+        }
     }
 
     renameTarget?.let { target ->
         var newName by remember(target.id) { mutableStateOf(target.name) }
-        AlertDialog(
-            onDismissRequest = { renameTarget = null },
-            title = { Text("重命名配置") },
-            text = {
-                OutlinedTextField(
-                    value = newName,
-                    onValueChange = { newName = it },
-                    label = { Text("新名称") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            },
+        ConcordDialog(
+            title = "重命名配置",
+            onDismiss = { renameTarget = null },
+            dismissOnClickOutside = false,
             confirmButton = {
                 Button(
                     enabled = newName.isNotBlank(),
@@ -470,25 +281,125 @@ fun ProfilesScreen(
             dismissButton = {
                 TextButton(onClick = { renameTarget = null }) { Text("取消") }
             },
-        )
+        ) {
+            OutlinedTextField(
+                value = newName,
+                onValueChange = { newName = it },
+                label = { Text("新名称") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
     }
 
     deleteTarget?.let { target ->
-        AlertDialog(
-            onDismissRequest = { deleteTarget = null },
-            title = { Text("删除配置") },
-            text = { Text("确定删除「${target.name}」？此操作不可撤销。") },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        deleteTarget = null
-                        onDeleteProfile(target.id)
-                    },
-                ) { Text("删除") }
-            },
-            dismissButton = {
-                TextButton(onClick = { deleteTarget = null }) { Text("取消") }
-            },
+        ConfirmDialog(
+            title = "删除配置",
+            text = "确定删除「${target.name}」？此操作不可撤销。",
+            confirm = "删除",
+            onDismiss = { deleteTarget = null },
+            onConfirm = { onDeleteProfile(target.id) },
         )
+    }
+}
+
+@Composable
+private fun ProfileCard(
+    profile: ProfileItem,
+    busy: Boolean,
+    deletable: Boolean,
+    onSwitch: () -> Unit,
+    onUpdate: () -> Unit,
+    onEdit: () -> Unit,
+    onRename: () -> Unit,
+    onDuplicate: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val remote = !profile.sourceUrl.isNullOrBlank()
+    ConcordCard(
+        accent = if (profile.active) MaterialTheme.colorScheme.primary else null,
+        onClick = if (!profile.active && !busy) onSwitch else null,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, top = 12.dp, bottom = 12.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Text(
+                    text = profile.name,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (profile.active) MiniTag("当前启用", MaterialTheme.colorScheme.primary)
+                    MiniTag(if (remote) "订阅" else "本地", MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (remote) {
+                        // Scheme and host only: the rest of the address holds the access token.
+                        Text(
+                            text = profile.maskedSourceUrl,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                profile.subscription?.let { SubscriptionUsageView(it, Modifier.padding(vertical = 2.dp)) }
+                val error = profile.yamlParseError
+                Text(
+                    text = error ?: "${profile.proxyCount} 节点 · ${profile.groupCount} 策略组 · ${profile.ruleCount} 规则",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "更新于 ${Formatters.formatDateTime(profile.updatedAtMs)} · ${Formatters.formatBytes(profile.sizeBytes)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (remote) {
+                IconButton(onClick = onUpdate, enabled = !busy) {
+                    Icon(Icons.Outlined.Refresh, contentDescription = "更新订阅")
+                }
+            }
+            ProfileMenu(profile.active, deletable, onSwitch, onEdit, onRename, onDuplicate, onDelete)
+        }
+    }
+}
+
+@Composable
+private fun ProfileMenu(
+    active: Boolean,
+    deletable: Boolean,
+    onSwitch: () -> Unit,
+    onEdit: () -> Unit,
+    onRename: () -> Unit,
+    onDuplicate: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { open = true }) { Icon(Icons.Outlined.MoreVert, contentDescription = "更多操作") }
+        ConcordMenu(expanded = open, onDismissRequest = { open = false }) {
+            @Composable
+            fun entry(text: String, icon: ImageVector, color: Color = MaterialTheme.colorScheme.onSurface, action: () -> Unit) =
+                DropdownMenuItem(
+                    text = { Text(text, color = color) },
+                    leadingIcon = { Icon(icon, contentDescription = null, tint = color) },
+                    onClick = {
+                        open = false
+                        action()
+                    },
+                )
+            if (!active) entry("切换并应用", Icons.Outlined.Check, action = onSwitch)
+            entry("编辑完整 YAML", Icons.Outlined.EditNote, action = onEdit)
+            entry("重命名", Icons.Outlined.DriveFileRenameOutline, action = onRename)
+            entry("复制配置", Icons.Outlined.ContentCopy, action = onDuplicate)
+            if (deletable) entry("删除配置", Icons.Outlined.Delete, MaterialTheme.colorScheme.error, onDelete)
+        }
     }
 }

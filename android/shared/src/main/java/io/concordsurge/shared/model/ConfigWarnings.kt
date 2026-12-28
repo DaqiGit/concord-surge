@@ -29,14 +29,16 @@ data class CoreWarning(
     /** The node or listener it is about. */
     val subject: String = "",
 ) {
+    /** The field, node or listener it is about; blank when the core did not say. */
+    val location: String
+        get() = path.ifBlank { subject }
+
     /** In Chinese when the code is known, otherwise the core's own words. */
-    val friendlyText: String
+    val explanation: String
         get() {
             val explained = EXPLANATIONS[code] ?: return message.ifBlank { code.ifBlank { "未知告警" } }
-            val about = path.ifBlank { subject }
             // Codes that stand for one fact need no more words; the others keep the core's detail.
-            val detail = if (code in SELF_EXPLANATORY || message.isBlank()) "" else "（$message）"
-            return if (about.isBlank()) "$explained$detail" else "`$about`：$explained$detail"
+            return if (code in SELF_EXPLANATORY || message.isBlank()) explained else "$explained（$message）"
         }
 
     companion object {

@@ -1,7 +1,6 @@
 package io.concordsurge.ui.mitm
 
 import android.util.Base64
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,13 +14,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.ContentCopy
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -49,8 +45,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.concordsurge.shared.model.MitmBodyPayload
 import io.concordsurge.shared.model.MitmExchangeDetail
+import io.concordsurge.ui.ConcordCard
 import io.concordsurge.ui.Formatters
+import io.concordsurge.ui.ListBottomPadding
+import io.concordsurge.ui.theme.ConcordShapes
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 
 private const val MAX_BODY_PREVIEW_BYTES = 256 * 1024 // 256 KB preview cap to protect :app PSS
 
@@ -153,7 +153,7 @@ private fun OverviewTab(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = ListBottomPadding),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
@@ -235,7 +235,7 @@ private fun HeadersAndBodyTab(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = ListBottomPadding),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
@@ -298,7 +298,7 @@ private fun HeadersAndBodyTab(
                     else -> {
                         if (decodedPreview.note.isNotBlank()) {
                             Surface(
-                                shape = RoundedCornerShape(6.dp),
+                                shape = ConcordShapes.chip,
                                 color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.14f),
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -376,12 +376,8 @@ private fun decodeAndFormatBody(body: MitmBodyPayload?): DecodedBodyPreview {
 
 @Composable
 private fun InspectorCard(content: @Composable () -> Unit) {
-    Card(
-        shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
-    ) {
-        Column(modifier = Modifier.padding(14.dp)) {
+    ConcordCard {
+        Column(modifier = Modifier.padding(16.dp)) {
             content()
         }
     }
