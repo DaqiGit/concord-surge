@@ -9,7 +9,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 
-/** Bounded ring of core log lines; it only fills while the log page is open. */
+/** Bounded ring of core log lines, filled for as long as the core runs. */
 class LogBuffer(private val capacity: Int = 500) {
     private val lock = Any()
     private val ring = ArrayDeque<LogRecord>()

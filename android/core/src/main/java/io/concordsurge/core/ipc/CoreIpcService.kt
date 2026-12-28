@@ -15,6 +15,7 @@ import io.concordsurge.shared.model.CoreStatus
 import io.concordsurge.shared.model.DecodeLinksResult
 import io.concordsurge.shared.model.DnsFilterMode
 import io.concordsurge.shared.model.DnsMode
+import io.concordsurge.shared.model.Ipv6Mode
 import io.concordsurge.shared.model.MemoryBudget
 import io.concordsurge.shared.model.MemorySnapshot
 import io.concordsurge.shared.model.MitmConfigState
@@ -25,6 +26,7 @@ import io.concordsurge.shared.model.PerAppConfig
 import io.concordsurge.shared.model.PerAppMode
 import io.concordsurge.shared.model.ProfileListResult
 import io.concordsurge.shared.model.ProfileMeta
+import io.concordsurge.shared.model.ProviderListResult
 import io.concordsurge.shared.model.ProxyMode
 import io.concordsurge.shared.model.ProxyOverview
 import io.concordsurge.shared.model.RequestFilterMode
@@ -56,7 +58,7 @@ class CoreIpcService : Service() {
     /** Answers with the core status; a failure is reported in its `lastError`. */
     private fun statusCall(block: suspend () -> CoreStatus): String = runBlocking(Dispatchers.IO) {
         codec.encodeToString(
-            runCatching { block() }.getOrElse { CoreRuntime.statusSnapshot().copy(lastError = describe(it)) },
+            runCatching { block() }.getOrElse { CoreRuntime.statusWithError(describe(it)) },
         )
     }
 
@@ -111,6 +113,25 @@ class CoreIpcService : Service() {
             ConcordVpnService.startService(this@CoreIpcService)
             CoreRuntime.statusSnapshot()
         }
+
+        override fun startLocalProxy(): String = operation {
+            val result = CoreRuntime.startLocalProxy()
+            if (result.ok) {
+                runCatching { ConcordVpnService.holdLocalProxy(this@CoreIpcService) }.onFailure {
+                    CoreRuntime.stopLocalProxy()
+                    throw it
+                }
+            }
+            result
+        }
+
+        override fun stopLocalProxy(): String = operation {
+            CoreRuntime.stopLocalProxy().also { ConcordVpnService.releaseIfIdle() }
+        }
+
+        override fun setMixedPort(port: Int): String = operation { CoreRuntime.setMixedPort(port) }
+
+        override fun getWarningsJson() = LargeText(codec.encodeToString(CoreRuntime.getWarnings()))
 
         override fun stopVpn(): String = statusCall {
             ConcordVpnService.requestStop()
@@ -285,6 +306,11 @@ class CoreIpcService : Service() {
         override fun duplicateNodeJson(nodeName: String?): String =
             operation { CoreRuntime.duplicateNode(nodeName.orEmpty()) }
 
+        /** `null` tells the caller that the profile could not be read. */
+        override fun getNodeReferencesJson(nodeName: String?): String? =
+            runCatching { codec.encodeToString(CoreRuntime.getNodeReferences(nodeName.orEmpty())) }
+                .onFailure(::describe).getOrNull()
+
         override fun deleteNodeJson(nodeName: String?): String =
             operation { CoreRuntime.deleteNode(nodeName.orEmpty()) }
 
@@ -302,10 +328,32 @@ class CoreIpcService : Service() {
 
         // ---- Rules ----
 
-        override fun getRulesOverviewJson() = LargeText(query(RulesOverview()) { CoreRuntime.getRulesOverview() })
+        override fun getRulesOverviewJson() = LargeText(
+            // Without a digest nothing can be saved on top of an overview that failed to load.
+            query(RulesOverview(yamlParseError = "规则读取失败，请稍后重试")) { CoreRuntime.getRulesOverview() },
+        )
 
-        override fun saveRulesListJson(rulesJson: LargeText): String =
-            operation { CoreRuntime.saveRulesList(codec.decodeFromString<List<String>>(rulesJson.value)) }
+        override fun saveRulesListJson(rulesJson: LargeText, baseDigest: String?): String = operation {
+            CoreRuntime.saveRulesList(codec.decodeFromString<List<String>>(rulesJson.value), baseDigest.orEmpty())
+        }
+
+        // ---- Providers ----
+
+        override fun listProvidersJson() = LargeText(
+            runBlocking(Dispatchers.IO) {
+                codec.encodeToString(
+                    runCatching { CoreRuntime.listProviders() }.getOrElse { ProviderListResult(error = describe(it)) },
+                )
+            },
+        )
+
+        override fun updateProviderJson(name: String?): String =
+            operation { CoreRuntime.updateProvider(name.orEmpty()) }
+
+        override fun updateAllProvidersJson(): String = operation { CoreRuntime.updateAllProviders() }
+
+        override fun healthCheckProviderJson(name: String?): String =
+            operation { CoreRuntime.healthCheckProvider(name.orEmpty()) }
 
         // ---- Generic JSON-RPC ----
 
@@ -328,8 +376,9 @@ class CoreIpcService : Service() {
                 "「仅代理所选」至少要选择一个应用"
             }
             val changed = CoreRuntime.settings().perApp != CoreRuntime.savePerAppConfig(config).perApp
-            val service = ConcordVpnService.current
-            if (changed && service != null) service.reloadTunnel()
+            // The service also lives for the local proxy alone, which has no tunnel to rebuild.
+            val service = ConcordVpnService.current?.takeIf { it.wantsVpn }
+            if (changed) service?.reloadTunnel()
             OperationResult(
                 ok = true,
                 message = if (service != null) "分应用设置已保存，正在重建 VPN" else "分应用设置已保存，下次启动 VPN 时生效",
@@ -339,6 +388,9 @@ class CoreIpcService : Service() {
         override fun setDnsMode(mode: String): String = operation {
             CoreRuntime.setDnsMode(requireNotNull(DnsMode.fromWire(mode)) { "未知的 DNS 模式：$mode" })
         }
+
+        override fun setIpv6Mode(mode: String): String =
+            operation { CoreRuntime.setIpv6Mode(Ipv6Mode.valueOf(mode)) }
 
         override fun resetTraffic(): String = operation { CoreRuntime.resetTraffic() }
 
@@ -355,7 +407,7 @@ class CoreIpcService : Service() {
         CoreRuntime.attachContext(this)
         scope.launch {
             runCatching { CoreRuntime.ensureConfigRunning() }
-                .onFailure { Log.w(TAG, "Initial core warmup warning: ${it.message}") }
+                .onFailure { CoreRuntime.reportError("配置加载失败：${describe(it)}") }
         }
         scope.launch {
             CoreRuntime.status.collect {

@@ -1,6 +1,7 @@
 package io.concordsurge.core.settings
 
 import io.concordsurge.shared.model.CoreSettings
+import io.concordsurge.shared.model.Ipv6Mode
 import io.concordsurge.shared.model.MemoryBudget
 import io.concordsurge.shared.model.PerAppConfig
 import io.concordsurge.shared.model.PerAppMode
@@ -66,5 +67,14 @@ class SettingsTest {
         val file = folder.newFile("settings.json").apply { writeText("{\"memoryBudget\":\"HUGE\"") }
         assertEquals(CoreSettings(), SettingsStore(file).get())
         assertEquals(64, SettingsStore(file).get().memoryBudget.megabytes)
+    }
+
+    @Test
+    fun captureAndIpv6ChoicesSurviveARestart() {
+        val file = File(folder.root, "capture/settings.json")
+        assertFalse(SettingsStore(file).get().mitmCapture)
+        SettingsStore(file).update { it.copy(mitmCapture = true, ipv6Mode = Ipv6Mode.FORCE_OFF) }
+        assertEquals(true, SettingsStore(file).get().mitmCapture)
+        assertEquals(Ipv6Mode.FORCE_OFF, SettingsStore(file).get().ipv6Mode)
     }
 }

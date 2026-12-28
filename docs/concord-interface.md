@@ -339,6 +339,16 @@ concord-surge/
        2. 暂停 `traffic.watch`（仅在通知栏需要网速时保留 1–2s 间隔）；
        3. 触发一次轻量 `core.releaseMemory()`，确保后台常驻 `:core` 进程 PSS 稳控在 **25–50 MB** 区间。
 
+4. **引擎、VPN 与本地代理的配合（迭代 2）**：
+   - `tun.start` 会自行启动引擎和监听端口，`tun.stop` 会一并停止。VPN 运行时不能调用 `engine.stop`。
+   - 无 VPN 的本地代理由 `ICoreService.startLocalProxy()` / `stopLocalProxy()` 控制。配置没有端口时返回 `data = "no_local_port"`，界面引导写入 `mixed-port`。
+   - VPN 停止后，若本地代理仍需运行，则重新 `engine.start`；否则不保留任何端口。
+   - `CoreStatus.engine` 来自 `engine.state` 流，包含监听地址和 `faults`。监听地址由配置推算，已故障的服务会剔除。
+5. **配置文本的读写约束（迭代 2）**：
+   - 所有 YAML 读取都经过 `SafeYaml`，规避 snakeyaml-engine 在缓冲区边界拆开 emoji 的崩溃。解析失败抛 `YamlParseException`，对外以 `yamlParseError` 呈现，不返回空列表。
+   - `saveRulesListJson(rules, baseDigest)` 需带上所编辑列表的 `rulesDigest`，配置已变化时拒绝保存。
+   - `YamlEditGuard` 在写入前比较修改前后的结构，未打算修改的顶层键若有变化则取消保存。
+
 ---
 
 ## 6. 需要提前知晓的坑点与决策点

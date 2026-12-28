@@ -16,6 +16,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Rule
 import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.FolderCopy
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Settings
@@ -37,6 +38,7 @@ fun MoreScreen(
     state: MainUiState,
     onOpenProfilesManager: () -> Unit,
     onOpenRulesManager: () -> Unit,
+    onOpenProviders: () -> Unit,
     onOpenMitmManager: () -> Unit,
     onOpenPerAppProxy: () -> Unit,
     onOpenLogs: () -> Unit,
@@ -63,8 +65,15 @@ fun MoreScreen(
                     icon = Icons.AutoMirrored.Outlined.Rule,
                     title = "规则管理",
                     summary = "调整分流规则和顺序",
-                    value = "${state.rulesOverview.yamlRules.size} 条",
+                    value = if (state.rulesOverview.yamlParseError != null) "无法读取" else "${state.rulesOverview.yamlRules.size} 条",
                     onClick = onOpenRulesManager,
+                )
+                MenuDivider()
+                MenuRow(
+                    icon = Icons.Outlined.CloudSync,
+                    title = "Provider 资源",
+                    summary = "更新节点和规则集，检查节点健康",
+                    onClick = onOpenProviders,
                 )
                 MenuDivider()
                 MenuRow(
@@ -107,7 +116,7 @@ fun MoreScreen(
                 MenuRow(
                     icon = Icons.Outlined.Settings,
                     title = "系统设置",
-                    summary = "内存、DNS、历史记录与关于",
+                    summary = "内存、DNS、IPv6、历史记录与关于",
                     value = settings?.memoryBudget?.label.orEmpty(),
                     onClick = onOpenSettings,
                 )

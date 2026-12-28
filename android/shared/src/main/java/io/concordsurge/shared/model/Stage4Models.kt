@@ -39,6 +39,21 @@ enum class DnsMode(val wireValue: String, val label: String) {
     }
 }
 
+/** Whether the VPN carries IPv6. */
+@Serializable
+enum class Ipv6Mode(val label: String, val summary: String) {
+    FOLLOW_PROFILE("跟随配置", "使用配置里的 ipv6 字段，没有写时按开启处理"),
+    FORCE_ON("强制开启", "忽略配置，始终让 VPN 接管 IPv6"),
+    FORCE_OFF("强制关闭", "忽略配置，VPN 不提供 IPv6 地址和路由"),
+    ;
+
+    fun resolve(profileValue: Boolean): Boolean = when (this) {
+        FOLLOW_PROFILE -> profileValue
+        FORCE_ON -> true
+        FORCE_OFF -> false
+    }
+}
+
 /** Preferences owned and persisted by the `:core` process. */
 @Serializable
 data class CoreSettings(
@@ -49,6 +64,9 @@ data class CoreSettings(
     /** The mode picked in the UI, and the profile it was picked for. */
     val modeOverride: ProxyMode? = null,
     val modeOverrideProfileId: String = "",
+    val ipv6Mode: Ipv6Mode = Ipv6Mode.FOLLOW_PROFILE,
+    /** Kept so that capturing goes on after the system killed and restarted `:core`. */
+    val mitmCapture: Boolean = false,
 ) {
     companion object {
         const val DEFAULT_HISTORY = 1000
@@ -61,6 +79,8 @@ data class CoreSettings(
 data class SettingsState(
     val settings: CoreSettings = CoreSettings(),
     val dnsMode: DnsMode? = null,
+    /** Set when the profile text could not be read, which leaves [dnsMode] unknown. */
+    val yamlParseError: String? = null,
     val coreVersion: String = "",
     val coreBuild: String = "",
     val coreImplementation: String = "",

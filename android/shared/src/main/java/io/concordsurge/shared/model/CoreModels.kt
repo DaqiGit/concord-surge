@@ -68,14 +68,8 @@ enum class DnsFilterMode(val label: String) {
 }
 
 @Serializable
-data class CoreWarning(
-    val code: String = "",
-    val message: String = "",
-    val path: String = "",
-)
-
-@Serializable
 data class CoreStatus(
+    /** The VPN only; [localProxy] tells about the port-only mode. */
     val state: VpnRunState = VpnRunState.STOPPED,
     val mode: ProxyMode = ProxyMode.RULE,
     val profileName: String = "default.yaml",
@@ -86,7 +80,16 @@ data class CoreStatus(
     val recentDnsCount: Int = 0,
     val startedAtMs: Long = 0L,
     val lastError: String? = null,
+    /** Grows with every reported error, so the same message can be shown a second time. */
+    val errorSeq: Long = 0L,
+    /** The most severe ones first; [warningTotal] counts those left out here as well. */
     val warnings: List<CoreWarning> = emptyList(),
+    val warningTotal: Int = 0,
+    /** The local proxy mode, which serves the profile's ports without a VPN. */
+    val localProxy: VpnRunState = VpnRunState.STOPPED,
+    val engine: EngineInfo = EngineInfo(),
+    /** Whether IPv6 is on in the configuration in force, after the override in the settings. */
+    val ipv6: Boolean = true,
 )
 
 @Serializable
@@ -265,6 +268,8 @@ data class MitmConfigState(
     val decryptTls: Boolean = false,
     val caFingerprint: String = "",
     val hostnames: List<String> = emptyList(),
+    /** Set when the section could not be read: saving would then write defaults over it. */
+    val yamlParseError: String? = null,
 )
 
 @Serializable

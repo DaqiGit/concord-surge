@@ -71,6 +71,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.concordsurge.ui.Formatters
 import io.concordsurge.ui.MainUiState
+import io.concordsurge.ui.YamlErrorBanner
 import io.concordsurge.ui.requests.MiniTag
 import io.concordsurge.ui.requests.MitmExchangeRowCard
 
@@ -171,6 +172,7 @@ private fun MitmConfigSubTab(
     val hostDrafts = remember(state.mitmConfig) {
         mutableStateListOf<String>().apply { addAll(state.mitmConfig.hostnames) }
     }
+    val editable = state.mitmConfig.yamlParseError == null
     var newHostInput by remember { mutableStateOf("") }
 
     val trust = state.mitmTrust
@@ -181,6 +183,10 @@ private fun MitmConfigSubTab(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        state.mitmConfig.yamlParseError?.let { error ->
+            item { YamlErrorBanner(error, onOpenEditor = null) }
+        }
+
         // 1. Master Controls + Memory Pool Progress Bars
         item {
             MitmCard {
@@ -197,6 +203,7 @@ private fun MitmConfigSubTab(
                     title = "启用 MITM",
                     subtitle = "拦截匹配 hostname 的 HTTP/HTTPS 流量",
                     checked = enableDraft,
+                    enabled = editable,
                     onCheckedChange = {
                         enableDraft = it
                         onSaveMitmConfig(enableDraft, decryptDraft, effectiveFp, hostDrafts.toList())
@@ -206,6 +213,7 @@ private fun MitmConfigSubTab(
                     title = "解密 HTTPS",
                     subtitle = "仅当系统已信任 CA 时生效，未信任时自动直通保护连接",
                     checked = decryptDraft,
+                    enabled = editable,
                     onCheckedChange = {
                         decryptDraft = it
                         onSaveMitmConfig(enableDraft, decryptDraft, effectiveFp, hostDrafts.toList())
@@ -466,6 +474,7 @@ private fun MitmConfigSubTab(
                     onClick = {
                         onSaveMitmConfig(enableDraft, decryptDraft, effectiveFp, hostDrafts.toList())
                     },
+                    enabled = editable,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text("保存并生效")
@@ -647,6 +656,7 @@ private fun ToggleRow(
     title: String,
     subtitle: String,
     checked: Boolean,
+    enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit,
 ) {
     Row(
@@ -667,7 +677,7 @@ private fun ToggleRow(
             )
         }
         Spacer(Modifier.width(8.dp))
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
     }
 }
 

@@ -14,7 +14,34 @@ data class ProfileItem(
     val groupCount: Int = 0,
     val ruleCount: Int = 0,
     val active: Boolean = false,
-)
+    val subscription: SubscriptionUsage? = null,
+    /** Why the editors cannot read this profile; the counts mean nothing then. */
+    val yamlParseError: String? = null,
+) {
+    /** Subscription URLs carry an access token, so lists show nothing but scheme and host. */
+    val maskedSourceUrl: String
+        get() = maskSubscriptionUrl(sourceUrl.orEmpty())
+}
+
+/** What a provider says in the `Subscription-Userinfo` header; null for what it left out. */
+@Serializable
+data class SubscriptionUsage(
+    val upload: Long? = null,
+    val download: Long? = null,
+    val total: Long? = null,
+    /** Unix seconds. */
+    val expireAtSec: Long? = null,
+) {
+    val used: Long
+        get() = (upload ?: 0L) + (download ?: 0L)
+}
+
+fun maskSubscriptionUrl(url: String): String {
+    val scheme = url.trim().substringBefore("://", "")
+    if (scheme.isEmpty()) return if (url.isBlank()) "" else "***"
+    val authority = url.trim().substringAfter("://").takeWhile { it != '/' && it != '?' && it != '#' }
+    return "$scheme://${authority.substringAfterLast('@')}"
+}
 
 @Serializable
 data class ProfileListResult(
@@ -65,6 +92,8 @@ data class ProxyOverview(
     val groups: List<ProxyGroupItem> = emptyList(),
     val nodes: List<ProxyNodeItem> = emptyList(),
     val yamlGroupNames: List<String> = emptyList(),
+    /** Set when the profile text could not be read: no node is editable then. */
+    val yamlParseError: String? = null,
 )
 
 @Serializable
@@ -75,7 +104,23 @@ data class NodeEditData(
     val jsonObject: String = "{}",
     val memberGroups: List<String> = emptyList(),
     val availableGroups: List<String> = emptyList(),
+    val yamlParseError: String? = null,
 )
+
+/** Everything in a profile that names a node and is touched when the node goes away. */
+@Serializable
+data class NodeReferences(
+    val groups: List<String> = emptyList(),
+    val rules: List<String> = emptyList(),
+    val dialers: List<String> = emptyList(),
+    /** Paths the editor does not change by itself, such as `rule-providers.ads.proxy`. */
+    val others: List<String> = emptyList(),
+    /** The target that rules naming the node get when it is deleted. */
+    val ruleFallback: String = "",
+) {
+    val isEmpty: Boolean
+        get() = groups.isEmpty() && rules.isEmpty() && dialers.isEmpty() && others.isEmpty()
+}
 
 @Serializable
 data class DecodedProxyPreview(
@@ -106,6 +151,10 @@ data class RulesOverview(
     val activeRules: List<ActiveRuleItem> = emptyList(),
     val yamlRules: List<String> = emptyList(),
     val availableTargets: List<String> = emptyList(),
+    /** Set when the profile text could not be read. Empty [yamlRules] then means unknown, not none. */
+    val yamlParseError: String? = null,
+    /** Identifies [yamlRules]; a save has to name the list it started from. */
+    val rulesDigest: String = "",
 )
 
 @Serializable

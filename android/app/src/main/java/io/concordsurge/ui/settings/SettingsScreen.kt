@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import io.concordsurge.BuildConfig
 import io.concordsurge.shared.model.CoreSettings
 import io.concordsurge.shared.model.DnsMode
+import io.concordsurge.shared.model.Ipv6Mode
 import io.concordsurge.shared.model.MemoryBudget
 import io.concordsurge.ui.DetailTopBar
 import io.concordsurge.ui.EmptyState
@@ -50,6 +51,7 @@ fun SettingsScreen(
     onResetTraffic: () -> Unit,
     onReleaseMemory: () -> Unit,
     onOpenVpnSettings: () -> Unit,
+    onSelectIpv6Mode: (Ipv6Mode) -> Unit,
 ) {
     var confirmClear by remember { mutableStateOf(false) }
 
@@ -94,23 +96,39 @@ fun SettingsScreen(
                             title = DnsMode.FAKE_IP.label,
                             summary = "连接更快、分流更准。应用的查询直接得到虚拟地址，DNS 页面看不到这些查询。",
                             selected = loaded.dnsMode == DnsMode.FAKE_IP,
-                            enabled = enabled,
+                            enabled = enabled && loaded.yamlParseError == null,
                             onClick = { onSelectDnsMode(DnsMode.FAKE_IP) },
                         )
                         OptionRow(
                             title = DnsMode.REDIR_HOST.label,
                             summary = "返回真实地址，DNS 页面能看到完整的查询记录。首次连接要多等一次解析。",
                             selected = loaded.dnsMode == DnsMode.REDIR_HOST,
-                            enabled = enabled,
+                            enabled = enabled && loaded.yamlParseError == null,
                             onClick = { onSelectDnsMode(DnsMode.REDIR_HOST) },
                         )
                         Note(
-                            if (loaded.dnsMode == null) {
+                            if (loaded.yamlParseError != null) {
+                                "无法修改：${loaded.yamlParseError}"
+                            } else if (loaded.dnsMode == null) {
                                 "当前配置没有指定 DNS 模式。选择后会写入当前配置文件。"
                             } else {
                                 "修改会写入当前配置文件。"
                             },
                         )
+                    }
+                }
+                item {
+                    SectionCard(title = "IPv6") {
+                        Ipv6Mode.entries.forEach { mode ->
+                            OptionRow(
+                                title = mode.label,
+                                summary = mode.summary,
+                                selected = settings.ipv6Mode == mode,
+                                enabled = enabled,
+                                onClick = { onSelectIpv6Mode(mode) },
+                            )
+                        }
+                        Note("当前${if (state.status.ipv6) "已开启" else "已关闭"}。VPN 运行时修改会重建连接。")
                     }
                 }
                 item {

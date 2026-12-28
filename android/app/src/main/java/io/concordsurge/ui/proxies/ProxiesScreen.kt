@@ -69,6 +69,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -87,6 +89,8 @@ import io.concordsurge.shared.model.DecodeLinksResult
 import io.concordsurge.shared.model.ProxyGroupItem
 import io.concordsurge.shared.model.ProxyNodeItem
 import io.concordsurge.ui.MainUiState
+import io.concordsurge.shared.model.NodeReferences
+import io.concordsurge.ui.YamlErrorBanner
 import io.concordsurge.ui.requests.MiniTag
 
 private val LatencyGreen = Color(0xFF22C55E)
@@ -106,6 +110,8 @@ fun ProxiesScreen(
     onOpenNodeEditor: (originalName: String?, initialYamlMode: Boolean) -> Unit,
     onDuplicateNode: (nodeName: String) -> Unit,
     onDeleteNode: (nodeName: String) -> Unit,
+    onLoadNodeReferences: (nodeName: String, onLoaded: (NodeReferences?) -> Unit) -> Unit,
+    onOpenEditor: () -> Unit,
     onEncodeNodeLink: (nodeName: String, onEncoded: (String) -> Unit) -> Unit,
     onOpenLinkImport: () -> Unit,
     onCloseLinkImport: () -> Unit,
@@ -147,6 +153,10 @@ fun ProxiesScreen(
                 }
             }
 
+            state.proxyOverview.yamlParseError?.let { error ->
+                YamlErrorBanner(error, onOpenEditor, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+            }
+
             if (segment == 0) {
                 PolicyGroupsView(
                     state = state,
@@ -176,15 +186,17 @@ fun ProxiesScreen(
             }
         }
 
-        FloatingActionButton(
-            onClick = { addSheetOpen = true },
-            containerColor = MaterialTheme.colorScheme.primary,
-            contentColor = MaterialTheme.colorScheme.onPrimary,
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(16.dp),
-        ) {
-            Icon(Icons.Outlined.Add, contentDescription = "添加节点")
+        if (state.proxyOverview.yamlParseError == null) {
+            FloatingActionButton(
+                onClick = { addSheetOpen = true },
+                containerColor = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(16.dp),
+            ) {
+                Icon(Icons.Outlined.Add, contentDescription = "添加节点")
+            }
         }
     }
 
@@ -244,16 +256,33 @@ fun ProxiesScreen(
     }
 
     deleteConfirmNode?.let { targetName ->
+        var loaded by remember(targetName) { mutableStateOf(false) }
+        var references by remember(targetName) { mutableStateOf<NodeReferences?>(null) }
+        LaunchedEffect(targetName) {
+            onLoadNodeReferences(targetName) {
+                references = it
+                loaded = true
+            }
+        }
         AlertDialog(
             onDismissRequest = { deleteConfirmNode = null },
             title = { Text("删除节点") },
-            text = { Text("确定删除节点「$targetName」？它会同时从所属策略组中移除。") },
+            text = {
+                Text(
+                    text = when {
+                        !loaded -> "正在检查引用…"
+                        else -> references?.let { describeDeletion(targetName, it) } ?: "无法读取配置，不能删除"
+                    },
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                )
+            },
             confirmButton = {
                 Button(
                     onClick = {
                         deleteConfirmNode = null
                         onDeleteNode(targetName)
                     },
+                    enabled = references != null,
                 ) { Text("删除") }
             },
             dismissButton = {
@@ -932,4 +961,20 @@ private fun inferBuiltinBadge(name: String): String =
 private fun copyText(context: Context, label: String, text: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
     cm.setPrimaryClip(ClipData.newPlainText(label, text))
+}
+
+/** What deleting a node changes besides the node itself. */
+internal fun describeDeletion(nodeName: String, refs: NodeReferences): String = buildString {
+    append("确定删除节点「$nodeName」？")
+    if (refs.isEmpty) return@buildString
+    fun section(title: String, items: List<String>) {
+        if (items.isEmpty()) return
+        append("\n\n$title")
+        items.take(5).forEach { append("\n· $it") }
+        if (items.size > 5) append("\n· 等 ${items.size} 项")
+    }
+    section("从这些策略组移除：", refs.groups)
+    section("这些规则改为指向「${refs.ruleFallback}」：", refs.rules)
+    section("这些节点不再经它中转，改为直接连接：", refs.dialers)
+    section("以下位置仍会引用它，需要手动修改：", refs.others)
 }

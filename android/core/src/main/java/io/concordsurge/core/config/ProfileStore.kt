@@ -2,6 +2,7 @@ package io.concordsurge.core.config
 
 import io.concordsurge.shared.model.ProfileItem
 import io.concordsurge.shared.model.ProfileMeta
+import io.concordsurge.shared.model.SubscriptionUsage
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -26,6 +27,8 @@ private data class ProfileEntryRecord(
     val proxyCount: Int = 0,
     val groupCount: Int = 0,
     val ruleCount: Int = 0,
+    val subscription: SubscriptionUsage? = null,
+    val yamlParseError: String? = null,
 )
 
 @Serializable
@@ -110,21 +113,7 @@ class ProfileStore(private val profilesDir: File) {
     fun listProfiles(): Pair<String, List<ProfileItem>> = synchronized(lock) {
         ensureInitialized()
         val idx = readIndexLocked()
-        val items = idx.profiles.map { e ->
-            ProfileItem(
-                id = e.id,
-                name = e.name,
-                sourceUrl = e.sourceUrl,
-                updatedAtMs = e.updatedAtMs,
-                sizeBytes = e.sizeBytes,
-                sha256 = e.sha256,
-                proxyCount = e.proxyCount,
-                groupCount = e.groupCount,
-                ruleCount = e.ruleCount,
-                active = e.id == idx.activeId,
-            )
-        }
-        idx.activeId to items
+        idx.activeId to idx.profiles.map { it.toItem(active = it.id == idx.activeId) }
     }
 
     fun activeProfile(): ProfileItem = synchronized(lock) {
@@ -159,6 +148,7 @@ class ProfileStore(private val profilesDir: File) {
         yamlContent: String,
         sourceUrl: String? = null,
         activate: Boolean = true,
+        subscription: SubscriptionUsage? = null,
     ): ProfileItem = synchronized(lock) {
         ensureInitialized()
         val idx = readIndexLocked()
@@ -167,6 +157,7 @@ class ProfileStore(private val profilesDir: File) {
         val bytes = yamlContent.toByteArray(Charsets.UTF_8)
         profileFile(id).writeAtomically(bytes)
         val entry = buildEntry(id = id, name = cleanName, sourceUrl = sourceUrl?.trim()?.ifEmpty { null }, bytes = bytes, yaml = yamlContent)
+            .copy(subscription = subscription)
         val nextActive = if (activate) id else idx.activeId
         writeIndexLocked(idx.copy(activeId = nextActive, profiles = idx.profiles + entry))
         entry.toItem(active = nextActive == id)
@@ -177,6 +168,7 @@ class ProfileStore(private val profilesDir: File) {
         yamlContent: String,
         newName: String? = null,
         sourceUrl: String? = null,
+        subscription: SubscriptionUsage? = null,
     ): ProfileItem = synchronized(lock) {
         ensureInitialized()
         val idx = readIndexLocked()
@@ -190,7 +182,7 @@ class ProfileStore(private val profilesDir: File) {
             sourceUrl = sourceUrl ?: existing.sourceUrl,
             bytes = bytes,
             yaml = yamlContent,
-        )
+        ).copy(subscription = subscription ?: existing.subscription)
         val nextList = idx.profiles.map { if (it.id == profileId) updated else it }
         writeIndexLocked(idx.copy(profiles = nextList))
         updated.toItem(active = idx.activeId == profileId)
@@ -239,6 +231,7 @@ class ProfileStore(private val profilesDir: File) {
             yamlContent = yaml,
             sourceUrl = src.sourceUrl,
             activate = false,
+            subscription = src.subscription,
         )
     }
 
@@ -293,6 +286,7 @@ class ProfileStore(private val profilesDir: File) {
             proxyCount = nodes,
             groupCount = groups,
             ruleCount = rules,
+            yamlParseError = LosslessYamlNodeEditor.parseError(yaml),
         )
     }
 
@@ -307,6 +301,8 @@ class ProfileStore(private val profilesDir: File) {
         groupCount = groupCount,
         ruleCount = ruleCount,
         active = active,
+        subscription = subscription,
+        yamlParseError = yamlParseError,
     )
 
     private fun readIndexLocked(): ProfileStoreIndex {

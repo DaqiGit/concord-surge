@@ -11,6 +11,7 @@ import io.concordsurge.shared.ipc.ICoreCallback
 import io.concordsurge.shared.ipc.ICoreService
 import io.concordsurge.shared.ipc.LargeText
 import io.concordsurge.shared.model.CoreStatus
+import io.concordsurge.shared.model.CoreWarning
 import io.concordsurge.shared.model.DecodeLinksResult
 import io.concordsurge.shared.model.DnsFilterMode
 import io.concordsurge.shared.model.DnsMode
@@ -18,6 +19,8 @@ import io.concordsurge.shared.model.DnsPage
 import io.concordsurge.shared.model.DnsProbeRecord
 import io.concordsurge.shared.model.DnsProbeResult
 import io.concordsurge.shared.model.DnsRecord
+import io.concordsurge.shared.model.EngineInfo
+import io.concordsurge.shared.model.Ipv6Mode
 import io.concordsurge.shared.model.LogPage
 import io.concordsurge.shared.model.MemoryBudget
 import io.concordsurge.shared.model.MemorySnapshot
@@ -30,10 +33,12 @@ import io.concordsurge.shared.model.MitmQueryPage
 import io.concordsurge.shared.model.MitmRouteInfo
 import io.concordsurge.shared.model.MitmTrustStatus
 import io.concordsurge.shared.model.NodeEditData
+import io.concordsurge.shared.model.NodeReferences
 import io.concordsurge.shared.model.OperationResult
 import io.concordsurge.shared.model.PerAppConfig
 import io.concordsurge.shared.model.ProfileListResult
 import io.concordsurge.shared.model.ProfileMeta
+import io.concordsurge.shared.model.ProviderListResult
 import io.concordsurge.shared.model.ProxyMode
 import io.concordsurge.shared.model.ProxyOverview
 import io.concordsurge.shared.model.RequestFilterMode
@@ -167,7 +172,15 @@ class CoreRepository(private val appContext: Context) {
         service = null
         _connected.value = false
         _status.update {
-            it.copy(state = VpnRunState.STOPPED, activeConnections = 0, startedAtMs = 0L, mitmCapture = false)
+            it.copy(
+                state = VpnRunState.STOPPED,
+                localProxy = VpnRunState.STOPPED,
+                engine = EngineInfo(),
+                activeConnections = 0,
+                startedAtMs = 0L,
+                lastError = null,
+                errorSeq = 0L,
+            )
         }
         _traffic.value = TrafficSnapshot()
     }
@@ -298,8 +311,9 @@ class CoreRepository(private val appContext: Context) {
 
     suspend fun fetchProxyOverview(): ProxyOverview = withContext(Dispatchers.IO) {
         val raw = runCatching { service?.getProxyOverviewJson()?.value }.getOrNull()
-            ?: return@withContext ProxyOverview()
-        runCatching { codec.decodeFromString<ProxyOverview>(raw) }.getOrDefault(ProxyOverview())
+            ?: return@withContext ProxyOverview(yamlParseError = NOT_CONNECTED)
+        runCatching { codec.decodeFromString<ProxyOverview>(raw) }
+            .getOrElse { ProxyOverview(yamlParseError = it.message ?: "解码失败") }
     }
 
     suspend fun selectProxy(groupName: String, proxyName: String): OperationResult =
@@ -334,8 +348,9 @@ class CoreRepository(private val appContext: Context) {
 
     suspend fun getNodeEditData(nodeName: String): NodeEditData = withContext(Dispatchers.IO) {
         val raw = runCatching { service?.getNodeEditDataJson(nodeName)?.value }.getOrNull()
-            ?: return@withContext NodeEditData()
-        runCatching { codec.decodeFromString<NodeEditData>(raw) }.getOrDefault(NodeEditData())
+            ?: return@withContext NodeEditData(yamlParseError = NOT_CONNECTED)
+        runCatching { codec.decodeFromString<NodeEditData>(raw) }
+            .getOrElse { NodeEditData(yamlParseError = it.message ?: "解码失败") }
     }
 
     suspend fun upsertNodeFromPatch(
@@ -376,6 +391,12 @@ class CoreRepository(private val appContext: Context) {
         decodeOpResult(runCatching { service?.duplicateNodeJson(nodeName) }.getOrNull())
     }
 
+    /** Null when the profile could not be read. */
+    suspend fun getNodeReferences(nodeName: String): NodeReferences? = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.getNodeReferencesJson(nodeName) }.getOrNull() ?: return@withContext null
+        runCatching { codec.decodeFromString<NodeReferences>(raw) }.getOrNull()
+    }
+
     suspend fun deleteNode(nodeName: String): OperationResult = withContext(Dispatchers.IO) {
         decodeOpResult(runCatching { service?.deleteNodeJson(nodeName) }.getOrNull())
     }
@@ -406,12 +427,37 @@ class CoreRepository(private val appContext: Context) {
 
     suspend fun fetchRulesOverview(): RulesOverview = withContext(Dispatchers.IO) {
         val raw = runCatching { service?.getRulesOverviewJson()?.value }.getOrNull()
-            ?: return@withContext RulesOverview()
-        runCatching { codec.decodeFromString<RulesOverview>(raw) }.getOrDefault(RulesOverview())
+            ?: return@withContext RulesOverview(yamlParseError = NOT_CONNECTED)
+        runCatching { codec.decodeFromString<RulesOverview>(raw) }
+            .getOrElse { RulesOverview(yamlParseError = it.message ?: "解码失败") }
     }
 
-    suspend fun saveRulesList(rules: List<String>): OperationResult = withContext(Dispatchers.IO) {
-        decodeOpResult(runCatching { service?.saveRulesListJson(LargeText(codec.encodeToString(rules))) }.getOrNull())
+    /** [baseDigest] is the `rulesDigest` of the overview the edit started from. */
+    suspend fun saveRulesList(rules: List<String>, baseDigest: String): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(
+            runCatching { service?.saveRulesListJson(LargeText(codec.encodeToString(rules)), baseDigest) }.getOrNull(),
+        )
+    }
+
+    // ---- Providers ----
+
+    suspend fun listProviders(): ProviderListResult = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.listProvidersJson()?.value }.getOrNull()
+            ?: return@withContext ProviderListResult(error = NOT_CONNECTED)
+        runCatching { codec.decodeFromString<ProviderListResult>(raw) }
+            .getOrElse { ProviderListResult(error = it.message) }
+    }
+
+    suspend fun updateProvider(name: String): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.updateProviderJson(name) }.getOrNull())
+    }
+
+    suspend fun updateAllProviders(): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.updateAllProvidersJson() }.getOrNull())
+    }
+
+    suspend fun healthCheckProvider(name: String): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.healthCheckProviderJson(name) }.getOrNull())
     }
 
     // ---- Core control ----
@@ -426,8 +472,9 @@ class CoreRepository(private val appContext: Context) {
 
     suspend fun getMitmConfig(): MitmConfigState = withContext(Dispatchers.IO) {
         val raw = runCatching { service?.getMitmConfigJson() }.getOrNull()
-            ?: return@withContext MitmConfigState()
-        runCatching { codec.decodeFromString<MitmConfigState>(raw) }.getOrDefault(MitmConfigState())
+            ?: return@withContext MitmConfigState(yamlParseError = NOT_CONNECTED)
+        runCatching { codec.decodeFromString<MitmConfigState>(raw) }
+            .getOrElse { MitmConfigState(yamlParseError = it.message ?: "解码失败") }
     }
 
     suspend fun updateMitmConfigAndApply(
@@ -451,8 +498,15 @@ class CoreRepository(private val appContext: Context) {
             .getOrElse { MitmTrustStatus(error = it.message) }
     }
 
+    /** The status turns to starting at once: the answer takes a moment, and a second tap is quicker. */
     suspend fun startVpn(): CoreStatus? = withContext(Dispatchers.IO) {
-        val raw = runCatching { service?.startVpn() }.getOrNull() ?: return@withContext null
+        val before = _status.value
+        _status.update { it.copy(state = VpnRunState.STARTING, lastError = null) }
+        val raw = runCatching { service?.startVpn() }.getOrNull()
+        if (raw == null) {
+            _status.update { if (it.state == VpnRunState.STARTING) before else it }
+            return@withContext null
+        }
         runCatching { codec.decodeFromString<CoreStatus>(raw) }.getOrNull()?.also {
             _status.value = it
         }
@@ -463,6 +517,24 @@ class CoreRepository(private val appContext: Context) {
         runCatching { codec.decodeFromString<CoreStatus>(raw) }.getOrNull()?.also {
             _status.value = it
         }
+    }
+
+    suspend fun startLocalProxy(): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.startLocalProxy() }.getOrNull())
+    }
+
+    suspend fun stopLocalProxy(): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.stopLocalProxy() }.getOrNull())
+    }
+
+    suspend fun setMixedPort(port: Int): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.setMixedPort(port) }.getOrNull())
+    }
+
+    /** All warnings; the status only carries the first ones. */
+    suspend fun fetchWarnings(): List<CoreWarning>? = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.getWarningsJson()?.value }.getOrNull() ?: return@withContext null
+        runCatching { codec.decodeFromString<List<CoreWarning>>(raw) }.getOrNull()
     }
 
     suspend fun setMode(mode: ProxyMode): CoreStatus? = withContext(Dispatchers.IO) {
@@ -720,6 +792,10 @@ class CoreRepository(private val appContext: Context) {
         decodeOpResult(runCatching { service?.setDnsMode(mode.wireValue) }.getOrNull())
     }
 
+    suspend fun setIpv6Mode(mode: Ipv6Mode): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.setIpv6Mode(mode.name) }.getOrNull())
+    }
+
     suspend fun resetTraffic(): OperationResult = withContext(Dispatchers.IO) {
         decodeOpResult(runCatching { service?.resetTraffic() }.getOrNull())
     }
@@ -737,6 +813,10 @@ class CoreRepository(private val appContext: Context) {
     suspend fun clearLogs() = withContext(Dispatchers.IO) {
         runCatching { service?.clearLogs() }
         Unit
+    }
+
+    private companion object {
+        const val NOT_CONNECTED = "核心服务未连接"
     }
 
     private fun decodeOpResult(raw: String?): OperationResult {

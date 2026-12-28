@@ -1,5 +1,6 @@
 package io.concordsurge.core.config
 
+import io.concordsurge.shared.model.SubscriptionUsage
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -12,7 +13,12 @@ object SubscriptionFetcher {
     private const val READ_TIMEOUT_MS = 25_000
     private const val MAX_SUBSCRIPTION_BYTES = 10 * 1024 * 1024 // 10 MiB cap
 
-    fun download(urlString: String): String {
+    data class Download(val body: String, val usage: SubscriptionUsage?)
+
+    /** Providers choose the format by client: `clash-verge` gets a full profile with rules. */
+    fun userAgent(appVersion: String): String = "ConcordSurge/${appVersion.ifBlank { "dev" }} clash-verge/v2"
+
+    fun download(urlString: String, userAgent: String): Download {
         val url = URL(urlString.trim())
         val scheme = url.protocol.lowercase()
         require(scheme == "http" || scheme == "https") { "仅支持 http/https 订阅地址" }
@@ -22,7 +28,7 @@ object SubscriptionFetcher {
             instanceFollowRedirects = true
             connectTimeout = CONNECT_TIMEOUT_MS
             readTimeout = READ_TIMEOUT_MS
-            setRequestProperty("User-Agent", "clash.meta/ConcordSurge-0.1.0")
+            setRequestProperty("User-Agent", userAgent)
             setRequestProperty("Accept", "*/*")
         }
         try {
@@ -44,7 +50,10 @@ object SubscriptionFetcher {
                     buffer.write(chunk, 0, read)
                 }
             }
-            return buffer.toString(Charsets.UTF_8.name())
+            return Download(
+                body = buffer.toString(Charsets.UTF_8.name()),
+                usage = parseUserInfo(conn.getHeaderField("Subscription-Userinfo")),
+            )
         } finally {
             conn.disconnect()
         }
@@ -52,20 +61,28 @@ object SubscriptionFetcher {
 
     /**
      * Heuristic check: returns true if [raw] looks like a full Clash YAML config rather than
-     * a Base64 blob or newline-separated proxy share links (`vless://`, `ss://`, etc.).
+     * a Base64 blob or newline-separated proxy share links (`vless://`, `ss://`, etc.). Every line
+     * counts: long `dns:` sections and comments often come before the first of these keys.
      */
     fun looksLikeFullClashYaml(raw: String): Boolean {
-        val trimmed = raw.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
-        if (trimmed.isEmpty()) return false
-        val lines = trimmed.lineSequence().take(60).toList()
-        val hasTopKey = lines.any { line ->
-            !line.startsWith(" ") && !line.startsWith("\t") && (
-                line.startsWith("proxies:") ||
-                    line.startsWith("proxy-groups:") ||
-                    line.startsWith("proxy-providers:") ||
-                    line.startsWith("rules:")
-                )
-        }
-        return hasTopKey
+        return raw.removePrefix("\uFEFF").lineSequence().any(TOP_LEVEL_KEY::containsMatchIn)
     }
+
+    /** `upload=1; download=2; total=3; expire=4`, where any part may be missing, empty or a float. */
+    fun parseUserInfo(header: String?): SubscriptionUsage? {
+        val fields = header.orEmpty().split(';', ',').mapNotNull { part ->
+            val number = part.substringAfter('=', "").trim().toDoubleOrNull() ?: return@mapNotNull null
+            part.substringBefore('=').trim().lowercase() to number.toLong()
+        }.toMap()
+        val usage = SubscriptionUsage(
+            upload = fields["upload"],
+            download = fields["download"],
+            total = fields["total"],
+            // Zero stands for "never expires".
+            expireAtSec = fields["expire"]?.takeIf { it > 0 },
+        )
+        return usage.takeIf { it != SubscriptionUsage() }
+    }
+
+    private val TOP_LEVEL_KEY = Regex("^[\"']?(proxies|proxy-groups|proxy-providers|rules)[\"']?\\s*:(\\s|$)")
 }

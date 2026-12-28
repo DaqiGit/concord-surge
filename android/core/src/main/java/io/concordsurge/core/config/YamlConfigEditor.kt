@@ -16,8 +16,16 @@ import io.concordsurge.shared.model.MitmConfigState
  */
 object YamlConfigEditor {
 
+    /** Sets the top-level `mixed-port`. */
+    fun setMixedPort(yaml: String, port: Int): String {
+        require(port in 1..65535) { "端口必须在 1 到 65535 之间" }
+        val updated = YamlBlocks.replaceTopLevel(yaml, "mixed-port", listOf("mixed-port: $port"))
+        return YamlEditGuard.verify(yaml, updated, setOf("mixed-port"))
+    }
+
     /** Sets `dns.enhanced-mode`, adding a working `dns` section when the profile has none. */
-    fun setDnsMode(yaml: String, mode: DnsMode): String = YamlSections.setScalar(
+    fun setDnsMode(yaml: String, mode: DnsMode): String = editSection(yaml, "dns") {
+        YamlSections.setScalar(
         yaml = yaml,
         section = "dns",
         key = "enhanced-mode",
@@ -31,7 +39,14 @@ object YamlConfigEditor {
             "    - 223.5.5.5",
             "    - 119.29.29.29",
         ),
-    )
+        )
+    }
+
+    /** Refuses an unreadable profile, and an edit that would touch more than [section]. */
+    private fun editSection(yaml: String, section: String, edit: () -> String): String {
+        LosslessYamlNodeEditor.parseRootMapStrict(yaml)
+        return YamlEditGuard.verify(yaml, edit(), setOf(section))
+    }
 
     /**
      * Prepends [ruleLine] (e.g. `DOMAIN,example.com,DIRECT`) to the top of the top-level
@@ -40,10 +55,17 @@ object YamlConfigEditor {
     fun prependRuleToYaml(yaml: String, ruleLine: String): String {
         val cleanRule = ruleLine.trim().removePrefix("-").trim()
         require(cleanRule.isNotEmpty()) { "Rule line must not be blank" }
+        val before = YamlRuleEditor.listRules(yaml)
+        val updated = YamlEditGuard.verify(yaml, insertFirstRule(yaml, cleanRule), setOf("rules"))
+        val after = YamlRuleEditor.listRules(updated)
+        check(after == before || after == listOf(cleanRule) + before) { "规则写入后与预期不一致，已取消保存" }
+        return updated
+    }
 
+    private fun insertFirstRule(yaml: String, cleanRule: String): String {
         val lines = normalizeLines(yaml)
         val rulesHeaderIndex = findTopLevelKey(lines, "rules")
-        val formattedItem = "- ${formatScalarIfNeeded(cleanRule)}"
+        val formattedItem = "- ${YamlRuleEditor.formatRuleScalar(cleanRule)}"
 
         if (rulesHeaderIndex == -1) {
             if (lines.isNotEmpty() && lines.last().isNotBlank()) {
@@ -189,6 +211,14 @@ object YamlConfigEditor {
         decryptTls: Boolean,
         caFingerprint: String,
         hostnames: List<String>,
+    ): String = editSection(yaml, "mitm") { writeMitmConfig(yaml, enable, decryptTls, caFingerprint, hostnames) }
+
+    private fun writeMitmConfig(
+        yaml: String,
+        enable: Boolean,
+        decryptTls: Boolean,
+        caFingerprint: String,
+        hostnames: List<String>,
     ): String {
         val cleanHosts = hostnames.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         val cleanFp = caFingerprint.trim()
@@ -211,7 +241,7 @@ object YamlConfigEditor {
 
         val headerValue = valueAfterColon(lines[mitmIndex])
         if (headerValue.startsWith("{")) {
-            return updateMitmConfigInYaml(
+            return writeMitmConfig(
                 yaml = YamlSections.expandFlowMapping(yaml, "mitm"),
                 enable = enable,
                 decryptTls = decryptTls,
@@ -308,12 +338,6 @@ object YamlConfigEditor {
                 target.add("$itemPad- ${quoteYaml(host)}")
             }
         }
-    }
-
-    private fun formatScalarIfNeeded(text: String): String {
-        val needsQuote = text.startsWith("*") || text.startsWith("-") || text.startsWith("!") ||
-            text.contains(": ") || text.contains("#")
-        return if (needsQuote) quoteYaml(text) else text
     }
 
     private fun quoteYaml(text: String): String {

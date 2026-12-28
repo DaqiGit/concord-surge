@@ -24,7 +24,6 @@ import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.Security
-import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -64,6 +63,9 @@ fun DashboardScreen(
     onReleaseMemory: () -> Unit,
     onToggleMitmCapture: (Boolean) -> Unit,
     onOpenMitmManager: () -> Unit,
+    onToggleLocalProxy: (Boolean) -> Unit,
+    onShowAllWarnings: () -> Unit,
+    onOpenNotificationSettings: () -> Unit,
     onJumpToTab: (AppTab) -> Unit,
 ) {
     val isRunning = state.status.state == VpnRunState.RUNNING
@@ -105,7 +107,7 @@ fun DashboardScreen(
                             Text(
                                 text = when (state.status.state) {
                                     VpnRunState.RUNNING -> "代理运行中"
-                                    VpnRunState.STARTING -> "正在启动…"
+                                    VpnRunState.STARTING -> "启动中…"
                                     VpnRunState.STOPPING -> "正在停止…"
                                     VpnRunState.ERROR -> "启动异常"
                                     VpnRunState.STOPPED -> "未启动"
@@ -130,7 +132,7 @@ fun DashboardScreen(
                                 text = err,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.error,
-                                maxLines = 2,
+                                maxLines = 4,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
@@ -156,12 +158,21 @@ fun DashboardScreen(
                         )
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            text = if (isRunning) "断开" else "启动",
+                            text = when (state.status.state) {
+                                VpnRunState.RUNNING -> "断开"
+                                VpnRunState.STARTING -> "启动中…"
+                                VpnRunState.STOPPING -> "停止中…"
+                                else -> "启动"
+                            },
                             fontWeight = FontWeight.SemiBold,
                         )
                     }
                 }
             }
+        }
+
+        if (!state.notificationsEnabled) {
+            item { NotificationsOffCard(onOpenSettings = onOpenNotificationSettings) }
         }
 
         // 2. Proxy Mode Switcher (config.patch)
@@ -187,7 +198,7 @@ fun DashboardScreen(
             }
         }
 
-        // 3. Profile Card + Concord Warnings
+        // 3. Profile Card
         item {
             Card(
                 shape = RoundedCornerShape(14.dp),
@@ -248,46 +259,16 @@ fun DashboardScreen(
                             }
                         }
                     }
-
-                    if (state.status.warnings.isNotEmpty()) {
-                        Spacer(Modifier.height(10.dp))
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.14f),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.4f)),
-                        ) {
-                            Column(modifier = Modifier.padding(10.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.WarningAmber,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.tertiary,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(
-                                        text = "配置告警 ${state.status.warnings.size} 条",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.tertiary,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                }
-                                Spacer(Modifier.height(4.dp))
-                                state.status.warnings.take(3).forEach { warn ->
-                                    Text(
-                                        text = "• ${warn.message.ifBlank { warn.code }}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-                        }
-                    }
                 }
             }
         }
+
+        val warnings = state.allWarnings ?: state.status.warnings
+        if (warnings.isNotEmpty()) {
+            item { WarningCards(shown = warnings, total = state.status.warningTotal, onShowAll = onShowAllWarnings) }
+        }
+
+        item { LocalProxyCard(state = state, onToggle = onToggleLocalProxy) }
 
         // 4. Live Traffic Card
         item {

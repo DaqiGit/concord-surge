@@ -173,7 +173,7 @@ fun ProfilesScreen(
                                 if (!profile.sourceUrl.isNullOrBlank()) {
                                     Spacer(Modifier.height(3.dp))
                                     Text(
-                                        text = profile.sourceUrl!!,
+                                        text = profile.maskedSourceUrl,
                                         style = MaterialTheme.typography.labelSmall,
                                         fontFamily = FontFamily.Monospace,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -181,9 +181,32 @@ fun ProfilesScreen(
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }
+                                profile.subscription?.let(Formatters::formatUsage)?.let { usage ->
+                                    Spacer(Modifier.height(3.dp))
+                                    Text(
+                                        text = usage,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                profile.yamlParseError?.let { error ->
+                                    Spacer(Modifier.height(3.dp))
+                                    Text(
+                                        text = error,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                                 Spacer(Modifier.height(5.dp))
+                                val counts = if (profile.yamlParseError == null) {
+                                    "${profile.proxyCount} 节点 · ${profile.groupCount} 策略组 · ${profile.ruleCount} 规则 · "
+                                } else {
+                                    ""
+                                }
                                 Text(
-                                    text = "${profile.proxyCount} 节点 · ${profile.groupCount} 策略组 · ${profile.ruleCount} 规则 · ${Formatters.formatBytes(profile.sizeBytes)} · ${Formatters.formatClock(profile.updatedAtMs)}",
+                                    text = "$counts${Formatters.formatBytes(profile.sizeBytes)} · ${Formatters.formatClock(profile.updatedAtMs)}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,

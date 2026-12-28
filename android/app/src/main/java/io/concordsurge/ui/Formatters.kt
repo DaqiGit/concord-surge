@@ -1,5 +1,6 @@
 package io.concordsurge.ui
 
+import io.concordsurge.shared.model.SubscriptionUsage
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -7,6 +8,27 @@ import java.util.Locale
 object Formatters {
     private val timeFmt = ThreadLocal.withInitial {
         SimpleDateFormat("HH:mm:ss", Locale.US)
+    }
+
+    private val dateTimeFmt = ThreadLocal.withInitial {
+        SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
+    }
+
+    fun formatDateTime(epochMs: Long): String =
+        if (epochMs <= 0L) "--" else dateTimeFmt.get()?.format(Date(epochMs)) ?: "--"
+
+    /** `已用 1.2 GB / 100 GB，2027-01-01 到期`, leaving out what the provider did not say. */
+    fun formatUsage(usage: SubscriptionUsage): String? {
+        val used = if (usage.upload == null && usage.download == null) null else formatBytes(usage.used)
+        val total = usage.total?.takeIf { it > 0 }?.let(::formatBytes)
+        val traffic = when {
+            used != null && total != null -> "已用 $used / $total"
+            used != null -> "已用 $used"
+            total != null -> "共 $total"
+            else -> null
+        }
+        val expiry = usage.expireAtSec?.let { "${formatDateTime(it * 1000).substringBefore(' ')} 到期" }
+        return listOfNotNull(traffic, expiry).joinToString("，").ifEmpty { null }
     }
 
     fun formatRate(bps: Long): String {

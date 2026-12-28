@@ -14,6 +14,13 @@ interface ICoreService {
     String startVpn();
     String stopVpn();
 
+    /** Serves the profile's local ports without a VPN. */
+    String startLocalProxy();
+    String stopLocalProxy();
+    /** Writes `mixed-port` into the active profile. */
+    String setMixedPort(int port);
+    LargeText getWarningsJson();
+
     String getProfileMetaJson();
     String saveAndApplyProfile(String name, in LargeText yamlContent);
 
@@ -57,6 +64,7 @@ interface ICoreService {
     String upsertNodeFromPatchJson(String originalName, String patchJson, in String[] removedKeys, in String[] targetGroups);
     String upsertNodeFromYamlJson(String originalName, in LargeText nodeYaml, in String[] targetGroups);
     String duplicateNodeJson(String nodeName);
+    String getNodeReferencesJson(String nodeName);
     String deleteNodeJson(String nodeName);
     LargeText decodeShareLinksJson(in LargeText lines);
     String importDecodedNodesJson(in LargeText proxiesJsonArray, in String[] targetGroups);
@@ -64,7 +72,14 @@ interface ICoreService {
 
     // Stage 3: Rules overview & CRUD
     LargeText getRulesOverviewJson();
-    String saveRulesListJson(in LargeText rulesJson);
+    /** `baseDigest` is the `rulesDigest` of the overview the edit started from. */
+    String saveRulesListJson(in LargeText rulesJson, String baseDigest);
+
+    // Proxy and rule providers
+    LargeText listProvidersJson();
+    String updateProviderJson(String name);
+    String updateAllProvidersJson();
+    String healthCheckProviderJson(String name);
 
     LargeText invokeRpc(String method, String paramsJson);
 
@@ -74,6 +89,7 @@ interface ICoreService {
     String setHistoryLimits(int maxRequests, int maxDns);
     String setPerAppConfig(in LargeText configJson);
     String setDnsMode(String mode);
+    String setIpv6Mode(String mode);
     String resetTraffic();
     void setLogWatch(boolean enabled);
     LargeText queryLogsJson(long afterSeq);

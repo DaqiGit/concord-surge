@@ -55,15 +55,12 @@ class ConcordTileService : TileService() {
 
     override fun onClick() {
         when (CoreRuntime.status.value.state) {
-            VpnRunState.RUNNING, VpnRunState.STARTING -> ConcordVpnService.requestStop()
-            VpnRunState.STOPPING -> Unit
+            VpnRunState.RUNNING -> ConcordVpnService.requestStop()
+            VpnRunState.STARTING, VpnRunState.STOPPING -> Unit
             // Asking for consent needs the user, so the device has to be unlocked for it.
             VpnRunState.STOPPED, VpnRunState.ERROR -> if (VpnService.prepare(this) == null) {
                 runCatching { ConcordVpnService.startService(this) }
-                    .onFailure {
-                        Log.e(TAG, "Could not start the VPN service", it)
-                        CoreRuntime.reportStartFailure(it.message ?: "启动 VPN 失败")
-                    }
+                    .onFailure { Log.e(TAG, "Could not start the VPN service", it) }
             } else {
                 unlockAndRun(::openPermissionActivity)
             }
@@ -88,7 +85,7 @@ class ConcordTileService : TileService() {
             VpnRunState.STARTING -> "正在启动"
             VpnRunState.STOPPING -> "正在停止"
             VpnRunState.ERROR -> "启动失败"
-            VpnRunState.STOPPED -> status.profileName
+            VpnRunState.STOPPED -> if (status.lastError == null) status.profileName else "已停止，点开应用看原因"
         }
         tile.state = when (status.state) {
             VpnRunState.RUNNING, VpnRunState.STARTING -> Tile.STATE_ACTIVE

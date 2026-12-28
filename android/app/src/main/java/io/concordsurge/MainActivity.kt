@@ -45,14 +45,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.concordsurge.shared.model.VpnRunState
 import io.concordsurge.ui.AppTab
 import io.concordsurge.ui.DashboardScreen
+import io.concordsurge.ui.LocalPortDialog
 import io.concordsurge.ui.MainViewModel
 import io.concordsurge.ui.MoreScreen
 import io.concordsurge.ui.OverlayScreen
+import io.concordsurge.ui.VpnConsentDeniedDialog
 import io.concordsurge.ui.YamlEditorDialog
 import io.concordsurge.ui.dns.DnsProbeDialog
 import io.concordsurge.ui.dns.DnsScreen
@@ -60,6 +63,7 @@ import io.concordsurge.ui.logs.LogsScreen
 import io.concordsurge.ui.mitm.HttpExchangeDetailScreen
 import io.concordsurge.ui.mitm.MitmManagerScreen
 import io.concordsurge.ui.profiles.ProfilesScreen
+import io.concordsurge.ui.providers.ProvidersScreen
 import io.concordsurge.ui.proxies.NodeEditorScreen
 import io.concordsurge.ui.proxies.ProxiesScreen
 import io.concordsurge.ui.requests.RequestDetailScreen
@@ -87,6 +91,8 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         viewModel.setUiVisible(true)
+        // Either may have been changed in the system settings meanwhile.
+        viewModel.setNotificationsEnabled(NotificationManagerCompat.from(this).areNotificationsEnabled())
     }
 
     override fun onStop() {
@@ -105,26 +111,65 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
     ) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            viewModel.startVpn()
-        }
+        // Another app's always-on VPN makes Android answer "cancelled" without asking anybody.
+        if (result.resultCode == Activity.RESULT_OK) viewModel.startVpn() else viewModel.setVpnConsentDenied(true)
+    }
+
+    fun requestVpn() {
+        runCatching {
+            val consent = VpnService.prepare(context)
+            if (consent != null) vpnPermissionLauncher.launch(consent) else viewModel.startVpn()
+        }.onFailure { viewModel.showToast("系统没有提供 VPN 授权界面：${it.message}") }
+    }
+
+    fun openVpnSettings() {
+        runCatching { context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS)) }
+            .onFailure { viewModel.showToast("系统没有提供 VPN 设置页面") }
+    }
+
+    fun openNotificationSettings() {
+        runCatching {
+            context.startActivity(
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName),
+            )
+        }.onFailure { viewModel.showToast("无法打开通知设置") }
     }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
-    ) { _ ->
-        val prepareIntent = VpnService.prepare(context)
-        if (prepareIntent != null) {
-            vpnPermissionLauncher.launch(prepareIntent)
-        } else {
-            viewModel.startVpn()
-        }
+    ) { granted ->
+        // Without it the VPN works all the same; the dashboard keeps a hint about the consequences.
+        viewModel.setNotificationsEnabled(granted)
+        requestVpn()
     }
 
     val importYamlLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri: Uri? ->
         if (uri != null) viewModel.importProfileFrom(uri)
+    }
+
+    fun pickYamlFile() {
+        runCatching {
+            importYamlLauncher.launch(arrayOf("text/*", "application/x-yaml", "application/yaml", "*/*"))
+        }.onFailure { viewModel.showToast("系统没有提供文件选择器") }
+    }
+
+    fun toggleVpn() {
+        if (state.status.state == VpnRunState.RUNNING) {
+            viewModel.stopVpn()
+            return
+        }
+        val needsPermission = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        if (needsPermission) {
+            runCatching { notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
+                .onFailure { requestVpn() }
+        } else {
+            requestVpn()
+        }
     }
 
     LaunchedEffect(state.snackbarMessage) {
@@ -208,6 +253,18 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                     saving = state.rulesSaving,
                     onBack = viewModel::navigateBack,
                     onSaveRules = viewModel::saveRulesList,
+                    onOpenEditor = viewModel::openYamlEditor,
+                )
+            }
+
+            OverlayScreen.Providers -> {
+                ProvidersScreen(
+                    result = state.providers,
+                    busy = state.providersBusy,
+                    onBack = viewModel::navigateBack,
+                    onUpdate = viewModel::updateProvider,
+                    onUpdateAll = viewModel::updateAllProviders,
+                    onHealthCheck = viewModel::healthCheckProvider,
                 )
             }
 
@@ -219,11 +276,7 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                     onCreateBlank = viewModel::createBlankProfile,
                     onImportSubscription = viewModel::importSubscription,
                     onUpdateSubscription = viewModel::updateSubscription,
-                    onImportLocalFile = {
-                        importYamlLauncher.launch(
-                            arrayOf("text/*", "application/x-yaml", "application/yaml", "*/*"),
-                        )
-                    },
+                    onImportLocalFile = ::pickYamlFile,
                     onImportPastedYaml = viewModel::importLocalProfile,
                     onSwitchProfile = viewModel::switchProfile,
                     onEditFullYaml = { id, name -> viewModel.openYamlEditorForProfile(id, name) },
@@ -266,10 +319,8 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                     onClearHistory = viewModel::clearHistory,
                     onResetTraffic = viewModel::resetTraffic,
                     onReleaseMemory = viewModel::releaseMemory,
-                    onOpenVpnSettings = {
-                        runCatching { context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS)) }
-                            .onFailure { viewModel.showToast("系统没有提供 VPN 设置页面") }
-                    },
+                    onOpenVpnSettings = ::openVpnSettings,
+                    onSelectIpv6Mode = viewModel::setIpv6Mode,
                 )
             }
 
@@ -314,38 +365,17 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                         when (state.selectedTab) {
                             AppTab.DASHBOARD -> DashboardScreen(
                                 state = state,
-                                onToggleVpn = {
-                                    if (state.status.state == VpnRunState.RUNNING) {
-                                        viewModel.stopVpn()
-                                    } else {
-                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                                            ContextCompat.checkSelfPermission(
-                                                context,
-                                                Manifest.permission.POST_NOTIFICATIONS,
-                                            ) != PackageManager.PERMISSION_GRANTED
-                                        ) {
-                                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                                        } else {
-                                            val prepareIntent = VpnService.prepare(context)
-                                            if (prepareIntent != null) {
-                                                vpnPermissionLauncher.launch(prepareIntent)
-                                            } else {
-                                                viewModel.startVpn()
-                                            }
-                                        }
-                                    }
-                                },
-                                onImportYaml = {
-                                    importYamlLauncher.launch(
-                                        arrayOf("text/*", "application/x-yaml", "application/yaml", "*/*"),
-                                    )
-                                },
+                                onToggleVpn = ::toggleVpn,
+                                onImportYaml = ::pickYamlFile,
                                 onOpenEditor = viewModel::openYamlEditor,
                                 onOpenProfilesManager = viewModel::openProfilesManager,
                                 onSelectMode = viewModel::setMode,
                                 onReleaseMemory = viewModel::releaseMemory,
                                 onToggleMitmCapture = viewModel::setMitmCapture,
                                 onOpenMitmManager = viewModel::openMitmManager,
+                                onToggleLocalProxy = viewModel::toggleLocalProxy,
+                                onShowAllWarnings = viewModel::showAllWarnings,
+                                onOpenNotificationSettings = ::openNotificationSettings,
                                 onJumpToTab = viewModel::selectTab,
                             )
 
@@ -381,6 +411,8 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                                 onOpenNodeEditor = viewModel::openNodeEditor,
                                 onDuplicateNode = viewModel::duplicateNode,
                                 onDeleteNode = viewModel::deleteNode,
+                                onLoadNodeReferences = viewModel::loadNodeReferences,
+                                onOpenEditor = viewModel::openYamlEditor,
                                 onEncodeNodeLink = viewModel::encodeNodeShareLink,
                                 onOpenLinkImport = viewModel::openLinkImportDialog,
                                 onCloseLinkImport = viewModel::closeLinkImportDialog,
@@ -393,6 +425,7 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                                 state = state,
                                 onOpenProfilesManager = viewModel::openProfilesManager,
                                 onOpenRulesManager = viewModel::openRulesManager,
+                                onOpenProviders = viewModel::openProviders,
                                 onOpenMitmManager = viewModel::openMitmManager,
                                 onOpenPerAppProxy = viewModel::openPerAppProxy,
                                 onOpenLogs = viewModel::openLogs,
@@ -412,6 +445,24 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                     .navigationBarsPadding(),
             )
         }
+    }
+
+    if (state.vpnConsentDenied) {
+        VpnConsentDeniedDialog(
+            onOpenVpnSettings = {
+                viewModel.setVpnConsentDenied(false)
+                openVpnSettings()
+            },
+            onDismiss = { viewModel.setVpnConsentDenied(false) },
+        )
+    }
+
+    if (state.localPortPrompt) {
+        LocalPortDialog(
+            busy = state.localPortSaving,
+            onConfirm = viewModel::addLocalPortAndStart,
+            onDismiss = viewModel::closeLocalPortPrompt,
+        )
     }
 
     if (state.editorOpen) {

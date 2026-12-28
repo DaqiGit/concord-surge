@@ -12,6 +12,7 @@ import io.concordsurge.core.config.ProfileStore
 import io.concordsurge.core.config.SubscriptionFetcher
 import io.concordsurge.core.config.YamlConfigEditor
 import io.concordsurge.core.config.YamlMemoryGuard
+import io.concordsurge.core.config.YamlParseException
 import io.concordsurge.core.config.YamlRuleEditor
 import io.concordsurge.core.jni.ConcordNative
 import io.concordsurge.core.jni.ConcordPlatformHost
@@ -27,29 +28,40 @@ import io.concordsurge.shared.model.CoreStatus
 import io.concordsurge.shared.model.CoreWarning
 import io.concordsurge.shared.model.DecodeLinksResult
 import io.concordsurge.shared.model.DnsMode
+import io.concordsurge.shared.model.EngineInfo
+import io.concordsurge.shared.model.EngineListener
+import io.concordsurge.shared.model.Ipv6Mode
 import io.concordsurge.shared.model.MemoryBudget
 import io.concordsurge.shared.model.MemorySnapshot
 import io.concordsurge.shared.model.MitmConfigState
 import io.concordsurge.shared.model.MitmTrustStatus
+import io.concordsurge.shared.model.NO_LOCAL_PORT
 import io.concordsurge.shared.model.NodeEditData
+import io.concordsurge.shared.model.NodeReferences
 import io.concordsurge.shared.model.OperationResult
 import io.concordsurge.shared.model.PerAppConfig
 import io.concordsurge.shared.model.ProfileItem
 import io.concordsurge.shared.model.ProfileListResult
 import io.concordsurge.shared.model.ProfileMeta
+import io.concordsurge.shared.model.ProviderListResult
+import io.concordsurge.shared.model.ProviderType
 import io.concordsurge.shared.model.ProxyMode
 import io.concordsurge.shared.model.ProxyOverview
 import io.concordsurge.shared.model.RpcCallResult
 import io.concordsurge.shared.model.RulesOverview
 import io.concordsurge.shared.model.SettingsState
+import io.concordsurge.shared.model.SubscriptionUsage
 import io.concordsurge.shared.model.TrafficSnapshot
 import io.concordsurge.shared.model.VpnRunState
+import io.concordsurge.shared.model.WarningLevel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -60,6 +72,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
@@ -71,6 +84,7 @@ import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Process-wide Concord runtime manager living inside `android:process=":core"`.
@@ -81,6 +95,11 @@ object CoreRuntime {
 
     /** The first apply of a profile may have to download rule sets and geo databases. */
     private const val APPLY_TIMEOUT_MS = 90_000L
+
+    private const val PROVIDER_TIMEOUT_MS = 60_000L
+
+    /** How long Android may take to deliver a requested start to the VPN service. */
+    private const val SERVICE_START_TIMEOUT_MS = 15_000L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lifecycleMutex = Mutex()
@@ -123,7 +142,19 @@ object CoreRuntime {
     @Volatile
     private var logStream: StreamHandle? = null
 
-    private val logWatchWanted = AtomicBoolean(false)
+    private var logLevel = ""
+
+    @Volatile
+    private var engineStream: StreamHandle? = null
+
+    /** What the configuration in force asks to listen on. */
+    @Volatile
+    private var configuredListeners: List<EngineListener> = emptyList()
+
+    @Volatile
+    private var allWarnings: List<CoreWarning> = emptyList()
+
+    private val logPageOpen = AtomicBoolean(false)
 
     @Volatile
     private var helloInfo: JsonObject? = null
@@ -152,7 +183,7 @@ object CoreRuntime {
             requireProfileStore()
             val settings = settings()
             observability.setLimits(settings.maxRequests, settings.maxDns)
-            _status.update { it.copy(profileName = getProfileMeta().name) }
+            _status.update { it.copy(profileName = getProfileMeta().name, mitmCapture = settings.mitmCapture) }
             MemoryPressureMonitor.start(app, scope)
         }
     }
@@ -201,8 +232,26 @@ object CoreRuntime {
 
     fun readProfileYaml(profileId: String): String = requireProfileStore().readYaml(profileId)
 
-    fun getMitmConfig(): MitmConfigState =
-        YamlConfigEditor.readMitmConfigFromYaml(readActiveProfileYaml())
+    fun getMitmConfig(): MitmConfigState {
+        val yaml = readActiveProfileYaml()
+        LosslessYamlNodeEditor.parseError(yaml)?.let { return MitmConfigState(yamlParseError = it) }
+        return YamlConfigEditor.readMitmConfigFromYaml(yaml)
+    }
+
+    fun getWarnings(): List<CoreWarning> = allWarnings
+
+    // ---- Errors ----
+
+    private val errorCount = AtomicLong()
+
+    private fun CoreStatus.failed(message: String): CoreStatus =
+        copy(lastError = message, errorSeq = errorCount.incrementAndGet())
+
+    /** Leaves [message] in the status until something succeeds. */
+    fun reportError(message: String) = _status.update { it.failed(message) }
+
+    /** The answer to a failed request. The state of the core itself has nothing wrong with it. */
+    fun statusWithError(message: String): CoreStatus = statusSnapshot().failed(message)
 
     fun listProfiles(): ProfileListResult {
         val (activeId, profiles) = requireProfileStore().listProfiles()
@@ -252,13 +301,13 @@ object CoreRuntime {
         require(cleanUrl.isNotEmpty()) { "订阅地址不能为空" }
         // Downloads can take a minute. Holding the lifecycle lock would block starting and
         // stopping the VPN for as long.
-        val raw = SubscriptionFetcher.download(cleanUrl)
+        val downloaded = SubscriptionFetcher.download(cleanUrl, userAgent())
         return lifecycleMutex.withLock {
-            val finalYaml = resolveSubscriptionYamlLocked(ensureReadyLocked(), raw)
+            val finalYaml = resolveSubscriptionYamlLocked(ensureReadyLocked(), downloaded.body)
             val derivedName = name.trim().ifEmpty {
                 runCatching { java.net.URL(cleanUrl).host.ifBlank { "订阅配置" } }.getOrDefault("订阅配置")
             }
-            val (created, warnings) = createAndActivateLocked(derivedName, finalYaml, cleanUrl)
+            val (created, warnings) = createAndActivateLocked(derivedName, finalYaml, cleanUrl, downloaded.usage)
             OperationResult(ok = true, message = "订阅已导入并生效", warnings = warnings, data = created.id)
         }
     }
@@ -267,14 +316,20 @@ object CoreRuntime {
         val url = requireNotNull(findProfile(profileId).sourceUrl?.takeIf { it.isNotBlank() }) {
             "该配置没有绑定远程订阅地址"
         }
-        val raw = SubscriptionFetcher.download(url)
+        val downloaded = SubscriptionFetcher.download(url, userAgent())
         return lifecycleMutex.withLock {
-            val finalYaml = resolveSubscriptionYamlLocked(ensureReadyLocked(), raw)
+            val finalYaml = resolveSubscriptionYamlLocked(ensureReadyLocked(), downloaded.body)
             // Look it up again: it may have been switched, renamed or deleted during the download.
             val target = findProfile(profileId)
-            val warnings = commitProfileLocked(target, finalYaml)
+            val warnings = commitProfileLocked(target, finalYaml, subscription = downloaded.usage)
             OperationResult(ok = true, message = "订阅「${target.name}」已更新", warnings = warnings)
         }
+    }
+
+    private fun userAgent(): String {
+        val context = requireContext()
+        val version = runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull()
+        return SubscriptionFetcher.userAgent(version.orEmpty())
     }
 
     suspend fun switchProfile(profileId: String): OperationResult = lifecycleMutex.withLock {
@@ -308,15 +363,9 @@ object CoreRuntime {
     }
 
     suspend fun deleteProfile(profileId: String): OperationResult = lifecycleMutex.withLock {
-        val store = requireProfileStore()
-        val wasActive = store.activeProfile().id == profileId
-        val nextActiveId = store.delete(profileId)
-        if (wasActive) {
-            val next = store.activeProfile()
-            val warnings = applyProfileLocked(ensureReadyLocked(), next.id, store.readYaml(nextActiveId), next.name)
-            return@withLock OperationResult(ok = true, message = "已删除并切换到「${next.name}」", warnings = warnings)
-        }
-        OperationResult(ok = true, message = "已删除配置")
+        ProfileDeletion(requireProfileStore()) { profile, yaml ->
+            applyProfileLocked(ensureReadyLocked(), profile.id, yaml, profile.name)
+        }.delete(profileId)
     }
 
     suspend fun saveProfileYamlById(profileId: String, yamlContent: String): OperationResult =
@@ -431,8 +480,14 @@ object CoreRuntime {
         delayRuns.remove(runId)?.cancel()
     }
 
-    fun getNodeEditData(nodeName: String): NodeEditData =
+    fun getNodeEditData(nodeName: String): NodeEditData = try {
         LosslessYamlNodeEditor.getNodeEditData(readActiveProfileYaml(), nodeName)
+    } catch (e: YamlParseException) {
+        NodeEditData(yamlParseError = e.message)
+    }
+
+    fun getNodeReferences(nodeName: String): NodeReferences =
+        LosslessYamlNodeEditor.findReferences(readActiveProfileYaml(), nodeName)
 
     suspend fun upsertNodeFromPatch(
         originalName: String?,
@@ -592,49 +647,80 @@ object CoreRuntime {
     suspend fun getRulesOverview(): RulesOverview {
         val client = readyClient()
         val ruleListObj = runCatching { client.call("rule.list", JsonObject(emptyMap())).jsonObject }.getOrNull()
-        val activeRules = ProxyRpcParser.parseActiveRules(ruleListObj)
-        val yaml = readActiveProfileYaml()
-        val yamlRules = YamlRuleEditor.listRules(yaml)
-        val yamlGroups = LosslessYamlNodeEditor.extractGroupNames(yaml)
-        val targets = (yamlGroups + listOf("DIRECT", "REJECT", "REJECT-DROP")).distinct()
-        return RulesOverview(
-            activeRules = activeRules,
-            yamlRules = yamlRules,
-            availableTargets = targets,
+        return ProxyRpcParser.parseRulesOverview(ruleListObj, readActiveProfileYaml())
+    }
+
+    /** [baseDigest] is the `rulesDigest` of the overview the edit started from. */
+    suspend fun saveRulesList(rules: List<String>, baseDigest: String): OperationResult = lifecycleMutex.withLock {
+        val active = requireProfileStore().activeProfile()
+        val currentYaml = requireProfileStore().readYaml(active.id)
+        val updatedYaml = YamlRuleEditor.replaceRulesIfUnchanged(currentYaml, rules, baseDigest)
+        validateAndApplyConfigLocked(active, updatedYaml, "已保存 ${rules.size} 条规则并生效")
+    }
+
+    // ---- Providers ----
+
+    suspend fun listProviders(): ProviderListResult =
+        ProviderListResult(EngineParser.parseProviders(readyClient().call("provider.list").jsonObject))
+
+    suspend fun updateProvider(name: String): OperationResult {
+        callProvider(readyClient(), "provider.update", name)
+        return OperationResult(ok = true, message = "「$name」已更新")
+    }
+
+    suspend fun updateAllProviders(): OperationResult {
+        val client = readyClient()
+        val names = EngineParser.parseProviders(client.call("provider.list").jsonObject)
+            // An inline provider has nothing to download.
+            .filterNot { it.vehicleType.equals("inline", ignoreCase = true) }
+            .map { it.name }.distinct()
+        if (names.isEmpty()) return OperationResult(ok = true, message = "没有可更新的 Provider")
+        val failed = names.mapNotNull { name ->
+            try {
+                callProvider(client, "provider.update", name)
+                null
+            } catch (e: RpcException) {
+                "$name：${e.message}"
+            }
+        }
+        if (failed.isEmpty()) return OperationResult(ok = true, message = "已更新 ${names.size} 个 Provider")
+        return OperationResult(
+            ok = false,
+            message = "${names.size - failed.size} 个已更新，${failed.size} 个失败：\n${failed.take(5).joinToString("\n")}",
         )
     }
 
-    suspend fun saveRulesList(rules: List<String>): OperationResult = lifecycleMutex.withLock {
-        val store = requireProfileStore()
-        val active = store.activeProfile()
-        val currentYaml = store.readYaml(active.id)
-        val updatedYaml = YamlRuleEditor.replaceRules(currentYaml, rules)
-        validateAndApplyConfigLocked(active, updatedYaml, "已保存 ${rules.size} 条规则并生效")
+    suspend fun healthCheckProvider(name: String): OperationResult {
+        val client = readyClient()
+        val provider = EngineParser.parseProviders(client.call("provider.list").jsonObject)
+            .firstOrNull { it.name == name && it.type == ProviderType.PROXY }
+        requireNotNull(provider) { "没有名为「$name」的节点 Provider" }
+        callProvider(client, "provider.healthCheck", name)
+        return OperationResult(ok = true, message = "「$name」健康检查完成")
+    }
+
+    private suspend fun callProvider(client: JsonRpcClient, method: String, name: String) {
+        client.call(method, buildJsonObject { put("name", name) }, PROVIDER_TIMEOUT_MS)
     }
 
     // ---- Stage 2 Helpers ----
 
-    suspend fun prependRuleAndApply(ruleLine: String): CoreStatus {
-        val meta = getProfileMeta()
-        val updatedYaml = YamlConfigEditor.prependRuleToYaml(readActiveProfileYaml(), ruleLine)
-        return saveAndApplyProfile(meta.name, updatedYaml)
-    }
+    suspend fun prependRuleAndApply(ruleLine: String): CoreStatus =
+        editActiveProfile { YamlConfigEditor.prependRuleToYaml(it, ruleLine) }
 
     suspend fun updateMitmConfigAndApply(
         enable: Boolean,
         decryptTls: Boolean,
         caFingerprint: String,
         hostnames: List<String>,
-    ): CoreStatus {
-        val meta = getProfileMeta()
-        val updatedYaml = YamlConfigEditor.updateMitmConfigInYaml(
-            yaml = readActiveProfileYaml(),
-            enable = enable,
-            decryptTls = decryptTls,
-            caFingerprint = caFingerprint,
-            hostnames = hostnames,
-        )
-        return saveAndApplyProfile(meta.name, updatedYaml)
+    ): CoreStatus = editActiveProfile {
+        YamlConfigEditor.updateMitmConfigInYaml(it, enable, decryptTls, caFingerprint, hostnames)
+    }
+
+    private suspend fun editActiveProfile(edit: (String) -> String): CoreStatus = lifecycleMutex.withLock {
+        val active = requireProfileStore().activeProfile()
+        commitProfileLocked(active, edit(requireProfileStore().readYaml(active.id)))
+        statusSnapshot()
     }
 
     suspend fun syncMitmTrust(): MitmTrustStatus = lifecycleMutex.withLock {
@@ -660,6 +746,114 @@ object CoreRuntime {
             put("ids", buildJsonArray { add(JsonPrimitive(id)) })
         }
         return invokeRawRpc("connection.close", params.toString())
+    }
+
+    // ---- VPN and local proxy ----
+
+    /**
+     * Shows a start as soon as it was asked for, so that nobody asks twice while Android brings the
+     * service up. Returns false when the VPN is already on or on its way.
+     */
+    fun markStarting(): Boolean {
+        val before = _status.getAndUpdate {
+            if (it.state.isIdle) it.copy(state = VpnRunState.STARTING, lastError = null) else it
+        }
+        if (!before.state.isIdle) return false
+        serviceReached = false
+        scope.launch {
+            delay(SERVICE_START_TIMEOUT_MS)
+            if (!serviceReached && _status.value.state == VpnRunState.STARTING) {
+                reportStartFailure("系统没有启动 VPN 服务，请重试或检查应用的自启动与后台限制")
+            }
+        }
+        return true
+    }
+
+    private val VpnRunState.isIdle: Boolean
+        get() = this == VpnRunState.STOPPED || this == VpnRunState.ERROR
+
+    @Volatile
+    private var serviceReached = false
+
+    /** The start asked for with [markStarting] has arrived; from here on it reports its own outcome. */
+    fun onServiceReached() {
+        serviceReached = true
+    }
+
+    /**
+     * Runs the engine for its local ports alone. With the VPN on it runs anyway, and only the wish
+     * to go on after the VPN stops is recorded.
+     */
+    suspend fun startLocalProxy(): OperationResult = lifecycleMutex.withLock {
+        if (_status.value.localProxy == VpnRunState.RUNNING) return@withLock OperationResult(ok = true)
+        _status.update { it.copy(localProxy = VpnRunState.STARTING, lastError = null) }
+        try {
+            val client = ensureReadyLocked(requireConfig = true)
+            val wanted = EngineParser.proxyListeners(configuredListeners)
+            if (wanted.isEmpty()) {
+                _status.update { it.copy(localProxy = VpnRunState.STOPPED) }
+                return@withLock OperationResult(
+                    ok = false,
+                    message = "当前配置没有本地代理端口（mixed-port、port、socks-port 或 listeners）",
+                    data = NO_LOCAL_PORT,
+                )
+            }
+            startEngineLocked(client)
+            val engine = _status.value.engine
+            val serving = EngineParser.proxyListeners(engine.listeners)
+            check(serving.isNotEmpty()) {
+                engine.faults.firstOrNull()?.let { "${it.title}：${it.reasonText}" } ?: "本地端口没有启动"
+            }
+            _status.update { it.copy(localProxy = VpnRunState.RUNNING) }
+            runCatching { syncWatchesLocked(client) }
+            OperationResult(ok = true, message = "本地代理已启动：${serving.joinToString("、") { it.address }}")
+        } catch (t: Throwable) {
+            _status.update { it.copy(localProxy = VpnRunState.ERROR) }
+            rpc?.takeIf { it.isOpen() && initialized.get() }?.let { runCatching { stopEngineLocked(it) } }
+            throw t
+        }
+    }
+
+    suspend fun stopLocalProxy(): OperationResult = lifecycleMutex.withLock {
+        val client = rpc?.takeIf { it.isOpen() && initialized.get() }
+        if (client != null) {
+            _status.update { it.copy(localProxy = VpnRunState.STOPPING) }
+            try {
+                stopEngineLocked(client)
+            } catch (t: Throwable) {
+                _status.update { it.copy(localProxy = VpnRunState.RUNNING) }
+                throw t
+            }
+        }
+        _status.update { it.copy(localProxy = VpnRunState.STOPPED) }
+        if (client != null) {
+            runCatching { syncWatchesLocked(client) }
+            runCatching { client.call("core.releaseMemory") }
+        }
+        OperationResult(ok = true, message = "本地代理已停止")
+    }
+
+    /** Whether the engine runs for the VPN, which then also decides when it stops. */
+    private val vpnHoldsEngine: Boolean
+        get() = _status.value.state == VpnRunState.RUNNING
+
+    private suspend fun startEngineLocked(client: JsonRpcClient) {
+        if (!vpnHoldsEngine) client.call("engine.start", JsonObject(emptyMap()))
+        refreshEngineLocked(client)
+    }
+
+    /** `engine.stop` would leave the VPN's TUN open with nothing behind it. */
+    private suspend fun stopEngineLocked(client: JsonRpcClient) {
+        if (vpnHoldsEngine) return
+        client.call("engine.stop")
+        refreshEngineLocked(client)
+    }
+
+    suspend fun setMixedPort(port: Int): OperationResult = lifecycleMutex.withLock {
+        val active = requireProfileStore().activeProfile()
+        val updated = YamlConfigEditor.setMixedPort(requireProfileStore().readYaml(active.id), port)
+        val warnings = commitProfileLocked(active, updated)
+        OperationResult(ok = true, message = "已在配置中写入 mixed-port: $port", warnings = warnings)
     }
 
     /**
@@ -705,12 +899,12 @@ object CoreRuntime {
                     lastError = null,
                 )
             }
+            runCatching { refreshEngineLocked(client) }
             ensureTrafficWatchLocked(client)
         } catch (t: Throwable) {
             ConcordNative.setPlatformHost(null)
-            _status.update {
-                it.copy(state = VpnRunState.ERROR, startedAtMs = 0L, lastError = t.message ?: "启动 TUN 失败")
-            }
+            // The service cleans up and then reports the failure, once.
+            _status.update { it.copy(state = VpnRunState.ERROR, startedAtMs = 0L) }
             throw t
         }
         statusSnapshot()
@@ -718,11 +912,17 @@ object CoreRuntime {
 
     /** Records a start that failed before Concord was involved, so the UI can say why. */
     fun reportStartFailure(message: String) {
-        _status.update { it.copy(state = VpnRunState.ERROR, startedAtMs = 0L, lastError = message) }
+        _status.update { it.copy(state = VpnRunState.ERROR, startedAtMs = 0L).failed(message) }
     }
 
-    fun detachTunAsync() {
-        scope.launch { runCatching { detachTun() }.onFailure { Log.w(TAG, "detachTun: ${it.message}") } }
+    /** For a service that goes away: nothing may keep running without one. */
+    fun shutDownAsync() {
+        scope.launch {
+            runCatching { detachTun() }.onFailure { Log.w(TAG, "detachTun: ${it.message}") }
+            if (_status.value.localProxy != VpnRunState.STOPPED) {
+                runCatching { stopLocalProxy() }.onFailure { Log.w(TAG, "stopLocalProxy: ${it.message}") }
+            }
+        }
     }
 
     suspend fun detachTun(): CoreStatus = lifecycleMutex.withLock {
@@ -731,6 +931,7 @@ object CoreRuntime {
         val client = rpc?.takeIf { it.isOpen() && initialized.get() }
         try {
             if (client != null) {
+                // Stops the engine and its listeners too, so no port stays open after the VPN.
                 runCatching { client.call("tun.stop") }
                     .onFailure { Log.w(TAG, "tun.stop warning: ${it.message}") }
             }
@@ -741,6 +942,15 @@ object CoreRuntime {
             _status.update { it.copy(state = VpnRunState.STOPPED, startedAtMs = 0L) }
         }
         if (client != null) {
+            if (_status.value.localProxy == VpnRunState.RUNNING) {
+                runCatching { startEngineLocked(client) }.onFailure { error ->
+                    _status.update {
+                        it.copy(localProxy = VpnRunState.ERROR).failed("VPN 已停止，但本地代理没能继续：${error.message}")
+                    }
+                }
+            } else {
+                runCatching { refreshEngineLocked(client) }
+            }
             runCatching { syncWatchesLocked(client) }
             runCatching { client.call("core.releaseMemory") }
         }
@@ -763,6 +973,7 @@ object CoreRuntime {
             "config.patch",
             buildJsonObject { put("options", buildJsonObject { put("mitmCapture", enabled) }) },
         )
+        requireSettingsStore().update { it.copy(mitmCapture = enabled) }
         _status.update { it.copy(mitmCapture = enabled, lastError = null) }
         statusSnapshot()
     }
@@ -770,15 +981,14 @@ object CoreRuntime {
     // ---- Settings, logs and traffic ----
 
     suspend fun getSettingsState(): SettingsState {
-        val dnsMode = runCatching {
-            val dns = LosslessYamlNodeEditor.parseRootMap(readActiveProfileYaml())["dns"] as? Map<*, *>
-            DnsMode.fromWire(dns?.get("enhanced-mode")?.toString())
-        }.getOrNull()
+        val root = runCatching { LosslessYamlNodeEditor.parseRootMapStrict(readActiveProfileYaml()) }
+        val dns = root.getOrNull()?.get("dns") as? Map<*, *>
         runCatching { readyClient() }
         val server = helloInfo?.get("server") as? JsonObject
         return SettingsState(
             settings = settings(),
-            dnsMode = dnsMode,
+            dnsMode = DnsMode.fromWire(dns?.get("enhanced-mode")?.toString()),
+            yamlParseError = root.exceptionOrNull()?.message,
             coreVersion = server?.get("version")?.jsonPrimitive?.contentOrNull.orEmpty(),
             coreBuild = server?.get("build")?.jsonPrimitive?.contentOrNull.orEmpty(),
             coreImplementation = server?.get("implementation")?.jsonPrimitive?.contentOrNull.orEmpty(),
@@ -795,6 +1005,19 @@ object CoreRuntime {
             throw t
         }
         OperationResult(ok = true, message = "内存预设已切换为「${budget.label}」")
+    }
+
+    suspend fun setIpv6Mode(mode: Ipv6Mode): OperationResult = lifecycleMutex.withLock {
+        val previous = settings().ipv6Mode
+        requireSettingsStore().update { it.copy(ipv6Mode = mode) }
+        try {
+            // The running VPN follows `status.ipv6` by itself.
+            reapplyActiveLocked(ensureReadyLocked())
+        } catch (t: Throwable) {
+            requireSettingsStore().update { it.copy(ipv6Mode = previous) }
+            throw t
+        }
+        OperationResult(ok = true, message = "IPv6 已设为「${mode.label}」")
     }
 
     fun setHistoryLimits(maxRequests: Int, maxDns: Int): OperationResult {
@@ -821,10 +1044,9 @@ object CoreRuntime {
 
     fun clearHistory() = updateCounts(observability.clearHistory())
 
-    /** The core only streams its log while the log page is open. */
+    /** The log is always recorded; the open log page also gets the debug lines. */
     fun setLogWatch(enabled: Boolean) {
-        logWatchWanted.set(enabled)
-        syncWatchesAsync()
+        if (logPageOpen.getAndSet(enabled) != enabled) syncWatchesAsync()
     }
 
     suspend fun releaseMemory(): Boolean {
@@ -889,6 +1111,7 @@ object CoreRuntime {
         ensureConnectionWatchLocked(client, counters = uiVisible.get())
         ensureTrafficWatchLocked(client)
         ensureLogWatchLocked(client)
+        if (engineStream == null && configRunning) refreshEngineLocked(client)
     }
 
     suspend fun getMemorySnapshot(): MemorySnapshot {
@@ -958,11 +1181,17 @@ object CoreRuntime {
         profile: ProfileItem,
         yaml: String,
         newName: String = profile.name,
+        subscription: SubscriptionUsage? = null,
     ): List<CoreWarning> {
         val client = ensureReadyLocked()
         requireValidLocked(client, yaml)
         val warnings = if (profile.active) applyProfileLocked(client, profile.id, yaml, newName) else emptyList()
-        requireProfileStore().updateProfileYaml(profileId = profile.id, yamlContent = yaml, newName = newName)
+        requireProfileStore().updateProfileYaml(
+            profileId = profile.id,
+            yamlContent = yaml,
+            newName = newName,
+            subscription = subscription,
+        )
         inspectProfileLocked(client, profile.id, yaml)
         return warnings
     }
@@ -971,6 +1200,7 @@ object CoreRuntime {
         name: String,
         yaml: String,
         sourceUrl: String?,
+        subscription: SubscriptionUsage? = null,
     ): Pair<ProfileItem, List<CoreWarning>> {
         val client = ensureReadyLocked()
         requireValidLocked(client, yaml)
@@ -980,6 +1210,7 @@ object CoreRuntime {
             yamlContent = yaml,
             sourceUrl = sourceUrl,
             activate = true,
+            subscription = subscription,
         )
         inspectProfileLocked(client, created.id, yaml)
         return created to warnings
@@ -1074,8 +1305,12 @@ object CoreRuntime {
         }.onFailure { Log.w(TAG, "profile.inspect warning: ${it.message}") }
     }
 
-    private fun guardedYaml(yaml: String): String =
+    /** A text this app cannot read goes to the core as it is: whether it loads is for the core to say. */
+    private fun guardedYaml(yaml: String): String = try {
         YamlMemoryGuard.applyConservativeMitmLimits(yaml, YamlMemoryGuard.limitsFor(settings().memoryBudget))
+    } catch (_: YamlParseException) {
+        yaml
+    }
 
     private suspend fun readyClient(): JsonRpcClient = lifecycleMutex.withLock { ensureReadyLocked() }
 
@@ -1104,8 +1339,8 @@ object CoreRuntime {
             try {
                 applyActiveOrLastGoodLocked(client)
             } catch (t: Throwable) {
-                _status.update { it.copy(lastError = "配置加载失败：${t.message}") }
                 if (requireConfig) throw t
+                reportError("配置加载失败：${t.message}")
                 Log.w(TAG, "Start-up apply failed: ${t.message}")
             }
         }
@@ -1130,13 +1365,9 @@ object CoreRuntime {
             reapplyActiveLocked(client)
         } catch (e: RpcException) {
             if (!configRunning) throw e
-            _status.update {
-                it.copy(
-                    warnings = listOf(
-                        CoreWarning(code = "last_good", message = "当前配置无法加载，已改用上次成功的配置：${e.message}"),
-                    ),
-                )
-            }
+            publishWarnings(
+                listOf(CoreWarning(code = "last_good", message = e.message.orEmpty(), level = WarningLevel.ERROR)) + allWarnings,
+            )
         }
     }
 
@@ -1168,10 +1399,33 @@ object CoreRuntime {
         }
     }
 
-    private suspend fun readRunningMode(client: JsonRpcClient, fallback: ProxyMode): ProxyMode = try {
-        ProxyMode.fromWire(client.call("config.general").jsonObject["mode"]?.jsonPrimitive?.contentOrNull)
+    private suspend fun readGeneral(client: JsonRpcClient): JsonObject? = try {
+        client.call("config.general").jsonObject
     } catch (_: RpcException) {
-        fallback
+        null
+    }
+
+    private fun publishWarnings(warnings: List<CoreWarning>) {
+        allWarnings = warnings
+        // A profile with thousands of outdated keys must not blow up every status broadcast.
+        _status.update { it.copy(warnings = warnings.take(MAX_WARNINGS), warningTotal = warnings.size) }
+    }
+
+    /** Subscribing answers with the current state, so this also returns only once it is known. */
+    private suspend fun refreshEngineLocked(client: JsonRpcClient) {
+        engineStream?.cancel()
+        engineStream = null
+        fun publish(event: Any?) {
+            val status = event as? JsonObject ?: return
+            val engine: EngineInfo = EngineParser.parseEngine(status, configuredListeners)
+            _status.update { it.copy(engine = engine) }
+        }
+        engineStream = client.subscribe(
+            method = "engine.state",
+            onSnapshot = { publish(it) },
+            onEvents = { events, _ -> publish(events.lastOrNull()) },
+            onResync = { engineStream = null },
+        )
     }
 
     private fun readRssBytes(): Long = runCatching {
@@ -1200,6 +1454,7 @@ object CoreRuntime {
         dnsStream = null
         trafficStream = null
         logStream = null
+        engineStream = null
         rpc?.close()
         rpc = null
         try {
@@ -1209,6 +1464,8 @@ object CoreRuntime {
             throw t
         }
         rpc = client
+        // Before anything else, so that the start itself is on record.
+        runCatching { ensureLogWatchLocked(client) }.onFailure { Log.w(TAG, "log.watch failed: ${it.message}") }
         Log.i(TAG, "core.hello succeeded: ${helloInfo?.get("server")}")
         return client
     }
@@ -1252,26 +1509,36 @@ object CoreRuntime {
         }
         val result = client.call("config.apply", applyParams, APPLY_TIMEOUT_MS).jsonObject
         configRunning = true
-        val warnings = parseWarnings(result["warnings"] as? JsonArray)
+        val warnings = EngineParser.parseWarnings(result["warnings"] as? JsonArray)
         Log.i(TAG, "config.apply succeeded with ${warnings.size} warnings")
 
         val override = settings.modeOverride?.takeIf { settings.modeOverrideProfileId == profileId }
-        var mode = readRunningMode(client, currentStatus.mode)
+        val general = readGeneral(client)
+        var mode = general?.get("mode")?.jsonPrimitive?.contentOrNull?.let(ProxyMode::fromWire) ?: currentStatus.mode
         if (override != null && override != mode) {
             client.call("config.patch", buildJsonObject { put("mode", override.wireValue) })
             mode = override
         }
+        val profileIpv6 = general?.get("ipv6")?.jsonPrimitive?.booleanOrNull ?: true
+        val ipv6 = settings.ipv6Mode.resolve(profileIpv6)
+        if (ipv6 != profileIpv6) client.call("config.patch", buildJsonObject { put("ipv6", ipv6) })
 
+        configuredListeners = EngineParser.configuredListeners(
+            general,
+            runCatching { LosslessYamlNodeEditor.parseRootMapStrict(rawYaml) }.getOrNull(),
+        )
+        publishWarnings(warnings)
         _status.update {
             it.copy(
                 profileName = profileName,
                 mode = mode,
                 mitmTrusted = trust.trusted,
-                warnings = warnings,
+                ipv6 = ipv6,
                 lastError = null,
             )
         }
-        return warnings
+        runCatching { refreshEngineLocked(client) }.onFailure { Log.w(TAG, "engine.state failed: ${it.message}") }
+        return warnings.take(MAX_WARNINGS)
     }
 
     private suspend fun ensureConnectionWatchLocked(client: JsonRpcClient, counters: Boolean) {
@@ -1324,7 +1591,7 @@ object CoreRuntime {
     private suspend fun ensureTrafficWatchLocked(client: JsonRpcClient) {
         val intervalMs = when {
             uiVisible.get() -> 1000
-            _status.value.state == VpnRunState.RUNNING -> 2000
+            _status.value.state == VpnRunState.RUNNING || _status.value.localProxy == VpnRunState.RUNNING -> 2000
             else -> 0
         }
         if (intervalMs == trafficIntervalMs && (trafficStream != null || intervalMs == 0)) return
@@ -1348,22 +1615,24 @@ object CoreRuntime {
     }
 
     private suspend fun ensureLogWatchLocked(client: JsonRpcClient) {
-        val wanted = logWatchWanted.get() && uiVisible.get()
-        if (wanted == (logStream != null)) return
-        if (!wanted) {
-            logStream?.cancel()
-            logStream = null
-            return
-        }
+        val level = if (logPageOpen.get() && uiVisible.get()) "debug" else "info"
+        if (logStream != null && level == logLevel) return
+        logStream?.cancel()
+        logStream = null
+        logLevel = level
         logStream = client.subscribe(
             method = "log.watch",
             params = buildJsonObject {
-                put("level", "debug")
+                put("level", level)
                 // The page filters by itself, so the profile's own `log-level` must not hide lines.
                 put("ignoreLogLevel", true)
-                put("maxBatchMs", 250)
+                put("maxBatchMs", if (level == "debug") 250 else 2_000)
             },
             onEvents = { events, dropped -> logs.append(events, dropped) },
+            onResync = {
+                logStream = null
+                syncWatchesAsync()
+            },
         )
     }
 
@@ -1379,18 +1648,6 @@ object CoreRuntime {
 
     private fun updateCounts(newCounts: ObservabilityStore.Counts) {
         _counts.value = newCounts
-    }
-
-    private fun parseWarnings(arr: JsonArray?): List<CoreWarning> {
-        if (arr == null) return emptyList()
-        // A profile with thousands of outdated keys must not blow up every status broadcast.
-        return arr.asSequence().mapNotNull { it as? JsonObject }.take(MAX_WARNINGS).map { obj ->
-            CoreWarning(
-                code = obj["code"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                message = obj["message"]?.jsonPrimitive?.contentOrNull ?: obj.toString(),
-                path = obj["path"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-            )
-        }.toList()
     }
 
     private fun sha256Hex(bytes: ByteArray): String {

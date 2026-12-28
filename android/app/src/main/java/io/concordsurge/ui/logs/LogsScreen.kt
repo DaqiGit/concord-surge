@@ -128,7 +128,7 @@ fun LogsScreen(
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
             when {
                 !connected -> EmptyState("正在连接核心服务", loading = true)
-                logs.isEmpty() -> EmptyState("等待新日志", "只在打开本页时接收，最多保留 500 条")
+                logs.isEmpty() -> EmptyState("等待新日志", "核心启动后持续记录，最多保留 500 条。调试级别只在打开本页时接收")
                 shown.isEmpty() -> EmptyState("没有符合条件的日志", "换一个级别或搜索词试试")
                 else -> SelectionContainer {
                     LazyColumn(

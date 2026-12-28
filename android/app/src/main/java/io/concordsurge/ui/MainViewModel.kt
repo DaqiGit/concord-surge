@@ -10,12 +10,14 @@ import io.concordsurge.data.CaExporter
 import io.concordsurge.data.CoreRepository
 import io.concordsurge.data.InstalledApp
 import io.concordsurge.shared.model.CoreStatus
+import io.concordsurge.shared.model.CoreWarning
 import io.concordsurge.shared.model.DecodeLinksResult
 import io.concordsurge.shared.model.DnsFilterMode
 import io.concordsurge.shared.model.DnsMode
 import io.concordsurge.shared.model.DnsPage
 import io.concordsurge.shared.model.DnsProbeResult
 import io.concordsurge.shared.model.DnsRecord
+import io.concordsurge.shared.model.Ipv6Mode
 import io.concordsurge.shared.model.LogRecord
 import io.concordsurge.shared.model.MemoryBudget
 import io.concordsurge.shared.model.MemorySnapshot
@@ -25,11 +27,14 @@ import io.concordsurge.shared.model.MitmExchangeDetail
 import io.concordsurge.shared.model.MitmExchangeSummary
 import io.concordsurge.shared.model.MitmQueryPage
 import io.concordsurge.shared.model.MitmTrustStatus
+import io.concordsurge.shared.model.NO_LOCAL_PORT
 import io.concordsurge.shared.model.NodeEditData
+import io.concordsurge.shared.model.NodeReferences
 import io.concordsurge.shared.model.OperationResult
 import io.concordsurge.shared.model.PerAppConfig
 import io.concordsurge.shared.model.ProfileItem
 import io.concordsurge.shared.model.ProfileMeta
+import io.concordsurge.shared.model.ProviderListResult
 import io.concordsurge.shared.model.ProxyMode
 import io.concordsurge.shared.model.ProxyOverview
 import io.concordsurge.shared.model.RequestFilterMode
@@ -48,7 +53,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -78,6 +82,7 @@ sealed class OverlayScreen {
 
     data object RulesManager : OverlayScreen()
     data object ProfilesManager : OverlayScreen()
+    data object Providers : OverlayScreen()
     data object PerAppProxy : OverlayScreen()
     data object Logs : OverlayScreen()
     data object Settings : OverlayScreen()
@@ -92,6 +97,14 @@ data class MainUiState(
     val memory: MemorySnapshot = MemorySnapshot(),
     val appPssKb: Int = 0,
     val profileMeta: ProfileMeta = ProfileMeta(),
+    /** Every warning, once asked for; the status carries only the first ones. */
+    val allWarnings: List<CoreWarning>? = null,
+
+    // Starting the VPN or the local proxy
+    val vpnConsentDenied: Boolean = false,
+    val notificationsEnabled: Boolean = true,
+    val localPortPrompt: Boolean = false,
+    val localPortSaving: Boolean = false,
 
     // Requests screen state
     val requestsPage: RequestPage = RequestPage(),
@@ -153,6 +166,10 @@ data class MainUiState(
     val rulesOverview: RulesOverview = RulesOverview(),
     val rulesSaving: Boolean = false,
 
+    // Proxy and rule providers
+    val providers: ProviderListResult? = null,
+    val providersBusy: Boolean = false,
+
     // Multi-profile & subscriptions
     val profiles: List<ProfileItem> = emptyList(),
     val activeProfileId: String = "",
@@ -176,6 +193,22 @@ data class MainUiState(
     val snackbarMessage: String? = null,
 )
 
+/**
+ * Picks the errors nobody was told about yet. Going by their number, a failure that repeats is
+ * announced again, while an error that merely stays in later statuses is not.
+ */
+internal class UnseenErrors {
+    private var lastSeq = 0L
+
+    fun next(status: CoreStatus): String? {
+        // A restarted `:core` counts from the beginning again.
+        if (status.errorSeq == 0L) lastSeq = 0L
+        if (status.errorSeq <= lastSeq) return null
+        lastSeq = status.errorSeq
+        return status.lastError?.takeIf(String::isNotBlank)
+    }
+}
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val repository = CoreRepository(application.applicationContext)
@@ -192,7 +225,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             repository.connected.collect { connected ->
-                _uiState.update { it.copy(ipcConnected = connected) }
+                // A test that was running when the connection broke never reports its end.
+                _uiState.update {
+                    it.copy(ipcConnected = connected, activeDelayRunId = null, testingProxies = emptySet())
+                }
                 if (connected) {
                     refreshAll()
                 }
@@ -201,7 +237,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             repository.status.collect { status ->
-                _uiState.update { it.copy(status = status) }
+                _uiState.update {
+                    val sameWarnings = status.warnings == it.status.warnings && status.warningTotal == it.status.warningTotal
+                    it.copy(status = status, allWarnings = it.allWarnings.takeIf { sameWarnings })
+                }
             }
         }
 
@@ -283,10 +322,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         // A start fails asynchronously in `:core`, long after the request has returned.
         viewModelScope.launch {
-            repository.status
-                .map { if (it.state == VpnRunState.ERROR || !it.lastError.isNullOrBlank()) it.lastError else null }
-                .distinctUntilChanged()
-                .collect { error -> if (error != null) showToast(error) }
+            val unseen = UnseenErrors()
+            repository.status.collect { status -> unseen.next(status)?.let(::showToast) }
         }
     }
 
@@ -350,6 +387,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             OverlayScreen.MitmManager,
             OverlayScreen.RulesManager,
             OverlayScreen.ProfilesManager,
+            OverlayScreen.Providers,
             OverlayScreen.PerAppProxy,
             OverlayScreen.Logs,
             OverlayScreen.Settings,
@@ -375,6 +413,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun openProfilesManager() {
         _uiState.update { it.copy(overlay = OverlayScreen.ProfilesManager) }
         viewModelScope.launch { refreshProfiles() }
+    }
+
+    fun openProviders() {
+        _uiState.update { it.copy(overlay = OverlayScreen.Providers, providers = null) }
+        viewModelScope.launch { refreshProviders() }
+    }
+
+    private suspend fun refreshProviders() {
+        val res = repository.listProviders()
+        _uiState.update { it.copy(providers = res) }
+    }
+
+    private fun changeProviders(operation: suspend () -> OperationResult) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(providersBusy = true) }
+            val res = operation()
+            refreshProviders()
+            refreshProxies()
+            _uiState.update { it.copy(providersBusy = false, snackbarMessage = res.message) }
+        }
+    }
+
+    fun updateProvider(name: String) = changeProviders { repository.updateProvider(name) }
+
+    fun updateAllProviders() = changeProviders { repository.updateAllProviders() }
+
+    fun healthCheckProvider(name: String) = changeProviders { repository.healthCheckProvider(name) }
+
+    fun showAllWarnings() {
+        viewModelScope.launch {
+            val all = repository.fetchWarnings()
+            if (all == null) showToast("读取告警失败") else _uiState.update { it.copy(allWarnings = all) }
+        }
     }
 
     fun openSettings() {
@@ -409,6 +480,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setMemoryBudget(budget: MemoryBudget) = changeSetting { repository.setMemoryBudget(budget) }
 
     fun setDnsMode(mode: DnsMode) = changeSetting { repository.setDnsMode(mode) }
+
+    fun setIpv6Mode(mode: Ipv6Mode) = changeSetting { repository.setIpv6Mode(mode) }
 
     fun setHistoryLimits(maxRequests: Int, maxDns: Int) =
         changeSetting { repository.setHistoryLimits(maxRequests, maxDns) }
@@ -472,6 +545,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     found = false,
                     memberGroups = listOfNotNull(defaultGroup),
                     availableGroups = overview.yamlGroupNames,
+                    yamlParseError = overview.yamlParseError,
                 )
             } else {
                 repository.getNodeEditData(originalName)
@@ -669,6 +743,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Hands over what deleting the node would touch, or null when the profile could not be read. */
+    fun loadNodeReferences(nodeName: String, onLoaded: (NodeReferences?) -> Unit) {
+        viewModelScope.launch { onLoaded(repository.getNodeReferences(nodeName)) }
+    }
+
     fun deleteNode(nodeName: String) {
         viewModelScope.launch {
             val res = repository.deleteNode(nodeName)
@@ -739,10 +818,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // ---- Rules ----
 
-    fun saveRulesList(rules: List<String>) {
+    fun saveRulesList(rules: List<String>, baseDigest: String) {
         viewModelScope.launch {
             _uiState.update { it.copy(rulesSaving = true) }
-            val res = repository.saveRulesList(rules)
+            val res = repository.saveRulesList(rules, baseDigest)
             if (res.ok) {
                 refreshRules()
                 refreshProfiles()
@@ -929,7 +1008,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startVpn() {
+        val state = _uiState.value.status.state
+        if (state != VpnRunState.STOPPED && state != VpnRunState.ERROR) return
         viewModelScope.launch { reportFailure { repository.startVpn() } }
+    }
+
+    fun setVpnConsentDenied(denied: Boolean) {
+        _uiState.update { it.copy(vpnConsentDenied = denied) }
+    }
+
+    fun setNotificationsEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(notificationsEnabled = enabled) }
+    }
+
+    fun toggleLocalProxy(enabled: Boolean) {
+        viewModelScope.launch {
+            if (enabled) startLocalProxy() else showToast(repository.stopLocalProxy().message)
+        }
+    }
+
+    private suspend fun startLocalProxy() {
+        val res = repository.startLocalProxy()
+        if (res.data == NO_LOCAL_PORT) {
+            _uiState.update { it.copy(localPortPrompt = true) }
+        } else {
+            showToast(res.message)
+        }
+    }
+
+    fun closeLocalPortPrompt() {
+        _uiState.update { it.copy(localPortPrompt = false) }
+    }
+
+    fun addLocalPortAndStart(port: Int) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(localPortSaving = true) }
+            val res = repository.setMixedPort(port)
+            _uiState.update { it.copy(localPortSaving = false, localPortPrompt = false) }
+            if (res.ok) startLocalProxy() else showToast(res.message)
+        }
     }
 
     fun stopVpn() {
@@ -987,11 +1104,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val updated = repository.prependRuleAndApply(ruleLine)
             refreshRules()
-            val msg = if (updated?.lastError != null) {
-                "添加规则失败：${updated.lastError}"
-            } else {
-                "已添加规则并生效：$ruleLine"
-            }
+            val error = if (updated == null) "核心服务未连接" else updated.lastError
+            val msg = if (error != null) "添加规则失败：$error" else "已添加规则并生效：$ruleLine"
             _uiState.update { it.copy(snackbarMessage = msg) }
         }
     }
@@ -1116,15 +1230,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val updated = repository.updateMitmConfigAndApply(enable, decryptTls, caFingerprint, hostnames)
             refreshMitmState()
-            _uiState.update {
-                it.copy(
-                    snackbarMessage = if (updated?.lastError != null) {
-                        "MITM 配置失败：${updated.lastError}"
-                    } else {
-                        "MITM 配置已保存并生效"
-                    },
-                )
-            }
+            val error = if (updated == null) "核心服务未连接" else updated.lastError
+            showToast(if (error != null) "MITM 配置失败：$error" else "MITM 配置已保存并生效")
         }
     }
 

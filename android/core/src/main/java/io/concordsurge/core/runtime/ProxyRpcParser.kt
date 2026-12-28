@@ -1,11 +1,14 @@
 package io.concordsurge.core.runtime
 
 import io.concordsurge.core.config.LosslessYamlNodeEditor
+import io.concordsurge.core.config.YamlParseException
+import io.concordsurge.core.config.YamlRuleEditor
 import io.concordsurge.shared.model.ActiveRuleItem
 import io.concordsurge.shared.model.DecodedProxyPreview
 import io.concordsurge.shared.model.ProxyGroupItem
 import io.concordsurge.shared.model.ProxyNodeItem
 import io.concordsurge.shared.model.ProxyOverview
+import io.concordsurge.shared.model.RulesOverview
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -46,8 +49,8 @@ object ProxyRpcParser {
         statesJson: JsonObject?,
         activeYaml: String,
     ): ProxyOverview {
-        val yamlNodes = runCatching { LosslessYamlNodeEditor.extractProxyNodes(activeYaml) }
-            .getOrDefault(emptyList())
+        val parsedNodes = runCatching { LosslessYamlNodeEditor.extractProxyNodes(activeYaml) }
+        val yamlNodes = parsedNodes.getOrDefault(emptyList())
         val yamlByName = yamlNodes.associateBy { it.name }
         val yamlGroupNames = runCatching { LosslessYamlNodeEditor.extractGroupNames(activeYaml) }
             .getOrDefault(emptyList())
@@ -173,8 +176,27 @@ object ProxyRpcParser {
             groups = orderedGroups,
             nodes = mergedNodes,
             yamlGroupNames = yamlGroupNames,
+            yamlParseError = parsedNodes.exceptionOrNull()?.let { it.message ?: "配置 YAML 无法解析" },
         )
     }
+
+    /** The rules in force are shown even when the profile's own list cannot be read. */
+    fun parseRulesOverview(ruleListJson: JsonObject?, activeYaml: String): RulesOverview {
+        val activeRules = parseActiveRules(ruleListJson)
+        return try {
+            val yamlRules = YamlRuleEditor.listRules(activeYaml)
+            RulesOverview(
+                activeRules = activeRules,
+                yamlRules = yamlRules,
+                availableTargets = (LosslessYamlNodeEditor.extractGroupNames(activeYaml) + RULE_TARGETS).distinct(),
+                rulesDigest = YamlRuleEditor.digest(yamlRules),
+            )
+        } catch (e: YamlParseException) {
+            RulesOverview(activeRules = activeRules, yamlParseError = e.message ?: "配置 YAML 无法解析")
+        }
+    }
+
+    private val RULE_TARGETS = listOf("DIRECT", "REJECT", "REJECT-DROP")
 
     fun parseActiveRules(ruleListJson: JsonObject?): List<ActiveRuleItem> {
         val arr = ruleListJson?.get("rules") as? JsonArray ?: return emptyList()

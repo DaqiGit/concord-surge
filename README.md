@@ -16,7 +16,9 @@ This project is licensed under the **GNU General Public License v3.0 or later (G
 - **Profiles and rules** — several profiles, subscriptions, file import, reorderable rules.
 - **Quick Settings tile** — start/stop with live state and profile name; asks for VPN consent when it is missing.
 - **Per-app proxy** — all apps, bypass selected, or only selected. The app itself always stays outside the VPN.
-- **Core log** — last 500 lines, received only while the page is open; level filter, search, copy.
+- **Local proxy without VPN** — serves the profile's `mixed-port` / `port` / `socks-port` / `listeners`, shows the addresses in service and ports that failed to open.
+- **Providers** — list, update and health-check proxy and rule providers.
+- **Core log** — last 500 lines, recorded from the start of the core (debug lines only while the page is open); level filter, search, copy.
 - **Settings** — memory preset (32 / 64 / 128 MB), fake-ip / redir-host, history limits, clear history, reset traffic, always-on VPN.
 
 ## Architecture

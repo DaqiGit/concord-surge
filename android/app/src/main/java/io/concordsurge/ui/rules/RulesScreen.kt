@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -62,21 +63,10 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.concordsurge.shared.model.RuleLine
 import io.concordsurge.shared.model.RulesOverview
+import io.concordsurge.ui.YamlErrorBanner
 import io.concordsurge.ui.requests.MiniTag
-
-private val RULE_TYPES = listOf(
-    "DOMAIN",
-    "DOMAIN-SUFFIX",
-    "DOMAIN-KEYWORD",
-    "IP-CIDR",
-    "IP-CIDR6",
-    "PROCESS-NAME",
-    "RULE-SET",
-    "GEOIP",
-    "GEOSITE",
-    "MATCH",
-)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -84,18 +74,25 @@ fun RulesScreen(
     overview: RulesOverview,
     saving: Boolean,
     onBack: () -> Unit,
-    onSaveRules: (List<String>) -> Unit,
+    onSaveRules: (rules: List<String>, baseDigest: String) -> Unit,
+    onOpenEditor: () -> Unit,
 ) {
     var segment by remember { mutableIntStateOf(0) } // 0 = 编辑规则, 1 = 当前生效规则
     var query by remember { mutableStateOf("") }
-    var dirty by remember { mutableStateOf(false) }
+    // Without the rules of the profile there is nothing an edit could be based on.
+    val parseError = overview.yamlParseError
+    val editable = parseError == null && !saving
 
     val draftRules = remember { mutableStateListOf<String>() }
-    LaunchedEffect(overview.yamlRules) {
+    LaunchedEffect(overview.yamlRules, parseError) {
+        // A failed reload must not take the unsaved edits with it.
+        if (parseError != null) return@LaunchedEffect
         draftRules.clear()
         draftRules.addAll(overview.yamlRules)
-        dirty = false
     }
+    val dirty = parseError == null && draftRules.toList() != overview.yamlRules
+
+    fun save() = onSaveRules(draftRules.toList(), overview.rulesDigest)
 
     var addDialogOpen by remember { mutableStateOf(false) }
     var editingIndex by remember { mutableStateOf<Int?>(null) }
@@ -110,12 +107,12 @@ fun RulesScreen(
                     }
                 },
                 actions = {
-                    IconButton(onClick = { addDialogOpen = true }) {
+                    IconButton(onClick = { addDialogOpen = true }, enabled = editable) {
                         Icon(Icons.Outlined.Add, contentDescription = "添加规则")
                     }
                     if (dirty) {
                         Button(
-                            onClick = { onSaveRules(draftRules.toList()) },
+                            onClick = ::save,
                             enabled = !saving,
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                             modifier = Modifier.padding(end = 8.dp),
@@ -169,6 +166,10 @@ fun RulesScreen(
                     .padding(horizontal = 16.dp, vertical = 6.dp),
             )
 
+            if (parseError != null) {
+                YamlErrorBanner(parseError, onOpenEditor, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+            }
+
             if (dirty && segment == 0) {
                 Surface(
                     color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
@@ -188,7 +189,7 @@ fun RulesScreen(
                             modifier = Modifier.weight(1f),
                         )
                         TextButton(
-                            onClick = { onSaveRules(draftRules.toList()) },
+                            onClick = ::save,
                             enabled = !saving,
                         ) {
                             Text("立即应用")
@@ -205,7 +206,11 @@ fun RulesScreen(
                 if (indexed.isEmpty()) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Text(
-                            text = if (draftRules.isEmpty()) "暂无规则，点右上角 + 添加规则" else "无匹配规则",
+                            text = when {
+                                parseError != null -> "规则没有读出来，可以在「生效规则」查看正在使用的规则"
+                                draftRules.isEmpty() -> "暂无规则，点右上角 + 添加规则"
+                                else -> "无匹配规则"
+                            },
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
@@ -216,7 +221,7 @@ fun RulesScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         itemsIndexed(indexed, key = { _, pair -> "${pair.first}:${pair.second}" }) { _, (origIdx, ruleLine) ->
-                            val parsed = parseRuleParts(ruleLine)
+                            val parsed = remember(ruleLine) { RuleLine.parse(ruleLine) }
                             Card(
                                 shape = RoundedCornerShape(12.dp),
                                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
@@ -253,7 +258,7 @@ fun RulesScreen(
                                         if (parsed.payload.isNotBlank()) {
                                             Spacer(Modifier.height(4.dp))
                                             Text(
-                                                text = parsed.payload,
+                                                text = (listOf(parsed.payload) + parsed.params).joinToString(","),
                                                 style = MaterialTheme.typography.bodySmall,
                                                 fontFamily = FontFamily.Monospace,
                                                 maxLines = 2,
@@ -269,10 +274,9 @@ fun RulesScreen(
                                                 if (origIdx > 0) {
                                                     val item = draftRules.removeAt(origIdx)
                                                     draftRules.add(origIdx - 1, item)
-                                                    dirty = true
                                                 }
                                             },
-                                            enabled = origIdx > 0,
+                                            enabled = editable && origIdx > 0,
                                             modifier = Modifier.size(32.dp),
                                         ) {
                                             Icon(Icons.Outlined.ArrowUpward, "上移", Modifier.size(16.dp))
@@ -282,10 +286,9 @@ fun RulesScreen(
                                                 if (origIdx < draftRules.lastIndex) {
                                                     val item = draftRules.removeAt(origIdx)
                                                     draftRules.add(origIdx + 1, item)
-                                                    dirty = true
                                                 }
                                             },
-                                            enabled = origIdx < draftRules.lastIndex,
+                                            enabled = editable && origIdx < draftRules.lastIndex,
                                             modifier = Modifier.size(32.dp),
                                         ) {
                                             Icon(Icons.Outlined.ArrowDownward, "下移", Modifier.size(16.dp))
@@ -293,6 +296,7 @@ fun RulesScreen(
                                     }
                                     IconButton(
                                         onClick = { editingIndex = origIdx },
+                                        enabled = editable,
                                         modifier = Modifier.size(32.dp),
                                     ) {
                                         Icon(Icons.Outlined.Edit, "编辑", Modifier.size(16.dp))
@@ -300,8 +304,8 @@ fun RulesScreen(
                                     IconButton(
                                         onClick = {
                                             draftRules.removeAt(origIdx)
-                                            dirty = true
                                         },
+                                        enabled = editable,
                                         modifier = Modifier.size(32.dp),
                                     ) {
                                         Icon(
@@ -404,8 +408,7 @@ fun RulesScreen(
                         draftRules.add(line)
                     }
                 }
-                dirty = false
-                onSaveRules(draftRules.toList())
+                save()
             },
         )
     }
@@ -422,36 +425,13 @@ fun RulesScreen(
                 onConfirm = { line, _ ->
                     editingIndex = null
                     draftRules[idx] = line
-                    dirty = false
-                    onSaveRules(draftRules.toList())
+                    save()
                 },
             )
         } else {
             editingIndex = null
         }
     }
-}
-
-private data class ParsedRule(
-    val type: String,
-    val payload: String,
-    val target: String,
-    val extra: String = "",
-)
-
-private fun parseRuleParts(ruleLine: String): ParsedRule {
-    val parts = ruleLine.split(",").map { it.trim() }
-    if (parts.isEmpty()) return ParsedRule("RULE", ruleLine, "")
-    val type = parts[0].uppercase()
-    if (type == "MATCH" || type == "FINAL") {
-        return ParsedRule(type = type, payload = "", target = parts.getOrElse(1) { "" })
-    }
-    return ParsedRule(
-        type = type,
-        payload = parts.getOrElse(1) { "" },
-        target = parts.getOrElse(2) { "" },
-        extra = if (parts.size > 3) parts.drop(3).joinToString(",") else "",
-    )
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -464,68 +444,106 @@ private fun RuleEditorDialog(
     onDismiss: () -> Unit,
     onConfirm: (ruleLine: String, atTop: Boolean) -> Unit,
 ) {
-    val parsed = remember(initialRule) { initialRule?.let(::parseRuleParts) }
+    val parsed = remember(initialRule) { initialRule?.let(RuleLine::parse) }
     var type by remember(initialRule) { mutableStateOf(parsed?.type ?: "DOMAIN-SUFFIX") }
     var payload by remember(initialRule) { mutableStateOf(parsed?.payload.orEmpty()) }
-    var target by remember(initialRule) { mutableStateOf(parsed?.target?.ifBlank { null } ?: availableTargets.firstOrNull().orEmpty()) }
-    var noResolve by remember(initialRule) { mutableStateOf(parsed?.extra?.contains("no-resolve", true) == true) }
+    var target by remember(initialRule) {
+        mutableStateOf(parsed?.target?.ifBlank { null } ?: availableTargets.firstOrNull().orEmpty())
+    }
+    var params by remember(initialRule) { mutableStateOf(parsed?.params.orEmpty()) }
+    // The whole rule as text: for nested expressions, which fields would tear apart.
+    var text by remember(initialRule) { mutableStateOf(initialRule.takeIf { parsed?.textOnly == true }) }
     var atTop by remember { mutableStateOf(true) }
 
     val isMatch = type.equals("MATCH", ignoreCase = true)
+    val types = remember(parsed) { (RuleLine.COMMON_TYPES + listOfNotNull(parsed?.type)).distinct() }
+    val targets = remember(parsed, availableTargets) {
+        (availableTargets + listOfNotNull(parsed?.target?.ifBlank { null })).distinct()
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("规则类型", style = MaterialTheme.typography.labelMedium)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    RULE_TYPES.forEach { t ->
-                        FilterChip(
-                            selected = type.equals(t, ignoreCase = true),
-                            onClick = { type = t },
-                            label = { Text(t) },
-                        )
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                // An existing nested rule keeps its type; switching it would lose the expression.
+                if (parsed?.textOnly != true) {
+                    Text("规则类型", style = MaterialTheme.typography.labelMedium)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        types.forEach { t ->
+                            FilterChip(
+                                selected = type.equals(t, ignoreCase = true),
+                                onClick = {
+                                    type = t
+                                    text = if (RuleLine.isComposite(t)) RuleLine.template(t, target) else null
+                                    if (!RuleLine.takesNoResolve(t)) params = params - "no-resolve"
+                                    if (!RuleLine.takesParams(t)) params = emptyList()
+                                },
+                                label = { Text(t) },
+                            )
+                        }
                     }
                 }
 
-                if (!isMatch) {
+                val currentText = text
+                if (currentText != null) {
                     OutlinedTextField(
-                        value = payload,
-                        onValueChange = { payload = it },
-                        label = { Text("匹配值 (Payload，如 google.com / 192.168.0.0/16)") },
-                        singleLine = true,
+                        value = currentText,
+                        onValueChange = { text = it.replace("\n", "") },
+                        label = { Text("完整规则") },
+                        supportingText = { Text("组合规则只能作为文本编辑，保存时由核心校验") },
+                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                         modifier = Modifier.fillMaxWidth(),
                     )
-                }
-
-                Text("目标策略", style = MaterialTheme.typography.labelMedium)
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    availableTargets.forEach { tgt ->
-                        FilterChip(
-                            selected = target == tgt,
-                            onClick = { target = tgt },
-                            label = { Text(tgt) },
+                } else {
+                    if (!isMatch) {
+                        OutlinedTextField(
+                            value = payload,
+                            onValueChange = { payload = it },
+                            label = { Text("匹配值 (Payload，如 google.com / 192.168.0.0/16)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
                         )
                     }
-                }
 
-                if (type == "IP-CIDR" || type == "IP-CIDR6" || type == "GEOIP") {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                    Text("目标策略", style = MaterialTheme.typography.labelMedium)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Text("附加 no-resolve", style = MaterialTheme.typography.bodySmall)
-                        Switch(checked = noResolve, onCheckedChange = { noResolve = it })
+                        targets.forEach { tgt ->
+                            FilterChip(
+                                selected = target == tgt,
+                                onClick = { target = tgt },
+                                label = { Text(tgt) },
+                            )
+                        }
+                    }
+
+                    if (RuleLine.takesNoResolve(type)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("附加 no-resolve", style = MaterialTheme.typography.bodySmall)
+                            Switch(
+                                checked = "no-resolve" in params,
+                                onCheckedChange = { params = if (it) params + "no-resolve" else params - "no-resolve" },
+                            )
+                        }
+                    }
+                    val others = params - "no-resolve"
+                    if (others.isNotEmpty()) {
+                        Text("其他参数会保留：${others.joinToString(",")}", style = MaterialTheme.typography.bodySmall)
                     }
                 }
 
@@ -542,27 +560,13 @@ private fun RuleEditorDialog(
             }
         },
         confirmButton = {
-            val valid = target.isNotBlank() && (isMatch || payload.isNotBlank())
-            Button(
-                enabled = valid,
-                onClick = {
-                    val line = if (isMatch) {
-                        "MATCH,${target.trim()}"
-                    } else {
-                        buildString {
-                            append(type.trim())
-                            append(',')
-                            append(payload.trim())
-                            append(',')
-                            append(target.trim())
-                            if (noResolve && (type == "IP-CIDR" || type == "IP-CIDR6" || type == "GEOIP")) {
-                                append(",no-resolve")
-                            }
-                        }
-                    }
-                    onConfirm(line, atTop)
-                },
-            ) { Text("确定") }
+            val line = text?.trim() ?: RuleLine.format(type, payload, target, params)
+            val valid = if (text != null) {
+                RuleLine.parse(line).let { it.type.isNotEmpty() && it.target.isNotEmpty() }
+            } else {
+                target.isNotBlank() && (isMatch || payload.isNotBlank())
+            }
+            Button(enabled = valid, onClick = { onConfirm(line, atTop) }) { Text("确定") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("取消") }

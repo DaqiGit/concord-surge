@@ -10,8 +10,12 @@ import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -31,6 +35,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -47,7 +53,14 @@ class ConcordVpnService : VpnService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val uidPackageCache = ConcurrentHashMap<Int, String>()
 
+    private val networks = UnderlyingNetworks<Network>()
+
+    @Volatile
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    /** What the TUN in place was built with; null without one. */
+    @Volatile
+    private var tunnelIpv6: Boolean? = null
     private var notificationJob: Job? = null
 
     private val connectivityManager: ConnectivityManager? by lazy {
@@ -88,23 +101,37 @@ class ConcordVpnService : VpnService() {
         CoreRuntime.attachContext(this)
         ensureNotificationChannel()
         current = this
+        serviceScope.launch {
+            // Another profile, or the setting, may turn IPv6 on or off under a running tunnel.
+            CoreRuntime.status.map { it.ipv6 }.distinctUntilChanged().collect { ipv6 ->
+                if (tunnelIpv6 != null && tunnelIpv6 != ipv6) reloadTunnel()
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         lastStartId = startId
         if (intent?.action == ACTION_STOP) {
-            request(Target.STOPPED)
+            request(Target.STOPPED, stopLocalProxy = true)
             return START_NOT_STICKY
+        }
+        if (intent?.action == ACTION_LOCAL_PROXY) {
+            startForegroundCompat(currentNotification())
+            holdLocalProxy()
+            // A null intent after a restart means the VPN, so this wish has to be delivered again.
+            return if (wantsVpn) START_STICKY else START_REDELIVER_INTENT
         }
         // ACTION_START, the system's always-on start, or a restart after the process was killed.
         startForegroundCompat(currentNotification())
+        CoreRuntime.markStarting()
+        CoreRuntime.onServiceReached()
         request(Target.RUNNING)
         return START_STICKY
     }
 
     override fun onRevoke() {
         Log.i(TAG, "VPN permission revoked by system")
-        request(Target.STOPPED)
+        request(Target.STOPPED, reason = "VPN 已被其他代理应用接管或系统撤销")
     }
 
     override fun onDestroy() {
@@ -112,7 +139,7 @@ class ConcordVpnService : VpnService() {
         unregisterNetworkMonitor()
         serviceScope.cancel()
         // The system can destroy the service without asking it to stop first.
-        CoreRuntime.detachTunAsync()
+        CoreRuntime.shutDownAsync()
         super.onDestroy()
     }
 
@@ -129,17 +156,54 @@ class ConcordVpnService : VpnService() {
      * and the system. Each one only records what is wanted; the work is done one at a time and looks
      * at the latest wish, so they can neither overlap nor finish in the wrong order.
      */
-    private fun request(wanted: Target, reload: Boolean = false) {
+    private fun request(
+        wanted: Target,
+        reload: Boolean = false,
+        stopLocalProxy: Boolean = false,
+        reason: String? = null,
+    ) {
         target = wanted
         serviceScope.launch {
             transitions.withLock {
                 val running = CoreRuntime.status.value.state == VpnRunState.RUNNING
                 when (target) {
                     Target.RUNNING -> if (!running || reload) startTunnel()
-                    Target.STOPPED -> stopTunnel()
+                    Target.STOPPED -> {
+                        if (stopLocalProxy) {
+                            runCatching { CoreRuntime.stopLocalProxy() }
+                                .onFailure { Log.w(TAG, "stopLocalProxy failed: ${it.message}") }
+                        }
+                        stopTunnel()
+                        // Last, or stopping would clear it.
+                        if (reason != null) CoreRuntime.reportError(reason)
+                    }
                 }
             }
         }
+    }
+
+    val wantsVpn: Boolean
+        get() = target == Target.RUNNING
+
+    /** Keeps the process in the foreground for the local ports, and opens them after a restart. */
+    private fun holdLocalProxy() {
+        serviceScope.launch {
+            transitions.withLock {
+                val failure = runCatching { CoreRuntime.startLocalProxy() }
+                    .fold({ if (it.ok) null else it.message }, { it.message ?: "启动本地代理失败" })
+                if (failure != null) {
+                    CoreRuntime.reportError(failure)
+                    leaveForegroundIfIdle()
+                } else {
+                    registerNetworkMonitor()
+                    startNotificationUpdater()
+                }
+            }
+        }
+    }
+
+    private fun releaseIfIdle() {
+        serviceScope.launch { transitions.withLock { leaveForegroundIfIdle() } }
     }
 
     /** Builds a new TUN with the current per-app settings; Android swaps it in for the old one. */
@@ -150,37 +214,34 @@ class ConcordVpnService : VpnService() {
     private suspend fun startTunnel() {
         var tun: ParcelFileDescriptor? = null
         try {
-            val addresses = mutableListOf("$TUN_IPV4_ADDRESS/$TUN_IPV4_PREFIX")
+            // Load the profile before the TUN exists: until Concord reads from it, a TUN swallows
+            // all traffic of the device. It also decides about IPv6.
+            val ipv6 = CoreRuntime.ensureConfigRunning().ipv6
+            val plan = TunPlan.of(ipv6)
             val builder = Builder()
                 .setSession("Concord Surge")
                 .setMtu(TUN_MTU)
-                .addAddress(TUN_IPV4_ADDRESS, TUN_IPV4_PREFIX)
-                .addRoute("0.0.0.0", 0)
                 .addDnsServer(TUN_DNS_IPV4)
                 .setBlocking(false)
-            val ipv6Added = runCatching {
-                builder.addAddress(TUN_IPV6_ADDRESS, TUN_IPV6_PREFIX)
-                builder.addRoute("::", 0)
-            }.isSuccess
-            if (ipv6Added) addresses.add("$TUN_IPV6_ADDRESS/$TUN_IPV6_PREFIX")
+            plan.addresses.forEach { builder.addAddress(it.address, it.length) }
+            plan.routes.forEach { builder.addRoute(it.address, it.length) }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 builder.setMetered(false)
             }
             applyPerAppPlan(builder)
 
-            // Load the profile before the TUN exists: until Concord reads from it, a TUN swallows
-            // all traffic of the device.
-            CoreRuntime.ensureConfigRunning()
             tun = checkNotNull(builder.establish()) { "系统未授权 VPN，请在应用内重新授权" }
             val established = tun
             CoreRuntime.attachTun(
                 takeFd = established::detachFd,
                 platformHost = platformHost,
                 mtu = TUN_MTU,
-                addresses = addresses,
+                addresses = plan.addresses.map { it.toString() },
                 dnsServers = listOf(TUN_DNS_IPV4),
             )
+            tunnelIpv6 = ipv6
             registerNetworkMonitor()
+            applyUnderlyingNetworks()
             startNotificationUpdater()
         } catch (e: CancellationException) {
             runCatching { tun?.close() }
@@ -190,9 +251,11 @@ class ConcordVpnService : VpnService() {
             // A no-op once Concord has taken the descriptor over.
             runCatching { tun?.close() }
             // On a failed reload the previous TUN may still be attached.
+            target = Target.STOPPED
+            tunnelIpv6 = null
             CoreRuntime.detachTun()
             CoreRuntime.reportStartFailure(t.message ?: "启动 VPN 失败")
-            leaveForeground()
+            leaveForegroundIfIdle()
         }
     }
 
@@ -210,13 +273,19 @@ class ConcordVpnService : VpnService() {
     }
 
     private suspend fun stopTunnel() {
-        unregisterNetworkMonitor()
+        tunnelIpv6 = null
         runCatching { CoreRuntime.detachTun() }
             .onFailure { Log.w(TAG, "detachTun failed: ${it.message}") }
-        leaveForeground()
+        leaveForegroundIfIdle()
     }
 
-    private fun leaveForeground() {
+    /** Neither the VPN nor the local proxy may lose the service while the other one still runs. */
+    private fun leaveForegroundIfIdle() {
+        if (target == Target.RUNNING) return
+        if (CoreRuntime.status.value.localProxy == VpnRunState.RUNNING) {
+            startNotificationUpdater()
+            return
+        }
         unregisterNetworkMonitor()
         notificationJob?.cancel()
         notificationJob = null
@@ -225,29 +294,94 @@ class ConcordVpnService : VpnService() {
         stopSelfResult(lastStartId)
     }
 
+    /**
+     * Follows the physical network. The default network would be this very VPN whenever this app is
+     * not excluded from it.
+     */
     private fun registerNetworkMonitor() {
         if (networkCallback != null) return
         val cm = connectivityManager ?: return
+        val exclusive = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
         val callback = object : ConnectivityManager.NetworkCallback() {
+            private var reported: Network? = null
+
             override fun onAvailable(network: Network) {
-                val dns = cm.getLinkProperties(network)?.extractDnsAddresses()
-                CoreRuntime.updateNetworkAsync(dnsServers = dns, interfaceChanged = true)
+                networks.available(network, exclusive)
+                onNetworksChanged()
+            }
+
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                if (networks.update(network, capabilities.toInfo())) onNetworksChanged()
             }
 
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                val dns = linkProperties.extractDnsAddresses()
-                CoreRuntime.updateNetworkAsync(dnsServers = dns, interfaceChanged = false)
+                if (network != networks.best) return
+                CoreRuntime.updateNetworkAsync(linkProperties.extractDnsAddresses(), interfaceChanged = false)
+            }
+
+            override fun onLost(network: Network) {
+                networks.lost(network)
+                onNetworksChanged()
+            }
+
+            private fun onNetworksChanged() {
+                if (networkCallback !== this) return
+                applyUnderlyingNetworks()
+                val best = networks.best
+                if (best == reported) return
+                reported = best
+                if (best == null) return
+                val dns = cm.getLinkProperties(best)?.extractDnsAddresses()
+                CoreRuntime.updateNetworkAsync(dnsServers = dns, interfaceChanged = true)
             }
         }
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        networks.clear()
+        networkCallback = callback
         runCatching {
-            cm.registerDefaultNetworkCallback(callback)
-            networkCallback = callback
-        }.onFailure { Log.w(TAG, "registerDefaultNetworkCallback failed: ${it.message}") }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                cm.registerBestMatchingNetworkCallback(request, callback, Handler(Looper.getMainLooper()))
+            } else {
+                cm.registerNetworkCallback(request, callback)
+            }
+        }.onFailure {
+            networkCallback = null
+            Log.w(TAG, "Watching the network failed: ${it.message}")
+        }
     }
+
+    /** Tells Android what the VPN runs on: it derives metering, validation and "connected" from it. */
+    private fun applyUnderlyingNetworks() {
+        if (tunnelIpv6 == null) return
+        val ranked = networks.ranked
+        // Before the first report nothing is known, which is not the same as being offline.
+        if (ranked.isEmpty() && !hadNetwork) return
+        hadNetwork = true
+        runCatching { setUnderlyingNetworks(ranked.toTypedArray()) }
+            .onFailure { Log.w(TAG, "setUnderlyingNetworks failed: ${it.message}") }
+    }
+
+    @Volatile
+    private var hadNetwork = false
+
+    private fun NetworkCapabilities.toInfo() = UnderlyingNetworks.Info(
+        validated = hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+        transport = when {
+            hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> UnderlyingNetworks.Transport.ETHERNET
+            hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> UnderlyingNetworks.Transport.WIFI
+            hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> UnderlyingNetworks.Transport.CELLULAR
+            else -> UnderlyingNetworks.Transport.OTHER
+        },
+    )
 
     private fun unregisterNetworkMonitor() {
         val cb = networkCallback ?: return
         networkCallback = null
+        hadNetwork = false
+        networks.clear()
         runCatching { connectivityManager?.unregisterNetworkCallback(cb) }
     }
 
@@ -264,7 +398,8 @@ class ConcordVpnService : VpnService() {
             combine(CoreRuntime.traffic, CoreRuntime.status) { _, _ -> }
                 .conflate()
                 .collect {
-                    if (CoreRuntime.status.value.state == VpnRunState.RUNNING) {
+                    val status = CoreRuntime.status.value
+                    if (status.state == VpnRunState.RUNNING || status.localProxy == VpnRunState.RUNNING) {
                         manager.notify(NOTIFICATION_ID, currentNotification())
                     }
                     delay(NOTIFICATION_INTERVAL_MS)
@@ -274,7 +409,12 @@ class ConcordVpnService : VpnService() {
 
     private fun currentNotification(): Notification {
         val status = CoreRuntime.status.value
-        if (status.state != VpnRunState.RUNNING) return buildNotification("Concord Surge 正在启动", null)
+        if (status.state != VpnRunState.RUNNING) {
+            if (status.localProxy != VpnRunState.RUNNING || target == Target.RUNNING) {
+                return buildNotification("Concord Surge 正在启动", null)
+            }
+            return buildNotification("本地代理 · ${status.profileName}", CoreRuntime.traffic.value)
+        }
         return buildNotification("${status.profileName} · ${status.mode.label}", CoreRuntime.traffic.value)
     }
 
@@ -347,18 +487,34 @@ class ConcordVpnService : VpnService() {
         private const val MAX_UID_CACHE_SIZE = 512
 
         const val TUN_MTU = 9000
-        const val TUN_IPV4_ADDRESS = "172.19.0.1"
-        const val TUN_IPV4_PREFIX = 30
-        const val TUN_IPV6_ADDRESS = "fdfe:dcba:9876::1"
-        const val TUN_IPV6_PREFIX = 126
         const val TUN_DNS_IPV4 = "172.19.0.2"
 
         const val ACTION_START = "io.concordsurge.core.action.START_VPN"
         const val ACTION_STOP = "io.concordsurge.core.action.STOP_VPN"
 
+        private const val ACTION_LOCAL_PROXY = "io.concordsurge.core.action.LOCAL_PROXY"
+
+        /** Does nothing when the VPN is already on or on its way. */
         fun startService(context: Context) {
+            if (!CoreRuntime.markStarting()) return
             val intent = Intent(context, ConcordVpnService::class.java).apply { action = ACTION_START }
-            context.startForegroundService(intent)
+            try {
+                context.startForegroundService(intent)
+            } catch (t: Throwable) {
+                CoreRuntime.reportStartFailure("系统拒绝启动 VPN 服务：${t.message}")
+                throw t
+            }
+        }
+
+        fun holdLocalProxy(context: Context) {
+            context.startForegroundService(
+                Intent(context, ConcordVpnService::class.java).apply { action = ACTION_LOCAL_PROXY },
+            )
+        }
+
+        /** After the local proxy stopped. */
+        fun releaseIfIdle() {
+            current?.releaseIfIdle()
         }
 
         /** Lives in the same process as every caller, so no intent (and no background limit) is needed. */
@@ -369,7 +525,9 @@ class ConcordVpnService : VpnService() {
         private val transitions = Mutex()
 
         fun requestStop() {
-            current?.request(Target.STOPPED)
+            val service = current
+            // Without a service nothing would ever end a start that got stuck on its way there.
+            if (service != null) service.request(Target.STOPPED) else CoreRuntime.shutDownAsync()
         }
 
         private fun formatRate(bps: Long): String {

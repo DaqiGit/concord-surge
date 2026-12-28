@@ -59,35 +59,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import io.concordsurge.core.config.LosslessYamlNodeEditor
 import io.concordsurge.shared.model.NodeEditData
+import io.concordsurge.ui.YamlErrorBanner
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-
-private enum class ProxyProtocol(val wireType: String, val label: String, val defaultPort: Int) {
-    SNELL("snell", "Snell", 443),
-    VLESS("vless", "VLESS", 443),
-    HYSTERIA2("hysteria2", "Hysteria2", 443),
-    TROJAN("trojan", "Trojan", 443),
-    SS("ss", "Shadowsocks", 8388),
-    VMESS("vmess", "VMess", 443),
-    TUIC("tuic", "TUIC", 443),
-    WIREGUARD("wireguard", "WireGuard", 51820),
-    NAIVE("naive", "NaiveProxy", 443),
-    HTTP("http", "HTTP", 8080),
-    SOCKS5("socks5", "SOCKS5", 1080),
-    ;
-
-    companion object {
-        fun fromWire(raw: String?): ProxyProtocol =
-            entries.firstOrNull { it.wireType.equals(raw?.trim(), ignoreCase = true) }
-                ?: if (raw.equals("shadowsocks", true)) SS else SNELL
-    }
-}
 
 /**
  * Lossless node editor supporting 11 protocols + `表单 ↔ YAML` escape hatch.
@@ -120,9 +94,12 @@ fun NodeEditorScreen(
     val fields = remember { mutableStateMapOf<String, String>() }
     val boolFields = remember { mutableStateMapOf<String, Boolean>() }
     val touchedKeys = remember { mutableStateMapOf<String, Boolean>() }
+    val form = remember { NodeForm(fields, boolFields, touchedKeys) }
     val selectedGroups = remember { mutableStateMapOf<String, Boolean>() }
     var rawYamlText by remember { mutableStateOf("") }
     var editedInYaml by remember { mutableStateOf(false) }
+    // The type of a node that has no form; it is edited as YAML and never shown as another protocol.
+    var unsupportedType by remember { mutableStateOf<String?>(null) }
     var switchError by remember { mutableStateOf<String?>(null) }
 
     // Seed editor state when NodeEditData finishes loading.
@@ -130,9 +107,7 @@ fun NodeEditorScreen(
         if (loading) return@LaunchedEffect
         editedInYaml = false
         switchError = null
-        fields.clear()
-        boolFields.clear()
-        touchedKeys.clear()
+        unsupportedType = null
         selectedGroups.clear()
         editData.availableGroups.forEach { g ->
             selectedGroups[g] = g in editData.memberGroups
@@ -140,31 +115,25 @@ fun NodeEditorScreen(
 
         if (editData.found) {
             rawYamlText = editData.rawYaml
-            val obj = runCatching { json.parseToJsonElement(editData.jsonObject).jsonObject }.getOrNull()
-            if (obj != null) {
-                protocol = ProxyProtocol.fromWire(obj.str("type"))
-                seedFormFromJsonObject(obj, fields, boolFields)
+            val node = runCatching { json.parseToJsonElement(editData.jsonObject).jsonObject }.getOrNull()
+            val known = ProxyProtocol.fromWire(node?.str("type"))
+            if (node != null && known != null) {
+                protocol = known
+                form.load(node)
+            } else {
+                unsupportedType = node?.str("type") ?: "未知"
+                yamlMode = true
             }
         } else {
             protocol = ProxyProtocol.SNELL
-            fields["name"] = ""
-            fields["server"] = ""
-            fields["port"] = protocol.defaultPort.toString()
-            fields["version"] = "5"
-            boolFields["udp"] = true
+            form.startNew(protocol)
             rawYamlText = starterSingleNodeYaml(protocol)
         }
     }
 
-    fun setField(key: String, value: String) {
-        fields[key] = value
-        touchedKeys[key] = true
-    }
+    fun setField(key: String, value: String) = form.setField(key, value)
 
-    fun setBool(key: String, value: Boolean) {
-        boolFields[key] = value
-        touchedKeys[key] = true
-    }
+    fun setBool(key: String, value: Boolean) = form.setBool(key, value)
 
     fun currentTargetGroups(): List<String> =
         editData.availableGroups.filter { selectedGroups[it] == true }
@@ -177,25 +146,19 @@ fun NodeEditorScreen(
         }
         if (editedInYaml) {
             // The stored node lacks what was typed as YAML, so save the text plus the form's edits.
-            val (patch, removed) = buildLosslessPatch(true, protocol, fields, boolFields, touchedKeys.keys)
+            val (patch, removed) = form.patch(isEditing = true, protocol = protocol)
             runCatching {
                 LosslessYamlNodeEditor.patchNodeYaml(
                     rawYamlText,
-                    json.parseToJsonElement(patch).jsonObject,
+                    patch,
                     removed.toSet(),
                 )
             }.onSuccess { onSaveYaml(originalName, it, groups) }
                 .onFailure { switchError = it.message }
             return
         }
-        val (patchJson, removedKeys) = buildLosslessPatch(
-            isEditing = isEditing,
-            protocol = protocol,
-            fields = fields,
-            boolFields = boolFields,
-            touchedKeys = touchedKeys.keys,
-        )
-        onSavePatch(originalName, patchJson, removedKeys, groups)
+        val (patch, removedKeys) = form.patch(isEditing, protocol)
+        onSavePatch(originalName, patch.toString(), removedKeys, groups)
     }
 
     Scaffold(
@@ -213,17 +176,11 @@ fun NodeEditorScreen(
                             switchError = null
                             if (!yamlMode) {
                                 // Take the form's edits along; unknown fields stay in the text.
-                                val (patch, removed) = buildLosslessPatch(
-                                    isEditing = isEditing || editedInYaml,
-                                    protocol = protocol,
-                                    fields = fields,
-                                    boolFields = boolFields,
-                                    touchedKeys = touchedKeys.keys,
-                                )
+                                val (patch, removed) = form.patch(isEditing || editedInYaml, protocol)
                                 runCatching {
                                     LosslessYamlNodeEditor.patchNodeYaml(
                                         nodeYaml = if (isEditing || editedInYaml) rawYamlText else "",
-                                        patch = json.parseToJsonElement(patch).jsonObject,
+                                        patch = patch,
                                         removedKeys = removed.toSet(),
                                     )
                                 }.onSuccess {
@@ -233,13 +190,17 @@ fun NodeEditorScreen(
                             } else {
                                 runCatching { LosslessYamlNodeEditor.nodeYamlToJson(rawYamlText) }
                                     .onSuccess { node ->
-                                        fields.clear()
-                                        boolFields.clear()
-                                        touchedKeys.clear()
-                                        protocol = ProxyProtocol.fromWire(node.str("type"))
-                                        seedFormFromJsonObject(node, fields, boolFields)
-                                        editedInYaml = true
-                                        yamlMode = false
+                                        val type = node.str("type")
+                                        val known = ProxyProtocol.fromWire(type)
+                                        unsupportedType = if (known == null) type ?: "未知" else null
+                                        if (known == null) {
+                                            switchError = "表单不支持 ${type ?: "未指定的"} 协议，请继续用 YAML 编辑"
+                                        } else {
+                                            protocol = known
+                                            form.load(node)
+                                            editedInYaml = true
+                                            yamlMode = false
+                                        }
                                     }
                                     .onFailure { switchError = "YAML 无法解析，修正后才能切回表单：${it.message}" }
                             }
@@ -255,7 +216,7 @@ fun NodeEditorScreen(
                     }
                     Button(
                         onClick = ::handleSave,
-                        enabled = !loading && !saving,
+                        enabled = !loading && !saving && editData.yamlParseError == null,
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                         modifier = Modifier.padding(end = 8.dp),
                     ) {
@@ -284,6 +245,9 @@ fun NodeEditorScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            editData.yamlParseError?.let { error ->
+                item { YamlErrorBanner(error, onOpenEditor = null) }
+            }
             val shownError = switchError ?: saveError
             if (!shownError.isNullOrBlank()) {
                 item {
@@ -317,6 +281,13 @@ fun NodeEditorScreen(
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
                             )
+                            unsupportedType?.let {
+                                Text(
+                                    text = "协议：$it（没有对应的表单，请直接编辑 YAML）",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
                             Text(
                                 text = "可以修改表单里没有的字段，保存前会先校验。",
                                 style = MaterialTheme.typography.bodySmall,
@@ -352,25 +323,8 @@ fun NodeEditorScreen(
                                 FilterChip(
                                     selected = protocol == p,
                                     onClick = {
+                                        form.switchProtocol(from = protocol, to = p)
                                         protocol = p
-                                        touchedKeys["type"] = true
-                                        if (!isEditing) {
-                                            fields["port"] = p.defaultPort.toString()
-                                            if (p == ProxyProtocol.SNELL && fields["version"].isNullOrBlank()) {
-                                                fields["version"] = "5"
-                                            }
-                                            if (p == ProxyProtocol.SS && fields["cipher"].isNullOrBlank()) {
-                                                fields["cipher"] = "2022-blake3-aes-128-gcm"
-                                            }
-                                            if (p == ProxyProtocol.VMESS) {
-                                                if (fields["alterId"].isNullOrBlank()) fields["alterId"] = "0"
-                                                if (fields["cipher"].isNullOrBlank()) fields["cipher"] = "auto"
-                                            }
-                                            if (p == ProxyProtocol.TUIC && fields["congestion-controller"].isNullOrBlank()) {
-                                                fields["congestion-controller"] = "bbr"
-                                            }
-                                            rawYamlText = starterSingleNodeYaml(p)
-                                        }
                                     },
                                     label = { Text(p.label) },
                                 )
@@ -412,15 +366,15 @@ fun NodeEditorScreen(
                                     OptionChipsRow(
                                         label = "Snell 版本",
                                         options = listOf("1", "2", "3", "4", "5", "6"),
-                                        selected = fields["version"].orEmpty().ifBlank { "5" },
+                                        selected = fields["version"].orEmpty().ifBlank { "1" },
                                         onSelect = { setField("version", it) },
                                     )
-                                    EditorSwitchRow("UDP 转发", boolFields["udp"] ?: true) { setBool("udp", it) }
+                                    EditorSwitchRow("UDP 转发", boolFields["udp"] ?: false) { setBool("udp", it) }
                                 }
 
                                 ProxyProtocol.VLESS -> {
                                     EditorTextField("UUID", fields["uuid"].orEmpty()) { setField("uuid", it) }
-                                    EditorSwitchRow("启用 TLS", boolFields["tls"] ?: true) { setBool("tls", it) }
+                                    EditorSwitchRow("启用 TLS", boolFields["tls"] ?: false) { setBool("tls", it) }
                                     EditorTextField("SNI / Servername", fields["servername"].orEmpty()) { setField("servername", it) }
                                     OptionChipsRow(
                                         label = "Flow",
@@ -467,7 +421,7 @@ fun NodeEditorScreen(
                                     )
                                     EditorTextField("自定义 Cipher（可选）", fields["cipher"].orEmpty()) { setField("cipher", it) }
                                     EditorTextField("Password", fields["password"].orEmpty()) { setField("password", it) }
-                                    EditorSwitchRow("UDP 转发", boolFields["udp"] ?: true) { setBool("udp", it) }
+                                    EditorSwitchRow("UDP 转发", boolFields["udp"] ?: false) { setBool("udp", it) }
                                 }
 
                                 ProxyProtocol.VMESS -> {
@@ -602,7 +556,7 @@ fun NodeEditorScreen(
                                             EditorSwitchRow("跳过证书校验", boolFields["skip-cert-verify"] ?: false) {
                                                 setBool("skip-cert-verify", it)
                                             }
-                                            EditorSwitchRow("UDP 转发", boolFields["udp"] ?: true) { setBool("udp", it) }
+                                            EditorSwitchRow("UDP 转发", boolFields["udp"] ?: false) { setBool("udp", it) }
                                         }
 
                                         ProxyProtocol.HYSTERIA2 -> {
@@ -631,7 +585,7 @@ fun NodeEditorScreen(
                                             EditorTextField("gRPC Service Name", fields["grpc-opts.grpc-service-name"].orEmpty()) {
                                                 setField("grpc-opts.grpc-service-name", it)
                                             }
-                                            EditorSwitchRow("UDP 转发", boolFields["udp"] ?: true) { setBool("udp", it) }
+                                            EditorSwitchRow("UDP 转发", boolFields["udp"] ?: false) { setBool("udp", it) }
                                         }
 
                                         ProxyProtocol.SS -> {
@@ -657,7 +611,7 @@ fun NodeEditorScreen(
                                             EditorSwitchRow("跳过证书校验", boolFields["skip-cert-verify"] ?: false) {
                                                 setBool("skip-cert-verify", it)
                                             }
-                                            EditorSwitchRow("UDP 转发", boolFields["udp"] ?: true) { setBool("udp", it) }
+                                            EditorSwitchRow("UDP 转发", boolFields["udp"] ?: false) { setBool("udp", it) }
                                         }
 
                                         ProxyProtocol.TUIC -> {
@@ -683,8 +637,8 @@ fun NodeEditorScreen(
                                             EditorTextField("Reserved（逗号分隔 3 字节，如 1,2,3）", fields["reserved"].orEmpty()) {
                                                 setField("reserved", it)
                                             }
-                                            EditorSwitchRow("UDP 转发", boolFields["udp"] ?: true) { setBool("udp", it) }
-                                            EditorSwitchRow("远端 DNS 解析 (remote-dns-resolve)", boolFields["remote-dns-resolve"] ?: true) {
+                                            EditorSwitchRow("UDP 转发", boolFields["udp"] ?: false) { setBool("udp", it) }
+                                            EditorSwitchRow("远端 DNS 解析 (remote-dns-resolve)", boolFields["remote-dns-resolve"] ?: false) {
                                                 setBool("remote-dns-resolve", it)
                                             }
                                         }
@@ -697,7 +651,7 @@ fun NodeEditorScreen(
                                         }
 
                                         ProxyProtocol.HTTP, ProxyProtocol.SOCKS5 -> {
-                                            EditorSwitchRow("UDP 转发", boolFields["udp"] ?: true) { setBool("udp", it) }
+                                            EditorSwitchRow("UDP 转发", boolFields["udp"] ?: false) { setBool("udp", it) }
                                         }
                                     }
                                 }
@@ -797,136 +751,6 @@ private fun OptionChipsRow(
         }
     }
 }
-
-private fun seedFormFromJsonObject(
-    obj: JsonObject,
-    fields: MutableMap<String, String>,
-    boolFields: MutableMap<String, Boolean>,
-) {
-    val stringKeys = listOf(
-        "name", "server", "port", "psk", "version", "mode", "userkey",
-        "uuid", "servername", "flow", "network", "client-fingerprint",
-        "password", "sni", "obfs", "obfs-password", "up", "down", "ports",
-        "cipher", "plugin", "alterId", "congestion-controller", "udp-relay-mode",
-        "ip", "ipv6", "private-key", "public-key", "mtu", "username",
-    )
-    stringKeys.forEach { k ->
-        obj.str(k)?.let { fields[k] = it }
-    }
-    listOf("udp", "tls", "skip-cert-verify", "remote-dns-resolve").forEach { k ->
-        obj[k]?.jsonPrimitive?.booleanOrNull?.let { boolFields[k] = it }
-    }
-    (obj["reserved"] as? JsonArray)?.let { arr ->
-        fields["reserved"] = arr.mapNotNull { runCatching { it.jsonPrimitive.content }.getOrNull() }.joinToString(",")
-    }
-    (obj["obfs-opts"] as? JsonObject)?.let { sub ->
-        sub.str("mode")?.let { fields["obfs-opts.mode"] = it }
-        sub.str("host")?.let { fields["obfs-opts.host"] = it }
-    }
-    (obj["reality-opts"] as? JsonObject)?.let { sub ->
-        sub.str("public-key")?.let { fields["reality-opts.public-key"] = it }
-        sub.str("short-id")?.let { fields["reality-opts.short-id"] = it }
-    }
-    (obj["ws-opts"] as? JsonObject)?.let { sub ->
-        sub.str("path")?.let { fields["ws-opts.path"] = it }
-        (sub["headers"] as? JsonObject)?.str("Host")?.let { fields["ws-opts.headers.Host"] = it }
-    }
-    (obj["grpc-opts"] as? JsonObject)?.let { sub ->
-        sub.str("grpc-service-name")?.let { fields["grpc-opts.grpc-service-name"] = it }
-    }
-    (obj["plugin-opts"] as? JsonObject)?.let { sub ->
-        sub.str("mode")?.let { fields["plugin-opts.mode"] = it }
-        sub.str("host")?.let { fields["plugin-opts.host"] = it }
-    }
-}
-
-private val INT_KEYS = setOf("port", "version", "alterId", "mtu")
-
-private fun buildLosslessPatch(
-    isEditing: Boolean,
-    protocol: ProxyProtocol,
-    fields: Map<String, String>,
-    boolFields: Map<String, Boolean>,
-    touchedKeys: Set<String>,
-): Pair<String, List<String>> {
-    val root = LinkedHashMap<String, Any>()
-    val removed = mutableListOf<String>()
-
-    fun putNested(path: String, value: Any) {
-        val parts = path.split('.')
-        if (parts.size == 1) {
-            root[parts[0]] = value
-            return
-        }
-        var cur: MutableMap<String, Any> = root
-        for (i in 0 until parts.lastIndex) {
-            @Suppress("UNCHECKED_CAST")
-            val next = cur.getOrPut(parts[i]) { LinkedHashMap<String, Any>() } as MutableMap<String, Any>
-            cur = next
-        }
-        cur[parts.last()] = value
-    }
-
-    if (!isEditing) {
-        root["type"] = protocol.wireType
-        fields.forEach { (k, raw) ->
-            val v = raw.trim()
-            if (v.isEmpty()) return@forEach
-            putTypedValue(k, v, ::putNested)
-        }
-        boolFields.forEach { (k, v) -> putNested(k, v) }
-    } else {
-        if ("type" in touchedKeys) {
-            root["type"] = protocol.wireType
-        }
-        for (k in touchedKeys) {
-            if (k == "type") continue
-            if (k in boolFields) {
-                putNested(k, boolFields[k] == true)
-            } else {
-                val v = fields[k]?.trim().orEmpty()
-                if (v.isEmpty()) {
-                    removed.add(k)
-                } else {
-                    putTypedValue(k, v, ::putNested)
-                }
-            }
-        }
-    }
-
-    return toJsonElement(root).toString() to removed
-}
-
-private fun putTypedValue(key: String, value: String, putNested: (String, Any) -> Unit) {
-    if (key in INT_KEYS) {
-        putNested(key, value.toIntOrNull() ?: value)
-    } else if (key == "reserved") {
-        val ints = value.split(",").mapNotNull { it.trim().toIntOrNull() }
-        if (ints.isNotEmpty()) putNested(key, ints)
-    } else {
-        putNested(key, value)
-    }
-}
-
-@Suppress("UNCHECKED_CAST")
-private fun toJsonElement(v: Any): JsonElement = when (v) {
-    is Boolean -> JsonPrimitive(v)
-    is Number -> JsonPrimitive(v)
-    is String -> JsonPrimitive(v)
-    is List<*> -> JsonArray(v.mapNotNull { it?.let(::toJsonElement) })
-    is Map<*, *> -> JsonObject(
-        buildMap {
-            for ((k, item) in v) {
-                if (k != null && item != null) put(k.toString(), toJsonElement(item))
-            }
-        },
-    )
-
-    else -> JsonPrimitive(v.toString())
-}
-
-private fun JsonObject.str(key: String): String? =
-    runCatching { this[key]?.jsonPrimitive?.content }.getOrNull()?.takeIf { it != "null" }
 
 private fun starterSingleNodeYaml(protocol: ProxyProtocol): String = when (protocol) {
     ProxyProtocol.SNELL -> """
