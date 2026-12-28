@@ -184,17 +184,17 @@ private fun MitmConfigSubTab(
         // 1. Master Controls + Memory Pool Progress Bars
         item {
             MitmCard {
-                Text("抓包总控与内存池", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Text("抓包开关", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(10.dp))
 
                 ToggleRow(
-                    title = "实时 MITM 抓包记录 (mitmCapture)",
-                    subtitle = "零重载即时开关，关闭自动清空捕获池释放内存",
+                    title = "记录抓包内容",
+                    subtitle = "立即生效，关闭后清空已抓内容并释放内存",
                     checked = state.status.mitmCapture,
                     onCheckedChange = onToggleCapture,
                 )
                 ToggleRow(
-                    title = "启用 MITM 引擎 (mitm.enable)",
+                    title = "启用 MITM",
                     subtitle = "拦截匹配 hostname 的 HTTP/HTTPS 流量",
                     checked = enableDraft,
                     onCheckedChange = {
@@ -203,7 +203,7 @@ private fun MitmConfigSubTab(
                     },
                 )
                 ToggleRow(
-                    title = "解密 HTTPS (mitm.decrypt-tls)",
+                    title = "解密 HTTPS",
                     subtitle = "仅当系统已信任 CA 时生效，未信任时自动直通保护连接",
                     checked = decryptDraft,
                     onCheckedChange = {
@@ -214,13 +214,13 @@ private fun MitmConfigSubTab(
 
                 Spacer(Modifier.height(10.dp))
                 BudgetUsageBar(
-                    label = "MITM 捕获池 (captureBytes)",
+                    label = "请求记录占用",
                     used = state.memory.mitmCaptureBytes ?: 0L,
                     limit = state.memory.mitmCaptureLimitBytes ?: 8_388_608L,
                 )
                 Spacer(Modifier.height(8.dp))
                 BudgetUsageBar(
-                    label = "MITM 正文池 (bodyBytes)",
+                    label = "正文占用",
                     used = state.memory.mitmBodyPoolBytes ?: 0L,
                     limit = state.memory.mitmBodyPoolLimitBytes ?: 8_388_608L,
                 )
@@ -468,7 +468,7 @@ private fun MitmConfigSubTab(
                     },
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text("保存 MITM 配置并热重载")
+                    Text("保存并生效")
                 }
             }
         }

@@ -66,6 +66,7 @@ class ProfileStore(private val profilesDir: File) {
                 return
             }
         }
+        if (recoverIndexLocked()) return
 
         // Migrate Stage 1/2 single `active.yaml` if present; otherwise seed starter template.
         val initialYaml = if (legacyActiveYaml.exists()) {
@@ -81,9 +82,29 @@ class ProfileStore(private val profilesDir: File) {
         val id = "default"
         val file = profileFile(id)
         val bytes = initialYaml.toByteArray(Charsets.UTF_8)
-        file.writeBytes(bytes)
+        file.writeAtomically(bytes)
         val entry = buildEntry(id = id, name = initialName, sourceUrl = null, bytes = bytes, yaml = initialYaml)
         writeIndexLocked(ProfileStoreIndex(activeId = id, profiles = listOf(entry)))
+    }
+
+    /**
+     * Rebuilds the index from the profile files on disk when it is unreadable or names a missing
+     * active profile, instead of replacing every profile with the starter template.
+     */
+    private fun recoverIndexLocked(): Boolean {
+        val known = readIndexLocked().profiles.associateBy { it.id }
+        val entries = profilesDir.listFiles().orEmpty()
+            .filter { PROFILE_FILE.matches(it.name) }
+            .sortedBy { it.name }
+            .map { file ->
+                val id = file.name.removeSuffix(".yaml")
+                known[id] ?: file.readBytes().let { bytes ->
+                    buildEntry(id, file.name, sourceUrl = null, bytes = bytes, yaml = bytes.toString(Charsets.UTF_8))
+                }
+            }
+        if (entries.isEmpty()) return false
+        writeIndexLocked(ProfileStoreIndex(activeId = entries.first().id, profiles = entries))
+        return true
     }
 
     fun listProfiles(): Pair<String, List<ProfileItem>> = synchronized(lock) {
@@ -144,7 +165,7 @@ class ProfileStore(private val profilesDir: File) {
         val id = "p_${UUID.randomUUID().toString().replace("-", "").take(10)}"
         val cleanName = name.trim().ifEmpty { "新配置.yaml" }
         val bytes = yamlContent.toByteArray(Charsets.UTF_8)
-        profileFile(id).writeBytes(bytes)
+        profileFile(id).writeAtomically(bytes)
         val entry = buildEntry(id = id, name = cleanName, sourceUrl = sourceUrl?.trim()?.ifEmpty { null }, bytes = bytes, yaml = yamlContent)
         val nextActive = if (activate) id else idx.activeId
         writeIndexLocked(idx.copy(activeId = nextActive, profiles = idx.profiles + entry))
@@ -162,7 +183,7 @@ class ProfileStore(private val profilesDir: File) {
         val existing = idx.profiles.firstOrNull { it.id == profileId }
             ?: throw IllegalArgumentException("配置不存在: $profileId")
         val bytes = yamlContent.toByteArray(Charsets.UTF_8)
-        profileFile(profileId).writeBytes(bytes)
+        profileFile(profileId).writeAtomically(bytes)
         val updated = buildEntry(
             id = profileId,
             name = newName?.trim()?.ifEmpty { existing.name } ?: existing.name,
@@ -295,7 +316,7 @@ class ProfileStore(private val profilesDir: File) {
     }
 
     private fun writeIndexLocked(index: ProfileStoreIndex) {
-        indexFile.writeText(json.encodeToString(index))
+        indexFile.writeAtomically(json.encodeToString(index).toByteArray())
     }
 
     private fun readSelectionsLocked(): SelectionsFile {
@@ -305,21 +326,26 @@ class ProfileStore(private val profilesDir: File) {
     }
 
     private fun writeSelectionsLocked(file: SelectionsFile) {
-        selectionsFile.writeText(json.encodeToString(file))
+        selectionsFile.writeAtomically(json.encodeToString(file).toByteArray())
     }
 
     private fun sha256Hex(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
     companion object {
+        private val PROFILE_FILE = Regex("(default|p_[0-9a-f]+)\\.yaml")
+
         /**
          * Clean ready-to-use Clash YAML template with `PROXY` (`select`) & `Auto` (`url-test`)
          * groups plus standard private/CN/global routing rules so users can add a manual node
          * and immediately browse.
          */
+        /**
+         * Deliberately opens no local port: the VPN does not need one, and the usual 7890 would
+         * fight over it with any other proxy app on the device.
+         */
         fun blankProfileYaml(): String =
             """
-            mixed-port: 7890
             allow-lan: false
             mode: rule
             log-level: info
@@ -338,14 +364,6 @@ class ProfileStore(private val profilesDir: File) {
             mitm:
               enable: false
               decrypt-tls: false
-              limits:
-                capture-entries: 500
-                capture-bytes: 8388608
-                max-body-size: 2097152
-                body-buffer: 8388608
-                certificate-cache: 256
-                script-concurrency: 2
-                script-memory: 25165824
             proxies: []
             proxy-groups:
               - name: PROXY

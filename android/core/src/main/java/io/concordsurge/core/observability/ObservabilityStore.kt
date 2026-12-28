@@ -3,6 +3,7 @@ package io.concordsurge.core.observability
 import io.concordsurge.shared.model.ConnectionEndInfo
 import io.concordsurge.shared.model.ConnectionFailureInfo
 import io.concordsurge.shared.model.ConnectionTiming
+import io.concordsurge.shared.model.CoreSettings
 import io.concordsurge.shared.model.DnsFilterMode
 import io.concordsurge.shared.model.DnsPage
 import io.concordsurge.shared.model.DnsRecord
@@ -22,8 +23,8 @@ import kotlinx.serialization.json.longOrNull
  * connections and closed request/DNS history (since Concord itself does not retain history).
  */
 class ObservabilityStore(
-    private val maxRequests: Int = DEFAULT_MAX_REQUESTS,
-    private val maxDns: Int = DEFAULT_MAX_DNS,
+    private var maxRequests: Int = CoreSettings.DEFAULT_HISTORY,
+    private var maxDns: Int = CoreSettings.DEFAULT_HISTORY,
 ) {
     private val lock = Any()
 
@@ -40,17 +41,24 @@ class ObservabilityStore(
         val activeConnections: Int,
         val recentRequests: Int,
         val recentDns: Int,
+        /** Moves with every change: once the rings are full the sizes alone stand still. */
+        val revision: Long = 0L,
     )
 
-    fun counts(): Counts = synchronized(lock) {
-        Counts(
-            activeConnections = active.size,
-            recentRequests = active.size + closedHistory.size,
-            recentDns = dnsHistory.size,
-        )
+    private var revision = 0L
+
+    fun counts(): Counts = synchronized(lock) { countsLocked() }
+
+    fun setLimits(maxRequests: Int, maxDns: Int): Counts = synchronized(lock) {
+        this.maxRequests = maxRequests
+        this.maxDns = maxDns
+        evictClosedLocked()
+        evictDnsLocked()
+        changedLocked()
     }
 
     fun applyConnectionSnapshot(snapshot: JsonElement?): Counts = synchronized(lock) {
+        val previous = LinkedHashMap(active)
         active.clear()
         val connections = (snapshot as? JsonObject)?.get("connections") as? JsonArray
         if (connections != null) {
@@ -60,7 +68,16 @@ class ObservabilityStore(
                 active[record.id] = record
             }
         }
-        snapshotCountsLocked()
+        // Connections that ended while nobody was subscribed belong in the history.
+        val now = System.currentTimeMillis()
+        for ((id, record) in previous) {
+            if (id in active) continue
+            closedHistory.addLast(
+                record.copy(active = false, end = record.end ?: ConnectionEndInfo(endedAt = now)),
+            )
+        }
+        evictClosedLocked()
+        changedLocked()
     }
 
     /**
@@ -121,7 +138,7 @@ class ObservabilityStore(
             evictClosedLocked()
         }
 
-        snapshotCountsLocked()
+        changedLocked()
     }
 
     fun appendDnsEntries(entries: List<JsonElement>): Counts = synchronized(lock) {
@@ -130,10 +147,8 @@ class ObservabilityStore(
             val rec = parseDnsEntry(obj) ?: continue
             dnsHistory.addLast(rec)
         }
-        while (dnsHistory.size > maxDns) {
-            dnsHistory.removeFirst()
-        }
-        snapshotCountsLocked()
+        evictDnsLocked()
+        changedLocked()
     }
 
     fun getRequestById(id: Long): RequestRecord? = synchronized(lock) {
@@ -245,7 +260,11 @@ class ObservabilityStore(
     fun clearHistory(): Counts = synchronized(lock) {
         closedHistory.clear()
         dnsHistory.clear()
-        snapshotCountsLocked()
+        changedLocked()
+    }
+
+    private fun evictDnsLocked() {
+        while (dnsHistory.size > maxDns) dnsHistory.removeFirst()
     }
 
     private fun evictClosedLocked() {
@@ -255,10 +274,16 @@ class ObservabilityStore(
         }
     }
 
-    private fun snapshotCountsLocked(): Counts = Counts(
+    private fun changedLocked(): Counts {
+        revision++
+        return countsLocked()
+    }
+
+    private fun countsLocked(): Counts = Counts(
         activeConnections = active.size,
         recentRequests = active.size + closedHistory.size,
         recentDns = dnsHistory.size,
+        revision = revision,
     )
 
     private fun matchesFilterMode(rec: RequestRecord, mode: RequestFilterMode): Boolean =
@@ -308,8 +333,6 @@ class ObservabilityStore(
     }
 
     companion object {
-        const val DEFAULT_MAX_REQUESTS: Int = 2000
-        const val DEFAULT_MAX_DNS: Int = 2000
 
         fun parseConnectionInfo(obj: JsonObject, isActive: Boolean): RequestRecord? {
             val id = obj.long("id") ?: return null

@@ -118,12 +118,14 @@ class JsonRpcClientTest {
             assertEquals(1, snapshots.size)
 
             // Push an $/event batch and verify automatic $/credit replenishment.
-            transport.emit("""{"method":"$/event","params":{"sub":7,"events":[{"opened":[{"id":2}]}],"dropped":0}}""")
+            transport.emit("""{"method":"$/event","params":{"sub":7,"seq":1,"data":[{"opened":[{"id":2}]}]}}""")
             waitUntil { receivedEvents.size == 1 && transport.sentFrames.any { it["method"]?.jsonPrimitive?.content == "$/credit" } }
 
             val creditFrame = transport.sentFrames.first { it["method"]?.jsonPrimitive?.content == "$/credit" }
             assertEquals(7, creditFrame["params"]?.jsonObject?.get("sub")?.jsonPrimitive?.int)
             assertEquals(1, creditFrame["params"]?.jsonObject?.get("n")?.jsonPrimitive?.int)
+
+            assertEquals(listOf("opened"), receivedEvents.single().jsonObject.keys.toList())
 
             // Push $/resync and verify callback fires.
             transport.emit("""{"method":"$/resync","params":{"sub":7}}""")
@@ -143,6 +145,71 @@ class JsonRpcClientTest {
                         it["params"]?.jsonObject?.get("sub")?.jsonPrimitive?.int == 8
                 },
             )
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun eventsSentRightAfterTheSubscribeReplyAreDelivered() = runBlocking {
+        val transport = FakeTransport { fake, req ->
+            val id = req["id"]?.jsonPrimitive?.content ?: return@FakeTransport
+            when (req["method"]?.jsonPrimitive?.content) {
+                "core.hello" -> fake.emit("""{"id":$id,"result":{"protocol":1}}""")
+                "connection.watch" -> {
+                    fake.emit("""{"id":$id,"result":{"sub":7,"snapshot":{"n":0}}}""")
+                    repeat(20) { fake.emit("""{"method":"$/event","params":{"sub":7,"seq":${it + 1},"data":[{"n":${it + 1}}]}}""") }
+                }
+            }
+        }
+        val client = JsonRpcClient(transport, dispatcher = Dispatchers.Default)
+        try {
+            client.openAndHello()
+            val seen = CopyOnWriteArrayList<Int>()
+            fun number(e: JsonElement?) = e!!.jsonObject.getValue("n").jsonPrimitive.int
+            client.subscribe(
+                method = "connection.watch",
+                onSnapshot = { seen.add(number(it)) },
+                onEvents = { events, _ -> events.forEach { seen.add(number(it)) } },
+            )
+            waitUntil { seen.size == 21 }
+            assertEquals((0..20).toList(), seen.toList())
+            waitUntil { transport.sentFrames.count { it["method"]?.jsonPrimitive?.content == "$/credit" } == 20 }
+            assertEquals(20, transport.sentFrames.count { it["method"]?.jsonPrimitive?.content == "$/credit" })
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun timeoutIsAnRpcErrorAndNotACancellation() = runBlocking {
+        val transport = FakeTransport { fake, req ->
+            if (req["method"]?.jsonPrimitive?.content == "core.hello") {
+                fake.emit("""{"id":${req["id"]},"result":{}}""")
+            }
+        }
+        val client = JsonRpcClient(transport, dispatcher = Dispatchers.Default)
+        try {
+            client.openAndHello()
+            val error = runCatching { client.call("proxy.groups", timeoutMs = 50) }.exceptionOrNull()
+            assertEquals("timeout", (error as RpcException).kind)
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun aSessionClosedByTheCoreIsNoLongerOpen() = runBlocking {
+        val transport = FakeTransport { fake, req ->
+            fake.emit("""{"id":${req["id"]},"result":{}}""")
+        }
+        val client = JsonRpcClient(transport, dispatcher = Dispatchers.Default)
+        try {
+            client.openAndHello()
+            assertTrue(client.isOpen())
+            transport.close(42L)
+            assertEquals(false, client.isOpen())
+            assertTrue(runCatching { client.call("core.stats") }.exceptionOrNull() is RpcException)
         } finally {
             client.close()
         }

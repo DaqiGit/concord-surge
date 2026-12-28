@@ -1,11 +1,9 @@
 package io.concordsurge.core.service
 
-import android.app.ActivityManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
-import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -18,18 +16,24 @@ import android.os.ParcelFileDescriptor
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.getSystemService
+import io.concordsurge.core.R
 import io.concordsurge.core.jni.ConcordPlatformHost
 import io.concordsurge.core.runtime.CoreRuntime
+import io.concordsurge.core.settings.PerAppPlan
 import io.concordsurge.shared.model.TrafficSnapshot
 import io.concordsurge.shared.model.VpnRunState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.URI
@@ -45,7 +49,6 @@ class ConcordVpnService : VpnService() {
 
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var notificationJob: Job? = null
-    private var memoryPollJob: Job? = null
 
     private val connectivityManager: ConnectivityManager? by lazy {
         getSystemService<ConnectivityManager>()
@@ -84,101 +87,94 @@ class ConcordVpnService : VpnService() {
         super.onCreate()
         CoreRuntime.attachContext(this)
         ensureNotificationChannel()
+        current = this
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_STOP -> {
-                serviceScope.launch { stopTunnelInternal() }
-                return START_NOT_STICKY
-            }
-
-            ACTION_START, SERVICE_INTERFACE, null -> {
-                startForegroundCompat(buildNotification("正在启动 Concord 内核…", null))
-                serviceScope.launch { startTunnelInternal() }
-                return START_STICKY
-            }
+        lastStartId = startId
+        if (intent?.action == ACTION_STOP) {
+            request(Target.STOPPED)
+            return START_NOT_STICKY
         }
-        return START_NOT_STICKY
+        // ACTION_START, the system's always-on start, or a restart after the process was killed.
+        startForegroundCompat(currentNotification())
+        request(Target.RUNNING)
+        return START_STICKY
     }
 
     override fun onRevoke() {
         Log.i(TAG, "VPN permission revoked by system")
-        serviceScope.launch { stopTunnelInternal() }
+        request(Target.STOPPED)
     }
 
     override fun onDestroy() {
+        if (current === this) current = null
         unregisterNetworkMonitor()
-        notificationJob?.cancel()
-        memoryPollJob?.cancel()
         serviceScope.cancel()
+        // The system can destroy the service without asking it to stop first.
+        CoreRuntime.detachTunAsync()
         super.onDestroy()
     }
 
-    override fun onLowMemory() {
-        super.onLowMemory()
-        CoreRuntime.setPressureAsync(PRESSURE_RELAY)
-        serviceScope.launch { CoreRuntime.releaseMemory() }
+    private enum class Target { RUNNING, STOPPED }
+
+    @Volatile
+    private var target = Target.STOPPED
+
+    @Volatile
+    private var lastStartId = 0
+
+    /**
+     * Start, stop and reload can arrive in quick succession from the tile, the notification, the UI
+     * and the system. Each one only records what is wanted; the work is done one at a time and looks
+     * at the latest wish, so they can neither overlap nor finish in the wrong order.
+     */
+    private fun request(wanted: Target, reload: Boolean = false) {
+        target = wanted
+        serviceScope.launch {
+            transitions.withLock {
+                val running = CoreRuntime.status.value.state == VpnRunState.RUNNING
+                when (target) {
+                    Target.RUNNING -> if (!running || reload) startTunnel()
+                    Target.STOPPED -> stopTunnel()
+                }
+            }
+        }
     }
 
-    @Suppress("DEPRECATION")
-    override fun onTrimMemory(level: Int) {
-        super.onTrimMemory(level)
-        val pressure = when (level) {
-            ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> PRESSURE_NO_SCRIPTS
-            ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW,
-            ComponentCallbacks2.TRIM_MEMORY_MODERATE -> PRESSURE_NO_BODIES
-
-            ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL,
-            ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> PRESSURE_RELAY
-
-            else -> PRESSURE_NONE
-        }
-        if (pressure != PRESSURE_NONE) {
-            CoreRuntime.setPressureAsync(pressure)
-            serviceScope.launch { CoreRuntime.releaseMemory() }
-        }
+    /** Builds a new TUN with the current per-app settings; Android swaps it in for the old one. */
+    fun reloadTunnel() {
+        if (target == Target.RUNNING) request(Target.RUNNING, reload = true)
     }
 
-    private suspend fun startTunnelInternal() {
-        if (CoreRuntime.status.value.state == VpnRunState.RUNNING) {
-            return
-        }
-        val builder = Builder()
-            .setSession("Concord Surge")
-            .setMtu(TUN_MTU)
-            .addAddress(TUN_IPV4_ADDRESS, TUN_IPV4_PREFIX)
-            .addRoute("0.0.0.0", 0)
-            .addDnsServer(TUN_DNS_IPV4)
-            .setBlocking(false)
-
-        val addresses = mutableListOf("$TUN_IPV4_ADDRESS/$TUN_IPV4_PREFIX")
-        val ipv6Added = runCatching {
-            builder.addAddress(TUN_IPV6_ADDRESS, TUN_IPV6_PREFIX)
-            builder.addRoute("::", 0)
-            true
-        }.getOrDefault(false)
-        if (ipv6Added) {
-            addresses.add("$TUN_IPV6_ADDRESS/$TUN_IPV6_PREFIX")
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            builder.setMetered(false)
-        }
-        runCatching { builder.addDisallowedApplication(packageName) }
-            .onFailure { Log.w(TAG, "Failed to exclude self package: ${it.message}") }
-
-        val pfd: ParcelFileDescriptor = builder.establish() ?: run {
-            Log.e(TAG, "VpnService.Builder.establish() returned null (missing user consent?)")
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return
-        }
-
-        val fd = pfd.detachFd()
+    private suspend fun startTunnel() {
+        var tun: ParcelFileDescriptor? = null
         try {
+            val addresses = mutableListOf("$TUN_IPV4_ADDRESS/$TUN_IPV4_PREFIX")
+            val builder = Builder()
+                .setSession("Concord Surge")
+                .setMtu(TUN_MTU)
+                .addAddress(TUN_IPV4_ADDRESS, TUN_IPV4_PREFIX)
+                .addRoute("0.0.0.0", 0)
+                .addDnsServer(TUN_DNS_IPV4)
+                .setBlocking(false)
+            val ipv6Added = runCatching {
+                builder.addAddress(TUN_IPV6_ADDRESS, TUN_IPV6_PREFIX)
+                builder.addRoute("::", 0)
+            }.isSuccess
+            if (ipv6Added) addresses.add("$TUN_IPV6_ADDRESS/$TUN_IPV6_PREFIX")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                builder.setMetered(false)
+            }
+            applyPerAppPlan(builder)
+
+            // Load the profile before the TUN exists: until Concord reads from it, a TUN swallows
+            // all traffic of the device.
+            CoreRuntime.ensureConfigRunning()
+            tun = checkNotNull(builder.establish()) { "系统未授权 VPN，请在应用内重新授权" }
+            val established = tun
             CoreRuntime.attachTun(
-                fd = fd,
+                takeFd = established::detachFd,
                 platformHost = platformHost,
                 mtu = TUN_MTU,
                 addresses = addresses,
@@ -186,25 +182,47 @@ class ConcordVpnService : VpnService() {
             )
             registerNetworkMonitor()
             startNotificationUpdater()
-            startMitmMemoryPoller()
+        } catch (e: CancellationException) {
+            runCatching { tun?.close() }
+            throw e
         } catch (t: Throwable) {
-            Log.e(TAG, "Failed to attach TUN to Concord: ${t.message}", t)
-            runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            Log.e(TAG, "Failed to start the VPN: ${t.message}", t)
+            // A no-op once Concord has taken the descriptor over.
+            runCatching { tun?.close() }
+            // On a failed reload the previous TUN may still be attached.
+            CoreRuntime.detachTun()
+            CoreRuntime.reportStartFailure(t.message ?: "启动 VPN 失败")
+            leaveForeground()
         }
     }
 
-    private suspend fun stopTunnelInternal() {
+    private fun applyPerAppPlan(builder: Builder) {
+        val plan = PerAppPlan.resolve(
+            config = CoreRuntime.settings().perApp,
+            ownPackage = packageName,
+            isInstalled = { pkg -> runCatching { packageManager.getApplicationInfo(pkg, 0) }.isSuccess },
+        )
+        when (plan) {
+            is PerAppPlan.Disallow -> plan.packages.forEach(builder::addDisallowedApplication)
+            is PerAppPlan.Allow -> plan.packages.forEach(builder::addAllowedApplication)
+            PerAppPlan.NothingSelected -> error("分应用代理设为「仅代理所选」，但没有选中任何已安装的应用")
+        }
+    }
+
+    private suspend fun stopTunnel() {
+        unregisterNetworkMonitor()
+        runCatching { CoreRuntime.detachTun() }
+            .onFailure { Log.w(TAG, "detachTun failed: ${it.message}") }
+        leaveForeground()
+    }
+
+    private fun leaveForeground() {
         unregisterNetworkMonitor()
         notificationJob?.cancel()
         notificationJob = null
-        memoryPollJob?.cancel()
-        memoryPollJob = null
-        runCatching { CoreRuntime.detachTun() }
-            .onFailure { Log.w(TAG, "detachTun failed: ${it.message}") }
         stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        // Does nothing when another start has been delivered in the meantime.
+        stopSelfResult(lastStartId)
     }
 
     private fun registerNetworkMonitor() {
@@ -243,35 +261,21 @@ class ConcordVpnService : VpnService() {
         notificationJob?.cancel()
         val manager = getSystemService<NotificationManager>() ?: return
         notificationJob = serviceScope.launch {
-            CoreRuntime.traffic.collectLatest { snap ->
-                val status = CoreRuntime.status.value
-                val title = "Concord Surge · ${status.mode.label} · ${status.profileName}"
-                manager.notify(NOTIFICATION_ID, buildNotification(title, snap))
-            }
+            combine(CoreRuntime.traffic, CoreRuntime.status) { _, _ -> }
+                .conflate()
+                .collect {
+                    if (CoreRuntime.status.value.state == VpnRunState.RUNNING) {
+                        manager.notify(NOTIFICATION_ID, currentNotification())
+                    }
+                    delay(NOTIFICATION_INTERVAL_MS)
+                }
         }
     }
 
-    private fun startMitmMemoryPoller() {
-        memoryPollJob?.cancel()
-        val am = getSystemService<ActivityManager>() ?: return
-        val memInfo = ActivityManager.MemoryInfo()
-        memoryPollJob = serviceScope.launch {
-            CoreRuntime.status.collectLatest { st ->
-                while (st.mitmCapture && st.state == VpnRunState.RUNNING) {
-                    am.getMemoryInfo(memInfo)
-                    val level = when {
-                        memInfo.lowMemory -> PRESSURE_NO_BODIES
-                        memInfo.availMem < memInfo.threshold * 2 -> PRESSURE_NO_SCRIPTS
-                        else -> PRESSURE_NONE
-                    }
-                    CoreRuntime.setPressureAsync(level)
-                    if (level >= PRESSURE_NO_BODIES) {
-                        CoreRuntime.releaseMemory()
-                    }
-                    delay(MEMORY_POLL_INTERVAL_MS)
-                }
-            }
-        }
+    private fun currentNotification(): Notification {
+        val status = CoreRuntime.status.value
+        if (status.state != VpnRunState.RUNNING) return buildNotification("Concord Surge 正在启动", null)
+        return buildNotification("${status.profileName} · ${status.mode.label}", CoreRuntime.traffic.value)
     }
 
     private fun ensureNotificationChannel() {
@@ -310,17 +314,23 @@ class ConcordVpnService : VpnService() {
         val contentText = if (traffic != null) {
             "↑ ${formatRate(traffic.upBps)}   ↓ ${formatRate(traffic.downBps)}"
         } else {
-            "正在连接代理内核…"
+            "正在加载配置"
         }
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_vp_phone_call)
+            .setSmallIcon(R.drawable.ic_concord_status)
             .setContentTitle(title)
             .setContentText(contentText)
             .setOngoing(true)
+            .setContentIntent(openAppIntent())
             .setOnlyAlertOnce(true)
             .addAction(0, "断开", stopPending)
             .build()
     }
+
+    private fun openAppIntent(): PendingIntent? =
+        packageManager.getLaunchIntentForPackage(packageName)?.let {
+            PendingIntent.getActivity(this, 2, it, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        }
 
     private fun parseSocketAddress(address: String): InetSocketAddress {
         val uri = URI("tcp://$address")
@@ -333,13 +343,8 @@ class ConcordVpnService : VpnService() {
         private const val TAG = "ConcordVpnService"
         private const val CHANNEL_ID = "concord_vpn_status"
         private const val NOTIFICATION_ID = 1001
-        private const val MEMORY_POLL_INTERVAL_MS = 15_000L
+        private const val NOTIFICATION_INTERVAL_MS = 1_000L
         private const val MAX_UID_CACHE_SIZE = 512
-
-        private const val PRESSURE_NONE = 0
-        private const val PRESSURE_NO_SCRIPTS = 1
-        private const val PRESSURE_NO_BODIES = 2
-        private const val PRESSURE_RELAY = 3
 
         const val TUN_MTU = 9000
         const val TUN_IPV4_ADDRESS = "172.19.0.1"
@@ -356,9 +361,15 @@ class ConcordVpnService : VpnService() {
             context.startForegroundService(intent)
         }
 
-        fun stopService(context: Context) {
-            val intent = Intent(context, ConcordVpnService::class.java).apply { action = ACTION_STOP }
-            context.startService(intent)
+        /** Lives in the same process as every caller, so no intent (and no background limit) is needed. */
+        @Volatile
+        var current: ConcordVpnService? = null
+            private set
+
+        private val transitions = Mutex()
+
+        fun requestStop() {
+            current?.request(Target.STOPPED)
         }
 
         private fun formatRate(bps: Long): String {

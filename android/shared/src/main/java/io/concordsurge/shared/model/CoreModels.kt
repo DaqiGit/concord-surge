@@ -72,7 +72,6 @@ data class CoreWarning(
     val code: String = "",
     val message: String = "",
     val path: String = "",
-    val detail: String = "",
 )
 
 @Serializable

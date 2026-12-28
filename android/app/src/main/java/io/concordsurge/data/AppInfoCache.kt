@@ -1,6 +1,9 @@
 package io.concordsurge.data
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
@@ -10,12 +13,15 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.text.Collator
 
 data class AppVisualInfo(
     val packageName: String,
     val label: String,
     val icon: ImageBitmap?,
 )
+
+data class InstalledApp(val packageName: String, val label: String, val system: Boolean)
 
 /**
  * Bounded LRU cache for Android App display labels and downscaled 48x48 icons.
@@ -47,6 +53,25 @@ class AppInfoCache(private val context: Context) {
         }
         cache.put(packageName, loaded)
         return loaded
+    }
+
+    /** Every installed app that can reach the network, without icons (those load as rows appear). */
+    suspend fun listInstalled(): List<InstalledApp> = withContext(Dispatchers.IO) {
+        val pm = context.packageManager
+        pm.getInstalledPackages(PackageManager.GET_PERMISSIONS)
+            .asSequence()
+            .filter { it.packageName != context.packageName }
+            .filter { Manifest.permission.INTERNET in it.requestedPermissions.orEmpty() }
+            .mapNotNull { pkg ->
+                val app = pkg.applicationInfo ?: return@mapNotNull null
+                InstalledApp(
+                    packageName = pkg.packageName,
+                    label = app.loadLabel(pm).toString().ifBlank { pkg.packageName },
+                    system = app.flags and ApplicationInfo.FLAG_SYSTEM != 0,
+                )
+            }
+            .sortedWith(compareBy(Collator.getInstance(), InstalledApp::label))
+            .toList()
     }
 
     private fun drawableToSmallImageBitmap(drawable: Drawable, sizePx: Int): ImageBitmap? {

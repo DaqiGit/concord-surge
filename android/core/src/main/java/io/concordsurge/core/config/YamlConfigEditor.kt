@@ -1,5 +1,13 @@
 package io.concordsurge.core.config
 
+import io.concordsurge.core.config.YamlBlocks.findBlockEnd
+import io.concordsurge.core.config.YamlBlocks.findTopLevelKey
+import io.concordsurge.core.config.YamlBlocks.isBlankOrComment
+import io.concordsurge.core.config.YamlBlocks.leadingSpaces
+import io.concordsurge.core.config.YamlBlocks.normalizeLines
+import io.concordsurge.core.config.YamlBlocks.valueAfterColon
+import io.concordsurge.core.config.YamlBlocks.isKey as isYamlKey
+import io.concordsurge.shared.model.DnsMode
 import io.concordsurge.shared.model.MitmConfigState
 
 /**
@@ -7,6 +15,23 @@ import io.concordsurge.shared.model.MitmConfigState
  * node/rule fields when mutating `rules:` or `mitm:` in Clash YAML profiles.
  */
 object YamlConfigEditor {
+
+    /** Sets `dns.enhanced-mode`, adding a working `dns` section when the profile has none. */
+    fun setDnsMode(yaml: String, mode: DnsMode): String = YamlSections.setScalar(
+        yaml = yaml,
+        section = "dns",
+        key = "enhanced-mode",
+        value = mode.wireValue,
+        whenAbsent = listOf(
+            "dns:",
+            "  enable: true",
+            "  enhanced-mode: ${mode.wireValue}",
+            "  fake-ip-range: 198.18.0.1/16",
+            "  nameserver:",
+            "    - 223.5.5.5",
+            "    - 119.29.29.29",
+        ),
+    )
 
     /**
      * Prepends [ruleLine] (e.g. `DOMAIN,example.com,DIRECT`) to the top of the top-level
@@ -36,21 +61,11 @@ object YamlConfigEditor {
             lines.add(rulesHeaderIndex + 1, "  $formattedItem")
             return lines.joinToString("\n") + "\n"
         }
-        if (inlineValue.startsWith("[") && inlineValue.endsWith("]")) {
-            val inner = inlineValue.substring(1, inlineValue.length - 1).trim()
-            val existing = if (inner.isEmpty()) emptyList() else inner.split(",").map { it.trim() }
-            lines[rulesHeaderIndex] = "rules:"
-            val expanded = buildList {
-                add("  $formattedItem")
-                existing.forEach { item ->
-                    val stripped = unquoteScalar(item)
-                    if (!stripped.equals(cleanRule, ignoreCase = true)) {
-                        add("  - $item")
-                    }
-                }
-            }
-            lines.addAll(rulesHeaderIndex + 1, expanded)
-            return lines.joinToString("\n") + "\n"
+        if (inlineValue.startsWith("[")) {
+            // Rules contain commas themselves, so a flow list can only be split by a real parser.
+            val existing = YamlRuleEditor.listRules(yaml)
+            if (existing.firstOrNull().equals(cleanRule, ignoreCase = true)) return yaml
+            return YamlRuleEditor.addRule(yaml, cleanRule, atTop = true)
         }
 
         val blockEnd = findBlockEnd(lines, rulesHeaderIndex, parentIndent = 0)
@@ -68,7 +83,7 @@ object YamlConfigEditor {
         }
 
         if (firstItemIndex != -1) {
-            val existingFirst = unquoteScalar(lines[firstItemIndex].trimStart().removePrefix("-").trim())
+            val existingFirst = unquoteScalar(YamlBlocks.stripComment(lines[firstItemIndex].trimStart().removePrefix("-")))
             if (existingFirst.equals(cleanRule, ignoreCase = true)) {
                 return lines.joinToString("\n") + "\n"
             }
@@ -87,6 +102,9 @@ object YamlConfigEditor {
         val lines = normalizeLines(yaml)
         val mitmIndex = findTopLevelKey(lines, "mitm")
         if (mitmIndex == -1) return MitmConfigState()
+        if (valueAfterColon(lines[mitmIndex]).startsWith("{")) {
+            return readMitmConfigFromYaml(YamlSections.expandFlowMapping(yaml, "mitm"))
+        }
 
         val mitmEnd = findBlockEnd(lines, mitmIndex, parentIndent = 0)
         var enable = false
@@ -136,7 +154,7 @@ object YamlConfigEditor {
                             if (isBlankOrComment(itemLine)) continue
                             val itemTrimmed = itemLine.trimStart()
                             if (itemTrimmed.startsWith("-")) {
-                                val value = unquoteScalar(itemTrimmed.removePrefix("-").trim())
+                                val value = unquoteScalar(YamlBlocks.stripComment(itemTrimmed.removePrefix("-")))
                                 if (value.isNotEmpty()) hostnames.add(value)
                             }
                         }
@@ -192,6 +210,15 @@ object YamlConfigEditor {
         }
 
         val headerValue = valueAfterColon(lines[mitmIndex])
+        if (headerValue.startsWith("{")) {
+            return updateMitmConfigInYaml(
+                yaml = YamlSections.expandFlowMapping(yaml, "mitm"),
+                enable = enable,
+                decryptTls = decryptTls,
+                caFingerprint = caFingerprint,
+                hostnames = hostnames,
+            )
+        }
         if (headerValue == "null" || headerValue == "~") {
             lines[mitmIndex] = "mitm:"
         }
@@ -304,66 +331,5 @@ object YamlConfigEditor {
             }
         }
         return trimmed
-    }
-
-    private fun normalizeLines(yaml: String): MutableList<String> {
-        val normalized = yaml.replace("\r\n", "\n").replace("\r", "\n")
-        val lines = normalized.split("\n").toMutableList()
-        if (normalized.endsWith("\n") && lines.isNotEmpty() && lines.last().isEmpty()) {
-            lines.removeAt(lines.lastIndex)
-        }
-        return lines
-    }
-
-    private fun findTopLevelKey(lines: List<String>, key: String): Int =
-        lines.indexOfFirst { line ->
-            !line.startsWith(" ") && !line.startsWith("\t") && isYamlKey(line, key)
-        }
-
-    private fun isBlankOrComment(line: String): Boolean {
-        val trimmed = line.trim()
-        return trimmed.isEmpty() || trimmed.startsWith("#")
-    }
-
-    private fun leadingSpaces(line: String): Int {
-        var count = 0
-        for (ch in line) {
-            if (ch == ' ') count++ else break
-        }
-        return count
-    }
-
-    private fun isYamlKey(trimmedLine: String, key: String): Boolean {
-        if (!trimmedLine.startsWith("$key:")) return false
-        val rest = trimmedLine.substring(key.length + 1)
-        return rest.isEmpty() || rest.first().isWhitespace() || rest.first() == '#'
-    }
-
-    private fun valueAfterColon(line: String): String {
-        val colon = line.indexOf(':')
-        if (colon < 0) return ""
-        val raw = line.substring(colon + 1)
-        val comment = raw.indexOf('#')
-        val clean = if (comment >= 0) raw.substring(0, comment) else raw
-        return clean.trim()
-    }
-
-    private fun findBlockEnd(lines: List<String>, headerIndex: Int, parentIndent: Int): Int {
-        var idx = headerIndex + 1
-        var lastContent = idx
-        while (idx < lines.size) {
-            val line = lines[idx]
-            if (isBlankOrComment(line)) {
-                idx++
-                continue
-            }
-            val indent = leadingSpaces(line)
-            if (indent <= parentIndent) {
-                break
-            }
-            idx++
-            lastContent = idx
-        }
-        return lastContent
     }
 }

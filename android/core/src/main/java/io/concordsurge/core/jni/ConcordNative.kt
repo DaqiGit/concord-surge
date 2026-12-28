@@ -1,7 +1,5 @@
 package io.concordsurge.core.jni
 
-import java.util.concurrent.atomic.AtomicBoolean
-
 /**
  * Callback receiver for outgoing JSON-RPC 2.0 frames from Concord's Rust core.
  * Invoked from Concord worker threads; implementations must not block.
@@ -29,6 +27,11 @@ interface ConcordTransport {
     fun openCallback(receiver: ConcordFrameReceiver): Long
     fun send(session: Long, data: ByteArray): Int
     fun close(session: Long)
+
+    /**
+     * Transfers ownership of [fd] to Concord. Concord closes it in every case, including when this
+     * returns 0, so callers must not touch [fd] afterwards.
+     */
     fun adoptFd(fd: Int): Long
 }
 
@@ -36,12 +39,20 @@ interface ConcordTransport {
  * JNI bindings to `libconcord_jni.so` (which dynamically links `libconcord.so`).
  */
 object ConcordNative : ConcordTransport {
-    private val loaded = AtomicBoolean(false)
+    @Volatile
+    private var loaded = false
 
+    /**
+     * Blocks concurrent callers until both libraries are really loaded, and stays retryable when a
+     * load fails, so no thread can reach a native method early with an `UnsatisfiedLinkError`.
+     */
     fun ensureLoaded() {
-        if (loaded.compareAndSet(false, true)) {
+        if (loaded) return
+        synchronized(this) {
+            if (loaded) return
             System.loadLibrary("concord")
             System.loadLibrary("concord_jni")
+            loaded = true
         }
     }
 

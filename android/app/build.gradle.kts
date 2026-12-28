@@ -5,6 +5,10 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+// Release signing comes from the environment, so no key or password is ever stored in the repository.
+// Without it `assembleRelease` still works and leaves an unsigned APK.
+val releaseKeystore: String? = System.getenv("CONCORD_SURGE_KEYSTORE")
+
 android {
     namespace = "io.concordsurge"
     compileSdk = libs.versions.compileSdk.get().toInt()
@@ -13,17 +17,30 @@ android {
         applicationId = "io.concordsurge"
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
-        versionCode = 1
-        versionName = "0.1.0-stage1"
+        versionCode = 4
+        versionName = "0.4.0"
 
         ndk {
             abiFilters += "arm64-v8a"
         }
     }
 
+    signingConfigs {
+        if (releaseKeystore != null) {
+            create("release") {
+                storeFile = file(releaseKeystore)
+                storePassword = System.getenv("CONCORD_SURGE_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("CONCORD_SURGE_KEY_ALIAS")
+                keyPassword = System.getenv("CONCORD_SURGE_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = signingConfigs.findByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -33,6 +50,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     compileOptions {
@@ -45,6 +63,11 @@ android {
     }
 
     packaging {
+        // Stored, not deflated. A compressed dex may have to be unpacked into private anonymous
+        // memory, which cost the :core process about 55 MB; a stored one is mapped from the APK.
+        dex {
+            useLegacyPackaging = false
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }

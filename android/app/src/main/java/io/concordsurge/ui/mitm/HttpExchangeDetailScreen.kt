@@ -116,7 +116,7 @@ fun HttpExchangeDetailScreen(
 
             if (detail == null) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("该交易已从捕获池中淘汰或不可用。", style = MaterialTheme.typography.bodySmall)
+                    Text("这条记录已被较新的内容替换。", style = MaterialTheme.typography.bodySmall)
                 }
                 return@Column
             }
@@ -287,7 +287,7 @@ private fun HeadersAndBodyTab(
                     bodyLoading -> Text("正在通过管道读取正文…", style = MaterialTheme.typography.bodySmall)
                     body == null -> {
                         Text(
-                            text = "无可用正文（可能为空或已被捕获池回收）。",
+                            text = "没有正文，或正文已被较新的内容替换。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -346,7 +346,7 @@ private fun decodeAndFormatBody(body: MitmBodyPayload?): DecodedBodyPreview {
     val slice = if (previewTruncated) rawBytes.copyOf(MAX_BODY_PREVIEW_BYTES) else rawBytes
 
     val notes = mutableListOf<String>()
-    if (body.truncated) notes.add("内核捕获已按 body-limit 截断")
+    if (body.truncated) notes.add("正文过大，只保留了开头部分")
     if (previewTruncated) notes.add("正文共 ${Formatters.formatBytes(rawBytes.size.toLong())}，已截断至 256 KB 预览")
     if (body.encoding.isNotBlank()) notes.add("未解码编码：${body.encoding}")
 

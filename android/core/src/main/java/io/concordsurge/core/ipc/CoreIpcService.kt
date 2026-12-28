@@ -2,30 +2,41 @@ package io.concordsurge.core.ipc
 
 import android.app.Service
 import android.content.Intent
+import android.net.VpnService
 import android.os.IBinder
-import android.os.ParcelFileDescriptor
 import android.os.RemoteCallbackList
 import android.util.Log
 import io.concordsurge.core.runtime.CoreRuntime
 import io.concordsurge.core.service.ConcordVpnService
 import io.concordsurge.shared.ipc.ICoreCallback
 import io.concordsurge.shared.ipc.ICoreService
+import io.concordsurge.shared.ipc.LargeText
+import io.concordsurge.shared.model.CoreStatus
 import io.concordsurge.shared.model.DecodeLinksResult
 import io.concordsurge.shared.model.DnsFilterMode
+import io.concordsurge.shared.model.DnsMode
+import io.concordsurge.shared.model.MemoryBudget
+import io.concordsurge.shared.model.MemorySnapshot
+import io.concordsurge.shared.model.MitmConfigState
 import io.concordsurge.shared.model.MitmTrustStatus
 import io.concordsurge.shared.model.NodeEditData
 import io.concordsurge.shared.model.OperationResult
+import io.concordsurge.shared.model.PerAppConfig
+import io.concordsurge.shared.model.PerAppMode
 import io.concordsurge.shared.model.ProfileListResult
+import io.concordsurge.shared.model.ProfileMeta
 import io.concordsurge.shared.model.ProxyMode
 import io.concordsurge.shared.model.ProxyOverview
 import io.concordsurge.shared.model.RequestFilterMode
 import io.concordsurge.shared.model.RpcCallResult
 import io.concordsurge.shared.model.RulesOverview
+import io.concordsurge.shared.model.SettingsState
 import io.concordsurge.shared.model.SharedJson
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
@@ -42,461 +53,313 @@ class CoreIpcService : Service() {
     private val callbacks = RemoteCallbackList<ICoreCallback>()
     private val codec = SharedJson.codec
 
+    /** Answers with the core status; a failure is reported in its `lastError`. */
+    private fun statusCall(block: suspend () -> CoreStatus): String = runBlocking(Dispatchers.IO) {
+        codec.encodeToString(
+            runCatching { block() }.getOrElse { CoreRuntime.statusSnapshot().copy(lastError = describe(it)) },
+        )
+    }
+
+    /** Binder only carries a handful of exception types; any other one would kill this process. */
+    private fun operation(block: suspend () -> OperationResult): String = runBlocking(Dispatchers.IO) {
+        codec.encodeToString(
+            runCatching { block() }.getOrElse { OperationResult(ok = false, message = describe(it)) },
+        )
+    }
+
+    private fun profileList(block: suspend () -> ProfileListResult): String = runBlocking(Dispatchers.IO) {
+        codec.encodeToString(runCatching { block() }.getOrElse { ProfileListResult(error = describe(it)) })
+    }
+
+    private inline fun <reified T> query(fallback: T, crossinline block: suspend () -> T): String =
+        runBlocking(Dispatchers.IO) {
+            codec.encodeToString(
+                runCatching { block() }.getOrElse {
+                    Log.w(TAG, "IPC query failed: ${it.message}")
+                    fallback
+                },
+            )
+        }
+
+    private fun describe(error: Throwable): String {
+        Log.w(TAG, "IPC operation failed", error)
+        return error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
+    }
+
     private val binder = object : ICoreService.Stub() {
         override fun registerCallback(callback: ICoreCallback?) {
-            if (callback != null) {
-                callbacks.register(callback)
-                runCatching {
-                    callback.onStatusChanged(codec.encodeToString(CoreRuntime.status.value))
-                    callback.onTrafficUpdated(codec.encodeToString(CoreRuntime.traffic.value))
-                    val c = CoreRuntime.observability.counts()
-                    callback.onObservabilityChanged(c.activeConnections, c.recentRequests, c.recentDns)
-                }
+            callback ?: return
+            callbacks.register(callback)
+            runCatching {
+                callback.onStatusChanged(codec.encodeToString(CoreRuntime.statusSnapshot()))
+                callback.onTrafficUpdated(codec.encodeToString(CoreRuntime.traffic.value))
             }
         }
 
         override fun unregisterCallback(callback: ICoreCallback?) {
-            if (callback != null) {
-                callbacks.unregister(callback)
-            }
+            if (callback != null) callbacks.unregister(callback)
         }
 
-        override fun setUiVisible(visible: Boolean) {
-            CoreRuntime.setUiVisible(visible)
+        override fun setUiVisible(visible: Boolean) = CoreRuntime.setUiVisible(visible)
+
+        override fun getStatusJson(): String = codec.encodeToString(CoreRuntime.statusSnapshot())
+
+        override fun getMemorySnapshotJson(): String = query(MemorySnapshot()) { CoreRuntime.getMemorySnapshot() }
+
+        override fun startVpn(): String = statusCall {
+            check(VpnService.prepare(this@CoreIpcService) == null) { "尚未授权 VPN" }
+            ConcordVpnService.startService(this@CoreIpcService)
+            CoreRuntime.statusSnapshot()
         }
 
-        override fun getStatusJson(): String = codec.encodeToString(CoreRuntime.status.value)
-
-        override fun getMemorySnapshotJson(): String = runBlocking(Dispatchers.IO) {
-            codec.encodeToString(CoreRuntime.getMemorySnapshot())
+        override fun stopVpn(): String = statusCall {
+            ConcordVpnService.requestStop()
+            CoreRuntime.statusSnapshot()
         }
 
-        override fun getTrafficSnapshotJson(): String = codec.encodeToString(CoreRuntime.traffic.value)
+        override fun getProfileMetaJson(): String = query(ProfileMeta()) { CoreRuntime.getProfileMeta() }
 
-        override fun startVpn(): String = runBlocking(Dispatchers.IO) {
-            runCatching {
-                CoreRuntime.ensureInitialized()
-                ConcordVpnService.startService(this@CoreIpcService)
-                codec.encodeToString(CoreRuntime.status.value)
-            }.getOrElse { err ->
-                codec.encodeToString(
-                    CoreRuntime.status.value.copy(lastError = err.message ?: "Failed to start VPN"),
-                )
-            }
-        }
+        override fun saveAndApplyProfile(name: String, yamlContent: LargeText): String =
+            statusCall { CoreRuntime.saveAndApplyProfile(name, yamlContent.value) }
 
-        override fun stopVpn(): String = runBlocking(Dispatchers.IO) {
-            ConcordVpnService.stopService(this@CoreIpcService)
-            runCatching { CoreRuntime.detachTun() }
-            codec.encodeToString(CoreRuntime.status.value)
-        }
+        override fun setMode(mode: String): String = statusCall { CoreRuntime.setMode(ProxyMode.fromWire(mode)) }
 
-        override fun getProfileMetaJson(): String = codec.encodeToString(CoreRuntime.getProfileMeta())
+        override fun setMitmCapture(enabled: Boolean): String = statusCall { CoreRuntime.setMitmCapture(enabled) }
 
-        override fun readActiveProfileYaml(): String = CoreRuntime.readActiveProfileYaml()
-
-        override fun saveAndApplyProfile(name: String, yamlContent: String): String =
-            runBlocking(Dispatchers.IO) {
-                runCatching {
-                    val status = CoreRuntime.saveAndApplyProfile(name, yamlContent)
-                    codec.encodeToString(status)
-                }.getOrElse { err ->
-                    codec.encodeToString(
-                        CoreRuntime.status.value.copy(lastError = err.message ?: "Apply failed"),
-                    )
-                }
-            }
-
-        override fun setMode(mode: String): String = runBlocking(Dispatchers.IO) {
-            runCatching {
-                val updated = CoreRuntime.setMode(ProxyMode.fromWire(mode))
-                codec.encodeToString(updated)
-            }.getOrElse { err ->
-                codec.encodeToString(
-                    CoreRuntime.status.value.copy(lastError = err.message ?: "Mode switch failed"),
-                )
-            }
-        }
-
-        override fun setMitmCapture(enabled: Boolean): String = runBlocking(Dispatchers.IO) {
-            runCatching {
-                val updated = CoreRuntime.setMitmCapture(enabled)
-                codec.encodeToString(updated)
-            }.getOrElse { err ->
-                codec.encodeToString(
-                    CoreRuntime.status.value.copy(lastError = err.message ?: "MITM capture toggle failed"),
-                )
-            }
-        }
-
-        override fun releaseMemory(): String = runBlocking(Dispatchers.IO) {
+        override fun releaseMemory(): String = query(MemorySnapshot()) {
             CoreRuntime.releaseMemory()
-            codec.encodeToString(CoreRuntime.getMemorySnapshot())
+            CoreRuntime.getMemorySnapshot()
         }
 
-        override fun queryRequestsJson(
-            query: String?,
-            activeOnly: Boolean,
-            limit: Int,
-            offset: Int,
-        ): String {
-            val page = CoreRuntime.observability.queryRequests(
-                query = query.orEmpty(),
-                activeOnly = activeOnly,
-                limit = limit,
-                offset = offset,
+        override fun queryRequestsFilteredJson(query: String?, filterMode: String?, limit: Int, offset: Int) =
+            LargeText(
+                codec.encodeToString(
+                    CoreRuntime.observability.queryRequestsFiltered(
+                        query = query.orEmpty(),
+                        filterMode = RequestFilterMode.fromWire(filterMode),
+                        limit = limit,
+                        offset = offset,
+                    ),
+                ),
             )
-            return codec.encodeToString(page)
-        }
 
-        override fun queryRequestsFilteredJson(
-            query: String?,
-            filterMode: String?,
-            limit: Int,
-            offset: Int,
-        ): String {
-            val page = CoreRuntime.observability.queryRequestsFiltered(
-                query = query.orEmpty(),
-                filterMode = RequestFilterMode.fromWire(filterMode),
-                limit = limit,
-                offset = offset,
+        override fun getRequestByIdJson(id: Long): String =
+            CoreRuntime.observability.getRequestById(id)?.let { codec.encodeToString(it) }.orEmpty()
+
+        override fun getDnsByIdsJson(ids: LongArray?) =
+            LargeText(codec.encodeToString(CoreRuntime.observability.getDnsByIds(ids ?: LongArray(0))))
+
+        override fun queryDnsFilteredJson(query: String?, filterMode: String?, limit: Int, offset: Int) =
+            LargeText(
+                codec.encodeToString(
+                    CoreRuntime.observability.queryDnsFiltered(
+                        query = query.orEmpty(),
+                        filterMode = DnsFilterMode.fromWire(filterMode),
+                        limit = limit,
+                        offset = offset,
+                    ),
+                ),
             )
-            return codec.encodeToString(page)
-        }
 
-        override fun getRequestByIdJson(id: Long): String {
-            val record = CoreRuntime.observability.getRequestById(id) ?: return ""
-            return codec.encodeToString(record)
-        }
+        override fun closeConnection(id: Long): String =
+            query(RpcCallResult(ok = false)) { CoreRuntime.closeConnection(id) }
 
-        override fun getDnsByIdsJson(ids: LongArray?): String {
-            val records = CoreRuntime.observability.getDnsByIds(ids ?: LongArray(0))
-            return codec.encodeToString(records)
-        }
-
-        override fun queryDnsJson(query: String?, limit: Int, offset: Int): String {
-            val page = CoreRuntime.observability.queryDns(
-                query = query.orEmpty(),
-                limit = limit,
-                offset = offset,
-            )
-            return codec.encodeToString(page)
-        }
-
-        override fun queryDnsFilteredJson(
-            query: String?,
-            filterMode: String?,
-            limit: Int,
-            offset: Int,
-        ): String {
-            val page = CoreRuntime.observability.queryDnsFiltered(
-                query = query.orEmpty(),
-                filterMode = DnsFilterMode.fromWire(filterMode),
-                limit = limit,
-                offset = offset,
-            )
-            return codec.encodeToString(page)
-        }
-
-        override fun closeConnection(id: Long): String = runBlocking(Dispatchers.IO) {
-            codec.encodeToString(CoreRuntime.closeConnection(id))
-        }
-
-        override fun clearObservabilityHistory() {
-            val counts = CoreRuntime.observability.clearHistory()
-            broadcastObservability(counts.activeConnections, counts.recentRequests, counts.recentDns)
-        }
+        override fun clearObservabilityHistory() = CoreRuntime.clearHistory()
 
         override fun syncMitmTrustJson(): String = runBlocking(Dispatchers.IO) {
-            val trust = runCatching { CoreRuntime.syncMitmTrust() }
-                .getOrElse { MitmTrustStatus(error = it.message ?: "Trust check failed") }
-            codec.encodeToString(trust)
+            codec.encodeToString(
+                runCatching { CoreRuntime.syncMitmTrust() }.getOrElse { MitmTrustStatus(error = describe(it)) },
+            )
         }
 
-        override fun prependRuleAndApply(ruleLine: String?): String = runBlocking(Dispatchers.IO) {
-            runCatching {
-                val status = CoreRuntime.prependRuleAndApply(ruleLine.orEmpty())
-                codec.encodeToString(status)
-            }.getOrElse { err ->
-                codec.encodeToString(
-                    CoreRuntime.status.value.copy(lastError = err.message ?: "Prepend rule failed"),
-                )
-            }
-        }
+        override fun prependRuleAndApply(ruleLine: String?): String =
+            statusCall { CoreRuntime.prependRuleAndApply(ruleLine.orEmpty()) }
 
-        override fun getMitmConfigJson(): String = codec.encodeToString(CoreRuntime.getMitmConfig())
+        override fun getMitmConfigJson(): String = query(MitmConfigState()) { CoreRuntime.getMitmConfig() }
 
         override fun updateMitmConfigAndApply(
             enable: Boolean,
             decryptTls: Boolean,
             caFingerprint: String?,
             hostnames: Array<out String>?,
-        ): String = runBlocking(Dispatchers.IO) {
-            runCatching {
-                val status = CoreRuntime.updateMitmConfigAndApply(
-                    enable = enable,
-                    decryptTls = decryptTls,
-                    caFingerprint = caFingerprint.orEmpty(),
-                    hostnames = hostnames?.toList().orEmpty(),
-                )
-                codec.encodeToString(status)
-            }.getOrElse { err ->
-                codec.encodeToString(
-                    CoreRuntime.status.value.copy(lastError = err.message ?: "MITM config update failed"),
-                )
-            }
+        ): String = statusCall {
+            CoreRuntime.updateMitmConfigAndApply(
+                enable = enable,
+                decryptTls = decryptTls,
+                caFingerprint = caFingerprint.orEmpty(),
+                hostnames = hostnames?.toList().orEmpty(),
+            )
         }
 
-        // ---- Stage 3: Multi-Profile & Subscriptions ----
+        // ---- Profiles and subscriptions ----
 
-        override fun listProfilesJson(): String = codec.encodeToString(CoreRuntime.listProfiles())
+        override fun listProfilesJson() = LargeText(profileList { CoreRuntime.listProfiles() })
 
-        override fun createBlankProfileJson(name: String?): String = runBlocking(Dispatchers.IO) {
-            runCatching {
-                codec.encodeToString(CoreRuntime.createBlankProfile(name.orEmpty()))
-            }.getOrElse { err ->
-                codec.encodeToString(ProfileListResult(error = err.message ?: "创建失败"))
-            }
-        }
+        override fun createBlankProfileJson(name: String?): String =
+            profileList { CoreRuntime.createBlankProfile(name.orEmpty()) }
 
         override fun importSubscriptionJson(name: String?, url: String?): String =
-            runBlocking(Dispatchers.IO) {
-                val res = runCatching {
-                    CoreRuntime.importSubscription(name.orEmpty(), url.orEmpty())
-                }.getOrElse { OperationResult(ok = false, message = it.message ?: "导入订阅失败") }
-                codec.encodeToString(res)
-            }
+            operation { CoreRuntime.importSubscription(name.orEmpty(), url.orEmpty()) }
 
         override fun updateSubscriptionJson(profileId: String?): String =
-            runBlocking(Dispatchers.IO) {
-                val res = runCatching {
-                    CoreRuntime.updateSubscription(profileId.orEmpty())
-                }.getOrElse { OperationResult(ok = false, message = it.message ?: "更新订阅失败") }
-                codec.encodeToString(res)
-            }
+            operation { CoreRuntime.updateSubscription(profileId.orEmpty()) }
 
-        override fun importLocalProfileJson(name: String?, yamlContent: String?): String =
-            runBlocking(Dispatchers.IO) {
-                val res = runCatching {
-                    CoreRuntime.importLocalProfile(name.orEmpty(), yamlContent.orEmpty())
-                }.getOrElse { OperationResult(ok = false, message = it.message ?: "导入配置失败") }
-                codec.encodeToString(res)
-            }
+        override fun importLocalProfileJson(name: String?, yamlContent: LargeText): String =
+            operation { CoreRuntime.importLocalProfile(name.orEmpty(), yamlContent.value) }
 
-        override fun switchProfileJson(profileId: String?): String = runBlocking(Dispatchers.IO) {
-            val res = runCatching {
-                CoreRuntime.switchProfile(profileId.orEmpty())
-            }.getOrElse { OperationResult(ok = false, message = it.message ?: "切换配置失败") }
-            codec.encodeToString(res)
-        }
+        override fun switchProfileJson(profileId: String?): String =
+            operation { CoreRuntime.switchProfile(profileId.orEmpty()) }
 
         override fun renameProfileJson(profileId: String?, newName: String?): String =
-            runBlocking(Dispatchers.IO) {
-                runCatching {
-                    codec.encodeToString(CoreRuntime.renameProfile(profileId.orEmpty(), newName.orEmpty()))
-                }.getOrElse { err ->
-                    codec.encodeToString(ProfileListResult(error = err.message ?: "重命名失败"))
-                }
-            }
+            profileList { CoreRuntime.renameProfile(profileId.orEmpty(), newName.orEmpty()) }
 
-        override fun duplicateProfileJson(profileId: String?): String = runBlocking(Dispatchers.IO) {
-            runCatching {
-                codec.encodeToString(CoreRuntime.duplicateProfile(profileId.orEmpty()))
-            }.getOrElse { err ->
-                codec.encodeToString(ProfileListResult(error = err.message ?: "复制配置失败"))
-            }
-        }
+        override fun duplicateProfileJson(profileId: String?): String =
+            profileList { CoreRuntime.duplicateProfile(profileId.orEmpty()) }
 
-        override fun deleteProfileJson(profileId: String?): String = runBlocking(Dispatchers.IO) {
-            val res = runCatching {
-                CoreRuntime.deleteProfile(profileId.orEmpty())
-            }.getOrElse { OperationResult(ok = false, message = it.message ?: "删除配置失败") }
-            codec.encodeToString(res)
-        }
+        override fun deleteProfileJson(profileId: String?): String =
+            operation { CoreRuntime.deleteProfile(profileId.orEmpty()) }
 
-        override fun readProfileYamlPipe(profileId: String?): ParcelFileDescriptor {
-            val pipe = ParcelFileDescriptor.createPipe()
-            val readEnd = pipe[0]
-            val writeEnd = pipe[1]
-            scope.launch {
-                ParcelFileDescriptor.AutoCloseOutputStream(writeEnd).use { out ->
-                    val yaml = runCatching {
-                        val id = profileId?.takeIf { it.isNotBlank() }
-                        if (id == null) CoreRuntime.readActiveProfileYaml() else CoreRuntime.readProfileYaml(id)
-                    }.getOrDefault("")
-                    out.write(yaml.toByteArray(Charsets.UTF_8))
-                    out.flush()
-                }
-            }
-            return readEnd
-        }
-
-        override fun saveProfileYamlById(profileId: String?, yamlContent: String?): String =
-            runBlocking(Dispatchers.IO) {
-                val res = runCatching {
-                    CoreRuntime.saveProfileYamlById(profileId.orEmpty(), yamlContent.orEmpty())
-                }.getOrElse { OperationResult(ok = false, message = it.message ?: "保存配置失败") }
-                codec.encodeToString(res)
-            }
-
-        // ---- Stage 3: Policy Groups, Nodes, Links & Streaming Delay Tests ----
-
-        override fun getProxyOverviewJson(): String = runBlocking(Dispatchers.IO) {
-            val overview = runCatching { CoreRuntime.getProxyOverview() }
-                .getOrElse { ProxyOverview() }
-            codec.encodeToString(overview)
-        }
-
-        override fun selectProxyJson(groupName: String?, proxyName: String?): String =
-            runBlocking(Dispatchers.IO) {
-                val res = CoreRuntime.selectProxy(groupName.orEmpty(), proxyName.orEmpty())
-                codec.encodeToString(res)
-            }
-
-        override fun testProxyDelayJson(proxyName: String?, url: String?, timeoutMs: Int): String =
-            runBlocking(Dispatchers.IO) {
-                val res = CoreRuntime.testProxyDelay(proxyName.orEmpty(), url, timeoutMs)
-                codec.encodeToString(res)
-            }
-
-        override fun startDelayRun(
-            runId: String?,
-            proxies: Array<out String>?,
-            url: String?,
-            timeoutMs: Int,
-        ): String = runBlocking(Dispatchers.IO) {
-            val id = runId?.takeIf { it.isNotBlank() } ?: "run-${System.currentTimeMillis()}"
-            val res = CoreRuntime.startDelayRun(
-                runId = id,
-                proxies = proxies?.toList().orEmpty(),
-                url = url,
-                timeoutMs = timeoutMs,
-                onResult = { proxyName, delayMs, done ->
-                    broadcast { it.onDelayResult(id, proxyName, delayMs, done) }
+        /** `null` tells the caller that reading failed, so it cannot save an empty file over it. */
+        override fun readProfileYaml(profileId: String?): LargeText? = runCatching {
+            LargeText(
+                if (profileId.isNullOrBlank()) {
+                    CoreRuntime.readActiveProfileYaml()
+                } else {
+                    CoreRuntime.readProfileYaml(profileId)
                 },
             )
-            codec.encodeToString(res)
-        }
+        }.onFailure(::describe).getOrNull()
 
-        override fun cancelDelayRun(runId: String?) {
-            if (!runId.isNullOrBlank()) {
-                CoreRuntime.cancelDelayRun(runId)
+        override fun saveProfileYamlById(profileId: String?, yamlContent: LargeText): String =
+            operation { CoreRuntime.saveProfileYamlById(profileId.orEmpty(), yamlContent.value) }
+
+        // ---- Policy groups, nodes, links and delay tests ----
+
+        override fun getProxyOverviewJson() = LargeText(query(ProxyOverview()) { CoreRuntime.getProxyOverview() })
+
+        override fun selectProxyJson(groupName: String?, proxyName: String?): String =
+            operation { CoreRuntime.selectProxy(groupName.orEmpty(), proxyName.orEmpty()) }
+
+        override fun testProxyDelayJson(proxyName: String?, url: String?, timeoutMs: Int): String =
+            operation { CoreRuntime.testProxyDelay(proxyName.orEmpty(), url, timeoutMs) }
+
+        override fun startDelayRun(runId: String?, proxiesJson: LargeText, url: String?, timeoutMs: Int): String =
+            operation {
+                val id = runId.orEmpty()
+                CoreRuntime.startDelayRun(
+                    runId = id,
+                    proxies = codec.decodeFromString<List<String>>(proxiesJson.value),
+                    url = url,
+                    timeoutMs = timeoutMs,
+                    onResult = { name, delay, done -> broadcast { it.onDelayResult(id, name, delay, done) } },
+                )
             }
-        }
 
-        override fun getNodeEditDataJson(nodeName: String?): String = runCatching {
-            codec.encodeToString(CoreRuntime.getNodeEditData(nodeName.orEmpty()))
-        }.getOrElse { codec.encodeToString(NodeEditData()) }
+        override fun cancelDelayRun(runId: String?) = CoreRuntime.cancelDelayRun(runId.orEmpty())
+
+        override fun getNodeEditDataJson(nodeName: String?) =
+            LargeText(query(NodeEditData()) { CoreRuntime.getNodeEditData(nodeName.orEmpty()) })
 
         override fun upsertNodeFromPatchJson(
             originalName: String?,
             patchJson: String?,
             removedKeys: Array<out String>?,
             targetGroups: Array<out String>?,
-        ): String = runBlocking(Dispatchers.IO) {
-            val res = CoreRuntime.upsertNodeFromPatch(
+        ): String = operation {
+            CoreRuntime.upsertNodeFromPatch(
                 originalName = originalName,
                 patchJson = patchJson.orEmpty(),
                 removedKeys = removedKeys?.toList().orEmpty(),
                 targetGroups = targetGroups?.toList().orEmpty(),
             )
-            codec.encodeToString(res)
         }
 
         override fun upsertNodeFromYamlJson(
             originalName: String?,
-            nodeYaml: String?,
+            nodeYaml: LargeText,
             targetGroups: Array<out String>?,
-        ): String = runBlocking(Dispatchers.IO) {
-            val res = CoreRuntime.upsertNodeFromYaml(
-                originalName = originalName,
-                nodeYaml = nodeYaml.orEmpty(),
-                targetGroups = targetGroups?.toList().orEmpty(),
-            )
-            codec.encodeToString(res)
+        ): String = operation {
+            CoreRuntime.upsertNodeFromYaml(originalName, nodeYaml.value, targetGroups?.toList().orEmpty())
         }
 
-        override fun duplicateNodeJson(nodeName: String?): String = runBlocking(Dispatchers.IO) {
-            codec.encodeToString(CoreRuntime.duplicateNode(nodeName.orEmpty()))
-        }
+        override fun duplicateNodeJson(nodeName: String?): String =
+            operation { CoreRuntime.duplicateNode(nodeName.orEmpty()) }
 
-        override fun deleteNodeJson(nodeName: String?): String = runBlocking(Dispatchers.IO) {
-            codec.encodeToString(CoreRuntime.deleteNode(nodeName.orEmpty()))
-        }
+        override fun deleteNodeJson(nodeName: String?): String =
+            operation { CoreRuntime.deleteNode(nodeName.orEmpty()) }
 
-        override fun decodeShareLinksJson(lines: Array<out String>?): String =
-            runBlocking(Dispatchers.IO) {
-                val res = runCatching { CoreRuntime.decodeShareLinks(lines?.toList().orEmpty()) }
-                    .getOrElse { DecodeLinksResult(ok = false, error = it.message ?: "解析失败") }
-                codec.encodeToString(res)
-            }
+        override fun decodeShareLinksJson(lines: LargeText) = LargeText(
+            query(DecodeLinksResult(ok = false, error = "链接解析失败")) {
+                CoreRuntime.decodeShareLinks(lines.value.lines())
+            },
+        )
 
-        override fun importDecodedNodesJson(
-            proxiesJsonArray: String?,
-            targetGroups: Array<out String>?,
-        ): String = runBlocking(Dispatchers.IO) {
-            val res = CoreRuntime.importDecodedNodes(
-                proxiesJsonArray = proxiesJsonArray.orEmpty(),
-                targetGroups = targetGroups?.toList().orEmpty(),
-            )
-            codec.encodeToString(res)
-        }
+        override fun importDecodedNodesJson(proxiesJsonArray: LargeText, targetGroups: Array<out String>?): String =
+            operation { CoreRuntime.importDecodedNodes(proxiesJsonArray.value, targetGroups?.toList().orEmpty()) }
 
-        override fun encodeNodeLinkJson(nodeName: String?): String = runBlocking(Dispatchers.IO) {
-            codec.encodeToString(CoreRuntime.encodeNodeLink(nodeName.orEmpty()))
-        }
+        override fun encodeNodeLinkJson(nodeName: String?): String =
+            operation { CoreRuntime.encodeNodeLink(nodeName.orEmpty()) }
 
-        // ---- Stage 3: Rules ----
+        // ---- Rules ----
 
-        override fun getRulesOverviewJson(): String = runBlocking(Dispatchers.IO) {
-            val overview = runCatching { CoreRuntime.getRulesOverview() }
-                .getOrElse { RulesOverview() }
-            codec.encodeToString(overview)
-        }
+        override fun getRulesOverviewJson() = LargeText(query(RulesOverview()) { CoreRuntime.getRulesOverview() })
 
-        override fun saveRulesListJson(rules: Array<out String>?): String =
-            runBlocking(Dispatchers.IO) {
-                val res = CoreRuntime.saveRulesList(rules?.toList().orEmpty())
-                codec.encodeToString(res)
-            }
+        override fun saveRulesListJson(rulesJson: LargeText): String =
+            operation { CoreRuntime.saveRulesList(codec.decodeFromString<List<String>>(rulesJson.value)) }
 
         // ---- Generic JSON-RPC ----
 
-        override fun invokeRpc(method: String, paramsJson: String?): String =
-            runBlocking(Dispatchers.IO) {
-                val result = CoreRuntime.invokeRawRpc(method, paramsJson)
-                codec.encodeToString(result)
-            }
+        override fun invokeRpc(method: String, paramsJson: String?) =
+            LargeText(query(RpcCallResult(ok = false)) { CoreRuntime.invokeRawRpc(method, paramsJson) })
 
-        override fun invokeRpcLargePayload(method: String, paramsJson: String?): ParcelFileDescriptor {
-            val pipe = ParcelFileDescriptor.createPipe()
-            val readEnd = pipe[0]
-            val writeEnd = pipe[1]
-            scope.launch {
-                ParcelFileDescriptor.AutoCloseOutputStream(writeEnd).use { out ->
-                    val result = runCatching {
-                        CoreRuntime.invokeRawRpc(method, paramsJson)
-                    }.getOrElse { err ->
-                        RpcCallResult(ok = false, errorKind = "internal", errorMessage = err.message)
-                    }
-                    out.write(codec.encodeToString(result).toByteArray(Charsets.UTF_8))
-                    out.flush()
-                }
+        // ---- Settings, per-app proxy and logs ----
+
+        override fun getSettingsJson(): String = query(SettingsState()) { CoreRuntime.getSettingsState() }
+
+        override fun setMemoryBudget(budget: String): String =
+            operation { CoreRuntime.setMemoryBudget(MemoryBudget.valueOf(budget)) }
+
+        override fun setHistoryLimits(maxRequests: Int, maxDns: Int): String =
+            operation { CoreRuntime.setHistoryLimits(maxRequests, maxDns) }
+
+        override fun setPerAppConfig(configJson: LargeText): String = operation {
+            val config = codec.decodeFromString<PerAppConfig>(configJson.value)
+            require(config.mode != PerAppMode.ONLY_SELECTED || config.packages.any { it != packageName }) {
+                "「仅代理所选」至少要选择一个应用"
             }
-            return readEnd
+            val changed = CoreRuntime.settings().perApp != CoreRuntime.savePerAppConfig(config).perApp
+            val service = ConcordVpnService.current
+            if (changed && service != null) service.reloadTunnel()
+            OperationResult(
+                ok = true,
+                message = if (service != null) "分应用设置已保存，正在重建 VPN" else "分应用设置已保存，下次启动 VPN 时生效",
+            )
         }
+
+        override fun setDnsMode(mode: String): String = operation {
+            CoreRuntime.setDnsMode(requireNotNull(DnsMode.fromWire(mode)) { "未知的 DNS 模式：$mode" })
+        }
+
+        override fun resetTraffic(): String = operation { CoreRuntime.resetTraffic() }
+
+        override fun setLogWatch(enabled: Boolean) = CoreRuntime.setLogWatch(enabled)
+
+        override fun queryLogsJson(afterSeq: Long) =
+            LargeText(codec.encodeToString(CoreRuntime.logs.since(afterSeq)))
+
+        override fun clearLogs() = CoreRuntime.logs.clear()
     }
 
     override fun onCreate() {
         super.onCreate()
         CoreRuntime.attachContext(this)
         scope.launch {
-            runCatching { CoreRuntime.ensureInitialized() }
+            runCatching { CoreRuntime.ensureConfigRunning() }
                 .onFailure { Log.w(TAG, "Initial core warmup warning: ${it.message}") }
         }
         scope.launch {
-            CoreRuntime.status.collect { st ->
-                val payload = codec.encodeToString(st)
+            CoreRuntime.status.collect {
+                val payload = codec.encodeToString(CoreRuntime.statusSnapshot())
                 broadcast { it.onStatusChanged(payload) }
             }
         }
@@ -508,7 +371,9 @@ class CoreIpcService : Service() {
         }
         scope.launch {
             CoreRuntime.counts.collect { c ->
-                broadcastObservability(c.activeConnections, c.recentRequests, c.recentDns)
+                broadcast { it.onObservabilityChanged(c.activeConnections, c.recentRequests, c.recentDns) }
+                // Busy devices open dozens of connections a second; the state flow keeps the latest.
+                delay(OBSERVABILITY_INTERVAL_MS)
             }
         }
     }
@@ -516,6 +381,7 @@ class CoreIpcService : Service() {
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onUnbind(intent: Intent?): Boolean {
+        CoreRuntime.setLogWatch(false)
         CoreRuntime.setUiVisible(false)
         return super.onUnbind(intent)
     }
@@ -527,11 +393,8 @@ class CoreIpcService : Service() {
         super.onDestroy()
     }
 
-    private fun broadcastObservability(active: Int, recent: Int, dns: Int) {
-        broadcast { it.onObservabilityChanged(active, recent, dns) }
-    }
-
-    private inline fun broadcast(action: (ICoreCallback) -> Unit) {
+    /** `beginBroadcast` must not be nested or overlap, and several coroutines broadcast. */
+    private fun broadcast(action: (ICoreCallback) -> Unit) = synchronized(callbacks) {
         val count = callbacks.beginBroadcast()
         try {
             for (i in 0 until count) {
@@ -544,5 +407,6 @@ class CoreIpcService : Service() {
 
     companion object {
         private const val TAG = "CoreIpcService"
+        private const val OBSERVABILITY_INTERVAL_MS = 300L
     }
 }

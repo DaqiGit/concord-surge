@@ -13,7 +13,12 @@ import org.snakeyaml.engine.v2.api.Dump
 import org.snakeyaml.engine.v2.api.DumpSettings
 import org.snakeyaml.engine.v2.api.Load
 import org.snakeyaml.engine.v2.api.LoadSettings
+import org.snakeyaml.engine.v2.api.RepresentToNode
 import org.snakeyaml.engine.v2.common.FlowStyle
+import org.snakeyaml.engine.v2.common.ScalarStyle
+import org.snakeyaml.engine.v2.exceptions.YamlEngineException
+import org.snakeyaml.engine.v2.nodes.Tag
+import org.snakeyaml.engine.v2.representer.StandardRepresenter
 
 /**
  * Lossless YAML SSOT engine for Clash `proxies:` and `proxy-groups:`.
@@ -38,22 +43,70 @@ object LosslessYamlNodeEditor {
         val memberGroups: List<String>,
     )
 
-    private fun newLoader(): Load = Load(LoadSettings.builder().build())
+    // Subscriptions may be 10 MiB; the library stops at 3 MiB unless told otherwise.
+    private const val CODE_POINT_LIMIT = 32 * 1024 * 1024
 
-    private fun newDumper(): Dump = Dump(
-        DumpSettings.builder()
-            .setDefaultFlowStyle(FlowStyle.BLOCK)
-            .setIndent(2)
-            .setIndicatorIndent(2)
-            .setIndentWithIndicator(true)
-            .setWidth(4096)
+    private fun newLoader(): Load = Load(
+        LoadSettings.builder()
+            .setCodePointLimit(CODE_POINT_LIMIT)
+            .setMaxAliasesForCollections(10_000)
             .build(),
     )
 
-    fun parseRootMap(yaml: String): LinkedHashMap<String, Any?> {
-        val loaded = runCatching { newLoader().loadFromString(yaml) }.getOrNull()
-        return deepCopyMap(loaded as? Map<*, *>)
+    private val dumpSettings: DumpSettings = DumpSettings.builder()
+        .setDefaultFlowStyle(FlowStyle.BLOCK)
+        .setIndent(2)
+        .setIndicatorIndent(2)
+        .setIndentWithIndicator(true)
+        .setWidth(4096)
+        .build()
+
+    private fun newDumper(): Dump = Dump(dumpSettings, ExplicitStringRepresenter(dumpSettings))
+
+    /**
+     * snakeyaml-engine follows YAML 1.2's JSON schema and writes strings such as `0123`, `0x1f`,
+     * `yes` or `.5` unquoted. Other parsers read those as numbers or booleans, which would silently
+     * change passwords and REALITY short ids, so such strings are always written quoted.
+     */
+    private class ExplicitStringRepresenter(settings: DumpSettings) : StandardRepresenter(settings) {
+        init {
+            val standard = representers.getValue(String::class.java)
+            representers[String::class.java] = RepresentToNode { data ->
+                val text = data.toString()
+                if (AMBIGUOUS_PLAIN.matches(text)) {
+                    representScalar(Tag.STR, text, ScalarStyle.DOUBLE_QUOTED)
+                } else {
+                    standard.representData(data)
+                }
+            }
+        }
     }
+
+    private val AMBIGUOUS_PLAIN = Regex(
+        "[-+]?\\.?[0-9][0-9a-fA-FxXoO_.:+-]*|[-+]?\\.(inf|nan)|~|null|true|false|yes|no|on|off|y|n",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /** Lenient read for display: an unreadable document yields an empty map. */
+    fun parseRootMap(yaml: String): LinkedHashMap<String, Any?> =
+        runCatching { parseRootMapStrict(yaml) }.getOrElse { LinkedHashMap() }
+
+    /**
+     * Read for edits. Must throw on an unreadable document: treating it as empty would write back
+     * `proxies:` and `proxy-groups:` holding nothing but the edited node.
+     */
+    fun parseRootMapStrict(yaml: String): LinkedHashMap<String, Any?> {
+        val loaded = try {
+            newLoader().loadFromString(yaml)
+        } catch (e: YamlEngineException) {
+            throw IllegalArgumentException("配置 YAML 无法解析：${e.message?.lineSequence()?.firstOrNull()}", e)
+        }
+        if (loaded == null) return LinkedHashMap()
+        return deepCopyMap(loaded as? Map<*, *> ?: throw IllegalArgumentException("配置 YAML 顶层必须是映射"))
+    }
+
+    internal fun dumpSection(key: String, value: Any?): String =
+        newDumper().dumpToString(linkedMapOf(key to value)).trimEnd()
 
     fun extractProxyNodes(yaml: String): List<YamlProxySummary> {
         val root = parseRootMap(yaml)
@@ -135,6 +188,28 @@ object LosslessYamlNodeEditor {
      * Patches an existing node (preserving all untouched/unknown keys) or creates a new node,
      * syncing renames and selected `proxy-groups` membership cleanly.
      */
+    /** Applies form edits to the text of one node; an empty text starts a new node. */
+    fun patchNodeYaml(nodeYaml: String, patch: JsonObject, removedKeys: Set<String>): String {
+        val node = singleNodeOf(nodeYaml)
+        @Suppress("UNCHECKED_CAST")
+        mergePatchInPlace(node, fromJsonElement(patch) as? Map<String, Any?> ?: emptyMap(), removedKeys)
+        return dumpSingleNodeYaml(node)
+    }
+
+    /** Reads a half-finished node too: name and type are only required when it is saved. */
+    fun nodeYamlToJson(nodeYaml: String): JsonObject = toJsonElement(singleNodeOf(nodeYaml)) as JsonObject
+
+    private fun singleNodeOf(nodeYaml: String): LinkedHashMap<String, Any?> {
+        if (nodeYaml.isBlank()) return LinkedHashMap()
+        return when (val loaded = newLoader().loadFromString(nodeYaml)) {
+            null -> LinkedHashMap()
+            is Map<*, *> -> deepCopyMap(loaded)
+            // Nodes are often pasted together with their list dash.
+            is List<*> -> deepCopyMap(loaded.singleOrNull() as? Map<*, *>)
+            else -> throw IllegalArgumentException("节点必须是键值映射")
+        }
+    }
+
     fun upsertNodeFromPatch(
         yaml: String,
         originalName: String?,
@@ -142,7 +217,7 @@ object LosslessYamlNodeEditor {
         removedKeys: Set<String> = emptySet(),
         targetGroups: List<String>? = null,
     ): Pair<String, LinkedHashMap<String, Any?>> {
-        val root = parseRootMap(yaml)
+        val root = parseRootMapStrict(yaml)
         val proxies = extractMapList(root["proxies"]).toMutableList()
         val groups = extractMapList(root["proxy-groups"]).toMutableList()
 
@@ -200,7 +275,7 @@ object LosslessYamlNodeEditor {
         val newName = parsedNode["name"]?.toString()?.trim().orEmpty()
         parsedNode["name"] = newName
 
-        val root = parseRootMap(yaml)
+        val root = parseRootMapStrict(yaml)
         val proxies = extractMapList(root["proxies"]).toMutableList()
         val groups = extractMapList(root["proxy-groups"]).toMutableList()
 
@@ -235,7 +310,7 @@ object LosslessYamlNodeEditor {
         decodedMaps: List<LinkedHashMap<String, Any?>>,
         targetGroups: List<String>,
     ): Pair<String, List<String>> {
-        val root = parseRootMap(yaml)
+        val root = parseRootMapStrict(yaml)
         val proxies = extractMapList(root["proxies"]).toMutableList()
         val groups = extractMapList(root["proxy-groups"]).toMutableList()
 
@@ -267,7 +342,7 @@ object LosslessYamlNodeEditor {
     }
 
     fun duplicateNode(yaml: String, nodeName: String): Pair<String, String> {
-        val root = parseRootMap(yaml)
+        val root = parseRootMapStrict(yaml)
         val proxies = extractMapList(root["proxies"]).toMutableList()
         val groups = extractMapList(root["proxy-groups"]).toMutableList()
 
@@ -294,7 +369,7 @@ object LosslessYamlNodeEditor {
     }
 
     fun deleteNode(yaml: String, nodeName: String): String {
-        val root = parseRootMap(yaml)
+        val root = parseRootMapStrict(yaml)
         val proxies = extractMapList(root["proxies"]).toMutableList()
         val groups = extractMapList(root["proxy-groups"]).toMutableList()
 
@@ -307,10 +382,7 @@ object LosslessYamlNodeEditor {
             val members = rawMembers.mapNotNull { it?.toString() }.filterNot { it == nodeName }.toMutableList()
             if (members.isEmpty()) {
                 // Keep group valid for config.apply if it has no `use:` providers.
-                val hasProviders = (group["use"] as? List<*>)?.isNotEmpty() == true
-                if (!hasProviders) {
-                    members.add("DIRECT")
-                }
+                if (!hasOtherMembers(group)) members.add("DIRECT")
             }
             group["proxies"] = members
         }
@@ -326,7 +398,7 @@ object LosslessYamlNodeEditor {
         convertedProxies: List<LinkedHashMap<String, Any?>>,
         templateYaml: String = ProfileStore.blankProfileYaml(),
     ): String {
-        val root = parseRootMap(templateYaml)
+        val root = parseRootMapStrict(templateYaml)
         val groups = extractMapList(root["proxy-groups"]).toMutableList()
         val deduped = mutableListOf<LinkedHashMap<String, Any?>>()
         val usedNames = mutableSetOf<String>()
@@ -381,19 +453,24 @@ object LosslessYamlNodeEditor {
                 val gName = group["name"]?.toString() ?: continue
                 val members = mutableStringList(group["proxies"])
                 val inTarget = gName in targetSet
+                // Groups whose membership does not change are left exactly as written.
+                if (inTarget == (newName in members)) continue
                 if (inTarget) {
-                    if (newName !in members) members.add(newName)
-                } else if (oldName != null || newName in members) {
+                    members.add(newName)
+                } else {
                     members.removeAll { it == newName }
-                    if (members.isEmpty()) {
-                        val hasProviders = (group["use"] as? List<*>)?.isNotEmpty() == true
-                        if (!hasProviders) members.add("DIRECT")
-                    }
+                    if (members.isEmpty() && !hasOtherMembers(group)) members.add("DIRECT")
                 }
                 group["proxies"] = members
             }
         }
     }
+
+    /** Whether [group] gets members from providers or `include-all*` rather than `proxies:`. */
+    private fun hasOtherMembers(group: Map<String, Any?>): Boolean =
+        (group["use"] as? List<*>)?.isNotEmpty() == true ||
+            listOf("include-all", "include-all-proxies", "include-all-providers")
+                .any { parseBoolFlexible(group[it]) == true }
 
     private fun mergePatchInPlace(
         target: LinkedHashMap<String, Any?>,
@@ -442,71 +519,23 @@ object LosslessYamlNodeEditor {
         proxies: List<LinkedHashMap<String, Any?>>,
         groups: List<LinkedHashMap<String, Any?>>,
     ): String {
-        val proxiesBlock = dumpTopLevelSection("proxies", proxies)
-        val groupsBlock = dumpTopLevelSection("proxy-groups", groups)
-        var result = replaceTopLevelBlock(originalYaml, "proxies", proxiesBlock)
-        result = replaceTopLevelBlock(result, "proxy-groups", groupsBlock)
-        return result
+        val withProxies = YamlBlocks.replaceTopLevel(
+            originalYaml,
+            "proxies",
+            dumpTopLevelSection("proxies", proxies).split("\n"),
+        )
+        return YamlBlocks.replaceTopLevel(
+            withProxies,
+            "proxy-groups",
+            dumpTopLevelSection("proxy-groups", groups).split("\n"),
+        )
     }
 
     private fun dumpTopLevelSection(key: String, list: List<LinkedHashMap<String, Any?>>): String {
         if (list.isEmpty()) return "$key: []"
-        val map = LinkedHashMap<String, Any?>().apply { put(key, list) }
-        return newDumper().dumpToString(map).trimEnd()
+        return dumpSection(key, list)
     }
 
-    private fun replaceTopLevelBlock(yaml: String, key: String, replacementBlock: String): String {
-        val normalized = yaml.replace("\r\n", "\n").replace("\r", "\n")
-        val lines = normalized.split("\n").toMutableList()
-        if (normalized.endsWith("\n") && lines.isNotEmpty() && lines.last().isEmpty()) {
-            lines.removeAt(lines.lastIndex)
-        }
-
-        val headerIdx = lines.indexOfFirst { line ->
-            !line.startsWith(" ") && !line.startsWith("\t") && isYamlKey(line, key)
-        }
-        val blockLines = replacementBlock.split("\n")
-
-        if (headerIdx == -1) {
-            if (lines.isNotEmpty() && lines.last().isNotBlank()) {
-                lines.add("")
-            }
-            lines.addAll(blockLines)
-            return lines.joinToString("\n") + "\n"
-        }
-
-        val blockEnd = findBlockEnd(lines, headerIdx)
-        for (i in (blockEnd - 1) downTo headerIdx) {
-            lines.removeAt(i)
-        }
-        lines.addAll(headerIdx, blockLines)
-        return lines.joinToString("\n") + "\n"
-    }
-
-    private fun findBlockEnd(lines: List<String>, headerIndex: Int): Int {
-        var idx = headerIndex + 1
-        var lastContent = idx
-        while (idx < lines.size) {
-            val line = lines[idx]
-            val trimmed = line.trim()
-            if (trimmed.isEmpty() || trimmed.startsWith("#")) {
-                idx++
-                continue
-            }
-            if (!line.startsWith(" ") && !line.startsWith("\t")) {
-                break
-            }
-            idx++
-            lastContent = idx
-        }
-        return lastContent
-    }
-
-    private fun isYamlKey(line: String, key: String): Boolean {
-        if (!line.startsWith("$key:")) return false
-        val rest = line.substring(key.length + 1)
-        return rest.isEmpty() || rest.first().isWhitespace() || rest.first() == '#'
-    }
 
     private fun extractMapList(raw: Any?): List<LinkedHashMap<String, Any?>> {
         val list = raw as? List<*> ?: return emptyList()
@@ -531,12 +560,20 @@ object LosslessYamlNodeEditor {
         val out = LinkedHashMap<String, Any?>()
         if (map == null) return out
         for ((k, v) in map) {
-            if (k != null) {
+            if (k != null && k != MERGE_KEY) {
                 out[k.toString()] = deepCopyValue(v)
             }
         }
+        // YAML 1.1 merge keys (`<<: *base`): Clash profiles use them and the parser leaves them as
+        // is. Expand them, since a merge key does not survive being written back.
+        val merged = map[MERGE_KEY]
+        for (source in if (merged is List<*>) merged else listOf(merged)) {
+            for ((k, v) in deepCopyMap(source as? Map<*, *>)) out.putIfAbsent(k, v)
+        }
         return out
     }
+
+    private const val MERGE_KEY = "<<"
 
     private fun deepCopyValue(value: Any?): Any? =
         when (value) {

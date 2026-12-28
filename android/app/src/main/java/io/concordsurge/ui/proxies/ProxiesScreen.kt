@@ -28,6 +28,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Sort
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Code
@@ -40,7 +41,6 @@ import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material.icons.outlined.Sort
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.Tune
@@ -247,7 +247,7 @@ fun ProxiesScreen(
         AlertDialog(
             onDismissRequest = { deleteConfirmNode = null },
             title = { Text("删除节点") },
-            text = { Text("确定删除节点「$targetName」？将自动从所属策略组移除该引用并热重载配置。") },
+            text = { Text("确定删除节点「$targetName」？它会同时从所属策略组中移除。") },
             confirmButton = {
                 Button(
                     onClick = {
@@ -360,7 +360,7 @@ private fun PolicyGroupsView(
 
                         IconButton(onClick = onToggleSortByDelay, modifier = Modifier.size(34.dp)) {
                             Icon(
-                                imageVector = Icons.Outlined.Sort,
+                                imageVector = Icons.AutoMirrored.Outlined.Sort,
                                 contentDescription = "按延迟排序",
                                 tint = if (state.sortByDelay) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(18.dp),

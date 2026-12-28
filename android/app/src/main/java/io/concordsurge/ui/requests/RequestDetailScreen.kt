@@ -298,7 +298,7 @@ fun RequestDetailScreen(
                             onClick = { onProbeDns(record.displayHost) },
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         ) {
-                            Text("dns.query 探测", style = MaterialTheme.typography.labelSmall)
+                            Text("实时探测", style = MaterialTheme.typography.labelSmall)
                         }
                     }
 
@@ -306,7 +306,7 @@ fun RequestDetailScreen(
                     if (associatedDns.isEmpty()) {
                         Text(
                             text = if (record.isFakeIp) {
-                                "此连接使用 Fake-IP 分配，内核不触发上游 dns.watch 记录；可点击右上角「dns.query 探测」查看实时解析与 TTL。"
+                                "Fake-IP 直接分配地址，没有向上游查询，因此没有记录。点击「实时探测」可查看真实解析结果。"
                             } else {
                                 "无关联上游 DNS 记录（可能命中本地 hosts、直连 IP 或代理远端解析）。"
                             },
@@ -332,7 +332,7 @@ fun RequestDetailScreen(
                                                 fontWeight = FontWeight.Medium,
                                             )
                                             Text(
-                                                text = "${dns.delayMs} ms" + if (dns.cached) " · CACHE" else "",
+                                                text = "${dns.delayMs} ms" + if (dns.cached) " · 缓存" else "",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontFamily = FontFamily.Monospace,
                                                 color = MaterialTheme.colorScheme.primary,
@@ -381,7 +381,7 @@ fun RequestDetailScreen(
 
                         exchanges.isEmpty() -> Text(
                             text = if (record.mitm) {
-                                "连接已 MITM 解密，但当前未开启 MITM 抓包记录或交易已从捕获池淘汰。"
+                                "连接已 MITM 解密，但没有开启抓包记录，或者记录已被较新的内容替换。"
                             } else {
                                 "此连接未触发 MITM 抓包（需在 MITM 管理页开启抓包并配置目标 Hostname）。"
                             },

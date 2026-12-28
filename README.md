@@ -6,6 +6,34 @@ A lightweight, pure-native Android proxy client (Kotlin + Jetpack Compose + dual
 
 This project is licensed under the **GNU General Public License v3.0 or later (GPL-3.0-or-later)**, matching the upstream [`concord-net/concord`](https://github.com/concord-net/concord) core linked into the Android `:core` process. See [`third_party/concord/LICENSE`](third_party/concord/LICENSE) for the full upstream license text.
 
+## Features
+
+- **Dashboard** — start/stop, rule/global/direct mode, live traffic, per-process memory, active profile and its warnings.
+- **Requests** — live and finished connections per app, with rule, policy chain, connection timing and one-tap rules.
+- **DNS** — live query records, cache state, upstream, and an on-demand resolver probe.
+- **Proxies** — policy groups, streaming delay tests, and a form + YAML node editor that keeps comments and unknown keys.
+- **MITM** — CA generation, export and trust detection, hostname list, HTTP capture with headers and bodies.
+- **Profiles and rules** — several profiles, subscriptions, file import, reorderable rules.
+- **Quick Settings tile** — start/stop with live state and profile name; asks for VPN consent when it is missing.
+- **Per-app proxy** — all apps, bypass selected, or only selected. The app itself always stays outside the VPN.
+- **Core log** — last 500 lines, received only while the page is open; level filter, search, copy.
+- **Settings** — memory preset (32 / 64 / 128 MB), fake-ip / redir-host, history limits, clear history, reset traffic, always-on VPN.
+
+## Architecture
+
+```
+:app process (Compose UI)  ── AIDL ──  :core process (VpnService, tile, stores)
+                                          │ ConcordNative (JNI, libconcord_jni.so)
+                                          └ JSON-RPC 2.0 frames ── libconcord.so
+```
+
+- `:core` has no UI dependency and survives the UI process. It starts on its own for the tile and for always-on VPN.
+- Values that may exceed the Binder limit (profiles, bodies, lists) travel as `LargeText`: inline up to 64 KiB, through a pipe above.
+- A profile is validated, applied, and only then written to disk. A rejected `config.apply` makes Concord drop to an empty
+  default *and* overwrites what `replay` would use, so `:core` keeps `last_good.json` and re-applies it itself.
+- The core's memory watchdog measures the RSS of the whole process, so the limit it gets is the RSS at start-up, plus code pages, plus the preset.
+- `dex` files are stored uncompressed. Deflated, ART unpacked them into about 55 MB of private memory in `:core`.
+
 ## Repository Layout
 
 - `third_party/concord/` — Git submodule pinned to the verified upstream `concord-net/concord` commit.
@@ -25,7 +53,7 @@ This project is licensed under the **GNU General Public License v3.0 or later (G
 - **JDK**: OpenJDK 17 (e.g., `/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home`)
 - **CMake**: CMake 3.22+ (required by `boring-sys` and `aws-lc-sys` when building `libconcord.so`)
 
-## Build & Verify (Stage 0 + Stage 1)
+## Build & Verify
 
 1. Initialize the `concord` submodule:
 
@@ -49,9 +77,34 @@ This project is licensed under the **GNU General Public License v3.0 or later (G
 
    ```sh
    export JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home
-   export ANDROID_HOME=/Users/zky/Library/Android/sdk
+   export ANDROID_HOME="$HOME/Library/Android/sdk"
    cd android
    ./gradlew testDebugUnitTest :app:assembleDebug
    ```
 
    Output APK: `android/app/build/outputs/apk/debug/app-debug.apk`
+
+5. Build the release APK (R8, about 47 MB, almost all of it `libconcord.so`). It is unsigned unless these are set:
+
+   ```sh
+   export CONCORD_SURGE_KEYSTORE=/path/to/release.jks
+   export CONCORD_SURGE_KEYSTORE_PASSWORD=... CONCORD_SURGE_KEY_ALIAS=... CONCORD_SURGE_KEY_PASSWORD=...
+   ./gradlew :app:assembleRelease
+   ```
+
+## Device Test
+
+On MIUI / HyperOS, turn on *Developer options → Install via USB* and unlock the phone; otherwise the install fails with
+`INSTALL_FAILED_USER_RESTRICTED`. Starting the VPN replaces any other active VPN; opening the app does not.
+
+```sh
+adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+adb logcat -c && adb shell am start -W -n io.concordsurge/.MainActivity
+adb shell 'ps -A | grep concordsurge'                       # io.concordsurge and io.concordsurge:core
+adb logcat -d | grep -E "FATAL|UnsatisfiedLinkError|CoreRuntime|ConcordJni"   # core.hello / core.init / config.apply succeeded
+adb shell dumpsys meminfo io.concordsurge:core
+adb shell am send-trim-memory io.concordsurge:core RUNNING_LOW
+```
+
+Judge memory on a release build: a debug APK maps about 50 MB of unshrunk Compose and icon code.
+Android 16 emulator, VPN running: `:core` PSS 25–40 MB (release), about 75 MB (debug).

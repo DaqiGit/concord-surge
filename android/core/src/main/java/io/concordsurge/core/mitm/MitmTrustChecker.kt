@@ -2,6 +2,7 @@ package io.concordsurge.core.mitm
 
 import io.concordsurge.core.rpc.JsonRpcClient
 import io.concordsurge.shared.model.MitmTrustStatus
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -17,8 +18,10 @@ import javax.net.ssl.X509TrustManager
 
 /**
  * Verifies whether Android's system/user trust store currently trusts Concord's MITM CA
- * by issuing a synthetic leaf certificate and validating it through Android's default
- * [TrustManagerFactory].
+ * by issuing a synthetic leaf certificate and validating it against `AndroidCAStore`.
+ *
+ * The default trust managers follow this app's own network security config, which for a modern
+ * `targetSdk` leaves user-installed CAs out: they would call a correctly installed CA untrusted.
  */
 object MitmTrustChecker {
     private const val PROBE_HOST = "trust-check.concordsurge.local"
@@ -56,6 +59,8 @@ object MitmTrustChecker {
                 notAfter = notAfter,
                 pem = pem,
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
             MitmTrustStatus(
                 caExists = false,
@@ -74,10 +79,13 @@ object MitmTrustChecker {
             if (certs.isEmpty()) return false
 
             val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
-            tmf.init(null as KeyStore?)
+            tmf.init(KeyStore.getInstance("AndroidCAStore").apply { load(null) })
             val x509Tm = tmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull()
                 ?: return false
-            val authType = certs.first().publicKey.algorithm.ifBlank { "RSA" }
+            val authType = when (certs.first().publicKey.algorithm) {
+                "EC" -> "ECDHE_ECDSA"
+                else -> "ECDHE_RSA"
+            }
             x509Tm.checkServerTrusted(certs, authType)
             true
         }.getOrDefault(false)

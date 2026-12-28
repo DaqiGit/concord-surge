@@ -91,7 +91,7 @@ fun DnsScreen(
             OutlinedTextField(
                 value = state.dnsQuery,
                 onValueChange = onQueryChange,
-                placeholder = { Text("过滤域名 / 上游 DNS / 应答 IP", maxLines = 1) },
+                placeholder = { Text("搜索 DNS 记录", maxLines = 1) },
                 leadingIcon = { Icon(Icons.Outlined.Search, null, Modifier.size(18.dp)) },
                 trailingIcon = {
                     if (state.dnsQuery.isNotEmpty()) {
@@ -173,7 +173,7 @@ fun DnsScreen(
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "Fake-IP 与本地 hosts 分配不进入 dns.watch 实时流；点击「实时探测」可查完整解析与 TTL。",
+                        text = "Fake-IP 和本地 hosts 直接返回地址，不会出现在这里。点击「实时探测」可查看真实解析结果。",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.weight(1f),
@@ -199,7 +199,7 @@ fun DnsScreen(
                     Text("暂无 DNS 查询记录", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        text = "内核发生上游 DNS 或缓存查询后将实时显示于此。",
+                        text = "启动代理后，核心的解析记录会显示在这里",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -433,7 +433,7 @@ fun DnsProbeDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("实时 DNS 探测 (dns.query)") },
+        title = { Text("实时 DNS 探测") },
         text = {
             Column(
                 modifier = Modifier

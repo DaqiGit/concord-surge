@@ -105,12 +105,15 @@ if [[ ! -x "$CLANG" ]]; then
   exit 1
 fi
 
+# A git worktree starts without the ignored native/ outputs, so look in the main checkout as well.
+MAIN_CHECKOUT="$(dirname "$(git -C "$ROOT_DIR" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || echo "$ROOT_DIR/.git")")"
+
 # Reuse prebuilt libconcord.so from worktree or main repo cache before falling back to full build.
 CONCORD_SO=""
 for candidate in \
   "${CONCORD_SO_PATH:-}" \
   "$ROOT_DIR/native/jniLibs/$ABI/libconcord.so" \
-  "/Users/zky/code/concord-surge/native/jniLibs/$ABI/libconcord.so"; do
+  "$MAIN_CHECKOUT/native/jniLibs/$ABI/libconcord.so"; do
   if [[ -n "$candidate" && -f "$candidate" ]]; then
     CONCORD_SO="$candidate"
     break

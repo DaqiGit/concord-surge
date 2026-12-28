@@ -2,13 +2,16 @@ package io.concordsurge
 
 import android.Manifest
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
-import android.provider.OpenableColumns
+import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -48,11 +51,12 @@ import io.concordsurge.shared.model.VpnRunState
 import io.concordsurge.ui.AppTab
 import io.concordsurge.ui.DashboardScreen
 import io.concordsurge.ui.MainViewModel
-import io.concordsurge.ui.MorePreviewScreen
+import io.concordsurge.ui.MoreScreen
 import io.concordsurge.ui.OverlayScreen
 import io.concordsurge.ui.YamlEditorDialog
 import io.concordsurge.ui.dns.DnsProbeDialog
 import io.concordsurge.ui.dns.DnsScreen
+import io.concordsurge.ui.logs.LogsScreen
 import io.concordsurge.ui.mitm.HttpExchangeDetailScreen
 import io.concordsurge.ui.mitm.MitmManagerScreen
 import io.concordsurge.ui.profiles.ProfilesScreen
@@ -61,6 +65,8 @@ import io.concordsurge.ui.proxies.ProxiesScreen
 import io.concordsurge.ui.requests.RequestDetailScreen
 import io.concordsurge.ui.requests.RequestsScreen
 import io.concordsurge.ui.rules.RulesScreen
+import io.concordsurge.ui.settings.PerAppProxyScreen
+import io.concordsurge.ui.settings.SettingsScreen
 import io.concordsurge.ui.theme.ConcordSurgeTheme
 
 class MainActivity : ComponentActivity() {
@@ -69,9 +75,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        val bars = SystemBarStyle.dark(Color.TRANSPARENT)
+        enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
         setContent {
-            ConcordSurgeTheme(darkTheme = true) {
+            ConcordSurgeTheme {
                 ConcordSurgeApp(viewModel = viewModel)
             }
         }
@@ -117,19 +124,7 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
     val importYamlLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri: Uri? ->
-        if (uri != null) {
-            val text = runCatching {
-                context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-            }.getOrNull()
-            if (!text.isNullOrBlank()) {
-                val fileName = resolveDisplayName(context, uri) ?: "imported.yaml"
-                if (state.overlay == OverlayScreen.ProfilesManager) {
-                    viewModel.importLocalProfile(fileName, text)
-                } else {
-                    viewModel.applyProfile(fileName, text)
-                }
-            }
-        }
+        if (uri != null) viewModel.importProfileFrom(uri)
     }
 
     LaunchedEffect(state.snackbarMessage) {
@@ -161,7 +156,7 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                         onCopied = viewModel::showToast,
                     )
                 } else {
-                    viewModel.navigateBack()
+                    LaunchedEffect(Unit) { viewModel.navigateBack() }
                 }
             }
 
@@ -235,6 +230,46 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                     onRenameProfile = viewModel::renameProfile,
                     onDuplicateProfile = viewModel::duplicateProfile,
                     onDeleteProfile = viewModel::deleteProfile,
+                )
+            }
+
+            OverlayScreen.PerAppProxy -> {
+                PerAppProxyScreen(
+                    saved = state.settings?.settings?.perApp,
+                    apps = state.installedApps,
+                    saving = state.perAppSaving,
+                    vpnRunning = state.status.state == VpnRunState.RUNNING,
+                    appInfoCache = viewModel.appInfoCache,
+                    onBack = viewModel::navigateBack,
+                    onSave = viewModel::savePerAppConfig,
+                )
+            }
+
+            OverlayScreen.Logs -> {
+                LogsScreen(
+                    logs = state.logs,
+                    dropped = state.logsDropped,
+                    connected = state.ipcConnected,
+                    onBack = viewModel::navigateBack,
+                    onClear = viewModel::clearLogs,
+                    onCopied = viewModel::showToast,
+                )
+            }
+
+            OverlayScreen.Settings -> {
+                SettingsScreen(
+                    state = state,
+                    onBack = viewModel::navigateBack,
+                    onSelectMemoryBudget = viewModel::setMemoryBudget,
+                    onSelectDnsMode = viewModel::setDnsMode,
+                    onSetHistoryLimits = viewModel::setHistoryLimits,
+                    onClearHistory = viewModel::clearHistory,
+                    onResetTraffic = viewModel::resetTraffic,
+                    onReleaseMemory = viewModel::releaseMemory,
+                    onOpenVpnSettings = {
+                        runCatching { context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS)) }
+                            .onFailure { viewModel.showToast("系统没有提供 VPN 设置页面") }
+                    },
                 )
             }
 
@@ -354,13 +389,14 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                                 onToast = viewModel::showToast,
                             )
 
-                            AppTab.MORE -> MorePreviewScreen(
+                            AppTab.MORE -> MoreScreen(
                                 state = state,
                                 onOpenProfilesManager = viewModel::openProfilesManager,
                                 onOpenRulesManager = viewModel::openRulesManager,
                                 onOpenMitmManager = viewModel::openMitmManager,
-                                onReleaseMemory = viewModel::releaseMemory,
-                                onShowPlaceholder = viewModel::showToast,
+                                onOpenPerAppProxy = viewModel::openPerAppProxy,
+                                onOpenLogs = viewModel::openLogs,
+                                onOpenSettings = viewModel::openSettings,
                             )
                         }
                     }
@@ -382,6 +418,8 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
         YamlEditorDialog(
             profileName = state.editorProfileName,
             yamlContent = state.editorYaml,
+            error = state.editorError,
+            saving = state.busyMessage != null,
             onDraftChange = viewModel::updateEditorDraft,
             onDismiss = viewModel::closeYamlEditor,
             onApply = viewModel::saveEditorYaml,
@@ -398,13 +436,4 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
             onRunProbe = viewModel::runDnsProbe,
         )
     }
-}
-
-private fun resolveDisplayName(context: android.content.Context, uri: Uri): String? {
-    return runCatching {
-        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-            ?.use { cursor ->
-                if (cursor.moveToFirst()) cursor.getString(0) else null
-            }
-    }.getOrNull()
 }

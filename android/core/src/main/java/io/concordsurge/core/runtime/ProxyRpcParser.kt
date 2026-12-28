@@ -9,6 +9,7 @@ import io.concordsurge.shared.model.ProxyOverview
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 
@@ -18,7 +19,7 @@ import kotlinx.serialization.json.jsonPrimitive
  */
 object ProxyRpcParser {
 
-    private val BUILTIN_NODES = setOf("DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE")
+    private val BUILTIN_NODES = setOf("DIRECT", "REJECT", "REJECT-DROP", "PASS", "PASS-RULE", "COMPATIBLE")
 
     sealed interface DelayRunParsedEvent {
         data class Result(val name: String, val url: String, val value: Int) : DelayRunParsedEvent
@@ -26,11 +27,11 @@ object ProxyRpcParser {
     }
 
     fun parseDelayRunEvent(obj: JsonObject): DelayRunParsedEvent? {
-        val type = obj["type"]?.jsonPrimitive?.content ?: return null
+        val type = obj["type"]?.jsonPrimitive?.contentOrNull ?: return null
         return when (type) {
             "result" -> {
-                val name = obj["name"]?.jsonPrimitive?.content ?: return null
-                val url = obj["url"]?.jsonPrimitive?.content ?: ""
+                val name = obj["name"]?.jsonPrimitive?.contentOrNull ?: return null
+                val url = obj["url"]?.jsonPrimitive?.contentOrNull ?: ""
                 val value = obj["value"]?.jsonPrimitive?.intOrNull ?: -2
                 DelayRunParsedEvent.Result(name = name, url = url, value = value)
             }
@@ -56,7 +57,7 @@ object ProxyRpcParser {
         val statesArr = statesJson?.get("proxies") as? JsonArray
         statesArr?.forEach { elem ->
             val obj = elem as? JsonObject ?: return@forEach
-            val name = obj["name"]?.jsonPrimitive?.content ?: return@forEach
+            val name = obj["name"]?.jsonPrimitive?.contentOrNull ?: return@forEach
             val alive = obj["alive"]?.jsonPrimitive?.booleanOrNull ?: true
             val history = obj["history"] as? JsonArray
             val lastDelay = (history?.lastOrNull() as? JsonObject)
@@ -72,17 +73,17 @@ object ProxyRpcParser {
 
         val rawGroups = (groupsJson?.get("groups") as? JsonArray)?.mapNotNull { elem ->
             val obj = elem as? JsonObject ?: return@mapNotNull null
-            val name = obj["name"]?.jsonPrimitive?.content ?: return@mapNotNull null
+            val name = obj["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
             ProxyGroupItem(
                 name = name,
-                type = obj["type"]?.jsonPrimitive?.content ?: "select",
-                now = obj["now"]?.jsonPrimitive?.content.orEmpty(),
+                type = obj["type"]?.jsonPrimitive?.contentOrNull ?: "select",
+                now = obj["now"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                 all = (obj["all"] as? JsonArray)
                     ?.mapNotNull { it.jsonPrimitive.content.takeIf(String::isNotBlank) }
                     .orEmpty(),
-                testUrl = obj["testUrl"]?.jsonPrimitive?.content.orEmpty(),
+                testUrl = obj["testUrl"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                 hidden = obj["hidden"]?.jsonPrimitive?.booleanOrNull ?: false,
-                icon = obj["icon"]?.jsonPrimitive?.content.orEmpty(),
+                icon = obj["icon"]?.jsonPrimitive?.contentOrNull.orEmpty(),
             )
         }.orEmpty()
 
@@ -113,9 +114,9 @@ object ProxyRpcParser {
         val runtimeNodesByName = HashMap<String, Pair<String, String?>>()
         (groupsJson?.get("nodes") as? JsonArray)?.forEach { elem ->
             val obj = elem as? JsonObject ?: return@forEach
-            val name = obj["name"]?.jsonPrimitive?.content ?: return@forEach
-            val type = obj["type"]?.jsonPrimitive?.content.orEmpty()
-            val provider = obj["provider"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() && it != "null" }
+            val name = obj["name"]?.jsonPrimitive?.contentOrNull ?: return@forEach
+            val type = obj["type"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val provider = obj["provider"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() && it != "null" }
             runtimeNodesByName[name] = type to provider
         }
 
@@ -181,9 +182,9 @@ object ProxyRpcParser {
             val obj = elem as? JsonObject ?: return@mapIndexedNotNull null
             ActiveRuleItem(
                 index = idx,
-                type = obj["type"]?.jsonPrimitive?.content.orEmpty(),
-                payload = obj["payload"]?.jsonPrimitive?.content.orEmpty(),
-                target = obj["target"]?.jsonPrimitive?.content.orEmpty(),
+                type = obj["type"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                payload = obj["payload"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                target = obj["target"]?.jsonPrimitive?.contentOrNull.orEmpty(),
             )
         }
     }
@@ -195,11 +196,11 @@ object ProxyRpcParser {
             val proxiesInLine = lineResult as? JsonArray ?: continue
             for (elem in proxiesInLine) {
                 val obj = elem as? JsonObject ?: continue
-                val name = obj["name"]?.jsonPrimitive?.content?.trim().orEmpty().ifEmpty { "Imported Node" }
-                val type = obj["type"]?.jsonPrimitive?.content.orEmpty()
-                val server = obj["server"]?.jsonPrimitive?.content.orEmpty()
+                val name = obj["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty().ifEmpty { "Imported Node" }
+                val type = obj["type"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val server = obj["server"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 val port = obj["port"]?.jsonPrimitive?.intOrNull
-                    ?: obj["port"]?.jsonPrimitive?.content?.toIntOrNull()
+                    ?: obj["port"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
                     ?: 0
                 out.add(
                     DecodedProxyPreview(
@@ -219,12 +220,12 @@ object ProxyRpcParser {
         val arr = issuesJson?.get("issues") as? JsonArray ?: return emptyList()
         return arr.mapNotNull { elem ->
             val obj = elem as? JsonObject ?: return@mapNotNull null
-            val message = obj["message"]?.jsonPrimitive?.content ?: return@mapNotNull null
+            val message = obj["message"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
             if (indexed) {
                 val idx = obj["index"]?.jsonPrimitive?.intOrNull
                 if (idx != null) "#${idx + 1}: $message" else message
             } else {
-                val path = obj["path"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() && it != "null" }
+                val path = obj["path"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() && it != "null" }
                 val line = obj["line"]?.jsonPrimitive?.intOrNull
                 buildString {
                     if (line != null && line > 0) append("L$line ")

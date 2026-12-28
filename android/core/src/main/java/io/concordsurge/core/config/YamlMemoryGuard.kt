@@ -1,5 +1,12 @@
 package io.concordsurge.core.config
 
+import io.concordsurge.core.config.YamlBlocks.findBlockEnd
+import io.concordsurge.core.config.YamlBlocks.isBlankOrComment
+import io.concordsurge.core.config.YamlBlocks.leadingSpaces
+import io.concordsurge.core.config.YamlBlocks.valueAfterColon
+import io.concordsurge.core.config.YamlBlocks.isKey as isYamlKey
+import io.concordsurge.shared.model.MemoryBudget
+
 /**
  * Injects conservative MITM memory limits into Clash YAML profiles so the `:core`
  * process stays within the 25–50 MB PSS budget on Android unless the user explicitly
@@ -26,66 +33,66 @@ object YamlMemoryGuard {
         )
     }
 
-    const val DEFAULT_MEMORY_LIMIT_BYTES: Long = 67_108_864L // 64 MiB
-    const val DEFAULT_MEMORY_SAFETY_MARGIN_BYTES: Long = 12_582_912L // 12 MiB
+    private const val MIB = 1024L * 1024L
 
-    fun defaultProfileYaml(): String =
-        """
-        mixed-port: 7890
-        allow-lan: false
-        mode: rule
-        log-level: info
-        ipv6: true
-        find-process-mode: always
-        dns:
-          enable: true
-          enhanced-mode: fake-ip
-          fake-ip-range: 198.18.0.1/16
-          nameserver:
-            - 223.5.5.5
-            - 119.29.29.29
-          fallback:
-            - https://1.1.1.1/dns-query
-            - https://8.8.8.8/dns-query
-        mitm:
-          enable: false
-          decrypt-tls: false
-          limits:
-            capture-entries: 500
-            capture-bytes: 8388608
-            max-body-size: 2097152
-            body-buffer: 8388608
-            certificate-cache: 256
-            script-concurrency: 2
-            script-memory: 25165824
-        proxies: []
-        proxy-groups:
-          - name: PROXY
-            type: select
-            proxies:
-              - DIRECT
-        rules:
-          - MATCH,PROXY
-        """.trimIndent() + "\n"
+    /**
+     * File-backed pages (`libconcord.so`, ART, fonts) keep getting touched after start-up. They are
+     * clean and reclaimable, but Concord's watchdog compares the limit with the whole RSS.
+     */
+    private const val CODE_PAGES_HEADROOM_BYTES = 32L * MIB
+
+    fun limitsFor(budget: MemoryBudget): DefaultMitmLimits = when (budget) {
+        MemoryBudget.MINIMAL -> DefaultMitmLimits(
+            captureEntries = 200,
+            captureBytes = 4L * MIB,
+            maxBodySize = 1L * MIB,
+            bodyBuffer = 4L * MIB,
+            certificateCache = 128,
+            scriptConcurrency = 1,
+            scriptMemory = 16L * MIB,
+        )
+
+        MemoryBudget.BALANCED -> DefaultMitmLimits()
+        MemoryBudget.CAPTURE -> DefaultMitmLimits(
+            captureEntries = 1500,
+            captureBytes = 32L * MIB,
+            maxBodySize = 8L * MIB,
+            bodyBuffer = 32L * MIB,
+            certificateCache = 512,
+            scriptConcurrency = 4,
+            scriptMemory = 64L * MIB,
+        )
+    }
+
+    /**
+     * `Options.memoryLimit` for [budget].
+     *
+     * Concord's watchdog measures `/proc/self/statm` RSS, and an Android process already has well
+     * over 64 MiB of it from the shared ART/zygote pages before it does any work. Passing the budget
+     * on its own would trip the watchdog as soon as the engine starts: it closes every connection
+     * and holds MITM in relay mode for good. The budget is therefore what the core may *add* to
+     * [baselineRssBytes], the RSS measured once when the core came up.
+     */
+    fun watchdogLimitBytes(budget: MemoryBudget, baselineRssBytes: Long): Long =
+        baselineRssBytes.coerceAtLeast(0L) + CODE_PAGES_HEADROOM_BYTES + budget.megabytes * MIB
+
+    fun watchdogMarginBytes(budget: MemoryBudget): Long = when (budget) {
+        MemoryBudget.MINIMAL -> 8L * MIB
+        MemoryBudget.BALANCED -> 12L * MIB
+        MemoryBudget.CAPTURE -> 16L * MIB
+    }
 
     /**
      * Ensures conservative `mitm.limits` defaults exist in [yaml] without overwriting
-     * any limit keys explicitly specified by the user.
+     * any limit keys explicitly specified by the user. Values equal to the ones older starter
+     * templates spelled out count as unset, so those profiles follow the chosen budget too.
      */
     fun applyConservativeMitmLimits(
         yaml: String,
         defaults: DefaultMitmLimits = DefaultMitmLimits(),
     ): String {
-        val normalized = yaml.replace("\r\n", "\n").replace("\r", "\n")
-        val lines = normalized.split("\n").toMutableList()
-        val trailingNewline = normalized.endsWith("\n")
-        if (trailingNewline && lines.isNotEmpty() && lines.last().isEmpty()) {
-            lines.removeAt(lines.lastIndex)
-        }
-
-        val mitmHeaderIndex = lines.indexOfFirst { line ->
-            !line.startsWith(" ") && !line.startsWith("\t") && isYamlKey(line, "mitm")
-        }
+        val lines = YamlBlocks.normalizeLines(YamlSections.expandFlowMapping(yaml, "mitm"))
+        val mitmHeaderIndex = YamlBlocks.findTopLevelKey(lines, "mitm")
 
         if (mitmHeaderIndex == -1) {
             if (lines.isNotEmpty() && lines.last().isNotBlank()) {
@@ -102,23 +109,19 @@ object YamlMemoryGuard {
         val mitmEnd = findBlockEnd(lines, mitmHeaderIndex, parentIndent = 0)
         val mitmLine = lines[mitmHeaderIndex]
         val mitmValue = valueAfterColon(mitmLine)
-        if (mitmValue.startsWith("{")) {
-            // Inline flow mapping; avoid corrupting inline syntax.
-            return normalized
-        }
         // Normalize `mitm: null` or `mitm: ~` to mapping header before inserting children.
         if (mitmValue == "null" || mitmValue == "~") {
             lines[mitmHeaderIndex] = "mitm:"
         }
 
-        var childIndent = 2
+        var childIndent = 0
         var limitsHeaderIndex = -1
         for (i in (mitmHeaderIndex + 1) until mitmEnd) {
             val line = lines[i]
             if (isBlankOrComment(line)) continue
             val indent = leadingSpaces(line)
             if (indent > 0) {
-                childIndent = minOf(childIndent, indent)
+                if (childIndent == 0) childIndent = indent
                 if (indent == childIndent && isYamlKey(line.trimStart(), "limits")) {
                     limitsHeaderIndex = i
                     break
@@ -143,7 +146,8 @@ object YamlMemoryGuard {
         val limitsLine = lines[limitsHeaderIndex]
         val limitsValue = valueAfterColon(limitsLine)
         if (limitsValue.startsWith("{")) {
-            return normalized
+            // The user wrote the whole limits mapping inline; take it as deliberate.
+            return YamlBlocks.join(lines)
         }
         val limitsIndent = leadingSpaces(limitsLine)
         if (limitsValue == "null" || limitsValue == "~") {
@@ -153,6 +157,8 @@ object YamlMemoryGuard {
         val limitsEnd = findBlockEnd(lines, limitsHeaderIndex, parentIndent = limitsIndent)
         var leafIndent = limitsIndent + 2
         val existingKeys = mutableSetOf<String>()
+        val templateValues = DefaultMitmLimits().asOrderedEntries().toMap()
+        val wanted = defaults.asOrderedEntries().toMap()
         for (i in (limitsHeaderIndex + 1) until limitsEnd) {
             val line = lines[i]
             if (isBlankOrComment(line)) continue
@@ -164,7 +170,11 @@ object YamlMemoryGuard {
                 val trimmed = line.trimStart()
                 val colon = trimmed.indexOf(':')
                 if (colon > 0) {
-                    existingKeys.add(trimmed.substring(0, colon).trim())
+                    val key = trimmed.substring(0, colon).trim()
+                    existingKeys.add(key)
+                    if (key in wanted && valueAfterColon(line) == templateValues[key]) {
+                        lines[i] = " ".repeat(indent) + "$key: ${wanted[key]}"
+                    }
                 }
             }
         }
@@ -176,52 +186,5 @@ object YamlMemoryGuard {
         }
 
         return lines.joinToString("\n") + "\n"
-    }
-
-    private fun isBlankOrComment(line: String): Boolean {
-        val trimmed = line.trim()
-        return trimmed.isEmpty() || trimmed.startsWith("#")
-    }
-
-    private fun leadingSpaces(line: String): Int {
-        var count = 0
-        for (ch in line) {
-            if (ch == ' ') count++ else break
-        }
-        return count
-    }
-
-    private fun isYamlKey(trimmedLine: String, key: String): Boolean {
-        if (!trimmedLine.startsWith("$key:")) return false
-        val rest = trimmedLine.substring(key.length + 1)
-        return rest.isEmpty() || rest.first().isWhitespace() || rest.first() == '#'
-    }
-
-    private fun valueAfterColon(line: String): String {
-        val colon = line.indexOf(':')
-        if (colon < 0) return ""
-        val raw = line.substring(colon + 1)
-        val comment = raw.indexOf('#')
-        val clean = if (comment >= 0) raw.substring(0, comment) else raw
-        return clean.trim()
-    }
-
-    private fun findBlockEnd(lines: List<String>, headerIndex: Int, parentIndent: Int): Int {
-        var idx = headerIndex + 1
-        var lastContent = idx
-        while (idx < lines.size) {
-            val line = lines[idx]
-            if (isBlankOrComment(line)) {
-                idx++
-                continue
-            }
-            val indent = leadingSpaces(line)
-            if (indent <= parentIndent) {
-                break
-            }
-            idx++
-            lastContent = idx
-        }
-        return lastContent
     }
 }

@@ -49,6 +49,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import io.concordsurge.shared.model.ProxyMode
 import io.concordsurge.shared.model.VpnRunState
 
@@ -107,7 +108,7 @@ fun DashboardScreen(
                                     VpnRunState.STARTING -> "正在启动…"
                                     VpnRunState.STOPPING -> "正在停止…"
                                     VpnRunState.ERROR -> "启动异常"
-                                    VpnRunState.STOPPED -> "未连接"
+                                    VpnRunState.STOPPED -> "未启动"
                                 },
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold,
@@ -116,9 +117,9 @@ fun DashboardScreen(
                         Spacer(Modifier.height(4.dp))
                         Text(
                             text = if (state.ipcConnected) {
-                                ":core 独立进程已连接 · ${state.status.mode.label}模式"
+                                "${state.status.mode.label}模式"
                             } else {
-                                "正在连接 :core 后台进程…"
+                                "正在连接核心服务…"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -176,7 +177,7 @@ fun DashboardScreen(
                         ),
                         label = {
                             Text(
-                                text = "${mode.label} (${mode.wireValue.replaceFirstChar { it.uppercase() }})",
+                                text = mode.label,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -203,7 +204,7 @@ fun DashboardScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    text = "当前配置（点击管理订阅与多配置）",
+                                    text = "当前配置",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -223,7 +224,7 @@ fun DashboardScreen(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = "${Formatters.formatBytes(state.profileMeta.sizeBytes)} · Clash YAML",
+                                text = Formatters.formatBytes(state.profileMeta.sizeBytes),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -265,7 +266,7 @@ fun DashboardScreen(
                                     )
                                     Spacer(Modifier.width(6.dp))
                                     Text(
-                                        text = "Concord 配置告警 (${state.status.warnings.size})",
+                                        text = "配置告警 ${state.status.warnings.size} 条",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = MaterialTheme.colorScheme.tertiary,
                                         fontWeight = FontWeight.SemiBold,
@@ -339,7 +340,7 @@ fun DashboardScreen(
                             )
                             Spacer(Modifier.width(6.dp))
                             Text(
-                                text = "进程内存监控 (PSS / RSS)",
+                                text = "内存占用",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
                             )
@@ -356,21 +357,21 @@ fun DashboardScreen(
                     Spacer(Modifier.height(12.dp))
                     Row(modifier = Modifier.fillMaxWidth()) {
                         MetricBlock(
-                            label = ":core 进程 PSS",
+                            label = "核心进程",
                             value = Formatters.formatKbAsMb(state.memory.corePssKb),
-                            sub = "Private ${Formatters.formatKbAsMb(state.memory.corePrivateDirtyKb)}",
+                            sub = "私有 ${Formatters.formatKbAsMb(state.memory.corePrivateDirtyKb)}",
                             modifier = Modifier.weight(1f),
                         )
                         MetricBlock(
-                            label = ":app 进程 PSS",
+                            label = "界面进程",
                             value = Formatters.formatKbAsMb(state.appPssKb),
-                            sub = "UI 退后台可回收",
+                            sub = "退到后台可回收",
                             modifier = Modifier.weight(1f),
                         )
                         MetricBlock(
-                            label = "内核 RSS",
+                            label = "核心 RSS",
                             value = Formatters.formatBytesAsMb(state.memory.coreRssBytes),
-                            sub = state.memory.dnsCacheEntries?.let { "DNS 缓存 $it" } ?: "core.stats",
+                            sub = state.memory.dnsCacheEntries?.let { "DNS 缓存 $it" } ?: "含共享页",
                             modifier = Modifier.weight(1f),
                         )
                     }
@@ -379,7 +380,7 @@ fun DashboardScreen(
                         val capText = "${Formatters.formatBytes(state.memory.mitmCaptureBytes ?: 0L)} / ${Formatters.formatBytes(state.memory.mitmCaptureLimitBytes ?: 0L)}"
                         val bodyText = "${Formatters.formatBytes(state.memory.mitmBodyPoolBytes ?: 0L)} / ${Formatters.formatBytes(state.memory.mitmBodyPoolLimitBytes ?: 0L)}"
                         Text(
-                            text = "MITM 捕获池 $capText · 正文池 $bodyText",
+                            text = "抓包记录 $capText · 正文缓存 $bodyText",
                             style = MaterialTheme.typography.labelSmall,
                             fontFamily = FontFamily.Monospace,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -447,9 +448,9 @@ fun DashboardScreen(
                                 )
                                 Text(
                                     text = if (state.status.mitmTrusted) {
-                                        "CA 已信任 · 点击管理域名/证书与全局抓包"
+                                        "证书已信任"
                                     } else {
-                                        "点击管理 CA 证书安装、域名与全局 HTTP 抓包"
+                                        "需要先安装并信任 CA 证书"
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -540,13 +541,17 @@ private fun SummaryChip(
 fun YamlEditorDialog(
     profileName: String,
     yamlContent: String,
+    error: String?,
+    saving: Boolean,
     onDraftChange: (String, String) -> Unit,
     onDismiss: () -> Unit,
     onApply: () -> Unit,
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("编辑 Clash YAML 配置") },
+        // A stray tap outside must not discard a long edit.
+        properties = DialogProperties(dismissOnClickOutside = false),
+        title = { Text("编辑配置") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
@@ -559,17 +564,26 @@ fun YamlEditorDialog(
                 OutlinedTextField(
                     value = yamlContent,
                     onValueChange = { onDraftChange(profileName, it) },
-                    label = { Text("YAML 正文（未配置的 mitm.limits 将自动注入低内存基线）") },
+                    label = { Text("YAML") },
                     textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(300.dp),
                 )
+                if (error != null) {
+                    Text(
+                        text = error,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        maxLines = 6,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         },
         confirmButton = {
-            Button(onClick = onApply) {
-                Text("保存并热重载")
+            Button(onClick = onApply, enabled = !saving) {
+                Text(if (saving) "正在校验…" else "保存")
             }
         },
         dismissButton = {

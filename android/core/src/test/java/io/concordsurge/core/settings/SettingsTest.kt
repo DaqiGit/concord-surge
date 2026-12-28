@@ -1,0 +1,70 @@
+package io.concordsurge.core.settings
+
+import io.concordsurge.shared.model.CoreSettings
+import io.concordsurge.shared.model.MemoryBudget
+import io.concordsurge.shared.model.PerAppConfig
+import io.concordsurge.shared.model.PerAppMode
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+class SettingsTest {
+    @get:Rule
+    val folder = TemporaryFolder()
+
+    private val own = "io.concordsurge"
+
+    private fun plan(mode: PerAppMode, vararg packages: String, installed: (String) -> Boolean = { true }) =
+        PerAppPlan.resolve(PerAppConfig(mode, packages.toList()), own, installed)
+
+    @Test
+    fun ownPackageNeverEntersTheVpn() {
+        assertEquals(PerAppPlan.Disallow(listOf(own)), plan(PerAppMode.ALL, "a.b"))
+        assertEquals(PerAppPlan.Disallow(listOf(own, "a.b")), plan(PerAppMode.BYPASS_SELECTED, "a.b", own))
+        assertEquals(PerAppPlan.Allow(listOf("a.b")), plan(PerAppMode.ONLY_SELECTED, own, "a.b"))
+    }
+
+    @Test
+    fun onlySelectedWithoutUsableAppsIsRefused() {
+        assertEquals(PerAppPlan.NothingSelected, plan(PerAppMode.ONLY_SELECTED))
+        assertEquals(PerAppPlan.NothingSelected, plan(PerAppMode.ONLY_SELECTED, own))
+        assertEquals(PerAppPlan.NothingSelected, plan(PerAppMode.ONLY_SELECTED, "gone") { it != "gone" })
+    }
+
+    @Test
+    fun uninstalledAppsAreSkipped() {
+        assertEquals(
+            PerAppPlan.Disallow(listOf(own, "a.b")),
+            plan(PerAppMode.BYPASS_SELECTED, "gone", "a.b") { it != "gone" },
+        )
+    }
+
+    @Test
+    fun settingsSurviveARestartAndAreSanitized() {
+        val file = File(folder.root, "home/settings.json")
+        SettingsStore(file).update {
+            it.copy(
+                memoryBudget = MemoryBudget.CAPTURE,
+                maxRequests = 1,
+                maxDns = 1_000_000,
+                perApp = PerAppConfig(PerAppMode.ONLY_SELECTED, listOf("b", " a ", "b", "")),
+            )
+        }
+        val loaded = SettingsStore(file).get()
+        assertEquals(MemoryBudget.CAPTURE, loaded.memoryBudget)
+        assertEquals(100, loaded.maxRequests)
+        assertEquals(5000, loaded.maxDns)
+        assertEquals(listOf("a", "b"), loaded.perApp.packages)
+        assertFalse(File(file.parentFile, "settings.json.tmp").exists())
+    }
+
+    @Test
+    fun damagedFileFallsBackToDefaults() {
+        val file = folder.newFile("settings.json").apply { writeText("{\"memoryBudget\":\"HUGE\"") }
+        assertEquals(CoreSettings(), SettingsStore(file).get())
+        assertEquals(64, SettingsStore(file).get().memoryBudget.megabytes)
+    }
+}

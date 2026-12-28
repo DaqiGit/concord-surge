@@ -34,13 +34,19 @@ mod android {
     unsafe impl Send for CachedIds {}
     unsafe impl Sync for CachedIds {}
 
+    /// Local references one callback may create (at most two strings, a result and an exception).
+    const LOCAL_FRAME_CAPACITY: i32 = 8;
+
     static CACHE: OnceLock<CachedIds> = OnceLock::new();
 
     fn with_env<T>(what: &str, f: impl FnOnce(&mut JNIEnv<'_>, &CachedIds) -> jni::errors::Result<T>) -> Option<T> {
         let cache = CACHE.get()?;
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let mut env = cache.vm.attach_current_thread_as_daemon()?;
-            let result = f(&mut env, cache);
+            // Concord's worker threads stay attached for their whole life and never return to Java,
+            // so nothing would ever free the local references a callback creates. Without this frame
+            // every delivered RPC frame leaks its `byte[]` until the local reference table overflows.
+            let result = env.with_local_frame(LOCAL_FRAME_CAPACITY, |env| f(env, cache));
             if env.exception_check().unwrap_or(false) {
                 let _ = env.exception_describe();
                 let _ = env.exception_clear();
@@ -361,6 +367,8 @@ mod android {
         _class: JClass<'_>,
         fd: jint,
     ) -> jlong {
+        // Concord owns `fd` from here on and closes it even when it returns 0: the caller must
+        // never close it again.
         catch_unwind(|| unsafe { concord::concord_adopt_fd(fd) as jlong }).unwrap_or(0)
     }
 }

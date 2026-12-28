@@ -87,7 +87,7 @@ fun RequestsScreen(
             OutlinedTextField(
                 value = state.requestQuery,
                 onValueChange = onQueryChange,
-                placeholder = { Text("域名 / App / 规则 / 节点 / IP", maxLines = 1) },
+                placeholder = { Text("搜索请求", maxLines = 1) },
                 leadingIcon = { Icon(Icons.Outlined.Search, null, Modifier.size(18.dp)) },
                 trailingIcon = {
                     if (state.requestQuery.isNotEmpty()) {
@@ -190,7 +190,7 @@ fun RequestsScreen(
                     )
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        text = "活跃连接与历史请求在此合并倒序展示，点击任意条目查看完整策略链与耗时瀑布图。",
+                        text = "启动代理后，应用的连接会显示在这里",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

@@ -195,4 +195,22 @@ class ObservabilityStoreTest {
         assertEquals(listOf(103L, 101L), store.queryDnsFiltered(filterMode = DnsFilterMode.APP).items.map { it.id })
         assertEquals(listOf(101L), store.getDnsByIds(longArrayOf(101L, 999L)).map { it.id })
     }
+
+    @Test
+    fun resubscribingMovesConnectionsThatEndedMeanwhileToHistory() {
+        val store = ObservabilityStore()
+        fun snapshot(vararg ids: Int) = kotlinx.serialization.json.Json.parseToJsonElement(
+            ids.joinToString(",", """{"connections":[""", "]}") {
+                """{"id":$it,"start":1,"metadata":{"network":"tcp","host":"h$it"},"chains":["DIRECT"]}"""
+            },
+        )
+        store.applyConnectionSnapshot(snapshot(1, 2))
+        val before = store.counts().revision
+        val counts = store.applyConnectionSnapshot(snapshot(2))
+        assertEquals(1, counts.activeConnections)
+        assertEquals(2, counts.recentRequests)
+        assertTrue(counts.revision > before)
+        assertEquals(false, store.getRequestById(1)!!.active)
+        assertEquals(1, store.setLimits(maxRequests = 1, maxDns = 1).recentRequests)
+    }
 }

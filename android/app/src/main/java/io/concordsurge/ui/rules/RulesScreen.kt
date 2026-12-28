@@ -183,7 +183,7 @@ fun RulesScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "规则顺序或内容已修改，保存时将执行 config.validate 预校验",
+                            text = "规则有未保存的修改",
                             style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.weight(1f),
                         )

@@ -6,11 +6,12 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -19,7 +20,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
@@ -39,6 +39,13 @@ interface StreamHandle {
     fun cancel()
 }
 
+private class PendingCall(
+    /** Runs on the frame loop, before the next frame is looked at. */
+    val onResult: ((JsonElement) -> Unit)? = null,
+) {
+    val reply = CompletableDeferred<JsonElement>()
+}
+
 private data class StreamRegistration(
     val onEvents: (List<JsonElement>, Int) -> Unit,
     val onResync: () -> Unit,
@@ -51,6 +58,7 @@ private data class StreamRegistration(
  *   channel and processed sequentially on [dispatcher].
  * - Implements full Concord streaming flow control (`$/event`, `$/credit`, `$/resync`, `$/cancel`).
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class JsonRpcClient(
     private val transport: ConcordTransport,
     private val clientName: String = "concord-surge-core",
@@ -63,8 +71,9 @@ class JsonRpcClient(
     private val nextId = AtomicLong(1L)
     private val sessionId = AtomicLong(0L)
     private val closed = AtomicBoolean(false)
+    private val sessionLost = AtomicBoolean(false)
 
-    private val pending = ConcurrentHashMap<Long, CompletableDeferred<JsonElement>>()
+    private val pending = ConcurrentHashMap<Long, PendingCall>()
     private val streams = ConcurrentHashMap<String, StreamRegistration>()
     private val inbox = Channel<ByteArray>(Channel.UNLIMITED)
 
@@ -75,6 +84,8 @@ class JsonRpcClient(
         }
 
         override fun onClosed() {
+            // The core dropped the session: this client is finished, so its owner must open another.
+            sessionLost.set(true)
             failAllPending("Concord RPC session closed")
         }
     }
@@ -82,7 +93,12 @@ class JsonRpcClient(
     init {
         scope.launch {
             for (frame in inbox) {
-                handleFrame(frame)
+                // One malformed frame must not end the loop, and with it every later reply.
+                try {
+                    handleFrame(frame)
+                } catch (t: Throwable) {
+                    logger("Failed to handle RPC frame: $t")
+                }
             }
         }
     }
@@ -112,20 +128,26 @@ class JsonRpcClient(
         return call("core.hello", params, timeoutMs).jsonObject
     }
 
-    fun isOpen(): Boolean = sessionId.get() > 0L && !closed.get()
+    fun isOpen(): Boolean = sessionId.get() > 0L && !closed.get() && !sessionLost.get()
 
     suspend fun call(
         method: String,
         params: JsonElement? = null,
         timeoutMs: Long = 30_000L,
+    ): JsonElement = request(method, params, timeoutMs, PendingCall())
+
+    private suspend fun request(
+        method: String,
+        params: JsonElement?,
+        timeoutMs: Long,
+        call: PendingCall,
     ): JsonElement {
         val sid = sessionId.get()
-        if (sid <= 0L || closed.get()) {
+        if (!isOpen()) {
             throw RpcException("not_running", "RPC session is not open")
         }
         val id = nextId.getAndIncrement()
-        val deferred = CompletableDeferred<JsonElement>()
-        pending[id] = deferred
+        pending[id] = call
 
         val payload = buildJsonObject {
             put("id", id)
@@ -141,17 +163,24 @@ class JsonRpcClient(
             throw RpcException("session_closed", "Failed to send RPC frame for $method")
         }
 
+        // The session may have closed between the check above and `pending[id]`.
+        if (!isOpen()) call.reply.completeExceptionally(RpcException("session_closed", "RPC session closed"))
+
+        // A plain timeout is a CancellationException, which callers would mistake for their own
+        // cancellation and swallow.
         return try {
-            withTimeout(timeoutMs) { deferred.await() }
-        } catch (t: Throwable) {
+            withTimeoutOrNull(timeoutMs) { Answer(call.reply.await()) }?.value
+                ?: throw RpcException("timeout", "$method 超时（${timeoutMs / 1000} 秒）")
+        } finally {
             pending.remove(id)
-            throw t
         }
     }
 
+    private class Answer(val value: JsonElement)
+
     fun notify(method: String, params: JsonElement? = null): Boolean {
         val sid = sessionId.get()
-        if (sid <= 0L || closed.get()) return false
+        if (!isOpen()) return false
         val payload = buildJsonObject {
             put("method", method)
             if (params != null && params !is JsonNull) {
@@ -176,11 +205,24 @@ class JsonRpcClient(
                 put("credit", initialCredit)
             }
         }
-        val reply = call(method, effectiveParams, timeoutMs).jsonObject
+        // Events can follow the reply immediately. Registering the stream and handing over its
+        // snapshot on the frame loop itself keeps them from being dropped, or applied before it.
+        val subscribed = PendingCall { result ->
+            val reply = result as? JsonObject
+            val sub = reply?.get("sub") ?: return@PendingCall
+            streams[subKeyOf(sub)] = StreamRegistration(onEvents = onEvents, onResync = onResync)
+            onSnapshot(reply["snapshot"])
+        }
+        val reply = try {
+            request(method, effectiveParams, timeoutMs, subscribed).jsonObject
+        } catch (t: Throwable) {
+            // The core may have accepted it just as we gave up; do not leave it streaming.
+            subscribed.reply.takeIf { it.isCompleted && !it.isCancelled }
+                ?.let { runCatching { it.getCompleted().jsonObject["sub"] }.getOrNull() }
+                ?.let(::cancelStream)
+            throw t
+        }
         val sub = reply["sub"] ?: throw RpcException("protocol", "Missing sub in $method reply")
-        val subKey = subKeyOf(sub)
-        streams[subKey] = StreamRegistration(onEvents = onEvents, onResync = onResync)
-        onSnapshot(reply["snapshot"])
 
         return object : StreamHandle {
             private val cancelled = AtomicBoolean(false)
@@ -188,14 +230,15 @@ class JsonRpcClient(
 
             override fun cancel() {
                 if (cancelled.compareAndSet(false, true)) {
-                    streams.remove(subKey)
-                    notify(
-                        method = "$/cancel",
-                        params = buildJsonObject { put("sub", sub) },
-                    )
+                    cancelStream(sub)
                 }
             }
         }
+    }
+
+    private fun cancelStream(sub: JsonElement) {
+        streams.remove(subKeyOf(sub))
+        notify(method = "$/cancel", params = buildJsonObject { put("sub", sub) })
     }
 
     fun sendCredit(sub: JsonElement, count: Int = 1): Boolean =
@@ -235,15 +278,21 @@ class JsonRpcClient(
         }
 
         val id = obj["id"]?.jsonPrimitive?.longOrNull ?: return
-        val deferred = pending.remove(id) ?: return
+        val call = pending.remove(id) ?: return
         val error = obj["error"] as? JsonObject
         if (error != null) {
             val code = error["code"]?.jsonPrimitive?.intOrNull ?: -32000
             val message = error["message"]?.jsonPrimitive?.content ?: "RPC error"
             val kind = (error["data"] as? JsonObject)?.get("kind")?.jsonPrimitive?.content
-            deferred.completeExceptionally(RpcException(kind = kind, message = message, code = code))
+            call.reply.completeExceptionally(RpcException(kind = kind, message = message, code = code))
         } else {
-            deferred.complete(obj["result"] ?: JsonNull)
+            val result = obj["result"] ?: JsonNull
+            try {
+                call.onResult?.invoke(result)
+            } catch (t: Throwable) {
+                logger("Snapshot consumer error: $t")
+            }
+            call.reply.complete(result)
         }
     }
 
@@ -256,11 +305,11 @@ class JsonRpcClient(
         when (method) {
             "$/event" -> {
                 val dropped = params["dropped"]?.jsonPrimitive?.intOrNull ?: 0
-                val eventsElement = params["events"]
-                val eventList: List<JsonElement> = when {
-                    eventsElement is JsonArray -> eventsElement.jsonArray
-                    params["data"] != null -> listOf(params["data"]!!)
-                    else -> emptyList()
+                // Wire format: {"sub":1,"seq":1,"data":[...]}, where `data` is the whole batch.
+                val eventList: List<JsonElement> = when (val data = params["data"]) {
+                    null, JsonNull -> emptyList()
+                    is JsonArray -> data
+                    else -> listOf(data)
                 }
                 try {
                     reg.onEvents(eventList, dropped)
@@ -285,9 +334,9 @@ class JsonRpcClient(
 
     private fun failAllPending(reason: String) {
         val entries = pending.entries.toList()
-        entries.forEach { (id, deferred) ->
-            if (pending.remove(id, deferred)) {
-                deferred.completeExceptionally(RpcException("session_closed", reason))
+        entries.forEach { (id, call) ->
+            if (pending.remove(id, call)) {
+                call.reply.completeExceptionally(RpcException("session_closed", reason))
             }
         }
     }

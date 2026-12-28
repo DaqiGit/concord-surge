@@ -57,7 +57,7 @@ fun TimingWaterfallSection(
 
     if (waterfall == null || (waterfall.segments.isEmpty() && waterfall.milestones.isEmpty())) {
         Text(
-            text = "无建连阶段耗时数据",
+            text = "没有建连耗时数据",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -77,13 +77,13 @@ fun TimingWaterfallSection(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "建连耗时瀑布图 · 合计 ${TimingWaterfall.formatDurationUs(waterfall.totalSetupUs)}",
+                text = "建连耗时 · 合计 ${TimingWaterfall.formatDurationUs(waterfall.totalSetupUs)}",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = if (expanded) "收起明细" else "10 阶段明细",
+                    text = if (expanded) "收起明细" else "查看明细",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary,
                 )
@@ -162,7 +162,7 @@ fun TimingWaterfallSection(
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
             Spacer(Modifier.height(8.dp))
             Text(
-                text = "原始 10 阶段微秒偏移 (相对于 accepted)",
+                text = "各阶段相对连接建立的时间",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

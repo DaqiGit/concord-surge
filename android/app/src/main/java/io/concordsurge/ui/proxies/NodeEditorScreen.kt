@@ -57,6 +57,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import io.concordsurge.core.config.LosslessYamlNodeEditor
 import io.concordsurge.shared.model.NodeEditData
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -121,10 +122,14 @@ fun NodeEditorScreen(
     val touchedKeys = remember { mutableStateMapOf<String, Boolean>() }
     val selectedGroups = remember { mutableStateMapOf<String, Boolean>() }
     var rawYamlText by remember { mutableStateOf("") }
+    var editedInYaml by remember { mutableStateOf(false) }
+    var switchError by remember { mutableStateOf<String?>(null) }
 
     // Seed editor state when NodeEditData finishes loading.
     LaunchedEffect(editData, loading) {
         if (loading) return@LaunchedEffect
+        editedInYaml = false
+        switchError = null
         fields.clear()
         boolFields.clear()
         touchedKeys.clear()
@@ -170,6 +175,19 @@ fun NodeEditorScreen(
             onSaveYaml(originalName, rawYamlText, groups)
             return
         }
+        if (editedInYaml) {
+            // The stored node lacks what was typed as YAML, so save the text plus the form's edits.
+            val (patch, removed) = buildLosslessPatch(true, protocol, fields, boolFields, touchedKeys.keys)
+            runCatching {
+                LosslessYamlNodeEditor.patchNodeYaml(
+                    rawYamlText,
+                    json.parseToJsonElement(patch).jsonObject,
+                    removed.toSet(),
+                )
+            }.onSuccess { onSaveYaml(originalName, it, groups) }
+                .onFailure { switchError = it.message }
+            return
+        }
         val (patchJson, removedKeys) = buildLosslessPatch(
             isEditing = isEditing,
             protocol = protocol,
@@ -192,10 +210,39 @@ fun NodeEditorScreen(
                 actions = {
                     TextButton(
                         onClick = {
-                            if (!yamlMode && !editData.found && rawYamlText.isBlank()) {
-                                rawYamlText = starterSingleNodeYaml(protocol)
+                            switchError = null
+                            if (!yamlMode) {
+                                // Take the form's edits along; unknown fields stay in the text.
+                                val (patch, removed) = buildLosslessPatch(
+                                    isEditing = isEditing || editedInYaml,
+                                    protocol = protocol,
+                                    fields = fields,
+                                    boolFields = boolFields,
+                                    touchedKeys = touchedKeys.keys,
+                                )
+                                runCatching {
+                                    LosslessYamlNodeEditor.patchNodeYaml(
+                                        nodeYaml = if (isEditing || editedInYaml) rawYamlText else "",
+                                        patch = json.parseToJsonElement(patch).jsonObject,
+                                        removedKeys = removed.toSet(),
+                                    )
+                                }.onSuccess {
+                                    rawYamlText = it
+                                    yamlMode = true
+                                }.onFailure { switchError = it.message }
+                            } else {
+                                runCatching { LosslessYamlNodeEditor.nodeYamlToJson(rawYamlText) }
+                                    .onSuccess { node ->
+                                        fields.clear()
+                                        boolFields.clear()
+                                        touchedKeys.clear()
+                                        protocol = ProxyProtocol.fromWire(node.str("type"))
+                                        seedFormFromJsonObject(node, fields, boolFields)
+                                        editedInYaml = true
+                                        yamlMode = false
+                                    }
+                                    .onFailure { switchError = "YAML 无法解析，修正后才能切回表单：${it.message}" }
                             }
-                            yamlMode = !yamlMode
                         },
                     ) {
                         Icon(
@@ -237,7 +284,8 @@ fun NodeEditorScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (!saveError.isNullOrBlank()) {
+            val shownError = switchError ?: saveError
+            if (!shownError.isNullOrBlank()) {
                 item {
                     Surface(
                         shape = RoundedCornerShape(10.dp),
@@ -245,7 +293,7 @@ fun NodeEditorScreen(
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
                     ) {
                         Text(
-                            text = saveError,
+                            text = shownError,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onErrorContainer,
                             modifier = Modifier
@@ -265,12 +313,12 @@ fun NodeEditorScreen(
                     ) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
-                                text = "单节点 YAML（逃生舱模式）",
+                                text = "节点 YAML",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
                             )
                             Text(
-                                text = "可直接修改任意扩展字段（如 reality-opts、dialer-proxy、smux、amnezia-wg-option）；保存时将通过 Concord validate.proxies 预校验。",
+                                text = "可以修改表单里没有的字段，保存前会先校验。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -502,7 +550,7 @@ fun NodeEditorScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
-                                    text = "高级选项（未修改的扩展字段自动无损保留）",
+                                    text = "高级选项",
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.SemiBold,
                                 )

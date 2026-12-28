@@ -1,11 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- Naming the app behind a connection and choosing apps for the per-app proxy both need every
+         installed package; without this Android 11+ hides nearly all of them. -->
+    <uses-permission
+        android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission" />
 
     <application>
         <service
@@ -26,5 +33,28 @@
             android:name="io.concordsurge.core.ipc.CoreIpcService"
             android:exported="false"
             android:process=":core" />
+
+        <service
+            android:name="io.concordsurge.core.tile.ConcordTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_concord_status"
+            android:label="Concord Surge"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            android:process=":core">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                android:value="true" />
+        </service>
+
+        <activity
+            android:name="io.concordsurge.core.tile.VpnPermissionActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:process=":core"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
     </application>
 </manifest>

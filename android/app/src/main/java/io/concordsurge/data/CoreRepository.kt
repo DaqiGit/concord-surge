@@ -6,17 +6,20 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.os.Debug
 import android.os.IBinder
-import android.os.ParcelFileDescriptor
 import io.concordsurge.core.ipc.CoreIpcService
 import io.concordsurge.shared.ipc.ICoreCallback
 import io.concordsurge.shared.ipc.ICoreService
+import io.concordsurge.shared.ipc.LargeText
 import io.concordsurge.shared.model.CoreStatus
 import io.concordsurge.shared.model.DecodeLinksResult
 import io.concordsurge.shared.model.DnsFilterMode
+import io.concordsurge.shared.model.DnsMode
 import io.concordsurge.shared.model.DnsPage
 import io.concordsurge.shared.model.DnsProbeRecord
 import io.concordsurge.shared.model.DnsProbeResult
 import io.concordsurge.shared.model.DnsRecord
+import io.concordsurge.shared.model.LogPage
+import io.concordsurge.shared.model.MemoryBudget
 import io.concordsurge.shared.model.MemorySnapshot
 import io.concordsurge.shared.model.MitmActionInfo
 import io.concordsurge.shared.model.MitmBodyPayload
@@ -28,6 +31,7 @@ import io.concordsurge.shared.model.MitmRouteInfo
 import io.concordsurge.shared.model.MitmTrustStatus
 import io.concordsurge.shared.model.NodeEditData
 import io.concordsurge.shared.model.OperationResult
+import io.concordsurge.shared.model.PerAppConfig
 import io.concordsurge.shared.model.ProfileListResult
 import io.concordsurge.shared.model.ProfileMeta
 import io.concordsurge.shared.model.ProxyMode
@@ -37,8 +41,10 @@ import io.concordsurge.shared.model.RequestPage
 import io.concordsurge.shared.model.RequestRecord
 import io.concordsurge.shared.model.RpcCallResult
 import io.concordsurge.shared.model.RulesOverview
+import io.concordsurge.shared.model.SettingsState
 import io.concordsurge.shared.model.SharedJson
 import io.concordsurge.shared.model.TrafficSnapshot
+import io.concordsurge.shared.model.VpnRunState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -49,6 +55,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -93,7 +100,7 @@ class CoreRepository(private val appContext: Context) {
     private val _observabilityTick = MutableStateFlow(0L)
     val observabilityTick: StateFlow<Long> = _observabilityTick.asStateFlow()
 
-    private val _delayUpdates = MutableSharedFlow<DelayUpdateEvent>(extraBufferCapacity = 256)
+    private val _delayUpdates = MutableSharedFlow<DelayUpdateEvent>(extraBufferCapacity = 4096)
     val delayUpdates: SharedFlow<DelayUpdateEvent> = _delayUpdates.asSharedFlow()
 
     private val callback = object : ICoreCallback.Stub() {
@@ -139,15 +146,34 @@ class CoreRepository(private val appContext: Context) {
             _connected.value = true
             runCatching {
                 proxy.registerCallback(callback)
-                proxy.setUiVisible(true)
+                proxy.setUiVisible(uiVisible)
             }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
-            service = null
-            _connected.value = false
+            onServiceLost()
+        }
+
+        override fun onBindingDied(name: ComponentName?) {
+            // Android will not reconnect a dead binding by itself.
+            onServiceLost()
+            runCatching { appContext.unbindService(this) }
+            bind()
         }
     }
+
+    /** The `:core` process died and its VPN with it; stale figures must not look live. */
+    private fun onServiceLost() {
+        service = null
+        _connected.value = false
+        _status.update {
+            it.copy(state = VpnRunState.STOPPED, activeConnections = 0, startedAtMs = 0L, mitmCapture = false)
+        }
+        _traffic.value = TrafficSnapshot()
+    }
+
+    @Volatile
+    private var uiVisible = false
 
     fun bind() {
         val intent = Intent(appContext, CoreIpcService::class.java)
@@ -168,6 +194,7 @@ class CoreRepository(private val appContext: Context) {
     }
 
     fun setUiVisible(visible: Boolean) {
+        uiVisible = visible
         runCatching { service?.setUiVisible(visible) }
     }
 
@@ -194,29 +221,27 @@ class CoreRepository(private val appContext: Context) {
         runCatching { codec.decodeFromString<ProfileMeta>(raw) }.getOrNull()
     }
 
-    suspend fun readActiveProfileYaml(): String = readProfileYamlById("")
-
     suspend fun saveAndApplyProfile(name: String, yamlContent: String): CoreStatus? =
         withContext(Dispatchers.IO) {
-            val raw = runCatching { service?.saveAndApplyProfile(name, yamlContent) }.getOrNull()
+            val raw = runCatching { service?.saveAndApplyProfile(name, LargeText(yamlContent)) }.getOrNull()
                 ?: return@withContext null
             runCatching { codec.decodeFromString<CoreStatus>(raw) }.getOrNull()?.also {
                 _status.value = it
             }
         }
 
-    // ---- Stage 3 Multi-Profile & Subscription Management ----
+    // ---- Multi-Profile & Subscription Management ----
 
     suspend fun listProfiles(): ProfileListResult = withContext(Dispatchers.IO) {
-        val raw = runCatching { service?.listProfilesJson() }.getOrNull()
-            ?: return@withContext ProfileListResult(error = "Core IPC not connected")
+        val raw = runCatching { service?.listProfilesJson()?.value }.getOrNull()
+            ?: return@withContext ProfileListResult(error = "核心服务未连接")
         runCatching { codec.decodeFromString<ProfileListResult>(raw) }
             .getOrElse { ProfileListResult(error = it.message) }
     }
 
     suspend fun createBlankProfile(name: String): ProfileListResult = withContext(Dispatchers.IO) {
         val raw = runCatching { service?.createBlankProfileJson(name) }.getOrNull()
-            ?: return@withContext ProfileListResult(error = "Core IPC not connected")
+            ?: return@withContext ProfileListResult(error = "核心服务未连接")
         runCatching { codec.decodeFromString<ProfileListResult>(raw) }
             .getOrElse { ProfileListResult(error = it.message) }
     }
@@ -233,7 +258,7 @@ class CoreRepository(private val appContext: Context) {
 
     suspend fun importLocalProfile(name: String, yamlContent: String): OperationResult =
         withContext(Dispatchers.IO) {
-            decodeOpResult(runCatching { service?.importLocalProfileJson(name, yamlContent) }.getOrNull())
+            decodeOpResult(runCatching { service?.importLocalProfileJson(name, LargeText(yamlContent)) }.getOrNull())
         }
 
     suspend fun switchProfile(profileId: String): OperationResult = withContext(Dispatchers.IO) {
@@ -243,14 +268,14 @@ class CoreRepository(private val appContext: Context) {
     suspend fun renameProfile(profileId: String, newName: String): ProfileListResult =
         withContext(Dispatchers.IO) {
             val raw = runCatching { service?.renameProfileJson(profileId, newName) }.getOrNull()
-                ?: return@withContext ProfileListResult(error = "Core IPC not connected")
+                ?: return@withContext ProfileListResult(error = "核心服务未连接")
             runCatching { codec.decodeFromString<ProfileListResult>(raw) }
                 .getOrElse { ProfileListResult(error = it.message) }
         }
 
     suspend fun duplicateProfile(profileId: String): ProfileListResult = withContext(Dispatchers.IO) {
         val raw = runCatching { service?.duplicateProfileJson(profileId) }.getOrNull()
-            ?: return@withContext ProfileListResult(error = "Core IPC not connected")
+            ?: return@withContext ProfileListResult(error = "核心服务未连接")
         runCatching { codec.decodeFromString<ProfileListResult>(raw) }
             .getOrElse { ProfileListResult(error = it.message) }
     }
@@ -259,23 +284,20 @@ class CoreRepository(private val appContext: Context) {
         decodeOpResult(runCatching { service?.deleteProfileJson(profileId) }.getOrNull())
     }
 
-    suspend fun readProfileYamlById(profileId: String): String = withContext(Dispatchers.IO) {
-        val pfd = runCatching { service?.readProfileYamlPipe(profileId) }.getOrNull()
-            ?: return@withContext ""
-        ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
-            input.readBytes().toString(Charsets.UTF_8)
-        }
+    /** The profile's text (the active one's for a blank id), or null when it could not be read. */
+    suspend fun readProfileYaml(profileId: String): String? = withContext(Dispatchers.IO) {
+        runCatching { service?.readProfileYaml(profileId)?.value }.getOrNull()
     }
 
     suspend fun saveProfileYamlById(profileId: String, yamlContent: String): OperationResult =
         withContext(Dispatchers.IO) {
-            decodeOpResult(runCatching { service?.saveProfileYamlById(profileId, yamlContent) }.getOrNull())
+            decodeOpResult(runCatching { service?.saveProfileYamlById(profileId, LargeText(yamlContent)) }.getOrNull())
         }
 
-    // ---- Stage 3 Policy Groups, Delay Testing & Lossless Node CRUD ----
+    // ---- Policy Groups, Delay Testing & Lossless Node CRUD ----
 
     suspend fun fetchProxyOverview(): ProxyOverview = withContext(Dispatchers.IO) {
-        val raw = runCatching { service?.getProxyOverviewJson() }.getOrNull()
+        val raw = runCatching { service?.getProxyOverviewJson()?.value }.getOrNull()
             ?: return@withContext ProxyOverview()
         runCatching { codec.decodeFromString<ProxyOverview>(raw) }.getOrDefault(ProxyOverview())
     }
@@ -301,7 +323,7 @@ class CoreRepository(private val appContext: Context) {
     ): OperationResult = withContext(Dispatchers.IO) {
         decodeOpResult(
             runCatching {
-                service?.startDelayRun(runId, proxies.toTypedArray(), url, timeoutMs)
+                service?.startDelayRun(runId, LargeText(codec.encodeToString(proxies)), url, timeoutMs)
             }.getOrNull(),
         )
     }
@@ -311,7 +333,7 @@ class CoreRepository(private val appContext: Context) {
     }
 
     suspend fun getNodeEditData(nodeName: String): NodeEditData = withContext(Dispatchers.IO) {
-        val raw = runCatching { service?.getNodeEditDataJson(nodeName) }.getOrNull()
+        val raw = runCatching { service?.getNodeEditDataJson(nodeName)?.value }.getOrNull()
             ?: return@withContext NodeEditData()
         runCatching { codec.decodeFromString<NodeEditData>(raw) }.getOrDefault(NodeEditData())
     }
@@ -343,7 +365,7 @@ class CoreRepository(private val appContext: Context) {
             runCatching {
                 service?.upsertNodeFromYamlJson(
                     originalName.orEmpty(),
-                    nodeYaml,
+                    LargeText(nodeYaml),
                     targetGroups.toTypedArray(),
                 )
             }.getOrNull(),
@@ -359,8 +381,8 @@ class CoreRepository(private val appContext: Context) {
     }
 
     suspend fun decodeShareLinks(lines: List<String>): DecodeLinksResult = withContext(Dispatchers.IO) {
-        val raw = runCatching { service?.decodeShareLinksJson(lines.toTypedArray()) }.getOrNull()
-            ?: return@withContext DecodeLinksResult(ok = false, error = "Core IPC not connected")
+        val raw = runCatching { service?.decodeShareLinksJson(LargeText(lines.joinToString("\n")))?.value }.getOrNull()
+            ?: return@withContext DecodeLinksResult(ok = false, error = "核心服务未连接")
         runCatching { codec.decodeFromString<DecodeLinksResult>(raw) }
             .getOrElse { DecodeLinksResult(ok = false, error = it.message) }
     }
@@ -371,7 +393,7 @@ class CoreRepository(private val appContext: Context) {
     ): OperationResult = withContext(Dispatchers.IO) {
         decodeOpResult(
             runCatching {
-                service?.importDecodedNodesJson(proxiesJsonArray, targetGroups.toTypedArray())
+                service?.importDecodedNodesJson(LargeText(proxiesJsonArray), targetGroups.toTypedArray())
             }.getOrNull(),
         )
     }
@@ -380,19 +402,19 @@ class CoreRepository(private val appContext: Context) {
         decodeOpResult(runCatching { service?.encodeNodeLinkJson(nodeName) }.getOrNull())
     }
 
-    // ---- Stage 3 Rules ----
+    // ---- Rules ----
 
     suspend fun fetchRulesOverview(): RulesOverview = withContext(Dispatchers.IO) {
-        val raw = runCatching { service?.getRulesOverviewJson() }.getOrNull()
+        val raw = runCatching { service?.getRulesOverviewJson()?.value }.getOrNull()
             ?: return@withContext RulesOverview()
         runCatching { codec.decodeFromString<RulesOverview>(raw) }.getOrDefault(RulesOverview())
     }
 
     suspend fun saveRulesList(rules: List<String>): OperationResult = withContext(Dispatchers.IO) {
-        decodeOpResult(runCatching { service?.saveRulesListJson(rules.toTypedArray()) }.getOrNull())
+        decodeOpResult(runCatching { service?.saveRulesListJson(LargeText(codec.encodeToString(rules))) }.getOrNull())
     }
 
-    // ---- Stage 1 & 2 ----
+    // ---- Core control ----
 
     suspend fun prependRuleAndApply(ruleLine: String): CoreStatus? = withContext(Dispatchers.IO) {
         val raw = runCatching { service?.prependRuleAndApply(ruleLine) }.getOrNull()
@@ -424,7 +446,7 @@ class CoreRepository(private val appContext: Context) {
 
     suspend fun syncMitmTrust(): MitmTrustStatus = withContext(Dispatchers.IO) {
         val raw = runCatching { service?.syncMitmTrustJson() }.getOrNull()
-            ?: return@withContext MitmTrustStatus(error = "Core IPC not connected")
+            ?: return@withContext MitmTrustStatus(error = "核心服务未连接")
         runCatching { codec.decodeFromString<MitmTrustStatus>(raw) }
             .getOrElse { MitmTrustStatus(error = it.message) }
     }
@@ -469,7 +491,7 @@ class CoreRepository(private val appContext: Context) {
         offset: Int = 0,
     ): RequestPage = withContext(Dispatchers.IO) {
         val raw = runCatching {
-            service?.queryRequestsFilteredJson(query, filterMode.name, limit, offset)
+            service?.queryRequestsFilteredJson(query, filterMode.name, limit, offset)?.value
         }.getOrNull() ?: return@withContext RequestPage()
         runCatching { codec.decodeFromString<RequestPage>(raw) }.getOrDefault(RequestPage())
     }
@@ -482,7 +504,7 @@ class CoreRepository(private val appContext: Context) {
 
     suspend fun getDnsByIds(ids: List<Long>): List<DnsRecord> = withContext(Dispatchers.IO) {
         if (ids.isEmpty()) return@withContext emptyList()
-        val raw = runCatching { service?.getDnsByIdsJson(ids.toLongArray()) }.getOrNull()
+        val raw = runCatching { service?.getDnsByIdsJson(ids.toLongArray())?.value }.getOrNull()
             ?: return@withContext emptyList()
         runCatching { codec.decodeFromString<List<DnsRecord>>(raw) }.getOrDefault(emptyList())
     }
@@ -494,14 +516,14 @@ class CoreRepository(private val appContext: Context) {
         offset: Int = 0,
     ): DnsPage = withContext(Dispatchers.IO) {
         val raw = runCatching {
-            service?.queryDnsFilteredJson(query, filterMode.name, limit, offset)
+            service?.queryDnsFilteredJson(query, filterMode.name, limit, offset)?.value
         }.getOrNull() ?: return@withContext DnsPage()
         runCatching { codec.decodeFromString<DnsPage>(raw) }.getOrDefault(DnsPage())
     }
 
     suspend fun closeConnection(id: Long): RpcCallResult = withContext(Dispatchers.IO) {
         val raw = runCatching { service?.closeConnection(id) }.getOrNull()
-            ?: return@withContext RpcCallResult(ok = false, errorKind = "disconnected", errorMessage = "Core IPC not connected")
+            ?: return@withContext RpcCallResult(ok = false, errorKind = "disconnected", errorMessage = "核心服务未连接")
         runCatching { codec.decodeFromString<RpcCallResult>(raw) }
             .getOrElse { RpcCallResult(ok = false, errorKind = "decode", errorMessage = it.message) }
     }
@@ -540,7 +562,7 @@ class CoreRepository(private val appContext: Context) {
     suspend fun flushFakeIp(): RpcCallResult = invokeRpc("dns.flushFakeIp")
 
     suspend fun generateMitmCertificate(): Result<MitmTrustStatus> {
-        val res = invokeRpcLargePayload("mitm.generateCertificate")
+        val res = invokeRpc("mitm.generateCertificate")
         if (!res.ok) {
             return Result.failure(IllegalStateException(res.errorMessage ?: "Failed to generate CA"))
         }
@@ -604,7 +626,7 @@ class CoreRepository(private val appContext: Context) {
 
     suspend fun fetchMitmExchangeDetail(exchangeId: Long): Result<MitmExchangeDetail?> {
         val params = buildJsonObject { put("id", exchangeId) }.toString()
-        val res = invokeRpcLargePayload("mitm.exchange", params)
+        val res = invokeRpc("mitm.exchange", params)
         if (!res.ok || res.resultJson.isNullOrBlank()) {
             return Result.failure(IllegalStateException(res.errorMessage ?: "mitm.exchange failed"))
         }
@@ -650,7 +672,7 @@ class CoreRepository(private val appContext: Context) {
             put("id", exchangeId)
             put("response", response)
         }.toString()
-        val res = invokeRpcLargePayload("mitm.body", params)
+        val res = invokeRpc("mitm.body", params)
         if (!res.ok || res.resultJson.isNullOrBlank()) {
             return Result.failure(IllegalStateException(res.errorMessage ?: "mitm.body failed"))
         }
@@ -667,26 +689,59 @@ class CoreRepository(private val appContext: Context) {
 
     suspend fun invokeRpc(method: String, paramsJson: String? = null): RpcCallResult =
         withContext(Dispatchers.IO) {
-            val raw = runCatching { service?.invokeRpc(method, paramsJson) }.getOrNull()
-                ?: return@withContext RpcCallResult(ok = false, errorKind = "disconnected", errorMessage = "Core IPC not connected")
+            val raw = runCatching { service?.invokeRpc(method, paramsJson)?.value }.getOrNull()
+                ?: return@withContext RpcCallResult(ok = false, errorKind = "disconnected", errorMessage = "核心服务未连接")
             runCatching { codec.decodeFromString<RpcCallResult>(raw) }
                 .getOrElse { RpcCallResult(ok = false, errorKind = "decode", errorMessage = it.message) }
         }
 
-    suspend fun invokeRpcLargePayload(method: String, paramsJson: String? = null): RpcCallResult =
-        withContext(Dispatchers.IO) {
-            val pfd = runCatching { service?.invokeRpcLargePayload(method, paramsJson) }.getOrNull()
-                ?: return@withContext RpcCallResult(ok = false, errorKind = "disconnected", errorMessage = "Core IPC not connected")
-            val text = ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
-                input.readBytes().toString(Charsets.UTF_8)
-            }
-            runCatching { codec.decodeFromString<RpcCallResult>(text) }
-                .getOrElse { RpcCallResult(ok = false, errorKind = "decode", errorMessage = it.message) }
-        }
+    // ---- Settings, per-app proxy and logs ----
+
+    suspend fun fetchSettings(): SettingsState? = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.getSettingsJson() }.getOrNull() ?: return@withContext null
+        runCatching { codec.decodeFromString<SettingsState>(raw) }.getOrNull()
+    }
+
+    suspend fun setMemoryBudget(budget: MemoryBudget): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.setMemoryBudget(budget.name) }.getOrNull())
+    }
+
+    suspend fun setHistoryLimits(maxRequests: Int, maxDns: Int): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.setHistoryLimits(maxRequests, maxDns) }.getOrNull())
+    }
+
+    suspend fun setPerAppConfig(config: PerAppConfig): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(
+            runCatching { service?.setPerAppConfig(LargeText(codec.encodeToString(config))) }.getOrNull(),
+        )
+    }
+
+    suspend fun setDnsMode(mode: DnsMode): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.setDnsMode(mode.wireValue) }.getOrNull())
+    }
+
+    suspend fun resetTraffic(): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.resetTraffic() }.getOrNull())
+    }
+
+    suspend fun setLogWatch(enabled: Boolean) = withContext(Dispatchers.IO) {
+        runCatching { service?.setLogWatch(enabled) }
+        Unit
+    }
+
+    suspend fun fetchLogs(afterSeq: Long): LogPage? = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.queryLogsJson(afterSeq)?.value }.getOrNull() ?: return@withContext null
+        runCatching { codec.decodeFromString<LogPage>(raw) }.getOrNull()
+    }
+
+    suspend fun clearLogs() = withContext(Dispatchers.IO) {
+        runCatching { service?.clearLogs() }
+        Unit
+    }
 
     private fun decodeOpResult(raw: String?): OperationResult {
         if (raw.isNullOrBlank()) {
-            return OperationResult(ok = false, message = "Core IPC not connected")
+            return OperationResult(ok = false, message = "核心服务未连接")
         }
         return runCatching { codec.decodeFromString<OperationResult>(raw) }
             .getOrElse { OperationResult(ok = false, message = it.message ?: "解码失败") }
