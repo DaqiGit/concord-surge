@@ -6,6 +6,8 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.os.Debug
 import android.os.IBinder
+import android.os.SystemClock
+import android.util.Log
 import io.concordsurge.core.ipc.CoreIpcService
 import io.concordsurge.shared.ipc.ICoreCallback
 import io.concordsurge.shared.ipc.ICoreService
@@ -51,7 +53,9 @@ import io.concordsurge.shared.model.SharedJson
 import io.concordsurge.shared.model.ThemeMode
 import io.concordsurge.shared.model.TrafficSnapshot
 import io.concordsurge.shared.model.VpnRunState
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -59,6 +63,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -109,6 +114,10 @@ class CoreRepository(private val appContext: Context) {
     private val _delayUpdates = MutableSharedFlow<DelayUpdateEvent>(extraBufferCapacity = 4096)
     val delayUpdates: SharedFlow<DelayUpdateEvent> = _delayUpdates.asSharedFlow()
 
+    /** What the user should know about, though they did not ask for it. */
+    private val _notices = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val notices: SharedFlow<String> = _notices.asSharedFlow()
+
     private val callback = object : ICoreCallback.Stub() {
         override fun onStatusChanged(statusJson: String?) {
             if (statusJson.isNullOrBlank()) return
@@ -154,6 +163,7 @@ class CoreRepository(private val appContext: Context) {
                 proxy.registerCallback(callback)
                 proxy.setUiVisible(uiVisible)
             }
+            recovery.onReconnected()?.let { plan -> scope.launch { recover(plan) } }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -170,6 +180,7 @@ class CoreRepository(private val appContext: Context) {
 
     /** The `:core` process died and its VPN with it; stale figures must not look live. */
     private fun onServiceLost() {
+        recovery.onLost(_status.value)
         service = null
         _connected.value = false
         _status.update {
@@ -184,6 +195,21 @@ class CoreRepository(private val appContext: Context) {
             )
         }
         _traffic.value = TrafficSnapshot()
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val recovery = CoreRecovery(SystemClock::elapsedRealtime)
+
+    private suspend fun recover(plan: CoreRecovery.Plan) {
+        Log.w(TAG, "The core process was lost; $plan")
+        val what = if (plan.vpn) "VPN " else "本地代理"
+        if (plan.giveUp) {
+            _notices.tryEmit("核心进程连续异常退出，${what}已停止，请手动启动")
+            return
+        }
+        val restored = (!plan.vpn || startVpn()?.let { it.lastError == null } == true) and
+            (!plan.localProxy || startLocalProxy().ok)
+        _notices.tryEmit(if (restored) "核心进程曾异常退出，${what}已自动恢复" else "核心进程异常退出，${what}没能自动恢复，请手动启动")
     }
 
     @Volatile
@@ -820,6 +846,7 @@ class CoreRepository(private val appContext: Context) {
     }
 
     private companion object {
+        const val TAG = "CoreRepository"
         const val NOT_CONNECTED = "核心服务未连接"
     }
 

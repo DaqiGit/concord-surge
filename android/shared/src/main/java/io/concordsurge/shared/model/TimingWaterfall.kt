@@ -49,7 +49,7 @@ object TimingWaterfall {
             timing.dialEnd?.let { add(TimingMilestone("dialEnd", "出站就绪", it.coerceAtLeast(0L))) }
             timing.targetTls?.let { add(TimingMilestone("targetTls", "目标 TLS 握手", it.coerceAtLeast(0L))) }
             timing.decrypted?.let { add(TimingMilestone("decrypted", "MITM 客户端解密", it.coerceAtLeast(0L))) }
-        }
+        }.sortedBy { it.offsetUs }
 
         val segments = mutableListOf<TimingSegment>()
         var cursor = 0L
@@ -62,26 +62,25 @@ object TimingWaterfall {
             cursor = maxOf(cursor, end)
         }
 
-        // 1. DNS lookup
-        if (timing.dnsStart != null && timing.dnsEnd != null) {
-            addSegment(TimingPhaseKey.DNS, timing.dnsStart, timing.dnsEnd)
-        } else if (timing.dnsEnd != null) {
-            addSegment(TimingPhaseKey.DNS, 0L, timing.dnsEnd)
+        // 1. DNS and routing. A rule may need the address, or only the dial after the decision does.
+        val dnsEnd = timing.dnsEnd
+        val dialDns = timing.routed != null && dnsEnd != null && (timing.dnsStart ?: 0L) >= timing.routed
+        if (dialDns) {
+            addSegment(TimingPhaseKey.ROUTE, 0L, timing.routed)
+            addSegment(TimingPhaseKey.DNS, timing.dnsStart, dnsEnd)
+        } else {
+            addSegment(TimingPhaseKey.DNS, timing.dnsStart ?: 0L, dnsEnd)
+            addSegment(TimingPhaseKey.ROUTE, dnsEnd ?: 0L, timing.routed)
         }
 
-        // 2. Routing decision
-        if (timing.routed != null) {
-            val routeStart = timing.dnsEnd ?: 0L
-            addSegment(TimingPhaseKey.ROUTE, routeStart, timing.routed)
-        }
-
-        // 3. TCP connect
-        val tcpStart = timing.dialStart ?: timing.routed ?: cursor
+        // 2. TCP connect, which can only start once the address is known
+        val dialStart = timing.dialStart ?: timing.routed ?: cursor
+        val tcpStart = if (dialDns && dnsEnd != null && dnsEnd <= (timing.connected ?: 0L)) maxOf(dialStart, dnsEnd) else dialStart
         if (timing.connected != null) {
             addSegment(TimingPhaseKey.TCP, tcpStart, timing.connected)
         }
 
-        // 4. Outbound TLS / protocol handshake
+        // 3. Outbound TLS / protocol handshake
         val handshakeStart = timing.connected ?: timing.dialStart ?: cursor
         val handshakeEnd = listOfNotNull(timing.dialEnd, timing.tls).maxOrNull()
         if (handshakeEnd != null && (timing.tls != null || timing.dialEnd != null)) {
@@ -90,7 +89,7 @@ object TimingWaterfall {
             }
         }
 
-        // 5. MITM target TLS + client decrypt
+        // 4. MITM target TLS + client decrypt
         val mitmStart = timing.dialEnd ?: timing.tls ?: timing.connected ?: cursor
         val mitmEnd = listOfNotNull(timing.decrypted, timing.targetTls).maxOrNull()
         if (mitmEnd != null) {

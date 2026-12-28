@@ -8,6 +8,23 @@ import org.junit.Test
 class TimingWaterfallTest {
 
     @Test
+    fun aLookupMadeForTheDialIsNeitherRoutingNorConnecting() {
+        val data = TimingWaterfall.build(
+            ConnectionTiming(accepted = 1, routed = 412, dialStart = 414, dnsStart = 426, dnsEnd = 1_060, connected = 1_450, dialEnd = 1_460),
+        )!!
+        assertEquals(
+            listOf(
+                TimingSegment(TimingPhaseKey.ROUTE, 0, 412),
+                TimingSegment(TimingPhaseKey.DNS, 426, 1_060),
+                TimingSegment(TimingPhaseKey.TCP, 1_060, 1_450),
+                TimingSegment(TimingPhaseKey.TLS_HANDSHAKE, 1_450, 1_460),
+            ),
+            data.segments,
+        )
+        assertEquals(listOf("routed", "dialStart", "dnsStart", "dnsEnd", "connected", "dialEnd"), data.milestones.map { it.key })
+    }
+
+    @Test
     fun foldsFullTenStageMitmTimingIntoFiveSegmentsAndPreservesMilestones() {
         val timing = ConnectionTiming(
             accepted = 1_700_000_000_000L,

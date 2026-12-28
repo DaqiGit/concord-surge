@@ -1,6 +1,7 @@
 package io.concordsurge.ui.rules
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,6 +21,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Rule
@@ -379,7 +382,7 @@ private fun compositeHelp(type: String): String = when (type.uppercase()) {
     else -> "这条规则含有逗号或引号，只能作为整行文本编辑"
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 private fun RuleEditorDialog(
     title: String,
@@ -433,11 +436,17 @@ private fun RuleEditorDialog(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 types.forEach { t ->
-                    ConcordChip(t, type.equals(t, ignoreCase = true)) {
+                    val selected = type.equals(t, ignoreCase = true)
+                    val requester = remember { BringIntoViewRequester() }
+                    // The type of an existing rule may lie outside the row's first screen.
+                    if (selected) LaunchedEffect(Unit) { requester.bringIntoView() }
+                    Box(modifier = Modifier.bringIntoViewRequester(requester)) {
+                        ConcordChip(t, selected) {
                             type = t
                             text = if (RuleLine.isComposite(t)) RuleLine.template(t, target) else null
                             if (!RuleLine.takesNoResolve(t)) params = params - "no-resolve"
                             if (!RuleLine.takesParams(t)) params = emptyList()
+                        }
                     }
                 }
             }

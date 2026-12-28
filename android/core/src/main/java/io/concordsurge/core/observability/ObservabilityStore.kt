@@ -200,16 +200,11 @@ class ObservabilityStore(
         val combined = ArrayList<RequestRecord>(
             if (filterMode == RequestFilterMode.ACTIVE) active.size else active.size + closedHistory.size,
         )
-        // Newest active first, followed by newest closed history.
-        val activeList = active.values.toList()
-        for (i in activeList.indices.reversed()) {
-            combined.add(activeList[i])
-        }
-        if (filterMode != RequestFilterMode.ACTIVE) {
-            for (i in closedHistory.indices.reversed()) {
-                combined.add(closedHistory[i])
-            }
-        }
+        combined.addAll(active.values)
+        if (filterMode != RequestFilterMode.ACTIVE) combined.addAll(closedHistory)
+        // Newest first by id, which Concord counts up. Neither a snapshot nor the order in which
+        // connections end says anything about when they began, and a row should not jump on ending.
+        combined.sortByDescending { it.id }
         val filtered = combined.filter { rec ->
             matchesFilterMode(rec, filterMode) && (needle.isEmpty() || matchesRequest(rec, needle))
         }

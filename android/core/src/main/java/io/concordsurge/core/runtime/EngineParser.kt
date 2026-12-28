@@ -88,6 +88,13 @@ object EngineParser {
             )
         }.sortedBy { it.level }
 
+    /**
+     * Concord's default, `strict`, looks for the app behind a connection only when a rule asks for
+     * it, which leaves the request list without a single name. What the profile says itself stands.
+     */
+    fun processModeOverride(root: Map<String, Any?>?): String? =
+        if (root?.get("find-process-mode") == null) "always" else null
+
     fun parseProviders(reply: JsonObject): List<ProviderItem> =
         (reply["providers"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }.map { obj ->
             ProviderItem(

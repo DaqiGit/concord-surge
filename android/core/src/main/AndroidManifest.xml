@@ -15,7 +15,9 @@
         android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
 
-    <application>
+    <!-- Subscriptions on a LAN or a small self-hosted server are often plain http, which Android
+         refuses by default. The user picks every address. -->
+    <application android:usesCleartextTraffic="true">
         <service
             android:name="io.concordsurge.core.service.ConcordVpnService"
             android:exported="true"

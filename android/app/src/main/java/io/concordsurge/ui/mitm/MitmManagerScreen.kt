@@ -483,6 +483,10 @@ private fun MitmConfigSubTab(
                 Spacer(Modifier.height(10.dp))
                 Button(
                     onClick = {
+                        // A name that was typed but not added is meant to be saved too.
+                        val typed = newHostInput.trim()
+                        if (typed.isNotEmpty() && typed !in hostDrafts) hostDrafts.add(typed)
+                        newHostInput = ""
                         onSaveMitmConfig(enableDraft, decryptDraft, effectiveFp, hostDrafts.toList())
                     },
                     enabled = editable,

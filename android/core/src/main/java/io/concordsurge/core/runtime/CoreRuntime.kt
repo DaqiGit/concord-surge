@@ -17,6 +17,7 @@ import io.concordsurge.core.config.YamlRuleEditor
 import io.concordsurge.core.jni.ConcordNative
 import io.concordsurge.core.jni.ConcordPlatformHost
 import io.concordsurge.core.logs.LogBuffer
+import io.concordsurge.core.mitm.MitmHostOptions
 import io.concordsurge.core.mitm.MitmTrustChecker
 import io.concordsurge.core.observability.ObservabilityStore
 import io.concordsurge.core.rpc.JsonRpcClient
@@ -727,20 +728,19 @@ object CoreRuntime {
     suspend fun syncMitmTrust(): MitmTrustStatus = lifecycleMutex.withLock {
         val client = ensureReadyLocked()
         val trust = MitmTrustChecker.probe(client)
-        val trustedFp = if (trust.trusted) trust.fingerprint.orEmpty() else ""
+        trustedCa = if (trust.trusted) trust.fingerprint.orEmpty() else ""
         runCatching {
-            client.call(
-                "config.patch",
-                buildJsonObject {
-                    put("options", buildJsonObject {
-                        put("mitmTrustedCa", trustedFp)
-                    })
-                },
-            )
+            client.call("config.patch", mitmOptions().toPatch())
         }.onFailure { Log.w(TAG, "syncMitmTrust config.patch warning: ${it.message}") }
         _status.update { it.copy(mitmTrusted = trust.trusted) }
         trust
     }
+
+    /** The fingerprint of the current CA while the device trusts it, else empty. */
+    @Volatile
+    private var trustedCa = ""
+
+    private fun mitmOptions() = MitmHostOptions(capture = _status.value.mitmCapture, trustedCa = trustedCa)
 
     suspend fun closeConnection(id: Long): RpcCallResult {
         val params = buildJsonObject {
@@ -972,7 +972,7 @@ object CoreRuntime {
         val client = ensureReadyLocked(requireConfig = true)
         client.call(
             "config.patch",
-            buildJsonObject { put("options", buildJsonObject { put("mitmCapture", enabled) }) },
+            mitmOptions().copy(capture = enabled).toPatch(),
         )
         requireSettingsStore().update { it.copy(mitmCapture = enabled) }
         _status.update { it.copy(mitmCapture = enabled, lastError = null) }
@@ -1488,7 +1488,7 @@ object CoreRuntime {
         val sha256 = sha256Hex(bytes)
 
         val trust = MitmTrustChecker.probe(client)
-        val trustedCaFingerprint = if (trust.trusted) trust.fingerprint.orEmpty() else ""
+        trustedCa = if (trust.trusted) trust.fingerprint.orEmpty() else ""
         val savedSelections = profileId?.let(requireProfileStore()::getSelections).orEmpty()
         val settings = settings()
 
@@ -1504,8 +1504,7 @@ object CoreRuntime {
                         })
                     }
                     put("options", buildJsonObject {
-                        put("mitmCapture", currentStatus.mitmCapture)
-                        put("mitmTrustedCa", trustedCaFingerprint)
+                        mitmOptions().toJson().forEach { (key, value) -> put(key, value) }
                         put("memoryWatchdog", true)
                         put("memoryLimit", YamlMemoryGuard.watchdogLimitBytes(settings.memoryBudget, baselineRssBytes))
                         put("memorySafetyMargin", YamlMemoryGuard.watchdogMarginBytes(settings.memoryBudget))
@@ -1529,10 +1528,12 @@ object CoreRuntime {
         val ipv6 = settings.ipv6Mode.resolve(profileIpv6)
         if (ipv6 != profileIpv6) client.call("config.patch", buildJsonObject { put("ipv6", ipv6) })
 
-        configuredListeners = EngineParser.configuredListeners(
-            general,
-            runCatching { LosslessYamlNodeEditor.parseRootMapStrict(rawYaml) }.getOrNull(),
-        )
+        val root = runCatching { LosslessYamlNodeEditor.parseRootMapStrict(rawYaml) }.getOrNull()
+        EngineParser.processModeOverride(root)?.let { processMode ->
+            runCatching { client.call("config.patch", buildJsonObject { put("findProcessMode", processMode) }) }
+                .onFailure { Log.w(TAG, "findProcessMode failed: ${it.message}") }
+        }
+        configuredListeners = EngineParser.configuredListeners(general, root)
         publishWarnings(warnings)
         _status.update {
             it.copy(

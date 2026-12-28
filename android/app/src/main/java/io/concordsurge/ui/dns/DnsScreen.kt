@@ -63,6 +63,7 @@ import io.concordsurge.ui.MainUiState
 import io.concordsurge.ui.MiniTag
 import io.concordsurge.ui.SearchField
 import io.concordsurge.ui.ThinDivider
+import io.concordsurge.ui.rememberNewestFirstListState
 import io.concordsurge.ui.theme.ConcordShapes
 import io.concordsurge.ui.theme.extraColors
 
@@ -188,6 +189,7 @@ fun DnsScreen(
             )
         } else {
             LazyColumn(
+                state = rememberNewestFirstListState(state.dnsPage.items.first().id),
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(bottom = ListBottomPadding),
             ) {

@@ -88,6 +88,11 @@ fun YamlEditorScreen(
     LaunchedEffect(draft) {
         snapshotFlow { draft.text }.collectLatest { text ->
             delay(150L)
+            // Back at the saved text there is nothing left that an error could be about.
+            if (text.contentEquals(source.yaml)) {
+                syntaxError = null
+                onClearError()
+            }
             stats = withContext(Dispatchers.Default) { TextStats.of(text) }
         }
     }

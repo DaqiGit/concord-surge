@@ -190,7 +190,46 @@ data class RequestRecord(
         get() = exitNode.startsWith("REJECT", ignoreCase = true)
 
     val isFailed: Boolean
-        get() = failure != null || end?.reason in setOf("failed", "timeout", "reset", "error")
+        get() = when {
+            // The rule did what it is there for; how the refused client hung up says nothing.
+            isReject -> false
+            failure != null -> true
+            // A UDP flow has no other end than going idle.
+            end?.reason == "timeout" -> !network.equals("udp", ignoreCase = true)
+            else -> end?.reason in setOf("failed", "reset", "error")
+        }
+
+    /** When the client connected. Concord sets `start` only once the dial is over. */
+    val beganMs: Long
+        get() = timing?.accepted?.takeIf { it > 0L && (startMs <= 0L || it < startMs) } ?: startMs
+
+    /** From the client's connect to the end, or to [nowMs] while active; null when unknown. */
+    fun durationMs(nowMs: Long): Long? {
+        val until = if (active) nowMs else end?.endedAt ?: 0L
+        return if (beganMs > 0L && until >= beganMs) until - beganMs else null
+    }
+
+    val statusLabel: String
+        get() = when {
+            active -> "活跃中"
+            isReject -> "已拒绝"
+            failure != null -> when (failure.kind) {
+                "timeout" -> "连接超时"
+                "refused" -> "对方拒绝连接"
+                "unreachable" -> "网络不可达"
+                "dns" -> "DNS 失败"
+                "handshake" -> "握手失败"
+                else -> "连接失败"
+            }
+            isFailed -> when (end?.reason) {
+                "timeout" -> "已超时"
+                "reset" -> "连接被重置"
+                "error" -> "异常中断"
+                else -> "连接失败"
+            }
+            end?.reason == "core" -> "已断开"
+            else -> "已完成"
+        }
 
     val isProxy: Boolean
         get() = exitNode.isNotBlank() && !isDirect && !isReject

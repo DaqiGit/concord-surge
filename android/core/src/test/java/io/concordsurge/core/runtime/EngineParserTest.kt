@@ -25,6 +25,13 @@ class EngineParserTest {
     )
 
     @Test
+    fun appsAreLookedUpUnlessTheProfileDecides() {
+        assertEquals("always", EngineParser.processModeOverride(emptyMap()))
+        assertEquals("always", EngineParser.processModeOverride(null))
+        assertNull(EngineParser.processModeOverride(mapOf("find-process-mode" to "off")))
+    }
+
+    @Test
     fun listenAddressesComeFromTheConfiguration() {
         assertEquals(
             listOf(

@@ -82,12 +82,8 @@ fun RequestDetailScreen(
     }
 
     val totalDurationText = remember(record) {
-        val endMs = record.end?.endedAt ?: 0L
-        when {
-            record.active -> "活跃中 (${Formatters.formatDurationMs((System.currentTimeMillis() - record.startMs).coerceAtLeast(0L))})"
-            endMs > record.startMs && record.startMs > 0L -> Formatters.formatDurationMs(endMs - record.startMs)
-            else -> "—"
-        }
+        val elapsed = record.durationMs(System.currentTimeMillis())?.let(Formatters::formatElapsedMs)
+        if (record.active) "活跃中 (${elapsed ?: "—"})" else elapsed ?: "—"
     }
 
     Scaffold(
@@ -155,11 +151,7 @@ fun RequestDetailScreen(
                             color = statusColor.copy(alpha = 0.16f),
                         ) {
                             Text(
-                                text = when {
-                                    record.active -> "ACTIVE"
-                                    record.failure != null -> "FAILED · ${record.failure!!.kind}"
-                                    else -> record.end?.reason?.uppercase() ?: "CLOSED"
-                                },
+                                text = record.statusLabel,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = statusColor,
                                 fontWeight = FontWeight.SemiBold,
@@ -170,7 +162,7 @@ fun RequestDetailScreen(
 
                     Spacer(Modifier.height(12.dp))
                     KeyValueRow("Host / SNI", listOfNotNull(record.host, record.sniffHost).distinct().joinToString(" / ").ifBlank { record.displayHost })
-                    KeyValueRow("目标地址", "${record.destinationIp ?: "—"}:${record.destinationPort}")
+                    KeyValueRow("目标地址", "${record.destinationIp ?: record.displayHost}:${record.destinationPort}")
                     KeyValueRow("源地址", "${record.sourceIp}:${record.sourcePort}")
                     KeyValueRow("协议 / 入站", "${record.displayProtocol} (${record.network.uppercase()}) · ${record.inboundType}")
                     KeyValueRow("耗时", totalDurationText)
@@ -183,7 +175,7 @@ fun RequestDetailScreen(
                             color = MaterialTheme.colorScheme.error,
                         )
                     }
-                    record.end?.message?.takeIf { it.isNotBlank() && record.failure == null }?.let { msg ->
+                    record.end?.message?.takeIf { it.isNotBlank() && record.failure == null && !record.isReject }?.let { msg ->
                         Spacer(Modifier.height(4.dp))
                         Text(
                             text = "关闭信息：$msg",

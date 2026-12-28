@@ -124,9 +124,9 @@ class ObservabilityStoreTest {
         val all = store.queryRequests()
         assertEquals(1, all.activeCount)
         assertEquals(3, all.totalCount)
-        // Active #1 must still be present, plus the 2 newest closed (#5, #4).
-        assertEquals(listOf(1L, 5L, 4L), all.items.map { it.id })
-        assertTrue(all.items.first().active)
+        // Active #1 must still be present, plus the 2 newest closed (#5, #4), in the order they began.
+        assertEquals(listOf(5L, 4L, 1L), all.items.map { it.id })
+        assertTrue(all.items.last().active)
 
         // DNS ring buffer eviction (capacity 2)
         val dnsBatch = json.parseToJsonElement(
@@ -171,7 +171,7 @@ class ObservabilityStoreTest {
         store.applyConnectionDelta(delta)
 
         assertEquals(listOf(11L, 10L), store.queryRequestsFiltered(filterMode = RequestFilterMode.ACTIVE).items.map { it.id })
-        assertEquals(listOf(10L, 13L), store.queryRequestsFiltered(filterMode = RequestFilterMode.PROXY).items.map { it.id })
+        assertEquals(listOf(13L, 10L), store.queryRequestsFiltered(filterMode = RequestFilterMode.PROXY).items.map { it.id })
         assertEquals(listOf(11L), store.queryRequestsFiltered(filterMode = RequestFilterMode.DIRECT).items.map { it.id })
         assertEquals(listOf(12L), store.queryRequestsFiltered(filterMode = RequestFilterMode.REJECT).items.map { it.id })
         assertEquals(listOf(13L), store.queryRequestsFiltered(filterMode = RequestFilterMode.FAILED).items.map { it.id })
@@ -194,6 +194,14 @@ class ObservabilityStoreTest {
         assertEquals(listOf(103L), store.queryDnsFiltered(filterMode = DnsFilterMode.FAILED).items.map { it.id })
         assertEquals(listOf(103L, 101L), store.queryDnsFiltered(filterMode = DnsFilterMode.APP).items.map { it.id })
         assertEquals(listOf(101L), store.getDnsByIds(longArrayOf(101L, 999L)).map { it.id })
+    }
+
+    @Test
+    fun aSnapshotInAnyOrderIsListedNewestFirst() {
+        val store = ObservabilityStore()
+        val rows = listOf(7, 3, 9).joinToString(",") { """{"id":$it,"start":$it,"chains":["DIRECT"]}""" }
+        store.applyConnectionSnapshot(json.parseToJsonElement("""{"connections":[$rows]}"""))
+        assertEquals(listOf(9L, 7L, 3L), store.queryRequests().items.map { it.id })
     }
 
     @Test

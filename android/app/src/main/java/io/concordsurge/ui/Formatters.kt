@@ -73,6 +73,9 @@ object Formatters {
         }
     }
 
+    /** For times measured in whole milliseconds, where 0 only means "less than one". */
+    fun formatElapsedMs(ms: Long): String = if (ms <= 0L) "<1 ms" else formatDurationMs(ms)
+
     fun rcodeLabel(rcode: Int): String =
         when (rcode) {
             0 -> "NOERROR"

@@ -2,6 +2,8 @@
 
 A lightweight, pure-native Android proxy client (Kotlin + Jetpack Compose + dual-process `:core` isolation) powered by the [Concord](https://github.com/concord-net/concord) Rust proxy core, targeting Surge / Egern-grade network observability and HTTPS MITM debugging with minimal background memory overhead (target `:core` PSS 25–50 MB).
 
+Current version: **1.0.0** (`versionCode` 10), `arm64-v8a`, Android 8.0+.
+
 ## License
 
 This project is licensed under the **GNU General Public License v3.0 or later (GPL-3.0-or-later)**, matching the upstream [`concord-net/concord`](https://github.com/concord-net/concord) core linked into the Android `:core` process. See [`third_party/concord/LICENSE`](third_party/concord/LICENSE) for the full upstream license text.
@@ -12,13 +14,14 @@ This project is licensed under the **GNU General Public License v3.0 or later (G
 - **Requests** — live and finished connections per app, with rule, policy chain, connection timing and one-tap rules.
 - **DNS** — live query records, cache state, upstream, and an on-demand resolver probe.
 - **Proxies** — policy groups, streaming delay tests, and a form + YAML node editor that keeps comments and unknown keys.
-- **MITM** — CA generation, export and trust detection, hostname list, HTTP capture with headers and bodies.
+- **MITM** — CA generation, rotation, export and trust detection, hostname list, HTTP capture with headers and bodies. HTTPS is passed through untouched until the device trusts the CA.
 - **Profiles and rules** — several profiles, subscriptions, file import, reorderable rules.
 - **Quick Settings tile** — start/stop with live state and profile name; asks for VPN consent when it is missing.
 - **Per-app proxy** — all apps, bypass selected, or only selected. The app itself always stays outside the VPN.
 - **Local proxy without VPN** — serves the profile's `mixed-port` / `port` / `socks-port` / `listeners`, shows the addresses in service and ports that failed to open.
 - **Providers** — list, update and health-check proxy and rule providers.
 - **Core log** — last 500 lines, recorded from the start of the core (debug lines only while the page is open); level filter, search, copy.
+- **Recovery** — while the UI process lives, a VPN or local proxy that was running comes back after `:core` died; a second crash within 30 s is only reported.
 - **YAML editor** — full screen, with undo, a syntax check that points at the line, and a prompt before unsaved edits are dropped.
 - **Settings** — light, dark or system theme, IPv6, local proxy port, background limits, memory preset (32 / 64 / 128 MB), fake-ip / redir-host, history limits, clear history, reset traffic, always-on VPN.
 
@@ -34,6 +37,8 @@ This project is licensed under the **GNU General Public License v3.0 or later (G
 - Values that may exceed the Binder limit (profiles, bodies, lists) travel as `LargeText`: inline up to 64 KiB, through a pipe above.
 - A profile is validated, applied, and only then written to disk. A rejected `config.apply` makes Concord drop to an empty
   default *and* overwrites what `replay` would use, so `:core` keeps `last_good.json` and re-applies it itself.
+- Android drops a VPN service whose process died without restarting it, `START_STICKY` or not. The UI process restarts it; without one, only always-on VPN does.
+- `config.patch` replaces `mitmCapture` and `mitmTrustedCa` even when they are left out, so both are always sent together (`MitmHostOptions`).
 - The core's memory watchdog measures the RSS of the whole process, so the limit it gets is the RSS at start-up, plus code pages, plus the preset.
 - `dex` files are stored uncompressed. Deflated, ART unpacked them into about 55 MB of private memory in `:core`.
 
@@ -110,4 +115,16 @@ adb shell am send-trim-memory io.concordsurge:core RUNNING_LOW
 ```
 
 Judge memory on a release build: a debug APK maps about 50 MB of unshrunk Compose and icon code.
-Android 16 emulator, VPN running: `:core` PSS 25–40 MB (release), about 75 MB (debug).
+Version 1.0.0 on an Android 16 emulator, VPN and MITM capture on: `:core` PSS about 65 MB right after start (Java garbage of the
+start-up, gone with the first GC), 54 MB after 300 requests, 43 MB after a trim.
+
+## End-to-End Test
+
+Version 1.0.0 was run on an Android 16 `arm64-v8a` emulator against a local origin, HTTP / SOCKS5 proxies and a DNS server:
+subscriptions, VPN consent denied and granted, local proxy, delay tests, providers, requests, DNS, HTTPS decryption, the YAML
+editor, the fallback to the last good profile, 300 requests in a row, and `kill -9` of `:core`.
+
+Known limits:
+
+- After repeated crashes Android delays the restart of `:core` (1, 4, 16, 64 s); there is no VPN until then.
+- Most apps trust only system CAs, so their HTTPS cannot be decrypted without moving the CA there (root).

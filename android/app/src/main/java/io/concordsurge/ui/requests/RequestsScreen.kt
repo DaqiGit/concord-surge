@@ -59,6 +59,7 @@ import io.concordsurge.ui.MainUiState
 import io.concordsurge.ui.MiniTag
 import io.concordsurge.ui.SearchField
 import io.concordsurge.ui.ThinDivider
+import io.concordsurge.ui.rememberNewestFirstListState
 import io.concordsurge.ui.theme.ConcordShapes
 import io.concordsurge.ui.theme.extraColors
 
@@ -175,6 +176,7 @@ fun RequestsScreen(
             )
         } else {
             LazyColumn(
+                state = rememberNewestFirstListState(displayedItems.first().id),
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(bottom = ListBottomPadding),
             ) {
@@ -241,21 +243,8 @@ private fun CompactRequestRow(
         System.currentTimeMillis()
     }
     val statusRightText = when {
-        record.active -> {
-            val elapsed = (nowMs - record.startMs).coerceAtLeast(0L)
-            Formatters.formatDurationMs(elapsed)
-        }
-
-        record.failure != null -> record.failure!!.kind
-        record.isFailed -> record.end?.reason ?: "error"
-        else -> {
-            val endMs = record.end?.endedAt ?: 0L
-            if (endMs > record.startMs && record.startMs > 0L) {
-                Formatters.formatDurationMs(endMs - record.startMs)
-            } else {
-                record.end?.reason ?: "done"
-            }
-        }
+        record.isFailed || record.isReject && !record.active -> record.statusLabel
+        else -> record.durationMs(nowMs)?.let(Formatters::formatElapsedMs) ?: record.statusLabel
     }
 
     Row(
@@ -329,24 +318,26 @@ private fun CompactRequestRow(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = record.exitNode.ifBlank { "—" },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = accentColor,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
+                Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = record.exitNode.ifBlank { "—" },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = accentColor,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = record.displayProtocol,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 Spacer(Modifier.width(6.dp))
                 Text(
-                    text = record.displayProtocol,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.weight(1f))
-                Text(
-                    text = "${Formatters.formatBytes(record.totalTrafficBytes)} · ${Formatters.formatClock(record.startMs)}",
+                    text = "${Formatters.formatBytes(record.totalTrafficBytes)} · ${Formatters.formatClock(record.beganMs)}",
                     style = MaterialTheme.typography.labelSmall,
                     fontFamily = FontFamily.Monospace,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

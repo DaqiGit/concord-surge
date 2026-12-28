@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.text.BasicTextField
@@ -51,6 +53,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -376,6 +379,23 @@ fun SearchField(query: String, placeholder: String, modifier: Modifier = Modifie
 }
 
 // ---- States ----
+
+/**
+ * For a list with the newest item on top. A keyed list holds on to the item it shows first, so new
+ * ones would pile up out of sight above it; this follows them as long as the reader is at the top.
+ */
+@Composable
+fun rememberNewestFirstListState(newestKey: Any?): LazyListState {
+    val listState = rememberLazyListState()
+    val shown = remember { arrayOf(newestKey) }
+    // Runs after the new items are composed and before they are measured.
+    SideEffect {
+        if (shown[0] == newestKey) return@SideEffect
+        shown[0] = newestKey
+        if (listState.firstVisibleItemIndex == 0 && !listState.isScrollInProgress) listState.requestScrollToItem(0)
+    }
+    return listState
+}
 
 @Composable
 fun EmptyState(

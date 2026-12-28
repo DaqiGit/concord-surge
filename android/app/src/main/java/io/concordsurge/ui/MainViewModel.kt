@@ -294,6 +294,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         viewModelScope.launch {
+            repository.notices.collect { text -> _uiState.update { it.copy(snackbarMessage = text) } }
+        }
+
+        viewModelScope.launch {
             repository.delayUpdates.collect { ev ->
                 _uiState.update { cur ->
                     if (cur.activeDelayRunId != null && ev.runId != cur.activeDelayRunId) {
@@ -1316,6 +1320,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         mitmTrust = trust,
                         snackbarMessage = "已生成新 MITM CA，请导出并安装至系统安全设置",
                     )
+                }
+                // A profile that still names the replaced CA would never decrypt again.
+                val config = _uiState.value.mitmConfig
+                val fingerprint = trust.fingerprint.orEmpty()
+                if (config.yamlParseError == null && config.caFingerprint.isNotBlank() &&
+                    fingerprint.isNotBlank() && config.caFingerprint != fingerprint
+                ) {
+                    reportFailure {
+                        repository.updateMitmConfigAndApply(config.enable, config.decryptTls, fingerprint, config.hostnames)
+                    }
+                    refreshMitmState()
                 }
             }.onFailure { err ->
                 _uiState.update { it.copy(snackbarMessage = "生成 CA 失败：${err.message}") }
