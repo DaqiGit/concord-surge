@@ -39,6 +39,35 @@ enum class VpnRunState {
 }
 
 @Serializable
+enum class RequestFilterMode(val label: String) {
+    ALL("全部"),
+    ACTIVE("活跃"),
+    PROXY("代理"),
+    DIRECT("直连"),
+    REJECT("拒绝"),
+    FAILED("失败"),
+    MITM("MITM");
+
+    companion object {
+        fun fromWire(raw: String?): RequestFilterMode =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: ALL
+    }
+}
+
+@Serializable
+enum class DnsFilterMode(val label: String) {
+    ALL("全部"),
+    UNCACHED("未缓存"),
+    FAILED("失败"),
+    APP("App 发起");
+
+    companion object {
+        fun fromWire(raw: String?): DnsFilterMode =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: ALL
+    }
+}
+
+@Serializable
 data class CoreWarning(
     val code: String = "",
     val message: String = "",
@@ -52,6 +81,7 @@ data class CoreStatus(
     val mode: ProxyMode = ProxyMode.RULE,
     val profileName: String = "default.yaml",
     val mitmCapture: Boolean = false,
+    val mitmTrusted: Boolean = false,
     val activeConnections: Int = 0,
     val recentRequestsCount: Int = 0,
     val recentDnsCount: Int = 0,
@@ -78,7 +108,10 @@ data class MemorySnapshot(
     val activeConnections: Int = 0,
     val dnsCacheEntries: Long? = null,
     val mitmCaptureBytes: Long? = null,
+    val mitmCaptureLimitBytes: Long? = null,
     val mitmBodyPoolBytes: Long? = null,
+    val mitmBodyPoolLimitBytes: Long? = null,
+    val mitmCachedLeaves: Long? = null,
     val timestampMs: Long = 0L,
 )
 
@@ -147,6 +180,33 @@ data class RequestRecord(
 
     val exitNode: String
         get() = chains.firstOrNull().orEmpty()
+
+    val isDirect: Boolean
+        get() = exitNode.equals("DIRECT", ignoreCase = true)
+
+    val isReject: Boolean
+        get() = exitNode.startsWith("REJECT", ignoreCase = true)
+
+    val isFailed: Boolean
+        get() = failure != null || end?.reason in setOf("failed", "timeout", "reset", "error")
+
+    val isProxy: Boolean
+        get() = exitNode.isNotBlank() && !isDirect && !isReject
+
+    val isFakeIp: Boolean
+        get() = dnsMode.equals("fake-ip", ignoreCase = true)
+
+    val displayProtocol: String
+        get() = when {
+            mitm -> "HTTPS"
+            network.equals("udp", ignoreCase = true) && destinationPort == 443 -> "QUIC"
+            network.equals("tcp", ignoreCase = true) && destinationPort == 443 -> "HTTPS"
+            network.equals("tcp", ignoreCase = true) && destinationPort == 80 -> "HTTP"
+            else -> network.uppercase()
+        }
+
+    val totalTrafficBytes: Long
+        get() = upload + download
 }
 
 @Serializable
@@ -162,6 +222,65 @@ data class DnsRecord(
     val error: String = "",
     val delayMs: Long = 0L,
     val timeMs: Long = 0L,
+) {
+    val isFailed: Boolean
+        get() = error.isNotBlank() || (rcode.isNotBlank() && !rcode.equals("NOERROR", ignoreCase = true))
+}
+
+@Serializable
+data class DnsProbeRecord(
+    val name: String = "",
+    val rtype: Int = 1,
+    val ttl: Long = 0L,
+    val data: String = "",
+)
+
+@Serializable
+data class DnsProbeResult(
+    val rcode: Int = 0,
+    val truncated: Boolean = false,
+    val recursionDesired: Boolean = false,
+    val recursionAvailable: Boolean = false,
+    val authenticData: Boolean = false,
+    val checkingDisabled: Boolean = false,
+    val answers: List<DnsProbeRecord> = emptyList(),
+    val authorities: List<DnsProbeRecord> = emptyList(),
+    val additionals: List<DnsProbeRecord> = emptyList(),
+)
+
+@Serializable
+data class MitmTrustStatus(
+    val caExists: Boolean = false,
+    val trusted: Boolean = false,
+    val subject: String? = null,
+    val fingerprint: String? = null,
+    val notBefore: String? = null,
+    val notAfter: String? = null,
+    val pem: String? = null,
+    val error: String? = null,
+)
+
+@Serializable
+data class MitmConfigState(
+    val enable: Boolean = false,
+    val decryptTls: Boolean = false,
+    val caFingerprint: String = "",
+    val hostnames: List<String> = emptyList(),
+)
+
+@Serializable
+data class MitmActionInfo(
+    val kind: String = "",
+    val phase: String = "",
+    val detail: String = "",
+    val module: String = "",
+)
+
+@Serializable
+data class MitmRouteInfo(
+    val rule: String = "",
+    val rulePayload: String = "",
+    val chains: List<String> = emptyList(),
 )
 
 @Serializable
@@ -175,14 +294,50 @@ data class MitmExchangeSummary(
     val status: Int = 0,
     val requestSize: Long = 0L,
     val responseSize: Long = 0L,
+    val error: String = "",
     val host: String = "",
     val path: String = "",
     val contentType: String = "",
     val statusClass: String = "",
     val kind: String = "",
     val rewritten: Boolean = false,
+    val actionKinds: List<String> = emptyList(),
+    val answer: String? = null,
     val connectionId: Long? = null,
-    val app: String? = null,
+    val appProcess: String? = null,
+    val appUid: Int? = null,
+)
+
+@Serializable
+data class MitmExchangeDetail(
+    val summary: MitmExchangeSummary,
+    val connection: String = "",
+    val originalUrl: String = "",
+    val proto: String = "",
+    val reason: String = "",
+    val ttfbMs: Long = 0L,
+    val requestHeaders: Map<String, List<String>> = emptyMap(),
+    val responseHeaders: Map<String, List<String>>? = null,
+    val actions: List<MitmActionInfo> = emptyList(),
+    val route: MitmRouteInfo? = null,
+)
+
+@Serializable
+data class MitmBodyPayload(
+    val dataBase64: String = "",
+    val truncated: Boolean = false,
+    val encoding: String = "",
+)
+
+@Serializable
+data class MitmQueryPage(
+    val capturing: Boolean = false,
+    val version: Long = 0L,
+    val oldest: Long = 0L,
+    val held: Long = 0L,
+    val matched: Long = 0L,
+    val nextBefore: Long? = null,
+    val exchanges: List<MitmExchangeSummary> = emptyList(),
 )
 
 @Serializable

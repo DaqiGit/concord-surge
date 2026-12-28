@@ -1,5 +1,7 @@
 package io.concordsurge.core.observability
 
+import io.concordsurge.shared.model.DnsFilterMode
+import io.concordsurge.shared.model.RequestFilterMode
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -144,5 +146,53 @@ class ObservabilityStoreTest {
         val filtered = store.queryDns(query = "two.test")
         assertEquals(1, filtered.totalCount)
         assertTrue(filtered.items.first().cached)
+    }
+
+    @Test
+    fun multiDimensionalRequestAndDnsFilteringAndIdLookupsWork() {
+        val store = ObservabilityStore(maxRequests = 20, maxDns = 20)
+        val delta = json.parseToJsonElement(
+            """
+            {
+              "opened": [
+                {"id": 10, "start": 100, "network": "tcp", "sourceIp": "10.0.0.1", "sourcePort": 1000, "destinationPort": 443, "host": "proxy.app", "inboundType": "tun", "chains": ["HK-01", "PROXY"], "rule": "DOMAIN", "rulePayload": "proxy.app", "upload": 10, "download": 20, "mitm": true, "dnsQueries": [101]},
+                {"id": 11, "start": 110, "network": "tcp", "sourceIp": "10.0.0.1", "sourcePort": 1001, "destinationPort": 443, "host": "direct.cn", "inboundType": "tun", "chains": ["DIRECT"], "rule": "GEOIP", "rulePayload": "CN", "upload": 5, "download": 5, "mitm": false},
+                {"id": 12, "start": 120, "network": "tcp", "sourceIp": "10.0.0.1", "sourcePort": 1002, "destinationPort": 443, "host": "ads.track", "inboundType": "tun", "chains": ["REJECT"], "rule": "DOMAIN", "rulePayload": "ads.track", "upload": 0, "download": 0, "mitm": false},
+                {"id": 13, "start": 130, "network": "tcp", "sourceIp": "10.0.0.1", "sourcePort": 1003, "destinationPort": 443, "host": "broken.io", "inboundType": "tun", "chains": ["US-02", "PROXY"], "rule": "MATCH", "rulePayload": "", "upload": 0, "download": 0, "failure": {"kind": "refused", "message": "connection refused"}}
+              ],
+              "ended": [
+                {"id": 12, "reason": "core", "endedAt": 125},
+                {"id": 13, "reason": "failed", "endedAt": 135, "message": "connection refused"}
+              ],
+              "closed": [12, 13]
+            }
+            """.trimIndent(),
+        ).jsonObject
+        store.applyConnectionDelta(delta)
+
+        assertEquals(listOf(11L, 10L), store.queryRequestsFiltered(filterMode = RequestFilterMode.ACTIVE).items.map { it.id })
+        assertEquals(listOf(10L, 13L), store.queryRequestsFiltered(filterMode = RequestFilterMode.PROXY).items.map { it.id })
+        assertEquals(listOf(11L), store.queryRequestsFiltered(filterMode = RequestFilterMode.DIRECT).items.map { it.id })
+        assertEquals(listOf(12L), store.queryRequestsFiltered(filterMode = RequestFilterMode.REJECT).items.map { it.id })
+        assertEquals(listOf(13L), store.queryRequestsFiltered(filterMode = RequestFilterMode.FAILED).items.map { it.id })
+        assertEquals(listOf(10L), store.queryRequestsFiltered(filterMode = RequestFilterMode.MITM).items.map { it.id })
+        assertEquals(listOf(13L), store.queryRequestsFiltered(query = "refused").items.map { it.id })
+        assertEquals("broken.io", store.getRequestById(13L)?.host)
+
+        val dnsBatch = json.parseToJsonElement(
+            """
+            [
+              {"id": 101, "domain": "proxy.app", "type": "A", "initiator": "app", "upstream": "1.1.1.1", "cached": false, "answers": ["1.2.3.4"], "rcode": "NOERROR", "error": "", "delay": 25, "time": 100},
+              {"id": 102, "domain": "cached.app", "type": "AAAA", "initiator": "rule", "upstream": "8.8.8.8", "cached": true, "answers": ["::1"], "rcode": "NOERROR", "error": "", "delay": 0, "time": 110},
+              {"id": 103, "domain": "bad.invalid", "type": "A", "initiator": "app", "upstream": "1.1.1.1", "cached": false, "answers": [], "rcode": "NXDOMAIN", "error": "", "delay": 18, "time": 120}
+            ]
+            """.trimIndent(),
+        ).jsonArray
+        store.appendDnsEntries(dnsBatch)
+
+        assertEquals(listOf(103L, 101L), store.queryDnsFiltered(filterMode = DnsFilterMode.UNCACHED).items.map { it.id })
+        assertEquals(listOf(103L), store.queryDnsFiltered(filterMode = DnsFilterMode.FAILED).items.map { it.id })
+        assertEquals(listOf(103L, 101L), store.queryDnsFiltered(filterMode = DnsFilterMode.APP).items.map { it.id })
+        assertEquals(listOf(101L), store.getDnsByIds(longArrayOf(101L, 999L)).map { it.id })
     }
 }

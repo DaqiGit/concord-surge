@@ -3,8 +3,10 @@ package io.concordsurge.core.observability
 import io.concordsurge.shared.model.ConnectionEndInfo
 import io.concordsurge.shared.model.ConnectionFailureInfo
 import io.concordsurge.shared.model.ConnectionTiming
+import io.concordsurge.shared.model.DnsFilterMode
 import io.concordsurge.shared.model.DnsPage
 import io.concordsurge.shared.model.DnsRecord
+import io.concordsurge.shared.model.RequestFilterMode
 import io.concordsurge.shared.model.RequestPage
 import io.concordsurge.shared.model.RequestRecord
 import kotlinx.serialization.json.JsonArray
@@ -12,8 +14,6 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 
@@ -136,30 +136,67 @@ class ObservabilityStore(
         snapshotCountsLocked()
     }
 
+    fun getRequestById(id: Long): RequestRecord? = synchronized(lock) {
+        active[id]?.let { return it }
+        for (i in closedHistory.indices.reversed()) {
+            val rec = closedHistory[i]
+            if (rec.id == id) return rec
+        }
+        null
+    }
+
+    fun getDnsByIds(ids: LongArray): List<DnsRecord> = synchronized(lock) {
+        if (ids.isEmpty()) return emptyList()
+        val wanted = ids.toHashSet()
+        val found = HashMap<Long, DnsRecord>(wanted.size)
+        for (i in dnsHistory.indices.reversed()) {
+            val rec = dnsHistory[i]
+            if (rec.id in wanted) {
+                found[rec.id] = rec
+                if (found.size == wanted.size) break
+            }
+        }
+        buildList {
+            for (id in ids) {
+                found[id]?.let(::add)
+            }
+        }
+    }
+
     fun queryRequests(
         query: String = "",
         activeOnly: Boolean = false,
         limit: Int = 100,
         offset: Int = 0,
+    ): RequestPage = queryRequestsFiltered(
+        query = query,
+        filterMode = if (activeOnly) RequestFilterMode.ACTIVE else RequestFilterMode.ALL,
+        limit = limit,
+        offset = offset,
+    )
+
+    fun queryRequestsFiltered(
+        query: String = "",
+        filterMode: RequestFilterMode = RequestFilterMode.ALL,
+        limit: Int = 100,
+        offset: Int = 0,
     ): RequestPage = synchronized(lock) {
         val needle = query.trim().lowercase()
         val combined = ArrayList<RequestRecord>(
-            if (activeOnly) active.size else active.size + closedHistory.size,
+            if (filterMode == RequestFilterMode.ACTIVE) active.size else active.size + closedHistory.size,
         )
         // Newest active first, followed by newest closed history.
         val activeList = active.values.toList()
         for (i in activeList.indices.reversed()) {
             combined.add(activeList[i])
         }
-        if (!activeOnly) {
+        if (filterMode != RequestFilterMode.ACTIVE) {
             for (i in closedHistory.indices.reversed()) {
                 combined.add(closedHistory[i])
             }
         }
-        val filtered = if (needle.isEmpty()) {
-            combined
-        } else {
-            combined.filter { rec -> matchesRequest(rec, needle) }
+        val filtered = combined.filter { rec ->
+            matchesFilterMode(rec, filterMode) && (needle.isEmpty() || matchesRequest(rec, needle))
         }
         val safeOffset = offset.coerceAtLeast(0).coerceAtMost(filtered.size)
         val safeLimit = limit.coerceIn(1, 500)
@@ -175,12 +212,24 @@ class ObservabilityStore(
         query: String = "",
         limit: Int = 100,
         offset: Int = 0,
+    ): DnsPage = queryDnsFiltered(
+        query = query,
+        filterMode = DnsFilterMode.ALL,
+        limit = limit,
+        offset = offset,
+    )
+
+    fun queryDnsFiltered(
+        query: String = "",
+        filterMode: DnsFilterMode = DnsFilterMode.ALL,
+        limit: Int = 100,
+        offset: Int = 0,
     ): DnsPage = synchronized(lock) {
         val needle = query.trim().lowercase()
         val reversed = ArrayList<DnsRecord>(dnsHistory.size)
         for (i in dnsHistory.indices.reversed()) {
             val rec = dnsHistory[i]
-            if (needle.isEmpty() || matchesDns(rec, needle)) {
+            if (matchesDnsFilterMode(rec, filterMode) && (needle.isEmpty() || matchesDns(rec, needle))) {
                 reversed.add(rec)
             }
         }
@@ -212,20 +261,45 @@ class ObservabilityStore(
         recentDns = dnsHistory.size,
     )
 
+    private fun matchesFilterMode(rec: RequestRecord, mode: RequestFilterMode): Boolean =
+        when (mode) {
+            RequestFilterMode.ALL -> true
+            RequestFilterMode.ACTIVE -> rec.active
+            RequestFilterMode.PROXY -> rec.isProxy
+            RequestFilterMode.DIRECT -> rec.isDirect
+            RequestFilterMode.REJECT -> rec.isReject
+            RequestFilterMode.FAILED -> rec.isFailed
+            RequestFilterMode.MITM -> rec.mitm
+        }
+
+    private fun matchesDnsFilterMode(rec: DnsRecord, mode: DnsFilterMode): Boolean =
+        when (mode) {
+            DnsFilterMode.ALL -> true
+            DnsFilterMode.UNCACHED -> !rec.cached
+            DnsFilterMode.FAILED -> rec.isFailed
+            DnsFilterMode.APP -> rec.initiator.equals("app", ignoreCase = true)
+        }
+
     private fun matchesRequest(rec: RequestRecord, needle: String): Boolean {
         if (rec.displayHost.lowercase().contains(needle)) return true
         if (rec.host?.lowercase()?.contains(needle) == true) return true
+        if (rec.sniffHost?.lowercase()?.contains(needle) == true) return true
         if (rec.destinationIp?.lowercase()?.contains(needle) == true) return true
         if (rec.process?.lowercase()?.contains(needle) == true) return true
         if (rec.rule.lowercase().contains(needle)) return true
         if (rec.rulePayload.lowercase().contains(needle)) return true
         if (rec.chains.any { it.lowercase().contains(needle) }) return true
+        if (rec.failure?.kind?.lowercase()?.contains(needle) == true) return true
+        if (rec.failure?.message?.lowercase()?.contains(needle) == true) return true
+        if (rec.end?.reason?.lowercase()?.contains(needle) == true) return true
+        if (rec.end?.message?.lowercase()?.contains(needle) == true) return true
         return false
     }
 
     private fun matchesDns(rec: DnsRecord, needle: String): Boolean {
         if (rec.domain.lowercase().contains(needle)) return true
         if (rec.qtype.lowercase().contains(needle)) return true
+        if (rec.initiator.lowercase().contains(needle)) return true
         if (rec.upstream.lowercase().contains(needle)) return true
         if (rec.rcode.lowercase().contains(needle)) return true
         if (rec.error.lowercase().contains(needle)) return true

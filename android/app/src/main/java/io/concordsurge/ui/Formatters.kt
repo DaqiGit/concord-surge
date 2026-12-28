@@ -1,8 +1,14 @@
 package io.concordsurge.ui
 
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 object Formatters {
+    private val timeFmt = ThreadLocal.withInitial {
+        SimpleDateFormat("HH:mm:ss", Locale.US)
+    }
+
     fun formatRate(bps: Long): String {
         if (bps < 1024L) return "$bps B/s"
         val kb = bps / 1024.0
@@ -26,4 +32,49 @@ object Formatters {
 
     fun formatBytesAsMb(bytes: Long): String =
         String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+
+    fun formatClock(epochMs: Long): String {
+        if (epochMs <= 0L) return "--:--:--"
+        return timeFmt.get()?.format(Date(epochMs)) ?: "--:--:--"
+    }
+
+    fun formatDurationMs(ms: Long): String {
+        val safe = ms.coerceAtLeast(0L)
+        return when {
+            safe < 1_000L -> "${safe} ms"
+            safe < 60_000L -> String.format(Locale.US, "%.1f s", safe / 1000.0)
+            else -> {
+                val mins = safe / 60_000L
+                val secs = (safe % 60_000L) / 1000L
+                "${mins}m ${secs}s"
+            }
+        }
+    }
+
+    fun rcodeLabel(rcode: Int): String =
+        when (rcode) {
+            0 -> "NOERROR"
+            1 -> "FORMERR"
+            2 -> "SERVFAIL"
+            3 -> "NXDOMAIN"
+            4 -> "NOTIMPL"
+            5 -> "REFUSED"
+            else -> "RCODE$rcode"
+        }
+
+    fun rtypeLabel(rtype: Int): String =
+        when (rtype) {
+            1 -> "A"
+            2 -> "NS"
+            5 -> "CNAME"
+            6 -> "SOA"
+            12 -> "PTR"
+            15 -> "MX"
+            16 -> "TXT"
+            28 -> "AAAA"
+            33 -> "SRV"
+            64 -> "SVCB"
+            65 -> "HTTPS"
+            else -> "TYPE$rtype"
+        }
 }

@@ -11,11 +11,25 @@ import io.concordsurge.core.ipc.CoreIpcService
 import io.concordsurge.shared.ipc.ICoreCallback
 import io.concordsurge.shared.ipc.ICoreService
 import io.concordsurge.shared.model.CoreStatus
+import io.concordsurge.shared.model.DnsFilterMode
 import io.concordsurge.shared.model.DnsPage
+import io.concordsurge.shared.model.DnsProbeRecord
+import io.concordsurge.shared.model.DnsProbeResult
+import io.concordsurge.shared.model.DnsRecord
 import io.concordsurge.shared.model.MemorySnapshot
+import io.concordsurge.shared.model.MitmActionInfo
+import io.concordsurge.shared.model.MitmBodyPayload
+import io.concordsurge.shared.model.MitmConfigState
+import io.concordsurge.shared.model.MitmExchangeDetail
+import io.concordsurge.shared.model.MitmExchangeSummary
+import io.concordsurge.shared.model.MitmQueryPage
+import io.concordsurge.shared.model.MitmRouteInfo
+import io.concordsurge.shared.model.MitmTrustStatus
 import io.concordsurge.shared.model.ProfileMeta
 import io.concordsurge.shared.model.ProxyMode
+import io.concordsurge.shared.model.RequestFilterMode
 import io.concordsurge.shared.model.RequestPage
+import io.concordsurge.shared.model.RequestRecord
 import io.concordsurge.shared.model.RpcCallResult
 import io.concordsurge.shared.model.SharedJson
 import io.concordsurge.shared.model.TrafficSnapshot
@@ -26,14 +40,28 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
 
 /**
  * Main-process IPC repository communicating with `CoreIpcService` (`android:process=":core"`).
- * Designed as the stable facade consumed by Stage 1 Dashboard and Stage 2/3 screens.
  */
 class CoreRepository(private val appContext: Context) {
 
     private val codec = SharedJson.codec
+    private val json = Json { ignoreUnknownKeys = true }
 
     @Volatile
     private var service: ICoreService? = null
@@ -150,6 +178,41 @@ class CoreRepository(private val appContext: Context) {
             }
         }
 
+    suspend fun prependRuleAndApply(ruleLine: String): CoreStatus? = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.prependRuleAndApply(ruleLine) }.getOrNull()
+            ?: return@withContext null
+        runCatching { codec.decodeFromString<CoreStatus>(raw) }.getOrNull()?.also {
+            _status.value = it
+        }
+    }
+
+    suspend fun getMitmConfig(): MitmConfigState = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.getMitmConfigJson() }.getOrNull()
+            ?: return@withContext MitmConfigState()
+        runCatching { codec.decodeFromString<MitmConfigState>(raw) }.getOrDefault(MitmConfigState())
+    }
+
+    suspend fun updateMitmConfigAndApply(
+        enable: Boolean,
+        decryptTls: Boolean,
+        caFingerprint: String,
+        hostnames: List<String>,
+    ): CoreStatus? = withContext(Dispatchers.IO) {
+        val raw = runCatching {
+            service?.updateMitmConfigAndApply(enable, decryptTls, caFingerprint, hostnames.toTypedArray())
+        }.getOrNull() ?: return@withContext null
+        runCatching { codec.decodeFromString<CoreStatus>(raw) }.getOrNull()?.also {
+            _status.value = it
+        }
+    }
+
+    suspend fun syncMitmTrust(): MitmTrustStatus = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.syncMitmTrustJson() }.getOrNull()
+            ?: return@withContext MitmTrustStatus(error = "Core IPC not connected")
+        runCatching { codec.decodeFromString<MitmTrustStatus>(raw) }
+            .getOrElse { MitmTrustStatus(error = it.message) }
+    }
+
     suspend fun startVpn(): CoreStatus? = withContext(Dispatchers.IO) {
         val raw = runCatching { service?.startVpn() }.getOrNull() ?: return@withContext null
         runCatching { codec.decodeFromString<CoreStatus>(raw) }.getOrNull()?.also {
@@ -183,30 +246,207 @@ class CoreRepository(private val appContext: Context) {
         runCatching { codec.decodeFromString<MemorySnapshot>(raw) }.getOrNull()
     }
 
-    suspend fun queryRequests(
+    suspend fun queryRequestsFiltered(
         query: String = "",
-        activeOnly: Boolean = false,
-        limit: Int = 100,
+        filterMode: RequestFilterMode = RequestFilterMode.ALL,
+        limit: Int = 200,
         offset: Int = 0,
     ): RequestPage = withContext(Dispatchers.IO) {
         val raw = runCatching {
-            service?.queryRequestsJson(query, activeOnly, limit, offset)
+            service?.queryRequestsFilteredJson(query, filterMode.name, limit, offset)
         }.getOrNull() ?: return@withContext RequestPage()
         runCatching { codec.decodeFromString<RequestPage>(raw) }.getOrDefault(RequestPage())
     }
 
-    suspend fun queryDns(
+    suspend fun getRequestById(id: Long): RequestRecord? = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.getRequestByIdJson(id) }.getOrNull()
+        if (raw.isNullOrBlank()) return@withContext null
+        runCatching { codec.decodeFromString<RequestRecord>(raw) }.getOrNull()
+    }
+
+    suspend fun getDnsByIds(ids: List<Long>): List<DnsRecord> = withContext(Dispatchers.IO) {
+        if (ids.isEmpty()) return@withContext emptyList()
+        val raw = runCatching { service?.getDnsByIdsJson(ids.toLongArray()) }.getOrNull()
+            ?: return@withContext emptyList()
+        runCatching { codec.decodeFromString<List<DnsRecord>>(raw) }.getOrDefault(emptyList())
+    }
+
+    suspend fun queryDnsFiltered(
         query: String = "",
-        limit: Int = 100,
+        filterMode: DnsFilterMode = DnsFilterMode.ALL,
+        limit: Int = 200,
         offset: Int = 0,
     ): DnsPage = withContext(Dispatchers.IO) {
-        val raw = runCatching { service?.queryDnsJson(query, limit, offset) }.getOrNull()
-            ?: return@withContext DnsPage()
+        val raw = runCatching {
+            service?.queryDnsFilteredJson(query, filterMode.name, limit, offset)
+        }.getOrNull() ?: return@withContext DnsPage()
         runCatching { codec.decodeFromString<DnsPage>(raw) }.getOrDefault(DnsPage())
+    }
+
+    suspend fun closeConnection(id: Long): RpcCallResult = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.closeConnection(id) }.getOrNull()
+            ?: return@withContext RpcCallResult(ok = false, errorKind = "disconnected", errorMessage = "Core IPC not connected")
+        runCatching { codec.decodeFromString<RpcCallResult>(raw) }
+            .getOrElse { RpcCallResult(ok = false, errorKind = "decode", errorMessage = it.message) }
     }
 
     suspend fun clearObservabilityHistory() = withContext(Dispatchers.IO) {
         runCatching { service?.clearObservabilityHistory() }
+    }
+
+    suspend fun probeDns(domain: String, qtype: String = "A"): Result<DnsProbeResult> {
+        val params = buildJsonObject {
+            put("name", domain.trim())
+            put("qtype", qtype)
+        }.toString()
+        val res = invokeRpc("dns.query", params)
+        if (!res.ok || res.resultJson.isNullOrBlank()) {
+            return Result.failure(IllegalStateException(res.errorMessage ?: "DNS query failed"))
+        }
+        return runCatching {
+            val obj = json.parseToJsonElement(res.resultJson!!).jsonObject
+            DnsProbeResult(
+                rcode = obj["rcode"]?.jsonPrimitive?.intOrNull ?: 0,
+                truncated = obj["truncated"]?.jsonPrimitive?.booleanOrNull ?: false,
+                recursionDesired = obj["recursionDesired"]?.jsonPrimitive?.booleanOrNull ?: false,
+                recursionAvailable = obj["recursionAvailable"]?.jsonPrimitive?.booleanOrNull ?: false,
+                authenticData = obj["authenticData"]?.jsonPrimitive?.booleanOrNull ?: false,
+                checkingDisabled = obj["checkingDisabled"]?.jsonPrimitive?.booleanOrNull ?: false,
+                answers = parseDnsProbeRecords(obj["answers"] as? JsonArray),
+                authorities = parseDnsProbeRecords(obj["authorities"] as? JsonArray),
+                additionals = parseDnsProbeRecords(obj["additionals"] as? JsonArray),
+            )
+        }
+    }
+
+    suspend fun clearDnsCache(): RpcCallResult = invokeRpc("dns.clearCache")
+
+    suspend fun flushFakeIp(): RpcCallResult = invokeRpc("dns.flushFakeIp")
+
+    suspend fun generateMitmCertificate(): Result<MitmTrustStatus> {
+        val res = invokeRpcLargePayload("mitm.generateCertificate")
+        if (!res.ok) {
+            return Result.failure(IllegalStateException(res.errorMessage ?: "Failed to generate CA"))
+        }
+        val trust = syncMitmTrust()
+        return Result.success(trust)
+    }
+
+    suspend fun fetchConnectionExchanges(connectionId: Long): Result<List<MitmExchangeSummary>> {
+        val params = buildJsonObject { put("connection", connectionId) }.toString()
+        val res = invokeRpc("mitm.exchanges", params)
+        if (!res.ok || res.resultJson.isNullOrBlank()) {
+            return Result.failure(IllegalStateException(res.errorMessage ?: "Failed to load exchanges"))
+        }
+        return runCatching {
+            val obj = json.parseToJsonElement(res.resultJson!!).jsonObject
+            val listObj = obj["result"] as? JsonObject ?: return@runCatching emptyList()
+            val arr = listObj["exchanges"] as? JsonArray ?: return@runCatching emptyList()
+            arr.mapNotNull { (it as? JsonObject)?.let(::parseMitmExchangeSummary) }
+        }
+    }
+
+    suspend fun queryMitmExchanges(
+        text: String = "",
+        methods: List<String> = emptyList(),
+        statuses: List<String> = emptyList(),
+        kinds: List<String> = emptyList(),
+        before: Long? = null,
+        limit: Int = 64,
+    ): Result<MitmQueryPage> {
+        val filterObj = buildJsonObject {
+            if (text.isNotBlank()) put("text", text.trim())
+            if (methods.isNotEmpty()) put("methods", buildJsonArray { methods.forEach { add(JsonPrimitive(it)) } })
+            if (statuses.isNotEmpty()) put("statuses", buildJsonArray { statuses.forEach { add(JsonPrimitive(it)) } })
+            if (kinds.isNotEmpty()) put("kinds", buildJsonArray { kinds.forEach { add(JsonPrimitive(it)) } })
+        }
+        val params = buildJsonObject {
+            put("filter", filterObj)
+            put("limit", limit.coerceIn(1, 64))
+            if (before != null) put("before", before)
+        }.toString()
+        val res = invokeRpc("mitm.query", params)
+        if (!res.ok || res.resultJson.isNullOrBlank()) {
+            return Result.failure(IllegalStateException(res.errorMessage ?: "mitm.query failed"))
+        }
+        return runCatching {
+            val obj = json.parseToJsonElement(res.resultJson!!).jsonObject
+            val exchanges = (obj["exchanges"] as? JsonArray)
+                ?.mapNotNull { (it as? JsonObject)?.let(::parseMitmExchangeSummary) }
+                ?: emptyList()
+            MitmQueryPage(
+                capturing = obj["capturing"]?.jsonPrimitive?.booleanOrNull ?: false,
+                version = obj["version"]?.jsonPrimitive?.longOrNull ?: 0L,
+                oldest = obj["oldest"]?.jsonPrimitive?.longOrNull ?: 0L,
+                held = obj["held"]?.jsonPrimitive?.longOrNull ?: 0L,
+                matched = obj["matched"]?.jsonPrimitive?.longOrNull ?: 0L,
+                nextBefore = obj["next"]?.let { if (it is JsonNull) null else it.jsonPrimitive.longOrNull },
+                exchanges = exchanges,
+            )
+        }
+    }
+
+    suspend fun fetchMitmExchangeDetail(exchangeId: Long): Result<MitmExchangeDetail?> {
+        val params = buildJsonObject { put("id", exchangeId) }.toString()
+        val res = invokeRpcLargePayload("mitm.exchange", params)
+        if (!res.ok || res.resultJson.isNullOrBlank()) {
+            return Result.failure(IllegalStateException(res.errorMessage ?: "mitm.exchange failed"))
+        }
+        return runCatching {
+            val root = json.parseToJsonElement(res.resultJson!!).jsonObject
+            val item = root["result"] as? JsonObject ?: return@runCatching null
+            val summary = parseMitmExchangeSummary(item)
+            val actions = (item["actions"] as? JsonArray)?.mapNotNull { el ->
+                val a = el as? JsonObject ?: return@mapNotNull null
+                MitmActionInfo(
+                    kind = a.str("kind").orEmpty(),
+                    phase = a.str("phase").orEmpty(),
+                    detail = a.str("detail").orEmpty(),
+                    module = a.str("module").orEmpty(),
+                )
+            } ?: emptyList()
+            val route = (item["route"] as? JsonObject)?.let { r ->
+                MitmRouteInfo(
+                    rule = r.str("rule").orEmpty(),
+                    rulePayload = r.str("rule-payload").orEmpty(),
+                    chains = (r["chains"] as? JsonArray)?.mapNotNull {
+                        runCatching { it.jsonPrimitive.content }.getOrNull()
+                    } ?: emptyList(),
+                )
+            }
+            MitmExchangeDetail(
+                summary = summary,
+                connection = item.str("connection").orEmpty(),
+                originalUrl = item.str("original-url").orEmpty(),
+                proto = item.str("proto").orEmpty(),
+                reason = item.str("reason").orEmpty(),
+                ttfbMs = item.long("ttfb") ?: 0L,
+                requestHeaders = parseHeaderMap(item["request-header"] as? JsonObject),
+                responseHeaders = (item["response-header"] as? JsonObject)?.let(::parseHeaderMap),
+                actions = actions,
+                route = route,
+            )
+        }
+    }
+
+    suspend fun fetchMitmBody(exchangeId: Long, response: Boolean): Result<MitmBodyPayload?> {
+        val params = buildJsonObject {
+            put("id", exchangeId)
+            put("response", response)
+        }.toString()
+        val res = invokeRpcLargePayload("mitm.body", params)
+        if (!res.ok || res.resultJson.isNullOrBlank()) {
+            return Result.failure(IllegalStateException(res.errorMessage ?: "mitm.body failed"))
+        }
+        return runCatching {
+            val root = json.parseToJsonElement(res.resultJson!!).jsonObject
+            val bodyObj = root["result"] as? JsonObject ?: return@runCatching null
+            MitmBodyPayload(
+                dataBase64 = bodyObj.str("data").orEmpty(),
+                truncated = bodyObj.bool("truncated") ?: false,
+                encoding = bodyObj.str("encoding").orEmpty(),
+            )
+        }
     }
 
     suspend fun invokeRpc(method: String, paramsJson: String? = null): RpcCallResult =
@@ -227,4 +467,71 @@ class CoreRepository(private val appContext: Context) {
             runCatching { codec.decodeFromString<RpcCallResult>(text) }
                 .getOrElse { RpcCallResult(ok = false, errorKind = "decode", errorMessage = it.message) }
         }
+
+    private fun parseDnsProbeRecords(arr: JsonArray?): List<DnsProbeRecord> {
+        if (arr == null) return emptyList()
+        return arr.mapNotNull { el ->
+            val obj = el as? JsonObject ?: return@mapNotNull null
+            DnsProbeRecord(
+                name = obj.str("name").orEmpty(),
+                rtype = obj.int("rtype") ?: 1,
+                ttl = obj.long("ttl") ?: 0L,
+                data = obj.str("data").orEmpty(),
+            )
+        }
+    }
+
+    private fun parseMitmExchangeSummary(obj: JsonObject): MitmExchangeSummary {
+        val appObj = obj["app"] as? JsonObject
+        val actionKinds = (obj["action-kinds"] as? JsonArray)?.mapNotNull {
+            runCatching { it.jsonPrimitive.content }.getOrNull()
+        } ?: emptyList()
+        return MitmExchangeSummary(
+            id = obj.long("id") ?: 0L,
+            start = obj.str("start").orEmpty(),
+            pending = obj.bool("pending") ?: false,
+            durationMs = obj.long("duration") ?: 0L,
+            method = obj.str("method").orEmpty(),
+            url = obj.str("url").orEmpty(),
+            status = obj.int("status") ?: 0,
+            requestSize = obj.long("request-size") ?: 0L,
+            responseSize = obj.long("response-size") ?: 0L,
+            error = obj.str("error").orEmpty(),
+            host = obj.str("host").orEmpty(),
+            path = obj.str("path").orEmpty(),
+            contentType = obj.str("content-type").orEmpty(),
+            statusClass = obj.str("status-class").orEmpty(),
+            kind = obj.str("kind").orEmpty(),
+            rewritten = obj.bool("rewritten") ?: false,
+            actionKinds = actionKinds,
+            answer = obj.str("answer"),
+            connectionId = obj.long("connection-id"),
+            appProcess = appObj?.str("process"),
+            appUid = appObj?.int("uid"),
+        )
+    }
+
+    private fun parseHeaderMap(obj: JsonObject?): Map<String, List<String>> {
+        if (obj == null) return emptyMap()
+        val result = LinkedHashMap<String, List<String>>()
+        for ((k, v) in obj) {
+            val values = (v as? JsonArray)?.mapNotNull {
+                runCatching { it.jsonPrimitive.content }.getOrNull()
+            } ?: emptyList()
+            result[k] = values
+        }
+        return result
+    }
+
+    private fun JsonObject.str(key: String): String? =
+        this[key]?.let { if (it is JsonNull) null else it.jsonPrimitive.content }
+
+    private fun JsonObject.int(key: String): Int? =
+        this[key]?.let { if (it is JsonNull) null else it.jsonPrimitive.intOrNull }
+
+    private fun JsonObject.long(key: String): Long? =
+        this[key]?.let { if (it is JsonNull) null else it.jsonPrimitive.longOrNull }
+
+    private fun JsonObject.bool(key: String): Boolean? =
+        this[key]?.let { if (it is JsonNull) null else it.jsonPrimitive.booleanOrNull }
 }

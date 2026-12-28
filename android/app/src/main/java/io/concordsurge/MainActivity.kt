@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -16,7 +17,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.Alignment
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Dashboard
 import androidx.compose.material.icons.outlined.Dns
@@ -44,12 +47,17 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.concordsurge.shared.model.VpnRunState
 import io.concordsurge.ui.AppTab
 import io.concordsurge.ui.DashboardScreen
-import io.concordsurge.ui.DnsPreviewScreen
 import io.concordsurge.ui.MainViewModel
 import io.concordsurge.ui.MorePreviewScreen
+import io.concordsurge.ui.OverlayScreen
 import io.concordsurge.ui.ProxiesPreviewScreen
-import io.concordsurge.ui.RequestsPreviewScreen
 import io.concordsurge.ui.YamlEditorDialog
+import io.concordsurge.ui.dns.DnsProbeDialog
+import io.concordsurge.ui.dns.DnsScreen
+import io.concordsurge.ui.mitm.HttpExchangeDetailScreen
+import io.concordsurge.ui.mitm.MitmManagerScreen
+import io.concordsurge.ui.requests.RequestDetailScreen
+import io.concordsurge.ui.requests.RequestsScreen
 import io.concordsurge.ui.theme.ConcordSurgeTheme
 
 class MainActivity : ComponentActivity() {
@@ -123,101 +131,181 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
         viewModel.consumeSnackbar()
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Text(
-                        text = if (state.selectedTab == AppTab.DASHBOARD) "Concord Surge" else state.selectedTab.label,
-                        fontWeight = FontWeight.SemiBold,
+    BackHandler(enabled = state.overlay != OverlayScreen.None) {
+        viewModel.navigateBack()
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        when (val overlay = state.overlay) {
+            is OverlayScreen.RequestDetail -> {
+                val detail = state.detailRequest
+                if (detail != null) {
+                    RequestDetailScreen(
+                        record = detail,
+                        associatedDns = state.detailDns,
+                        exchanges = state.detailExchanges,
+                        exchangesLoading = state.detailExchangesLoading,
+                        appInfoCache = viewModel.appInfoCache,
+                        onBack = viewModel::navigateBack,
+                        onCloseConnection = viewModel::closeConnection,
+                        onAddQuickRule = viewModel::addQuickRule,
+                        onProbeDns = viewModel::openDnsProbeDialog,
+                        onOpenExchange = viewModel::openExchangeDetail,
+                        onCopied = viewModel::showToast,
                     )
-                },
-            )
-        },
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        bottomBar = {
-            NavigationBar {
-                AppTab.entries.forEach { tab ->
-                    val icon = when (tab) {
-                        AppTab.DASHBOARD -> Icons.Outlined.Dashboard
-                        AppTab.REQUESTS -> Icons.Outlined.SwapVert
-                        AppTab.DNS -> Icons.Outlined.Dns
-                        AppTab.PROXIES -> Icons.Outlined.Hub
-                        AppTab.MORE -> Icons.Outlined.MoreHoriz
-                    }
-                    NavigationBarItem(
-                        selected = state.selectedTab == tab,
-                        onClick = { viewModel.selectTab(tab) },
-                        icon = { Icon(icon, contentDescription = tab.label) },
-                        label = { Text(tab.label) },
-                    )
+                } else {
+                    viewModel.navigateBack()
                 }
             }
-        },
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-        ) {
-            when (state.selectedTab) {
-                AppTab.DASHBOARD -> DashboardScreen(
+
+            OverlayScreen.MitmManager -> {
+                MitmManagerScreen(
                     state = state,
-                    onToggleVpn = {
-                        if (state.status.state == VpnRunState.RUNNING) {
-                            viewModel.stopVpn()
-                        } else {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                                ContextCompat.checkSelfPermission(
-                                    context,
-                                    Manifest.permission.POST_NOTIFICATIONS,
-                                ) != PackageManager.PERMISSION_GRANTED
-                            ) {
-                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                            } else {
-                                val prepareIntent = VpnService.prepare(context)
-                                if (prepareIntent != null) {
-                                    vpnPermissionLauncher.launch(prepareIntent)
-                                } else {
-                                    viewModel.startVpn()
+                    onBack = viewModel::navigateBack,
+                    onToggleCapture = viewModel::setMitmCapture,
+                    onSaveMitmConfig = viewModel::saveMitmConfig,
+                    onRecheckTrust = viewModel::recheckMitmTrust,
+                    onGenerateCa = viewModel::generateMitmCa,
+                    onExportCa = viewModel::exportMitmCa,
+                    onSearchGlobalExchanges = viewModel::searchGlobalMitmExchanges,
+                    onOpenExchange = viewModel::openExchangeDetail,
+                )
+            }
+
+            is OverlayScreen.ExchangeDetail -> {
+                HttpExchangeDetailScreen(
+                    exchangeId = overlay.exchangeId,
+                    detail = state.exchangeDetail,
+                    loading = state.exchangeDetailLoading,
+                    requestBody = state.exchangeRequestBody,
+                    responseBody = state.exchangeResponseBody,
+                    bodyLoading = state.exchangeBodyLoading,
+                    onBack = viewModel::navigateBack,
+                    onLoadBody = viewModel::loadExchangeBody,
+                    onCopied = viewModel::showToast,
+                )
+            }
+
+            OverlayScreen.None -> {
+                Scaffold(
+                    topBar = {
+                        TopAppBar(
+                            title = {
+                                Text(
+                                    text = if (state.selectedTab == AppTab.DASHBOARD) "Concord Surge" else state.selectedTab.label,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            },
+                        )
+                    },
+                    snackbarHost = { SnackbarHost(snackbarHostState) },
+                    bottomBar = {
+                        NavigationBar {
+                            AppTab.entries.forEach { tab ->
+                                val icon = when (tab) {
+                                    AppTab.DASHBOARD -> Icons.Outlined.Dashboard
+                                    AppTab.REQUESTS -> Icons.Outlined.SwapVert
+                                    AppTab.DNS -> Icons.Outlined.Dns
+                                    AppTab.PROXIES -> Icons.Outlined.Hub
+                                    AppTab.MORE -> Icons.Outlined.MoreHoriz
                                 }
+                                NavigationBarItem(
+                                    selected = state.selectedTab == tab,
+                                    onClick = { viewModel.selectTab(tab) },
+                                    icon = { Icon(icon, contentDescription = tab.label) },
+                                    label = { Text(tab.label) },
+                                )
                             }
                         }
                     },
-                    onImportYaml = {
-                        importYamlLauncher.launch(
-                            arrayOf("text/*", "application/x-yaml", "application/yaml", "*/*"),
-                        )
-                    },
-                    onOpenEditor = viewModel::openYamlEditor,
-                    onSelectMode = viewModel::setMode,
-                    onReleaseMemory = viewModel::releaseMemory,
-                    onToggleMitmCapture = viewModel::setMitmCapture,
-                    onJumpToTab = viewModel::selectTab,
-                )
+                ) { innerPadding ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(innerPadding),
+                    ) {
+                        when (state.selectedTab) {
+                            AppTab.DASHBOARD -> DashboardScreen(
+                                state = state,
+                                onToggleVpn = {
+                                    if (state.status.state == VpnRunState.RUNNING) {
+                                        viewModel.stopVpn()
+                                    } else {
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                            ContextCompat.checkSelfPermission(
+                                                context,
+                                                Manifest.permission.POST_NOTIFICATIONS,
+                                            ) != PackageManager.PERMISSION_GRANTED
+                                        ) {
+                                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                        } else {
+                                            val prepareIntent = VpnService.prepare(context)
+                                            if (prepareIntent != null) {
+                                                vpnPermissionLauncher.launch(prepareIntent)
+                                            } else {
+                                                viewModel.startVpn()
+                                            }
+                                        }
+                                    }
+                                },
+                                onImportYaml = {
+                                    importYamlLauncher.launch(
+                                        arrayOf("text/*", "application/x-yaml", "application/yaml", "*/*"),
+                                    )
+                                },
+                                onOpenEditor = viewModel::openYamlEditor,
+                                onSelectMode = viewModel::setMode,
+                                onReleaseMemory = viewModel::releaseMemory,
+                                onToggleMitmCapture = viewModel::setMitmCapture,
+                                onOpenMitmManager = viewModel::openMitmManager,
+                                onJumpToTab = viewModel::selectTab,
+                            )
 
-                AppTab.REQUESTS -> RequestsPreviewScreen(
-                    state = state,
-                    onFilterChange = viewModel::updateRequestFilter,
-                    onClearHistory = viewModel::clearHistory,
-                )
+                            AppTab.REQUESTS -> RequestsScreen(
+                                state = state,
+                                appInfoCache = viewModel.appInfoCache,
+                                onQueryChange = viewModel::updateRequestQuery,
+                                onFilterModeChange = viewModel::updateRequestFilterMode,
+                                onTogglePause = viewModel::toggleRequestsPaused,
+                                onClearHistory = viewModel::clearHistory,
+                                onSelectRequest = viewModel::openRequestDetail,
+                            )
 
-                AppTab.DNS -> DnsPreviewScreen(
-                    state = state,
-                    onFilterChange = viewModel::updateDnsFilter,
-                    onClearHistory = viewModel::clearHistory,
-                )
+                            AppTab.DNS -> DnsScreen(
+                                state = state,
+                                onQueryChange = viewModel::updateDnsQuery,
+                                onFilterModeChange = viewModel::updateDnsFilterMode,
+                                onOpenProbeDialog = viewModel::openDnsProbeDialog,
+                                onClearDnsCache = viewModel::clearDnsCache,
+                                onFlushFakeIp = viewModel::flushFakeIp,
+                                onClearHistory = viewModel::clearHistory,
+                                onAddQuickRule = viewModel::addQuickRule,
+                                onCopied = viewModel::showToast,
+                            )
 
-                AppTab.PROXIES -> ProxiesPreviewScreen(
-                    state = state,
-                    onSelectProxy = viewModel::selectProxy,
-                )
+                            AppTab.PROXIES -> ProxiesPreviewScreen(
+                                state = state,
+                                onSelectProxy = viewModel::selectProxy,
+                            )
 
-                AppTab.MORE -> MorePreviewScreen(
-                    state = state,
-                    onReleaseMemory = viewModel::releaseMemory,
-                )
+                            AppTab.MORE -> MorePreviewScreen(
+                                state = state,
+                                onOpenMitmManager = viewModel::openMitmManager,
+                                onReleaseMemory = viewModel::releaseMemory,
+                            )
+                        }
+                    }
+                }
             }
+        }
+
+        if (state.overlay != OverlayScreen.None) {
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding(),
+            )
         }
     }
 
@@ -228,6 +316,17 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
             onDraftChange = viewModel::updateEditorDraft,
             onDismiss = viewModel::closeYamlEditor,
             onApply = { viewModel.applyProfile(state.editorProfileName, state.editorYaml) },
+        )
+    }
+
+    if (state.dnsProbeOpen) {
+        DnsProbeDialog(
+            initialDomain = state.dnsProbeInitialDomain,
+            loading = state.dnsProbeLoading,
+            result = state.dnsProbeResult,
+            error = state.dnsProbeError,
+            onDismiss = viewModel::closeDnsProbeDialog,
+            onRunProbe = viewModel::runDnsProbe,
         )
     }
 }

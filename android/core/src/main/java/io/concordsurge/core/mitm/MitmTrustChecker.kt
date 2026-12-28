@@ -1,0 +1,85 @@
+package io.concordsurge.core.mitm
+
+import io.concordsurge.core.rpc.JsonRpcClient
+import io.concordsurge.shared.model.MitmTrustStatus
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import java.io.ByteArrayInputStream
+import java.security.KeyStore
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509TrustManager
+
+/**
+ * Verifies whether Android's system/user trust store currently trusts Concord's MITM CA
+ * by issuing a synthetic leaf certificate and validating it through Android's default
+ * [TrustManagerFactory].
+ */
+object MitmTrustChecker {
+    private const val PROBE_HOST = "trust-check.concordsurge.local"
+
+    suspend fun probe(client: JsonRpcClient): MitmTrustStatus {
+        return try {
+            val certResp = client.call("mitm.certificate").jsonObject
+            val certObj = certResp["certificate"] as? JsonObject
+            if (certObj == null || certResp["certificate"] is JsonNull) {
+                return MitmTrustStatus(caExists = false, trusted = false)
+            }
+            val pem = certObj["pem"]?.jsonPrimitive?.content.orEmpty()
+            val fingerprint = certObj["fingerprint"]?.jsonPrimitive?.content.orEmpty()
+            val subject = certObj["subject"]?.jsonPrimitive?.content
+            val notBefore = certObj["not-before"]?.jsonPrimitive?.content
+            val notAfter = certObj["not-after"]?.jsonPrimitive?.content
+
+            val trusted = try {
+                val issueResp = client.call(
+                    "mitm.issueCertificate",
+                    buildJsonObject { put("host", PROBE_HOST) },
+                ).jsonObject
+                val leafPem = issueResp["pem"]?.jsonPrimitive?.content.orEmpty()
+                if (leafPem.isNotBlank()) verifyLeafChainTrusted(leafPem) else false
+            } catch (_: Throwable) {
+                false
+            }
+
+            MitmTrustStatus(
+                caExists = true,
+                trusted = trusted,
+                subject = subject,
+                fingerprint = fingerprint,
+                notBefore = notBefore,
+                notAfter = notAfter,
+                pem = pem,
+            )
+        } catch (t: Throwable) {
+            MitmTrustStatus(
+                caExists = false,
+                trusted = false,
+                error = t.message ?: "MITM trust check failed",
+            )
+        }
+    }
+
+    fun verifyLeafChainTrusted(leafPem: String): Boolean {
+        return runCatching {
+            val factory = CertificateFactory.getInstance("X.509")
+            val certs = factory.generateCertificates(ByteArrayInputStream(leafPem.toByteArray(Charsets.UTF_8)))
+                .filterIsInstance<X509Certificate>()
+                .toTypedArray()
+            if (certs.isEmpty()) return false
+
+            val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+            tmf.init(null as KeyStore?)
+            val x509Tm = tmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull()
+                ?: return false
+            val authType = certs.first().publicKey.algorithm.ifBlank { "RSA" }
+            x509Tm.checkServerTrusted(certs, authType)
+            true
+        }.getOrDefault(false)
+    }
+}

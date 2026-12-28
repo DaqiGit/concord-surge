@@ -1,6 +1,7 @@
 package io.concordsurge.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -16,6 +17,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.CleaningServices
 import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.FileOpen
@@ -59,6 +61,7 @@ fun DashboardScreen(
     onSelectMode: (ProxyMode) -> Unit,
     onReleaseMemory: () -> Unit,
     onToggleMitmCapture: (Boolean) -> Unit,
+    onOpenMitmManager: () -> Unit,
     onJumpToTab: (AppTab) -> Unit,
 ) {
     val isRunning = state.status.state == VpnRunState.RUNNING
@@ -361,11 +364,22 @@ fun DashboardScreen(
                             modifier = Modifier.weight(1f),
                         )
                     }
+                    if (state.memory.mitmCaptureLimitBytes != null || state.memory.mitmBodyPoolLimitBytes != null) {
+                        Spacer(Modifier.height(8.dp))
+                        val capText = "${Formatters.formatBytes(state.memory.mitmCaptureBytes ?: 0L)} / ${Formatters.formatBytes(state.memory.mitmCaptureLimitBytes ?: 0L)}"
+                        val bodyText = "${Formatters.formatBytes(state.memory.mitmBodyPoolBytes ?: 0L)} / ${Formatters.formatBytes(state.memory.mitmBodyPoolLimitBytes ?: 0L)}"
+                        Text(
+                            text = "MITM 捕获池 $capText · 正文池 $bodyText",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
         }
 
-        // 6. Observability Summary & MITM Capture Toggle
+        // 6. Observability Summary & MITM Quick Access Card
         item {
             Card(
                 shape = RoundedCornerShape(14.dp),
@@ -398,7 +412,10 @@ fun DashboardScreen(
                     }
                     Spacer(Modifier.height(12.dp))
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onOpenMitmManager)
+                            .padding(vertical = 4.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -415,11 +432,15 @@ fun DashboardScreen(
                             Spacer(Modifier.width(8.dp))
                             Column {
                                 Text(
-                                    text = "MITM 抓包记录",
+                                    text = "MITM 抓包与 CA 证书",
                                     style = MaterialTheme.typography.titleSmall,
                                 )
                                 Text(
-                                    text = "通过 config.patch 即时开关 (关闭自动释放抓包池)",
+                                    text = if (state.status.mitmTrusted) {
+                                        "CA 已信任 · 点击管理域名/证书与全局抓包"
+                                    } else {
+                                        "点击管理 CA 证书安装、域名与全局 HTTP 抓包"
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -429,6 +450,11 @@ fun DashboardScreen(
                             checked = state.status.mitmCapture,
                             onCheckedChange = onToggleMitmCapture,
                             enabled = state.ipcConnected,
+                        )
+                        Icon(
+                            imageVector = Icons.Outlined.ChevronRight,
+                            contentDescription = "进入 MITM 管理",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }

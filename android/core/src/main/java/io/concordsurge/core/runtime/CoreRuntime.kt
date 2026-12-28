@@ -4,9 +4,11 @@ import android.content.Context
 import android.os.Build
 import android.os.Debug
 import android.util.Log
+import io.concordsurge.core.config.YamlConfigEditor
 import io.concordsurge.core.config.YamlMemoryGuard
 import io.concordsurge.core.jni.ConcordNative
 import io.concordsurge.core.jni.ConcordPlatformHost
+import io.concordsurge.core.mitm.MitmTrustChecker
 import io.concordsurge.core.observability.ObservabilityStore
 import io.concordsurge.core.rpc.JsonRpcClient
 import io.concordsurge.core.rpc.RpcException
@@ -14,6 +16,8 @@ import io.concordsurge.core.rpc.StreamHandle
 import io.concordsurge.shared.model.CoreStatus
 import io.concordsurge.shared.model.CoreWarning
 import io.concordsurge.shared.model.MemorySnapshot
+import io.concordsurge.shared.model.MitmConfigState
+import io.concordsurge.shared.model.MitmTrustStatus
 import io.concordsurge.shared.model.ProfileMeta
 import io.concordsurge.shared.model.ProxyMode
 import io.concordsurge.shared.model.RpcCallResult
@@ -31,11 +35,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
@@ -135,11 +138,9 @@ object CoreRuntime {
         return activeProfileFile().readText()
     }
 
-    /**
-     * Ensures Concord's native runtime is started, `core.hello` + `core.init` completed,
-     * active Clash YAML is applied with conservative Android memory limits, and standing
-     * observability streams are attached.
-     */
+    fun getMitmConfig(): MitmConfigState =
+        YamlConfigEditor.readMitmConfigFromYaml(readActiveProfileYaml())
+
     suspend fun ensureInitialized(): CoreStatus = lifecycleMutex.withLock {
         ensureDefaultProfileFile()
         val client = ensureRpcLocked()
@@ -181,6 +182,54 @@ object CoreRuntime {
             _status.value
         }
 
+    suspend fun prependRuleAndApply(ruleLine: String): CoreStatus {
+        val meta = getProfileMeta()
+        val updatedYaml = YamlConfigEditor.prependRuleToYaml(readActiveProfileYaml(), ruleLine)
+        return saveAndApplyProfile(meta.name, updatedYaml)
+    }
+
+    suspend fun updateMitmConfigAndApply(
+        enable: Boolean,
+        decryptTls: Boolean,
+        caFingerprint: String,
+        hostnames: List<String>,
+    ): CoreStatus {
+        val meta = getProfileMeta()
+        val updatedYaml = YamlConfigEditor.updateMitmConfigInYaml(
+            yaml = readActiveProfileYaml(),
+            enable = enable,
+            decryptTls = decryptTls,
+            caFingerprint = caFingerprint,
+            hostnames = hostnames,
+        )
+        return saveAndApplyProfile(meta.name, updatedYaml)
+    }
+
+    suspend fun syncMitmTrust(): MitmTrustStatus = lifecycleMutex.withLock {
+        val client = ensureInitializedClientLocked()
+        val trust = MitmTrustChecker.probe(client)
+        val trustedFp = if (trust.trusted) trust.fingerprint.orEmpty() else ""
+        runCatching {
+            client.call(
+                "config.patch",
+                buildJsonObject {
+                    put("options", buildJsonObject {
+                        put("mitmTrustedCa", trustedFp)
+                    })
+                },
+            )
+        }.onFailure { Log.w(TAG, "syncMitmTrust config.patch warning: ${it.message}") }
+        _status.update { it.copy(mitmTrusted = trust.trusted) }
+        trust
+    }
+
+    suspend fun closeConnection(id: Long): RpcCallResult {
+        val params = buildJsonObject {
+            put("ids", buildJsonArray { add(JsonPrimitive(id)) })
+        }
+        return invokeRawRpc("connection.close", params.toString())
+    }
+
     suspend fun attachTun(
         fd: Int,
         platformHost: ConcordPlatformHost,
@@ -218,8 +267,8 @@ object CoreRuntime {
                     put("handle", handle)
                 })
                 put("mtu", mtu)
-                put("address", buildJsonArray { addresses.forEach { add(JsonPrimitiveString(it)) } })
-                put("dns", buildJsonArray { dnsServers.forEach { add(JsonPrimitiveString(it)) } })
+                put("address", buildJsonArray { addresses.forEach { add(JsonPrimitive(it)) } })
+                put("dns", buildJsonArray { dnsServers.forEach { add(JsonPrimitive(it)) } })
                 put("congestionController", congestionController)
             }
             client.call("tun.start", tunParams)
@@ -323,7 +372,7 @@ object CoreRuntime {
             runCatching {
                 val params = buildJsonObject {
                     if (dnsServers != null) {
-                        put("dnsServers", buildJsonArray { dnsServers.forEach { add(JsonPrimitiveString(it)) } })
+                        put("dnsServers", buildJsonArray { dnsServers.forEach { add(JsonPrimitive(it)) } })
                     }
                     put("interfaceChanged", interfaceChanged)
                 }
@@ -343,7 +392,6 @@ object CoreRuntime {
                     ensureConnectionWatchLocked(client, counters = true)
                     ensureTrafficWatchLocked(client, intervalMs = 1000)
                 } else {
-                    // Downgrade to counters=false when UI leaves foreground to save CPU & battery.
                     ensureConnectionWatchLocked(client, counters = false)
                     if (_status.value.state == VpnRunState.RUNNING) {
                         ensureTrafficWatchLocked(client, intervalMs = 2000)
@@ -360,39 +408,18 @@ object CoreRuntime {
     suspend fun getMemorySnapshot(): MemorySnapshot {
         val memInfo = Debug.MemoryInfo()
         Debug.getMemoryInfo(memInfo)
-        val pssKb = memInfo.totalPss
-        val privateDirtyKb = memInfo.totalPrivateDirty
 
-        var rssBytes = 0L
-        var sharedIdle: Long? = null
-        var dnsCacheEntries: Long? = null
-        var mitmCaptureBytes: Long? = null
-        var mitmBodyPoolBytes: Long? = null
-
-        val client = rpc
-        if (client != null && client.isOpen() && initialized.get()) {
+        val statsObj = rpc?.takeIf { it.isOpen() && initialized.get() }?.let { client ->
             runCatching {
-                val stats = client.call("core.stats", JsonObject(emptyMap())).jsonObject
-                rssBytes = stats["rss"]?.jsonPrimitive?.longOrNull ?: 0L
-                sharedIdle = stats["sharedIdleBytes"]?.jsonPrimitive?.longOrNull
-                val dnsObj = stats["dns"] as? JsonObject
-                dnsCacheEntries = dnsObj?.get("cacheEntries")?.jsonPrimitive?.longOrNull
-                val mitmObj = stats["mitm"] as? JsonObject
-                mitmCaptureBytes = mitmObj?.get("captureBytes")?.jsonPrimitive?.longOrNull
-                mitmBodyPoolBytes = mitmObj?.get("bodyPoolBytes")?.jsonPrimitive?.longOrNull
-            }
+                client.call("core.stats", JsonObject(emptyMap())).jsonObject
+            }.getOrNull()
         }
 
-        return MemorySnapshot(
-            corePssKb = pssKb,
-            corePrivateDirtyKb = privateDirtyKb,
-            coreRssBytes = rssBytes,
-            sharedIdleBytes = sharedIdle,
+        return CoreStatsParser.toMemorySnapshot(
+            stats = statsObj,
+            corePssKb = memInfo.totalPss,
+            corePrivateDirtyKb = memInfo.totalPrivateDirty,
             activeConnections = observability.counts().activeConnections,
-            dnsCacheEntries = dnsCacheEntries,
-            mitmCaptureBytes = mitmCaptureBytes,
-            mitmBodyPoolBytes = mitmBodyPoolBytes,
-            timestampMs = System.currentTimeMillis(),
         )
     }
 
@@ -460,6 +487,10 @@ object CoreRuntime {
         effectiveFile.writeBytes(bytes)
         val sha256 = sha256Hex(bytes)
 
+        // Probe Android CA store before applying so MITM safely degrades when CA is untrusted.
+        val trust = MitmTrustChecker.probe(client)
+        val trustedCaFingerprint = if (trust.trusted) trust.fingerprint.orEmpty() else ""
+
         val currentStatus = _status.value
         val applyParams = buildJsonObject {
             put("source", buildJsonObject {
@@ -468,6 +499,7 @@ object CoreRuntime {
                     put("sha256", sha256)
                     put("options", buildJsonObject {
                         put("mitmCapture", currentStatus.mitmCapture)
+                        put("mitmTrustedCa", trustedCaFingerprint)
                         put("memoryWatchdog", true)
                         put("memoryLimit", YamlMemoryGuard.DEFAULT_MEMORY_LIMIT_BYTES)
                         put("memorySafetyMargin", YamlMemoryGuard.DEFAULT_MEMORY_SAFETY_MARGIN_BYTES)
@@ -478,7 +510,6 @@ object CoreRuntime {
         val result = client.call("config.apply", applyParams).jsonObject
         val warnings = parseWarnings(result["warnings"] as? JsonArray)
 
-        // Sync active mode from engine general state.
         val mode = runCatching {
             val general = client.call("config.general").jsonObject
             ProxyMode.fromWire(general["mode"]?.jsonPrimitive?.content)
@@ -488,6 +519,7 @@ object CoreRuntime {
             it.copy(
                 profileName = profileName,
                 mode = mode,
+                mitmTrusted = trust.trusted,
                 warnings = warnings,
                 lastError = null,
             )
@@ -595,7 +627,4 @@ object CoreRuntime {
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
         return digest.joinToString("") { "%02x".format(it) }
     }
-
-    private fun JsonPrimitiveString(value: String): kotlinx.serialization.json.JsonPrimitive =
-        kotlinx.serialization.json.JsonPrimitive(value)
 }
