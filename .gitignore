@@ -1,0 +1,27 @@
+# Gradle / Android build caches and local config
+.gradle/
+build/
+**/build/
+local.properties
+*.iml
+.idea/
+.DS_Store
+captures/
+.cxx/
+.externalNativeBuild/
+
+# Rust build artifacts
+target/
+**/target/
+
+# Large native shared libraries and build outputs (keep headers & schema contracts)
+*.so
+*.dylib
+*.dll
+*.a
+native/jniLibs/
+.cache/
+
+# Android signing / secrets
+*.jks
+*.keystore
