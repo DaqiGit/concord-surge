@@ -6,16 +6,19 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ContentPaste
@@ -24,17 +27,15 @@ import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.DriveFileRenameOutline
 import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.FileOpen
-import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -51,18 +52,21 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.concordsurge.shared.model.ProfileItem
-import io.concordsurge.ui.ConcordCard
 import io.concordsurge.ui.ConcordDialog
 import io.concordsurge.ui.ConcordMenu
 import io.concordsurge.ui.ConcordSheet
 import io.concordsurge.ui.ConfirmDialog
-import io.concordsurge.ui.DetailTopBar
 import io.concordsurge.ui.EmptyState
 import io.concordsurge.ui.Formatters
 import io.concordsurge.ui.ListBottomPadding
 import io.concordsurge.ui.MiniTag
 import io.concordsurge.ui.SheetRow
 import io.concordsurge.ui.SubscriptionUsageView
+import io.concordsurge.ui.SurgeCardSurface
+import io.concordsurge.ui.SurgeCircleActionButton
+import io.concordsurge.ui.SurgeRowBadgeIcon
+import io.concordsurge.ui.SurgeSecondaryPage
+import io.concordsurge.ui.SurgeTints
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -88,14 +92,10 @@ fun ProfilesScreen(
     var renameTarget by remember { mutableStateOf<ProfileItem?>(null) }
     var deleteTarget by remember { mutableStateOf<ProfileItem?>(null) }
 
-    Scaffold(
-        topBar = {
-            DetailTopBar(title = "配置与订阅", onBack = onBack) {
-                IconButton(onClick = { addSheetOpen = true }) {
-                    Icon(Icons.Outlined.Add, contentDescription = "新增配置")
-                }
-            }
-        },
+    SurgeSecondaryPage(
+        title = "配置与订阅",
+        onBack = onBack,
+        actions = { SurgeCircleActionButton(Icons.Outlined.Add, "新增配置", { addSheetOpen = true }) },
     ) { innerPadding ->
         Column(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
             if (busy) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
@@ -106,7 +106,7 @@ fun ProfilesScreen(
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = ListBottomPadding),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 items(profiles, key = { it.id }) { profile ->
                     ProfileCard(
@@ -316,14 +316,20 @@ private fun ProfileCard(
     onDelete: () -> Unit,
 ) {
     val remote = !profile.sourceUrl.isNullOrBlank()
-    ConcordCard(
-        accent = if (profile.active) MaterialTheme.colorScheme.primary else null,
+    SurgeCardSurface(
+        glow = if (profile.active) MaterialTheme.colorScheme.primary else null,
         onClick = if (!profile.active && !busy) onSwitch else null,
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, top = 12.dp, bottom = 12.dp, end = 4.dp),
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, top = 12.dp, bottom = 12.dp, end = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            SurgeRowBadgeIcon(
+                icon = if (remote) Icons.Outlined.Cloud else Icons.Outlined.Description,
+                tint = if (remote) SurgeTints.Blue else SurgeTints.Indigo,
+                modifier = Modifier.align(Alignment.Top),
+            )
+            Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(
                     text = profile.name,
@@ -362,9 +368,7 @@ private fun ProfileCard(
                 )
             }
             if (remote) {
-                IconButton(onClick = onUpdate, enabled = !busy) {
-                    Icon(Icons.Outlined.Refresh, contentDescription = "更新订阅")
-                }
+                SurgeCircleActionButton(Icons.Outlined.Refresh, "更新订阅", onUpdate, enabled = !busy)
             }
             ProfileMenu(profile.active, deletable, onSwitch, onEdit, onRename, onDuplicate, onDelete)
         }
@@ -383,7 +387,7 @@ private fun ProfileMenu(
 ) {
     var open by remember { mutableStateOf(false) }
     Box {
-        IconButton(onClick = { open = true }) { Icon(Icons.Outlined.MoreVert, contentDescription = "更多操作") }
+        SurgeCircleActionButton(Icons.Outlined.MoreHoriz, "更多操作", { open = true })
         ConcordMenu(expanded = open, onDismissRequest = { open = false }) {
             @Composable
             fun entry(text: String, icon: ImageVector, color: Color = MaterialTheme.colorScheme.onSurface, action: () -> Unit) =

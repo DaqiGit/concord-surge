@@ -1,10 +1,8 @@
 package io.concordsurge.ui
 
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -20,14 +18,13 @@ import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.NotificationsOff
+import androidx.compose.material.icons.outlined.SettingsEthernet
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -38,7 +35,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
@@ -53,7 +49,6 @@ import io.concordsurge.shared.model.VPN_CONSENT_DENIED_MESSAGE
 import io.concordsurge.shared.model.VPN_CONSENT_DENIED_TITLE
 import io.concordsurge.shared.model.VpnRunState
 import io.concordsurge.shared.model.WarningLevel
-import io.concordsurge.ui.theme.ConcordShapes
 
 /** [color] is for problems. Without one the card is as quiet as any other. */
 @Composable
@@ -66,30 +61,18 @@ fun NoticeCard(
     trailing: @Composable () -> Unit = {},
     content: (@Composable () -> Unit)? = null,
 ) {
-    Surface(
-        shape = ConcordShapes.card,
-        color = color?.copy(alpha = 0.10f) ?: MaterialTheme.colorScheme.surfaceContainer,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        border = BorderStroke(1.dp, color?.copy(alpha = 0.35f) ?: MaterialTheme.colorScheme.outlineVariant),
-        modifier = modifier.fillMaxWidth().clip(ConcordShapes.card)
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
-    ) {
+    SurgeCardSurface(modifier = modifier, glow = color, onClick = onClick) {
         Column(
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    icon,
-                    contentDescription = null,
-                    tint = color ?: MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(18.dp),
-                )
-                Spacer(Modifier.width(10.dp))
+                SurgeRowBadgeIcon(icon, color ?: SurgeTints.Gray)
+                Spacer(Modifier.width(12.dp))
                 Text(
                     text = title,
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = if (color == null) FontWeight.Medium else FontWeight.SemiBold,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.weight(1f),
                 )
                 trailing()
@@ -123,7 +106,7 @@ fun YamlErrorBanner(error: String, onOpenEditor: (() -> Unit)?, modifier: Modifi
 fun WarningCards(shown: List<CoreWarning>, total: Int, onShowAll: () -> Unit) {
     val problems = shown.filter { it.level != WarningLevel.INFO }
     val infos = shown.filter { it.level == WarningLevel.INFO }
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (problems.isNotEmpty()) {
             val error = problems.any { it.level == WarningLevel.ERROR }
             WarningGroup(
@@ -131,7 +114,7 @@ fun WarningCards(shown: List<CoreWarning>, total: Int, onShowAll: () -> Unit) {
                 warnings = problems,
                 icon = if (error) Icons.Outlined.ErrorOutline else Icons.Outlined.WarningAmber,
                 color = if (error) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary,
-                preview = 3,
+                preview = 1,
             )
         }
         if (infos.isNotEmpty()) {
@@ -174,7 +157,7 @@ private fun WarningGroup(title: String, warnings: List<CoreWarning>, icon: Image
 
 @Composable
 private fun WarningLine(warning: CoreWarning, full: Boolean) {
-    Column(modifier = Modifier.padding(start = 28.dp)) {
+    Column(modifier = Modifier.padding(start = 42.dp)) {
         if (warning.location.isNotBlank()) {
             Text(
                 text = warning.location,
@@ -204,6 +187,8 @@ fun LocalProxySection(status: CoreStatus, connected: Boolean, onToggle: (Boolean
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
+            SurgeRowBadgeIcon(Icons.Outlined.SettingsEthernet, SurgeTints.Orange)
+            Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text("本地代理端口", style = MaterialTheme.typography.bodyLarge)
                 Text(
@@ -224,7 +209,7 @@ fun LocalProxySection(status: CoreStatus, connected: Boolean, onToggle: (Boolean
                 )
             }
             Spacer(Modifier.width(12.dp))
-            Switch(checked = running, onCheckedChange = onToggle, enabled = connected && !busy)
+            SurgeIosSwitch(checked = running, onCheckedChange = onToggle, enabled = connected && !busy, label = "本地代理端口")
         }
         if (engine.running) {
             if (engine.listeners.isEmpty() && engine.faults.isEmpty()) {
@@ -232,10 +217,17 @@ fun LocalProxySection(status: CoreStatus, connected: Boolean, onToggle: (Boolean
                     text = "核心运行中，配置没有打开本地端口",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 42.dp),
                 )
             }
             engine.listeners.forEach { listener ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .padding(start = 42.dp)
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh, SurgeInsetShape)
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                ) {
                     MiniTag(listener.name.ifBlank { listener.service }, MaterialTheme.colorScheme.secondary)
                     Spacer(Modifier.width(8.dp))
                     MonoText(listener.address)
@@ -243,7 +235,7 @@ fun LocalProxySection(status: CoreStatus, connected: Boolean, onToggle: (Boolean
             }
         }
         engine.faults.forEach { fault ->
-            Row(verticalAlignment = Alignment.Top) {
+            Row(verticalAlignment = Alignment.Top, modifier = Modifier.padding(start = 42.dp)) {
                 Icon(
                     Icons.Outlined.ErrorOutline,
                     contentDescription = null,
@@ -292,10 +284,9 @@ fun BatteryHintCard(onAllow: () -> Unit, onOpenAppDetails: () -> Unit, onDismiss
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-            val padding = PaddingValues(0.dp)
-            TextButton(onClick = onAllow, contentPadding = padding) { Text("关闭电池优化") }
-            TextButton(onClick = onOpenAppDetails, contentPadding = padding) { Text("应用详情") }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            SurgePillButton("关闭电池优化", onAllow)
+            SurgePillButton("应用详情", onOpenAppDetails, tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

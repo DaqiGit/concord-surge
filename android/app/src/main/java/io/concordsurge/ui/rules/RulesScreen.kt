@@ -2,6 +2,7 @@ package io.concordsurge.ui.rules
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,7 +21,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
@@ -36,14 +37,10 @@ import androidx.compose.material.icons.outlined.SearchOff
 import androidx.compose.material.icons.outlined.VerticalAlignTop
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -64,19 +61,24 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import io.concordsurge.shared.model.RuleLine
 import io.concordsurge.shared.model.RulesOverview
-import io.concordsurge.ui.ConcordCard
 import io.concordsurge.ui.ConcordChip
 import io.concordsurge.ui.ConcordDialog
 import io.concordsurge.ui.ConcordMenu
-import io.concordsurge.ui.DetailTopBar
 import io.concordsurge.ui.DiscardChangesDialog
 import io.concordsurge.ui.EmptyState
 import io.concordsurge.ui.ListBottomPadding
 import io.concordsurge.ui.MiniTag
 import io.concordsurge.ui.MonoText
-import io.concordsurge.ui.SearchField
-import io.concordsurge.ui.SegmentedControl
+import io.concordsurge.ui.SurgeBottomBar
+import io.concordsurge.ui.SurgeCircleActionButton
+import io.concordsurge.ui.SurgeIndentedDivider
+import io.concordsurge.ui.SurgeIosSwitch
+import io.concordsurge.ui.SurgePillButton
+import io.concordsurge.ui.SurgePillSegments
+import io.concordsurge.ui.SurgeSearchBar
+import io.concordsurge.ui.SurgeSecondaryPage
 import io.concordsurge.ui.YamlErrorBanner
+import io.concordsurge.ui.surgeGroupedRow
 import io.concordsurge.ui.theme.extraColors
 
 private enum class RulesPage { EDIT, ACTIVE }
@@ -115,45 +117,35 @@ fun RulesScreen(
     var confirmLeave by remember { mutableStateOf(false) }
     BackHandler(enabled = dirty) { confirmLeave = true }
 
-    Scaffold(
-        topBar = {
-            DetailTopBar(title = "规则管理", onBack = { if (dirty) confirmLeave = true else onBack() }) {
-                IconButton(onClick = { addDialogOpen = true }, enabled = editable) {
-                    Icon(Icons.Outlined.Add, contentDescription = "添加规则")
-                }
-            }
+    SurgeSecondaryPage(
+        title = "规则管理",
+        onBack = { if (dirty) confirmLeave = true else onBack() },
+        actions = {
+            SurgeCircleActionButton(Icons.Outlined.Add, "添加规则", { addDialogOpen = true }, enabled = editable)
         },
         bottomBar = {
             if (dirty) {
-                Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .navigationBarsPadding()
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = "规则有未保存的修改",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.tertiary,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Button(onClick = ::save, enabled = !saving) { Text(if (saving) "校验中…" else "保存并生效") }
-                    }
+                SurgeBottomBar(Modifier.navigationBarsPadding()) {
+                    Text(
+                        text = "规则有未保存的修改",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.tertiary,
+                        modifier = Modifier.weight(1f),
+                    )
+                    SurgePillButton(if (saving) "校验中…" else "保存并生效", ::save, filled = true, enabled = !saving)
                 }
             }
         },
     ) { innerPadding ->
         Column(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-            SegmentedControl(
+            SurgePillSegments(
                 options = RulesPage.entries,
                 selected = page,
                 label = { if (it == RulesPage.EDIT) "可编辑 ${draftRules.size}" else "已生效 ${overview.activeRules.size}" },
                 modifier = Modifier.padding(horizontal = 16.dp),
                 onSelect = { page = it },
             )
-            SearchField(
+            SurgeSearchBar(
                 query = query,
                 placeholder = "搜索规则类型、内容或策略",
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
@@ -174,9 +166,11 @@ fun RulesScreen(
                     }
                 } else {
                     RuleList {
-                        items(lines, key = { "${it.index}:${it.value}" }) { (index, line) ->
+                        itemsIndexed(lines, key = { _, it -> "${it.index}:${it.value}" }) { position, (index, line) ->
                             val rule = remember(line) { RuleLine.parse(line) }
-                            RuleCard(
+                            RuleRow(
+                                position = position,
+                                count = lines.size,
                                 index = index,
                                 type = rule.type,
                                 payload = rule.payload,
@@ -208,8 +202,8 @@ fun RulesScreen(
                 }
                 when {
                     active.isNotEmpty() -> RuleList {
-                        items(active, key = { "${it.index}:${it.type}:${it.payload}" }) { rule ->
-                            RuleCard(rule.index, rule.type, rule.payload, rule.target, emptyList(), onClick = null)
+                        itemsIndexed(active, key = { _, it -> "${it.index}:${it.type}:${it.payload}" }) { position, rule ->
+                            RuleRow(position, active.size, rule.index, rule.type, rule.payload, rule.target, emptyList(), onClick = null)
                         }
                     }
 
@@ -271,19 +265,20 @@ fun RulesScreen(
 private fun NoMatch(onClear: () -> Unit) = EmptyState(
     title = "无匹配规则",
     icon = Icons.Outlined.SearchOff,
-    action = { FilledTonalButton(onClick = onClear) { Text("清除搜索") } },
+    action = { SurgePillButton("清除搜索", onClear) },
 )
 
 @Composable
 private fun RuleList(content: LazyListScope.() -> Unit) = LazyColumn(
     modifier = Modifier.fillMaxSize(),
     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = ListBottomPadding),
-    verticalArrangement = Arrangement.spacedBy(8.dp),
     content = content,
 )
 
 @Composable
-private fun RuleCard(
+private fun RuleRow(
+    position: Int,
+    count: Int,
     index: Int,
     type: String,
     payload: String,
@@ -292,9 +287,12 @@ private fun RuleCard(
     onClick: (() -> Unit)?,
     actions: @Composable () -> Unit = {},
 ) {
-    ConcordCard(onClick = onClick) {
+    Column(Modifier.surgeGroupedRow(position, count)) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(start = 12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+                .padding(start = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -321,8 +319,9 @@ private fun RuleCard(
                 }
             }
             actions()
-            Spacer(Modifier.width(4.dp))
+            Spacer(Modifier.width(8.dp))
         }
+        if (position < count - 1) SurgeIndentedDivider(start = 48.dp)
     }
 }
 
@@ -496,7 +495,7 @@ private fun RuleEditorDialog(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    Switch(
+                    SurgeIosSwitch(
                         checked = "no-resolve" in params,
                         onCheckedChange = { params = if (it) params + "no-resolve" else params - "no-resolve" },
                     )
@@ -515,7 +514,7 @@ private fun RuleEditorDialog(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text("插入规则顶部（最高优先级）", style = MaterialTheme.typography.bodySmall)
-                Switch(checked = atTop, onCheckedChange = { atTop = it })
+                SurgeIosSwitch(checked = atTop, onCheckedChange = { atTop = it })
             }
         }
     }

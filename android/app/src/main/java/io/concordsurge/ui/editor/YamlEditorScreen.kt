@@ -2,15 +2,14 @@ package io.concordsurge.ui.editor
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
@@ -19,13 +18,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Redo
 import androidx.compose.material.icons.automirrored.outlined.Undo
 import androidx.compose.material.icons.outlined.ErrorOutline
-import androidx.compose.material3.Button
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -49,12 +43,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.concordsurge.core.config.SafeYaml
 import io.concordsurge.core.config.YamlParseException
-import io.concordsurge.ui.DetailTopBar
 import io.concordsurge.ui.DiscardChangesDialog
 import io.concordsurge.ui.EditorSource
 import io.concordsurge.ui.Formatters
 import io.concordsurge.ui.NoticeCard
-import io.concordsurge.ui.ThinDivider
+import io.concordsurge.ui.SurgeCardSurface
+import io.concordsurge.ui.SurgeCircleActionButton
+import io.concordsurge.ui.SurgePillButton
+import io.concordsurge.ui.SurgeSecondaryPage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
@@ -119,19 +115,19 @@ fun YamlEditorScreen(
     val leave = { if (dirty) confirmLeave = true else onBack() }
     BackHandler(enabled = dirty || saving) { if (!saving) confirmLeave = true }
 
-    Scaffold(
-        topBar = {
-            DetailTopBar(title = "编辑配置", subtitle = source.name, onBack = { if (!saving) leave() }) {
-                TextButton(
-                    onClick = { check { onMessage("YAML 语法正确") } },
-                    enabled = !checking && !saving,
-                ) { Text("校验") }
-                Button(
-                    onClick = { check(onSave) },
-                    enabled = dirty && !checking && !saving,
-                    modifier = Modifier.padding(end = 12.dp),
-                ) { Text(if (saving) "保存中" else "保存") }
-            }
+    SurgeSecondaryPage(
+        title = "编辑配置",
+        subtitle = source.name,
+        onBack = { if (!saving) leave() },
+        actions = {
+            SurgePillButton("校验", { check { onMessage("YAML 语法正确") } }, enabled = !checking && !saving)
+            Spacer(Modifier.width(8.dp))
+            SurgePillButton(
+                text = if (saving) "保存中" else "保存",
+                onClick = { check(onSave) },
+                filled = true,
+                enabled = dirty && !checking && !saving,
+            )
         },
     ) { padding ->
         Column(modifier = Modifier.fillMaxSize().padding(padding)) {
@@ -142,7 +138,7 @@ fun YamlEditorScreen(
                     focus.requestFocus()
                 }
             }
-            Box(modifier = Modifier.weight(1f).fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer)) {
+            SurgeCardSurface(modifier = Modifier.weight(1f).padding(horizontal = 12.dp)) {
                 BasicTextField(
                     state = draft,
                     readOnly = saving,
@@ -163,26 +159,28 @@ fun YamlEditorScreen(
                         .padding(horizontal = 14.dp, vertical = 10.dp),
                 )
             }
-            ThinDivider()
-            Surface(color = MaterialTheme.colorScheme.background) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Text(
-                        text = "${stats.lines} 行 · ${Formatters.formatBytes(stats.bytes)}" + if (dirty) " · 未保存" else "",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (dirty) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
-                    )
-                    IconButton(onClick = { draft.undoState.undo() }, enabled = draft.undoState.canUndo && !saving) {
-                        Icon(Icons.AutoMirrored.Outlined.Undo, contentDescription = "撤销", modifier = Modifier.size(20.dp))
-                    }
-                    IconButton(onClick = { draft.undoState.redo() }, enabled = draft.undoState.canRedo && !saving) {
-                        Icon(Icons.AutoMirrored.Outlined.Redo, contentDescription = "重做", modifier = Modifier.size(20.dp))
-                    }
-                }
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(start = 24.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "${stats.lines} 行 · ${Formatters.formatBytes(stats.bytes)}" + if (dirty) " · 未保存" else "",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (dirty) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                SurgeCircleActionButton(
+                    icon = Icons.AutoMirrored.Outlined.Undo,
+                    contentDescription = "撤销",
+                    onClick = { draft.undoState.undo() },
+                    enabled = draft.undoState.canUndo && !saving,
+                )
+                SurgeCircleActionButton(
+                    icon = Icons.AutoMirrored.Outlined.Redo,
+                    contentDescription = "重做",
+                    onClick = { draft.undoState.redo() },
+                    enabled = draft.undoState.canRedo && !saving,
+                )
             }
         }
     }

@@ -5,30 +5,24 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.AltRoute
+import androidx.compose.material.icons.automirrored.outlined.ListAlt
+import androidx.compose.material.icons.outlined.AutoFixHigh
 import androidx.compose.material.icons.outlined.ContentCopy
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import androidx.compose.material.icons.outlined.DataObject
+import androidx.compose.material.icons.outlined.Http
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -37,24 +31,31 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.concordsurge.shared.model.MitmBodyPayload
 import io.concordsurge.shared.model.MitmExchangeDetail
-import io.concordsurge.ui.ConcordCard
 import io.concordsurge.ui.Formatters
 import io.concordsurge.ui.ListBottomPadding
-import io.concordsurge.ui.theme.ConcordShapes
+import io.concordsurge.ui.SurgeCardHeader
+import io.concordsurge.ui.SurgeCardSurface
+import io.concordsurge.ui.SurgeIndentedDivider
+import io.concordsurge.ui.SurgeInsetShape
+import io.concordsurge.ui.SurgePillButton
+import io.concordsurge.ui.SurgePillSegments
+import io.concordsurge.ui.SurgeSecondaryPage
+import io.concordsurge.ui.SurgeTints
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 
 private const val MAX_BODY_PREVIEW_BYTES = 256 * 1024 // 256 KB preview cap to protect :app PSS
 
-@OptIn(ExperimentalMaterial3Api::class)
+private val TABS = listOf("概览", "请求", "响应")
+
 @Composable
 fun HttpExchangeDetailScreen(
     exchangeId: Long,
@@ -77,35 +78,22 @@ fun HttpExchangeDetailScreen(
         }
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Text(
-                        text = detail?.let { "${it.summary.method} ${it.summary.host}" } ?: "HTTP 交易 #$exchangeId",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回")
-                    }
-                },
-            )
-        },
+    SurgeSecondaryPage(
+        title = detail?.let { "${it.summary.method} ${it.summary.host}" } ?: "HTTP 交易 #$exchangeId",
+        onBack = onBack,
     ) { padding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
         ) {
-            TabRow(selectedTabIndex = selectedTab) {
-                Tab(selected = selectedTab == 0, onClick = { selectedTab = 0 }, text = { Text("概览") })
-                Tab(selected = selectedTab == 1, onClick = { selectedTab = 1 }, text = { Text("请求") })
-                Tab(selected = selectedTab == 2, onClick = { selectedTab = 2 }, text = { Text("响应") })
-            }
+            SurgePillSegments(
+                options = TABS.indices.toList(),
+                selected = selectedTab,
+                label = TABS::get,
+                modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+                onSelect = { selectedTab = it },
+            )
 
             if (loading && detail == null) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -154,29 +142,15 @@ private fun OverviewTab(
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = ListBottomPadding),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         item {
-            InspectorCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("请求摘要", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                    FilledTonalButton(
-                        onClick = {
-                            clipboard.setText(AnnotatedString(s.url))
-                            onCopied("已复制 URL")
-                        },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    ) {
-                        Icon(Icons.Outlined.ContentCopy, null, Modifier.size(14.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("复制 URL", style = MaterialTheme.typography.labelSmall)
-                    }
-                }
-                Spacer(Modifier.height(8.dp))
+            InspectorCard("请求摘要", Icons.Outlined.Http, SurgeTints.Blue, trailing = {
+                SurgePillButton("复制 URL", icon = Icons.Outlined.ContentCopy, onClick = {
+                    clipboard.setText(AnnotatedString(s.url))
+                    onCopied("已复制 URL")
+                })
+            }) {
                 MetaLine("URL", s.url)
                 if (detail.originalUrl.isNotBlank() && detail.originalUrl != s.url) {
                     MetaLine("原始 URL", detail.originalUrl)
@@ -194,9 +168,7 @@ private fun OverviewTab(
 
         detail.route?.let { route ->
             item {
-                InspectorCard {
-                    Text("分流路由", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                    Spacer(Modifier.height(6.dp))
+                InspectorCard("分流路由", Icons.AutoMirrored.Outlined.AltRoute, SurgeTints.Green) {
                     MetaLine("命中规则", listOf(route.rule, route.rulePayload).filter { it.isNotBlank() }.joinToString(", ").ifBlank { "—" })
                     MetaLine("策略链", route.chains.asReversed().joinToString(" → ").ifBlank { "—" })
                 }
@@ -205,9 +177,7 @@ private fun OverviewTab(
 
         if (detail.actions.isNotEmpty()) {
             item {
-                InspectorCard {
-                    Text("改写与脚本动作 (${detail.actions.size})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                    Spacer(Modifier.height(6.dp))
+                InspectorCard("改写与脚本动作 (${detail.actions.size})", Icons.Outlined.AutoFixHigh, SurgeTints.Purple) {
                     detail.actions.forEach { act ->
                         Text(
                             text = "• [${act.phase.ifBlank { act.kind }}] ${act.kind}: ${act.detail}" +
@@ -236,12 +206,10 @@ private fun HeadersAndBodyTab(
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = ListBottomPadding),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         item {
-            InspectorCard {
-                Text("Headers (${headers.size})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.height(6.dp))
+            InspectorCard("Headers (${headers.size})", Icons.AutoMirrored.Outlined.ListAlt, SurgeTints.Orange) {
                 if (headers.isEmpty()) {
                     Text("无 Header", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 } else {
@@ -261,28 +229,14 @@ private fun HeadersAndBodyTab(
         }
 
         item {
-            InspectorCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("Body", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                    if (decodedPreview.text.isNotEmpty()) {
-                        FilledTonalButton(
-                            onClick = {
-                                clipboard.setText(AnnotatedString(decodedPreview.text))
-                                onCopied("已复制正文 (${Formatters.formatBytes(decodedPreview.text.length.toLong())})")
-                            },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        ) {
-                            Icon(Icons.Outlined.ContentCopy, null, Modifier.size(14.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("复制正文", style = MaterialTheme.typography.labelSmall)
-                        }
-                    }
+            InspectorCard("Body", Icons.Outlined.DataObject, SurgeTints.Teal, trailing = {
+                if (decodedPreview.text.isNotEmpty()) {
+                    SurgePillButton("复制正文", icon = Icons.Outlined.ContentCopy, onClick = {
+                        clipboard.setText(AnnotatedString(decodedPreview.text))
+                        onCopied("已复制正文 (${Formatters.formatBytes(decodedPreview.text.length.toLong())})")
+                    })
                 }
-                Spacer(Modifier.height(6.dp))
+            }) {
                 when {
                     bodyLoading -> Text("正在通过管道读取正文…", style = MaterialTheme.typography.bodySmall)
                     body == null -> {
@@ -292,13 +246,13 @@ private fun HeadersAndBodyTab(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Spacer(Modifier.height(6.dp))
-                        FilledTonalButton(onClick = onReloadBody) { Text("重试加载") }
+                        SurgePillButton("重试加载", onReloadBody)
                     }
 
                     else -> {
                         if (decodedPreview.note.isNotBlank()) {
                             Surface(
-                                shape = ConcordShapes.chip,
+                                shape = SurgeInsetShape,
                                 color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.14f),
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -375,17 +329,23 @@ private fun decodeAndFormatBody(body: MitmBodyPayload?): DecodedBodyPreview {
 }
 
 @Composable
-private fun InspectorCard(content: @Composable () -> Unit) {
-    ConcordCard {
-        Column(modifier = Modifier.padding(16.dp)) {
-            content()
-        }
+private fun InspectorCard(
+    title: String,
+    icon: ImageVector,
+    tint: Color,
+    trailing: @Composable () -> Unit = {},
+    content: @Composable () -> Unit,
+) {
+    SurgeCardSurface {
+        SurgeCardHeader(title, icon, tint, trailing)
+        SurgeIndentedDivider(start = 16.dp)
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) { content() }
     }
 }
 
 @Composable
 private fun MetaLine(label: String, value: String) {
-    Column(modifier = Modifier.padding(vertical = 2.dp)) {
+    Column(modifier = Modifier.padding(vertical = 4.dp)) {
         Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         SelectionContainer {
             Text(value, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
