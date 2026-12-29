@@ -3,86 +3,111 @@ package io.concordsurge.ui.mitm
 import android.content.Context
 import android.content.Intent
 import android.provider.Settings
-import androidx.compose.foundation.BorderStroke
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.DeleteOutline
-import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.SearchOff
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.outlined.WarningAmber
-import androidx.compose.material3.Button
-import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material.icons.rounded.AddCircle
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.GppBad
+import androidx.compose.material.icons.rounded.GppMaybe
+import androidx.compose.material.icons.rounded.NoEncryption
+import androidx.compose.material.icons.rounded.RemoveCircle
+import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.concordsurge.shared.model.MitmTrustStatus
 import io.concordsurge.ui.ChipRow
-import io.concordsurge.ui.ConcordCard
 import io.concordsurge.ui.ConcordChip
 import io.concordsurge.ui.ConfirmDialog
-import io.concordsurge.ui.DetailTopBar
+import io.concordsurge.ui.DiscardChangesDialog
 import io.concordsurge.ui.EmptyState
 import io.concordsurge.ui.Formatters
 import io.concordsurge.ui.ListBottomPadding
 import io.concordsurge.ui.MainUiState
 import io.concordsurge.ui.MemoryUsage
-import io.concordsurge.ui.MiniTag
+import io.concordsurge.ui.MonoText
 import io.concordsurge.ui.SearchField
-import io.concordsurge.ui.SegmentedControl
+import io.concordsurge.ui.SurgeCircleButton
+import io.concordsurge.ui.SurgeGroupedRow
+import io.concordsurge.ui.SurgeIconTile
+import io.concordsurge.ui.SurgeInsetGroup
+import io.concordsurge.ui.SurgeSwitch
 import io.concordsurge.ui.ThinDivider
 import io.concordsurge.ui.UsageBar
 import io.concordsurge.ui.YamlErrorBanner
 import io.concordsurge.ui.requests.MitmExchangeRowCard
 import io.concordsurge.ui.theme.ConcordShapes
+import io.concordsurge.ui.theme.SurgePalette
+import io.concordsurge.ui.theme.extraColors
+import java.security.cert.CertificateFactory
+import java.security.interfaces.ECPublicKey
+import java.security.interfaces.RSAPublicKey
 import kotlinx.coroutines.flow.StateFlow
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MitmManagerScreen(
     state: MainUiState,
@@ -96,407 +121,346 @@ fun MitmManagerScreen(
     onSearchGlobalExchanges: (text: String, method: String?, status: String?, kind: String?, before: Long?) -> Unit,
     onOpenExchange: (Long) -> Unit,
 ) {
-    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
-    val context = LocalContext.current
-
-    LaunchedEffect(selectedTab) {
-        if (selectedTab == 1) {
-            onSearchGlobalExchanges(
-                state.mitmSearchText,
-                state.mitmSearchMethod,
-                state.mitmSearchStatus,
-                state.mitmSearchKind,
-                null,
-            )
-        }
+    var showSessions by rememberSaveable { mutableStateOf(false) }
+    // Also on entering, for the number of sessions in the list.
+    LaunchedEffect(showSessions) {
+        onSearchGlobalExchanges(
+            state.mitmSearchText,
+            state.mitmSearchMethod,
+            state.mitmSearchStatus,
+            state.mitmSearchKind,
+            null,
+        )
     }
 
-    Scaffold(
-        topBar = {
-            DetailTopBar(title = "MITM 抓包与 CA 证书", onBack = onBack)
-        },
-    ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding),
-        ) {
-            SegmentedControl(
-                options = listOf(0, 1),
-                selected = selectedTab,
-                label = { if (it == 0) "抓包与配置" else "HTTP 记录 ${state.mitmQueryPage.matched}" },
-                modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 4.dp),
-                onSelect = { selectedTab = it },
-            )
+    // Kept here, so that a look at the sessions does not drop host names that are not saved yet.
+    val hostDrafts = remember(state.mitmConfig) {
+        mutableStateListOf<String>().apply { addAll(state.mitmConfig.hostnames) }
+    }
+    var newHostInput by remember { mutableStateOf("") }
 
-            if (selectedTab == 0) {
-                MitmConfigSubTab(
-                    state = state,
-                    memory = memory,
-                    context = context,
-                    onToggleCapture = onToggleCapture,
-                    onSaveMitmConfig = onSaveMitmConfig,
-                    onRecheckTrust = onRecheckTrust,
-                    onGenerateCa = onGenerateCa,
-                    onExportCa = onExportCa,
+    if (showSessions) {
+        BackHandler { showSessions = false }
+        Column(
+            Modifier
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SurgeCircleButton(Icons.AutoMirrored.Rounded.ArrowBack, "返回", onClick = { showSessions = false })
+                Text(
+                    text = "HTTP 会话",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
                 )
-            } else {
-                MitmGlobalCaptureSubTab(
-                    state = state,
-                    onSearch = onSearchGlobalExchanges,
-                    onOpenExchange = onOpenExchange,
+                SurgeCircleButton(
+                    icon = Icons.Outlined.Refresh,
+                    contentDescription = "刷新",
+                    onClick = {
+                        onSearchGlobalExchanges(
+                            state.mitmSearchText,
+                            state.mitmSearchMethod,
+                            state.mitmSearchStatus,
+                            state.mitmSearchKind,
+                            null,
+                        )
+                    },
                 )
             }
+            MitmGlobalCaptureSubTab(state = state, onSearch = onSearchGlobalExchanges, onOpenExchange = onOpenExchange)
         }
+    } else {
+        MitmConfigPage(
+            state = state,
+            memory = memory,
+            hostDrafts = hostDrafts,
+            newHostInput = newHostInput,
+            onNewHostInputChange = { newHostInput = it },
+            onBack = onBack,
+            onToggleCapture = onToggleCapture,
+            onSaveMitmConfig = onSaveMitmConfig,
+            onRecheckTrust = onRecheckTrust,
+            onGenerateCa = onGenerateCa,
+            onExportCa = onExportCa,
+            onOpenSessions = { showSessions = true },
+        )
     }
 }
 
 @Composable
-private fun MitmConfigSubTab(
+private fun MitmConfigPage(
     state: MainUiState,
     memory: StateFlow<MemoryUsage>,
-    context: Context,
+    hostDrafts: SnapshotStateList<String>,
+    newHostInput: String,
+    onNewHostInputChange: (String) -> Unit,
+    onBack: () -> Unit,
     onToggleCapture: (Boolean) -> Unit,
     onSaveMitmConfig: (enable: Boolean, decryptTls: Boolean, caFingerprint: String, hostnames: List<String>) -> Unit,
     onRecheckTrust: () -> Unit,
     onGenerateCa: () -> Unit,
     onExportCa: () -> Unit,
+    onOpenSessions: () -> Unit,
 ) {
+    val context = LocalContext.current
     var showRotateDialog by remember { mutableStateOf(false) }
-    var showGuideSteps by remember { mutableStateOf(false) }
+    var showGuideSteps by rememberSaveable { mutableStateOf(false) }
+    var confirmLeave by remember { mutableStateOf(false) }
 
     var enableDraft by remember(state.mitmConfig) { mutableStateOf(state.mitmConfig.enable) }
     var decryptDraft by remember(state.mitmConfig) { mutableStateOf(state.mitmConfig.decryptTls) }
-    val hostDrafts = remember(state.mitmConfig) {
-        mutableStateListOf<String>().apply { addAll(state.mitmConfig.hostnames) }
-    }
     val editable = state.mitmConfig.yamlParseError == null
-    var newHostInput by remember { mutableStateOf("") }
 
     val trust = state.mitmTrust
     val effectiveFp = trust.fingerprint.orEmpty().ifBlank { state.mitmConfig.caFingerprint }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = ListBottomPadding),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        state.mitmConfig.yamlParseError?.let { error ->
-            item { YamlErrorBanner(error, onOpenEditor = null) }
-        }
+    // The switches save themselves; only host names wait for the button.
+    val dirty = editable && (newHostInput.isNotBlank() || hostDrafts.toList() != state.mitmConfig.hostnames)
 
-        // The main switch, and below it the two that mean nothing without it.
-        item {
-            ConcordCard {
-                ToggleRow(
-                    title = "启用 MITM",
-                    subtitle = "总开关。拦截匹配 Hostname 的 HTTP / HTTPS 流量",
-                    checked = enableDraft,
-                    enabled = editable,
-                    prominent = true,
-                    onCheckedChange = {
-                        enableDraft = it
-                        onSaveMitmConfig(enableDraft, decryptDraft, effectiveFp, hostDrafts.toList())
+    fun addTypedHost() {
+        val typed = newHostInput.trim()
+        if (typed.isNotEmpty() && typed !in hostDrafts) hostDrafts.add(typed)
+        onNewHostInputChange("")
+    }
+
+    fun save() = onSaveMitmConfig(enableDraft, decryptDraft, effectiveFp, hostDrafts.toList())
+
+    fun leave() {
+        if (dirty) confirmLeave = true else onBack()
+    }
+
+    BackHandler(onBack = ::leave)
+
+    val bars = WindowInsets.systemBars.asPaddingValues()
+    Box(
+        Modifier
+            .fillMaxSize()
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)),
+    ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(
+                start = 16.dp,
+                end = 16.dp,
+                top = bars.calculateTopPadding() + 76.dp,
+                bottom = bars.calculateBottomPadding() + ListBottomPadding,
+            ),
+            verticalArrangement = Arrangement.spacedBy(24.dp),
+        ) {
+            state.mitmConfig.yamlParseError?.let { error ->
+                item { YamlErrorBanner(error, onOpenEditor = null) }
+            }
+            item { MitmHero(trust) }
+            item {
+                SurgeInsetGroup(
+                    footer = if (trust.caExists) {
+                        "新证书会覆盖旧证书，之前安装的证书立即失效，需要重新安装并信任。"
+                    } else {
+                        "在本机生成专属根证书，私钥不会离开这台设备。"
                     },
-                )
-                ThinDivider()
-                if (!enableDraft) {
-                    Text(
-                        text = "以下两项要先打开「启用 MITM」才起作用",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp),
+                ) {
+                    SurgeGroupedRow(
+                        title = if (trust.caExists) "生成新的 CA 证书" else "生成 CA 证书",
+                        divider = false,
+                        onClick = { showRotateDialog = true },
                     )
                 }
-                Row(modifier = Modifier.height(IntrinsicSize.Min).padding(start = 16.dp, top = 6.dp, bottom = 6.dp)) {
-                    Box(
-                        Modifier
-                            .padding(vertical = 8.dp)
-                            .width(2.dp)
-                            .fillMaxHeight()
-                            .background(
-                                if (enableDraft) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
-                            ),
+            }
+            item {
+                SurgeInsetGroup(
+                    footer = "Android 7+ 非 Root 下，多数第三方 App 默认不信任用户级 CA，MITM 主要对浏览器及信任用户证书的 App " +
+                        "生效；如需全量解密第三方 App 需 Root 移入系统证书。",
+                ) {
+                    SurgeGroupedRow(title = "导出证书", value = ".crt", enabled = trust.caExists, onClick = onExportCa)
+                    SurgeGroupedRow(title = "安装证书", value = "系统安全设置", onClick = { openSecuritySettings(context) })
+                    SurgeGroupedRow(
+                        title = "安装指引",
+                        subtitle = "小米 / 原生 / 三星 & OPPO",
+                        divider = !showGuideSteps,
+                        trailing = { ExpandIcon(showGuideSteps) },
+                        onClick = { showGuideSteps = !showGuideSteps },
                     )
-                    Column {
-                        // One that is still on can always be switched off.
-                        ToggleRow(
-                            title = "解密 HTTPS",
-                            subtitle = "系统信任 CA 后才生效，未信任时自动直通",
-                            checked = decryptDraft,
-                            enabled = editable && (enableDraft || decryptDraft),
-                            dimmed = !enableDraft,
-                            onCheckedChange = {
-                                decryptDraft = it
-                                onSaveMitmConfig(enableDraft, decryptDraft, effectiveFp, hostDrafts.toList())
+                    if (showGuideSteps) {
+                        Text(
+                            text = INSTALL_GUIDE,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                        )
+                        ThinDivider(Modifier.padding(horizontal = 16.dp))
+                    }
+                    SurgeGroupedRow(title = "重新检测信任", divider = false, onClick = onRecheckTrust)
+                }
+            }
+            item {
+                SurgeInsetGroup(
+                    title = "选项",
+                    footer = if (enableDraft) {
+                        "系统信任 CA 后才会解密 HTTPS，未信任时自动直通。关闭「记录抓包内容」会清空已抓内容并释放内存。"
+                    } else {
+                        "「解密 HTTPS」和「记录抓包内容」要先打开「启用 MitM」才起作用。"
+                    },
+                ) {
+                    ToggleRow(
+                        title = "启用 MitM",
+                        subtitle = "拦截匹配 Hostname 的 HTTP / HTTPS 流量",
+                        checked = enableDraft,
+                        enabled = editable,
+                        onCheckedChange = {
+                            enableDraft = it
+                            save()
+                        },
+                    )
+                    // The two below mean nothing without it. One that is still on can always be switched off.
+                    ToggleRow(
+                        title = "解密 HTTPS",
+                        checked = decryptDraft,
+                        enabled = editable && (enableDraft || decryptDraft),
+                        child = true,
+                        dimmed = !enableDraft,
+                        onCheckedChange = {
+                            decryptDraft = it
+                            save()
+                        },
+                    )
+                    ToggleRow(
+                        title = "记录抓包内容",
+                        checked = state.status.mitmCapture,
+                        enabled = state.ipcConnected && (enableDraft || state.status.mitmCapture),
+                        child = true,
+                        dimmed = !enableDraft,
+                        onCheckedChange = onToggleCapture,
+                    )
+                    CaptureMemory(memory)
+                }
+            }
+            item {
+                SurgeInsetGroup {
+                    SurgeGroupedRow(
+                        title = "已捕获 HTTP 会话",
+                        value = "${state.mitmQueryPage.held} 条",
+                        divider = false,
+                        onClick = onOpenSessions,
+                    )
+                }
+            }
+            item {
+                SurgeInsetGroup(
+                    title = "Hostname",
+                    footer = "支持通配符（如 *.example.com）与排除项（如 -api.apple.com）。增删后点右上角 ✓ 保存并生效。",
+                ) {
+                    if (hostDrafts.isEmpty()) {
+                        Text(
+                            text = "还没有域名，MitM 不会拦截任何流量",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(16.dp),
+                        )
+                    }
+                    hostDrafts.forEach { host ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = host,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontFamily = FontFamily.Monospace,
+                                color = if (host.startsWith("-")) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.weight(1f),
+                            )
+                            IconButton(onClick = { hostDrafts.remove(host) }, enabled = editable) {
+                                Icon(
+                                    Icons.Rounded.RemoveCircle,
+                                    contentDescription = "删除 $host",
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
+                        ThinDivider(Modifier.padding(horizontal = 16.dp))
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val style = MaterialTheme.typography.bodyMedium.copy(
+                            color = MaterialTheme.colorScheme.onSurface,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                        BasicTextField(
+                            value = newHostInput,
+                            onValueChange = onNewHostInputChange,
+                            enabled = editable,
+                            singleLine = true,
+                            textStyle = style,
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            keyboardOptions = KeyboardOptions(
+                                autoCorrectEnabled = false,
+                                keyboardType = KeyboardType.Uri,
+                                imeAction = ImeAction.Done,
+                            ),
+                            keyboardActions = KeyboardActions(onDone = { addTypedHost() }),
+                            modifier = Modifier.weight(1f),
+                            decorationBox = { field ->
+                                Box(Modifier.heightIn(min = 48.dp), contentAlignment = Alignment.CenterStart) {
+                                    if (newHostInput.isEmpty()) {
+                                        Text(
+                                            "*.example.com 或 -skip.com",
+                                            style = style,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    field()
+                                }
                             },
                         )
-                        ToggleRow(
-                            title = "记录抓包内容",
-                            subtitle = "立即生效，关闭后清空已抓内容并释放内存",
-                            checked = state.status.mitmCapture,
-                            enabled = state.ipcConnected && (enableDraft || state.status.mitmCapture),
-                            dimmed = !enableDraft,
-                            onCheckedChange = onToggleCapture,
-                        )
-                    }
-                }
-                ThinDivider()
-                CaptureMemory(memory)
-            }
-        }
-
-        // 2. Non-Root Android CA Certificate & Installation Guide Card
-        item {
-            MitmCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Outlined.Security, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
-                        Spacer(Modifier.width(6.dp))
-                        Text("MITM 根证书 (CA)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                    }
-                    val badgeColor = when {
-                        !trust.caExists -> MaterialTheme.colorScheme.onSurfaceVariant
-                        trust.trusted -> MaterialTheme.colorScheme.secondary
-                        else -> MaterialTheme.colorScheme.tertiary
-                    }
-                    MiniTag(
-                        text = when {
-                            !trust.caExists -> "未生成"
-                            trust.trusted -> "已信任"
-                            else -> "未信任"
-                        },
-                        color = badgeColor,
-                    )
-                }
-
-                Spacer(Modifier.height(8.dp))
-                // Prominent Android 7+ non-root expectation banner
-                Surface(
-                    shape = ConcordShapes.tile,
-                    color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.14f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.4f)),
-                ) {
-                    Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.Top) {
-                        Icon(
-                            imageVector = Icons.Outlined.WarningAmber,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.tertiary,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = "Android 7+ 非 Root 下，多数第三方 App 默认不信任用户级 CA，MITM 主要对浏览器及信任用户证书的 App 生效；如需全量解密第三方 App 需 Root 移入系统证书。",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                    }
-                }
-
-                Spacer(Modifier.height(10.dp))
-                if (trust.caExists) {
-                    Text(
-                        text = "主题：${trust.subject ?: "Concord CA"}",
-                        style = MaterialTheme.typography.bodySmall,
-                        fontWeight = FontWeight.Medium,
-                    )
-                    Text(
-                        text = "SHA-256：${trust.fingerprint.orEmpty()}",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    if (!trust.notAfter.isNullOrBlank()) {
-                        Text(
-                            text = "有效期至：${trust.notAfter}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                } else {
-                    Text(
-                        text = "尚未生成 MITM CA 证书，请先点击下方按钮生成。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-
-                Spacer(Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    FilledTonalButton(
-                        onClick = { showRotateDialog = true },
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
-                    ) {
-                        Text(if (trust.caExists) "轮换 CA" else "生成 CA", style = MaterialTheme.typography.labelMedium)
-                    }
-                    OutlinedButton(
-                        onClick = onExportCa,
-                        enabled = trust.caExists,
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
-                    ) {
-                        Icon(Icons.Outlined.Download, null, Modifier.size(15.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("导出 .crt", style = MaterialTheme.typography.labelMedium)
-                    }
-                }
-                Spacer(Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedButton(
-                        onClick = { openSecuritySettings(context) },
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
-                    ) {
-                        Icon(Icons.Outlined.Settings, null, Modifier.size(15.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("系统安全设置", style = MaterialTheme.typography.labelMedium)
-                    }
-                    OutlinedButton(
-                        onClick = onRecheckTrust,
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
-                    ) {
-                        Icon(Icons.Outlined.Refresh, null, Modifier.size(15.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("重新检测信任", style = MaterialTheme.typography.labelMedium)
-                    }
-                }
-
-                Spacer(Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { showGuideSteps = !showGuideSteps }
-                        .padding(vertical = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "查看 3 步安装指引（小米 / 原生 / 三星 & OPPO）",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                    Icon(
-                        imageVector = if (showGuideSteps) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-                if (showGuideSteps) {
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = """
-                        1. 点击「导出 .crt」将证书保存至 Downloads/ConcordSurge-CA.crt。
-                        2. 点击「系统安全设置」进入加密与凭据 -> 安装证书 -> CA 证书：
-                           • 小米 HyperOS / MIUI：更多安全设置 → 加密与凭据 → 安装证书 → CA 证书 → 仍然安装
-                           • 原生 Android / Pixel：安全与隐私 → 更多安全设置 → 加密与凭据 → 安装证书 → CA 证书
-                           • 三星 / OPPO：安全与隐私 → 其他安全设置 → 从设备存储空间安装 → CA 证书
-                        3. 返回本页点击「重新检测信任」，状态变为「已信任」即可开启 HTTPS 解密。
-                        """.trimIndent(),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-        }
-
-        // 3. Visual MITM Hostname List Editor
-        item {
-            MitmCard {
-                Text("MITM Hostname 列表", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                Text(
-                    text = "支持通配符（如 *.example.com）与排除项（如 -api.apple.com）",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedTextField(
-                        value = newHostInput,
-                        onValueChange = { newHostInput = it },
-                        placeholder = { Text("*.example.com 或 -skip.com") },
-                        singleLine = true,
-                        textStyle = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.weight(1f),
-                    )
-                    FilledTonalButton(
-                        onClick = {
-                            val clean = newHostInput.trim()
-                            if (clean.isNotEmpty() && clean !in hostDrafts) {
-                                hostDrafts.add(clean)
-                                newHostInput = ""
-                            }
-                        },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                    ) {
-                        Icon(Icons.Outlined.Add, "添加", Modifier.size(18.dp))
-                    }
-                }
-                Spacer(Modifier.height(8.dp))
-                if (hostDrafts.isEmpty()) {
-                    Text(
-                        text = "当前未配置任何 MITM 域名。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        hostDrafts.forEach { host ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = host,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = if (host.startsWith("-")) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                IconButton(
-                                    onClick = { hostDrafts.remove(host) },
-                                    modifier = Modifier.size(30.dp),
-                                ) {
-                                    Icon(Icons.Outlined.DeleteOutline, "删除", Modifier.size(16.dp))
-                                }
-                            }
+                        IconButton(onClick = ::addTypedHost, enabled = editable && newHostInput.isNotBlank()) {
+                            Icon(
+                                Icons.Rounded.AddCircle,
+                                contentDescription = "添加",
+                                tint = MaterialTheme.extraColors.switchOn.copy(alpha = if (newHostInput.isBlank()) 0.4f else 1f),
+                                modifier = Modifier.size(22.dp),
+                            )
                         }
                     }
                 }
-                Spacer(Modifier.height(10.dp))
-                Button(
-                    onClick = {
-                        // A name that was typed but not added is meant to be saved too.
-                        val typed = newHostInput.trim()
-                        if (typed.isNotEmpty() && typed !in hostDrafts) hostDrafts.add(typed)
-                        newHostInput = ""
-                        onSaveMitmConfig(enableDraft, decryptDraft, effectiveFp, hostDrafts.toList())
-                    },
-                    enabled = editable,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("保存并生效")
-                }
             }
         }
+
+        // The list fades out below the two buttons instead of running into them.
+        val canvas = MaterialTheme.colorScheme.background
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Brush.verticalGradient(0f to canvas, 0.6f to canvas.copy(alpha = 0.85f), 1f to canvas.copy(alpha = 0f)))
+                .statusBarsPadding()
+                .padding(horizontal = 13.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            SurgeCircleButton(Icons.Rounded.Close, contentDescription = "关闭", onClick = ::leave)
+            SurgeCircleButton(
+                icon = Icons.Rounded.Check,
+                contentDescription = if (dirty) "保存并生效" else "完成",
+                isPrimary = true,
+                onClick = {
+                    if (dirty) {
+                        // A name that was typed but not added is meant to be saved too.
+                        addTypedHost()
+                        save()
+                    } else {
+                        onBack()
+                    }
+                },
+            )
+        }
     }
+
+    if (confirmLeave) DiscardChangesDialog(onDismiss = { confirmLeave = false }, onDiscard = onBack)
 
     if (showRotateDialog) {
         ConfirmDialog(
@@ -514,6 +478,119 @@ private fun MitmConfigSubTab(
     }
 }
 
+private val INSTALL_GUIDE = """
+    1. 点击「导出证书」将证书保存至 Downloads/ConcordSurge-CA.crt。
+    2. 点击「安装证书」进入系统安全设置，再进入加密与凭据 → 安装证书 → CA 证书：
+       • 小米 HyperOS / MIUI：更多安全设置 → 加密与凭据 → 安装证书 → CA 证书 → 仍然安装
+       • 原生 Android / Pixel：安全与隐私 → 更多安全设置 → 加密与凭据 → 安装证书 → CA 证书
+       • 三星 / OPPO：安全与隐私 → 其他安全设置 → 从设备存储空间安装 → CA 证书
+    3. 返回本页点击「重新检测信任」，状态变为「系统已信任」即可开启 HTTPS 解密。
+""".trimIndent()
+
+@Composable
+private fun ExpandIcon(expanded: Boolean) = Icon(
+    imageVector = if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+    contentDescription = if (expanded) "收起" else "展开",
+    tint = MaterialTheme.colorScheme.outline,
+    modifier = Modifier.size(22.dp),
+)
+
+@Composable
+private fun MitmHero(trust: MitmTrustStatus) {
+    var details by rememberSaveable { mutableStateOf(false) }
+    Surface(
+        shape = ConcordShapes.hero,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column {
+            Column(Modifier.padding(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 14.dp)) {
+                SurgeIconTile(
+                    icon = Icons.Rounded.NoEncryption,
+                    color = SurgePalette.mitmStart,
+                    endColor = SurgePalette.mitmEnd,
+                    size = 52.dp,
+                    shape = ConcordShapes.tile,
+                )
+                Spacer(Modifier.height(12.dp))
+                Text("MitM", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = "用系统信任的 CA 证书解密 HTTPS 流量，以查看和重写其中的请求。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            ThinDivider(Modifier.padding(horizontal = 20.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = trust.caExists) { details = !details }
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = when {
+                        !trust.caExists -> Icons.Rounded.GppBad
+                        trust.trusted -> Icons.Rounded.Verified
+                        else -> Icons.Rounded.GppMaybe
+                    },
+                    contentDescription = null,
+                    tint = when {
+                        !trust.caExists -> MaterialTheme.colorScheme.outline
+                        trust.trusted -> MaterialTheme.extraColors.switchOn
+                        else -> MaterialTheme.colorScheme.tertiary
+                    },
+                    modifier = Modifier.size(28.dp),
+                )
+                Spacer(Modifier.width(14.dp))
+                Column(Modifier.weight(1f)) {
+                    val name = remember(trust.fingerprint, trust.pem) { caDisplayName(trust.fingerprint, trust.pem) }
+                    Text(if (trust.caExists) name else "尚未生成 CA 证书", style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        text = when {
+                            !trust.caExists -> "在下方生成后再安装"
+                            trust.trusted -> "系统已信任"
+                            else -> "系统未信任"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (trust.caExists) ExpandIcon(details)
+            }
+            if (details && trust.caExists) {
+                Column(
+                    modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    val color = MaterialTheme.colorScheme.onSurfaceVariant
+                    Text("主题：${trust.subject ?: "Concord CA"}", style = MaterialTheme.typography.bodySmall, color = color)
+                    MonoText("SHA-256：${trust.fingerprint.orEmpty()}", color = color)
+                    if (!trust.notAfter.isNullOrBlank()) {
+                        Text("有效期至：${trust.notAfter}", style = MaterialTheme.typography.bodySmall, color = color)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** The start of the fingerprint tells two generated CAs apart; the kind of key is read from the certificate. */
+internal fun caDisplayName(fingerprint: String?, pem: String?): String {
+    val id = fingerprint.orEmpty().filter(Char::isLetterOrDigit).take(8).uppercase()
+    val key = runCatching {
+        val certificate = CertificateFactory.getInstance("X.509").generateCertificate(pem.orEmpty().trim().byteInputStream())
+        when (val key = certificate.publicKey) {
+            is RSAPublicKey -> "RSA ${key.modulus.bitLength()}"
+            is ECPublicKey -> "ECDSA P-${key.params.order.bitLength()}"
+            else -> key.algorithm
+        }
+    }.getOrNull()
+    return listOfNotNull("ConcordSurge Generated CA", id.ifEmpty { null }, key?.let { "($it)" }).joinToString(" ")
+}
+
 @Composable
 private fun MitmGlobalCaptureSubTab(
     state: MainUiState,
@@ -524,36 +601,17 @@ private fun MitmGlobalCaptureSubTab(
     val statuses = listOf("2xx", "3xx", "4xx", "5xx", "failed")
     val kinds = listOf("json", "html", "image", "text")
 
+    val bottom = ListBottomPadding + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+
     Column(modifier = Modifier.fillMaxSize()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 16.dp, end = 4.dp, top = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            SearchField(
-                query = state.mitmSearchText,
-                placeholder = "搜索 URL、类型或应用",
-                modifier = Modifier.weight(1f),
-                onChange = { text ->
-                    onSearch(text, state.mitmSearchMethod, state.mitmSearchStatus, state.mitmSearchKind, null)
-                },
-            )
-            IconButton(
-                onClick = {
-                    onSearch(
-                        state.mitmSearchText,
-                        state.mitmSearchMethod,
-                        state.mitmSearchStatus,
-                        state.mitmSearchKind,
-                        null,
-                    )
-                },
-            ) {
-                Icon(Icons.Outlined.Refresh, "刷新")
-            }
-        }
+        SearchField(
+            query = state.mitmSearchText,
+            placeholder = "搜索 URL、类型或应用",
+            modifier = Modifier.padding(horizontal = 16.dp),
+            onChange = { text ->
+                onSearch(text, state.mitmSearchMethod, state.mitmSearchStatus, state.mitmSearchKind, null)
+            },
+        )
 
         // Method + Status + Kind filter chips
         ChipRow {
@@ -599,14 +657,14 @@ private fun MitmGlobalCaptureSubTab(
             } else {
                 EmptyState(
                     title = "暂无 HTTP 抓包记录",
-                    summary = "在「抓包与配置」启用 MITM、打开记录并添加目标域名，产生请求后点刷新",
+                    summary = "在 MitM 页启用 MitM、打开记录并添加目标域名，产生请求后点刷新",
                     icon = Icons.Outlined.Security,
                 )
             }
         } else {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = ListBottomPadding),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = bottom),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 items(state.mitmGlobalExchanges, key = { it.id }) { ex ->
@@ -653,36 +711,44 @@ private fun CaptureMemory(flow: StateFlow<MemoryUsage>) {
     }
 }
 
+/** The whole row is the switch. A [child] is set in below the switch it depends on. */
 @Composable
 private fun ToggleRow(
     title: String,
-    subtitle: String,
     checked: Boolean,
+    subtitle: String? = null,
     enabled: Boolean = true,
-    prominent: Boolean = false,
+    child: Boolean = false,
     dimmed: Boolean = false,
     onCheckedChange: (Boolean) -> Unit,
 ) {
+    val start = if (child) 32.dp else 16.dp
     Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = if (prominent) 12.dp else 6.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onCheckedChange)
+            .heightIn(min = 54.dp)
+            .padding(start = start, end = 16.dp, top = 9.dp, bottom = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
-                style = if (prominent) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodyLarge,
-                fontWeight = if (prominent) FontWeight.SemiBold else FontWeight.Normal,
+                style = MaterialTheme.typography.bodyLarge,
                 color = if (dimmed) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
             )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            if (subtitle != null) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
         Spacer(Modifier.width(12.dp))
-        Switch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
+        SurgeSwitch(checked = checked, onCheckedChange = null, enabled = enabled)
     }
+    ThinDivider(Modifier.padding(start = start, end = 16.dp))
 }
 
 @Composable
@@ -708,11 +774,6 @@ private fun BudgetUsageBar(
         Spacer(Modifier.height(4.dp))
         UsageBar(progress)
     }
-}
-
-@Composable
-private fun MitmCard(content: @Composable ColumnScope.() -> Unit) {
-    ConcordCard { Column(modifier = Modifier.padding(16.dp), content = content) }
 }
 
 private fun openSecuritySettings(context: Context) {
