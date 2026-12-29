@@ -1,13 +1,11 @@
 package io.concordsurge
 
 import android.Manifest
-import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.net.Uri
-import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -59,6 +57,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.concordsurge.core.tile.VpnConsent
+import io.concordsurge.shared.model.VpnConsentDenialKind
 import io.concordsurge.shared.model.VpnRunState
 import io.concordsurge.ui.AppTab
 import io.concordsurge.ui.ConcordSnackbarHost
@@ -68,7 +68,6 @@ import io.concordsurge.ui.LocalPortDialog
 import io.concordsurge.ui.MainViewModel
 import io.concordsurge.ui.MoreScreen
 import io.concordsurge.ui.OverlayScreen
-import io.concordsurge.ui.VpnConsentDeniedDialog
 import io.concordsurge.ui.dns.DnsProbeDialog
 import io.concordsurge.ui.dns.DnsScreen
 import io.concordsurge.ui.editor.YamlEditorScreen
@@ -136,19 +135,17 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
     val messages = remember { SnackbarHostState() }
     var addNodeOpen by remember { mutableStateOf(false) }
 
-    val vpnPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult(),
-    ) { result ->
-        // Another app's always-on VPN makes Android answer "cancelled" without asking anybody.
-        if (result.resultCode == Activity.RESULT_OK) viewModel.startVpn() else viewModel.setVpnConsentDenied(true)
-    }
-
-    fun requestVpn() {
-        runCatching {
-            val consent = VpnService.prepare(context)
-            if (consent != null) vpnPermissionLauncher.launch(consent) else viewModel.startVpn()
-        }.onFailure { viewModel.showToast("系统没有提供 VPN 授权界面：${it.message}") }
-    }
+    val requestVpn = rememberVpnConsentRequest(
+        onGranted = viewModel::startVpn,
+        onDenied = { denial ->
+            if (denial.kind == VpnConsentDenialKind.CANCELLED) {
+                viewModel.showToast(denial.message)
+            } else {
+                viewModel.setVpnConsentDenial(denial)
+            }
+        },
+        onUnavailable = { viewModel.showToast("系统没有提供 VPN 授权界面：${it.message}") },
+    )
 
     fun openVpnSettings() {
         runCatching { context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS)) }
@@ -189,7 +186,7 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
     ) { granted ->
         // Without it the VPN works all the same; the dashboard keeps a hint about the consequences.
         viewModel.setNotificationsEnabled(granted)
-        requestVpn()
+        requestVpn.afterPermissionDialog()
     }
 
     val importYamlLauncher = rememberLauncherForActivityResult(
@@ -214,9 +211,9 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
             PackageManager.PERMISSION_GRANTED
         if (needsPermission) {
             runCatching { notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
-                .onFailure { requestVpn() }
+                .onFailure { requestVpn.now() }
         } else {
-            requestVpn()
+            requestVpn.now()
         }
     }
 
@@ -548,13 +545,22 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
             }
         }
 
-        if (state.vpnConsentDenied) {
-            VpnConsentDeniedDialog(
+        state.vpnConsentDenial?.let { denial ->
+            VpnConsentDenialDialog(
+                denial = denial,
+                onRetry = {
+                    viewModel.setVpnConsentDenial(null)
+                    requestVpn.afterPermissionDialog()
+                },
                 onOpenVpnSettings = {
-                    viewModel.setVpnConsentDenied(false)
+                    viewModel.setVpnConsentDenial(null)
                     openVpnSettings()
                 },
-                onDismiss = { viewModel.setVpnConsentDenied(false) },
+                onOpenAppPermissions = {
+                    viewModel.setVpnConsentDenial(null)
+                    if (!VpnConsent.openAppPermissions(context)) viewModel.showToast("无法打开应用权限设置")
+                },
+                onDismiss = { viewModel.setVpnConsentDenial(null) },
             )
         }
 

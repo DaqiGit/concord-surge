@@ -47,6 +47,7 @@ import io.concordsurge.shared.model.RulesOverview
 import io.concordsurge.shared.model.SettingsState
 import io.concordsurge.shared.model.ThemeMode
 import io.concordsurge.shared.model.TrafficSnapshot
+import io.concordsurge.shared.model.VpnConsentDenial
 import io.concordsurge.shared.model.VpnRunState
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
@@ -124,7 +125,7 @@ data class MainUiState(
     val allWarnings: List<CoreWarning>? = null,
 
     // Starting the VPN or the local proxy
-    val vpnConsentDenied: Boolean = false,
+    val vpnConsentDenial: VpnConsentDenial? = null,
     val notificationsEnabled: Boolean = true,
     /** True until the system says otherwise, so that the hint does not flash up at every start. */
     val batteryUnrestricted: Boolean = true,
@@ -1068,8 +1069,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { reportFailure { repository.startVpn() } }
     }
 
-    fun setVpnConsentDenied(denied: Boolean) {
-        _uiState.update { it.copy(vpnConsentDenied = denied) }
+    fun setVpnConsentDenial(denial: VpnConsentDenial?) {
+        _uiState.update { it.copy(vpnConsentDenial = denial) }
     }
 
     fun dismissBatteryHint() {
