@@ -3,7 +3,9 @@ package io.concordsurge.ui
 import android.app.Application
 import android.net.Uri
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.OpenableColumns
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.concordsurge.core.settings.SettingsStore
@@ -28,6 +30,7 @@ import io.concordsurge.shared.model.MitmBodyPayload
 import io.concordsurge.shared.model.MitmConfigState
 import io.concordsurge.shared.model.MitmExchangeDetail
 import io.concordsurge.shared.model.MitmExchangeSummary
+import io.concordsurge.shared.model.MitmModulesOverview
 import io.concordsurge.shared.model.MitmQueryPage
 import io.concordsurge.shared.model.MitmTrustStatus
 import io.concordsurge.shared.model.NO_LOCAL_PORT
@@ -70,13 +73,16 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 
 private const val MAX_LOG_LINES = 500
+private const val TRAFFIC_HISTORY_POINTS = 60
 
 const val ALL_PROVIDERS = "*"
 
 enum class AppTab(val label: String) {
     DASHBOARD("首页"),
+    CONFIGURE("配置"),
+    /** Not a tab: selecting it opens [OverlayScreen.Requests]. */
     REQUESTS("请求"),
-    /** Not a tab any more: selecting it opens [OverlayScreen.DnsManager]. */
+    /** Not a tab: selecting it opens [OverlayScreen.DnsManager]. */
     DNS("DNS"),
     PROXIES("代理"),
     TOOLS("工具"),
@@ -85,13 +91,17 @@ enum class AppTab(val label: String) {
 
 sealed class OverlayScreen {
     data object None : OverlayScreen()
-    data class RequestDetail(val requestId: Long) : OverlayScreen()
+    data object Requests : OverlayScreen()
+    data class RequestDetail(val requestId: Long, val returnTo: OverlayScreen = Requests) : OverlayScreen()
     data object MitmManager : OverlayScreen()
+    data object Modules : OverlayScreen()
+    data object ProxyConfig : OverlayScreen()
     data object DnsManager : OverlayScreen()
     data class ExchangeDetail(val exchangeId: Long, val returnTo: OverlayScreen) : OverlayScreen()
     data class NodeEditor(
         val originalName: String?,
         val initialYamlMode: Boolean = false,
+        val returnTo: OverlayScreen = None,
     ) : OverlayScreen()
 
     data object RulesManager : OverlayScreen()
@@ -104,11 +114,17 @@ sealed class OverlayScreen {
 }
 
 /** The live counters of the core. They change all the time, so they are not part of [MainUiState]. */
+@Immutable
 data class ActivityCounts(val active: Int = 0, val requests: Int = 0, val dns: Int = 0)
 
+@Immutable
 data class MemoryUsage(val appPssKb: Int = 0, val core: MemorySnapshot = MemorySnapshot())
 
+@Immutable
+data class TrafficSample(val upBps: Long = 0L, val downBps: Long = 0L)
+
 /** What the full-screen editor starts from. The draft itself never leaves that screen. */
+@Immutable
 data class EditorSource(
     /** Null for the active profile. */
     val profileId: String?,
@@ -116,6 +132,7 @@ data class EditorSource(
     val yaml: String,
 )
 
+@Immutable
 data class MainUiState(
     val selectedTab: AppTab = AppTab.DASHBOARD,
     val overlay: OverlayScreen = OverlayScreen.None,
@@ -161,9 +178,11 @@ data class MainUiState(
     val dnsProbeResult: DnsProbeResult? = null,
     val dnsProbeError: String? = null,
 
-    // MITM manager + Global capture + Exchange detail state
+    // MITM manager + Modules + Global capture + Exchange detail state
     val mitmTrust: MitmTrustStatus = MitmTrustStatus(),
     val mitmConfig: MitmConfigState = MitmConfigState(),
+    val mitmModules: MitmModulesOverview = MitmModulesOverview(),
+    val mitmModulesBusy: Boolean = false,
     val mitmSearchText: String = "",
     val mitmSearchMethod: String? = null,
     val mitmSearchStatus: String? = null,
@@ -260,6 +279,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // Whatever ticks by itself has a flow of its own, collected by the card that shows it.
     val traffic: StateFlow<TrafficSnapshot> = repository.traffic
 
+    private val _trafficHistory = MutableStateFlow(List(TRAFFIC_HISTORY_POINTS) { TrafficSample() })
+    val trafficHistory: StateFlow<List<TrafficSample>> = _trafficHistory.asStateFlow()
+
     private val _memory = MutableStateFlow(MemoryUsage())
     val memory: StateFlow<MemoryUsage> = _memory.asStateFlow()
 
@@ -267,6 +289,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val counts: StateFlow<ActivityCounts> = _counts.asStateFlow()
 
     private var refreshJob: Job? = null
+    private var lastObservabilityRefreshMs = 0L
 
     private val uiVisible = MutableStateFlow(false)
 
@@ -300,41 +323,93 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         viewModelScope.launch {
-            repository.delayUpdates.collect { ev ->
-                _uiState.update { cur ->
-                    if (cur.activeDelayRunId != null && ev.runId != cur.activeDelayRunId) {
-                        return@update cur
-                    }
-                    if (ev.done) {
-                        cur.copy(activeDelayRunId = null, testingProxies = emptySet())
-                    } else {
-                        cur.copy(
-                            liveDelays = cur.liveDelays + (ev.proxyName to ev.delayMs),
-                            testingProxies = cur.testingProxies - ev.proxyName,
-                        )
+            repository.traffic.collect { snap ->
+                _trafficHistory.update { list ->
+                    ArrayList<TrafficSample>(TRAFFIC_HISTORY_POINTS).apply {
+                        val drop = (list.size + 1 - TRAFFIC_HISTORY_POINTS).coerceAtLeast(0)
+                        for (i in drop until list.size) add(list[i])
+                        add(TrafficSample(snap.upBps, snap.downBps))
                     }
                 }
             }
         }
 
+        // Coalesce bursty delay test callbacks into 80 ms batches to avoid recomposition storms.
         viewModelScope.launch {
-            // Not `collectLatest`: under steady traffic it would cancel every refresh before it ends.
-            repository.observabilityTick.collect {
-                val cur = _uiState.value
-                when (cur.overlay) {
-                    is OverlayScreen.RequestDetail -> refreshRequestDetail(cur.overlay.requestId, reloadExchanges = false)
-                    OverlayScreen.None -> {
-                        if (cur.selectedTab == AppTab.REQUESTS) {
-                            if (cur.requestsPaused) {
-                                _uiState.update { it.copy(pausedNewRequests = it.pausedNewRequests + 1) }
-                            } else {
-                                refreshRequests()
-                            }
+            val pendingDelays = LinkedHashMap<String, Int>()
+            val finishedProxies = HashSet<String>()
+            var flushJob: Job? = null
+
+            fun flush(done: Boolean) {
+                if (pendingDelays.isEmpty() && finishedProxies.isEmpty() && !done) return
+                val delaysCopy = if (pendingDelays.isEmpty()) emptyMap() else LinkedHashMap(pendingDelays)
+                val doneProxies = if (finishedProxies.isEmpty()) emptySet() else HashSet(finishedProxies)
+                pendingDelays.clear()
+                finishedProxies.clear()
+                _uiState.update { cur ->
+                    if (done) {
+                        cur.copy(
+                            liveDelays = if (delaysCopy.isEmpty()) cur.liveDelays else cur.liveDelays + delaysCopy,
+                            activeDelayRunId = null,
+                            testingProxies = emptySet(),
+                        )
+                    } else {
+                        cur.copy(
+                            liveDelays = cur.liveDelays + delaysCopy,
+                            testingProxies = cur.testingProxies - doneProxies,
+                        )
+                    }
+                }
+            }
+
+            repository.delayUpdates.collect { ev ->
+                val activeRun = _uiState.value.activeDelayRunId
+                if (activeRun != null && ev.runId != activeRun) return@collect
+                if (ev.done) {
+                    flushJob?.cancel()
+                    flushJob = null
+                    flush(done = true)
+                } else {
+                    pendingDelays[ev.proxyName] = ev.delayMs
+                    finishedProxies.add(ev.proxyName)
+                    if (flushJob == null) {
+                        flushJob = viewModelScope.launch {
+                            delay(80L)
+                            flushJob = null
+                            flush(done = false)
                         }
                     }
+                }
+            }
+        }
 
+        // Throttle observability refreshes to at most 4 Hz under burst traffic to keep Binder IPC calm.
+        viewModelScope.launch {
+            repository.observabilityTick.collect {
+                val cur = _uiState.value
+                val needsRefresh = when (cur.overlay) {
+                    is OverlayScreen.RequestDetail,
+                    OverlayScreen.Requests,
+                    OverlayScreen.DnsManager,
+                    -> true
+                    else -> false
+                }
+                if (!needsRefresh) return@collect
+
+                if (cur.overlay == OverlayScreen.Requests && cur.requestsPaused) {
+                    _uiState.update { it.copy(pausedNewRequests = it.pausedNewRequests + 1) }
+                    return@collect
+                }
+
+                val now = SystemClock.elapsedRealtime()
+                val waitMs = 250L - (now - lastObservabilityRefreshMs)
+                if (waitMs > 0L) delay(waitMs)
+                lastObservabilityRefreshMs = SystemClock.elapsedRealtime()
+
+                when (val overlay = _uiState.value.overlay) {
+                    is OverlayScreen.RequestDetail -> refreshRequestDetail(overlay.requestId, reloadExchanges = false)
+                    OverlayScreen.Requests -> if (!_uiState.value.requestsPaused) refreshRequests()
                     OverlayScreen.DnsManager -> refreshDns()
-
                     else -> Unit
                 }
             }
@@ -347,7 +422,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }.distinctUntilChanged().collectLatest { showing ->
                 while (showing) {
                     refreshMemory()
-                    delay(3_000L)
+                    delay(8_000L)
                 }
             }
         }
@@ -399,17 +474,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             openDnsManager()
             return
         }
+        if (tab == AppTab.REQUESTS) {
+            openRequests()
+            return
+        }
         _uiState.update { it.copy(selectedTab = tab, overlay = OverlayScreen.None) }
         viewModelScope.launch {
             when (tab) {
                 // The memory figures are sampled by the loop that runs while this tab is shown.
-                AppTab.DASHBOARD -> refreshProfiles()
+                AppTab.DASHBOARD -> inParallel(::refreshProfiles, ::refreshMitmState, ::refreshRules)
+                AppTab.CONFIGURE -> inParallel(::refreshProfiles, ::refreshSettings, ::refreshMitmState, ::refreshRules, ::refreshMitmModules)
 
-                AppTab.REQUESTS -> if (!_uiState.value.requestsPaused) refreshRequests()
-                AppTab.DNS -> Unit
+                AppTab.REQUESTS, AppTab.DNS -> Unit
                 AppTab.PROXIES -> refreshProxies()
                 AppTab.TOOLS, AppTab.MORE -> inParallel(::refreshSettings, ::refreshMitmState, ::refreshProfiles, ::refreshRules)
             }
+        }
+    }
+
+    fun openRequests() {
+        _uiState.update { it.copy(overlay = OverlayScreen.Requests) }
+        viewModelScope.launch {
+            if (!_uiState.value.requestsPaused) refreshRequests()
         }
     }
 
@@ -427,18 +513,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             is OverlayScreen.RequestDetail -> _uiState.update {
-                it.copy(overlay = OverlayScreen.None, detailRequest = null)
+                it.copy(overlay = current.returnTo, detailRequest = null)
             }
 
             is OverlayScreen.NodeEditor -> _uiState.update {
-                it.copy(overlay = OverlayScreen.None, nodeSaveError = null)
+                it.copy(overlay = current.returnTo, nodeSaveError = null)
             }
 
             is OverlayScreen.YamlEditor -> _uiState.update {
                 it.copy(overlay = current.returnTo, editor = null, editorError = null)
             }
 
+            OverlayScreen.Requests,
             OverlayScreen.MitmManager,
+            OverlayScreen.Modules,
+            OverlayScreen.ProxyConfig,
             OverlayScreen.DnsManager,
             OverlayScreen.RulesManager,
             OverlayScreen.ProfilesManager,
@@ -456,6 +545,70 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(overlay = OverlayScreen.MitmManager) }
         viewModelScope.launch { inParallel(::refreshMitmState, ::refreshMemory) }
     }
+
+    fun openModulesManager() {
+        _uiState.update { it.copy(overlay = OverlayScreen.Modules) }
+        viewModelScope.launch { refreshMitmModules() }
+    }
+
+    fun openProxyConfig() {
+        _uiState.update { it.copy(overlay = OverlayScreen.ProxyConfig) }
+        viewModelScope.launch { refreshProxies() }
+    }
+
+    private suspend fun refreshMitmModules() {
+        val overview = repository.listMitmModules()
+        _uiState.update { it.copy(mitmModules = overview) }
+    }
+
+    private fun runModuleAction(op: suspend () -> OperationResult) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(mitmModulesBusy = true) }
+            val res = op()
+            inParallel(::refreshMitmModules, ::refreshMitmState)
+            _uiState.update { it.copy(mitmModulesBusy = false, snackbarMessage = res.message) }
+        }
+    }
+
+    fun installMitmModuleFromUrl(url: String, customName: String) =
+        runModuleAction { repository.installMitmModuleFromUrl(url, customName) }
+
+    fun installMitmModuleFromText(name: String, text: String) =
+        runModuleAction { repository.installMitmModuleText(name, text) }
+
+    fun importMitmModuleFromUri(uri: Uri) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(mitmModulesBusy = true) }
+            val (name, text) = withContext(Dispatchers.IO) {
+                val resolver = getApplication<Application>().contentResolver
+                val displayName = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) c.getString(0) else null
+                }.orEmpty()
+                    .removeSuffix(".sgmodule")
+                    .removeSuffix(".plugin")
+                    .removeSuffix(".stoverride")
+                    .removeSuffix(".txt")
+                val body = resolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+                displayName to body
+            }
+            if (text.isBlank()) {
+                _uiState.update { it.copy(mitmModulesBusy = false, snackbarMessage = "所选模块文件为空") }
+                return@launch
+            }
+            val res = repository.installMitmModuleText(name, text)
+            inParallel(::refreshMitmModules, ::refreshMitmState)
+            _uiState.update { it.copy(mitmModulesBusy = false, snackbarMessage = res.message) }
+        }
+    }
+
+    fun setMitmModuleEnabled(name: String, enabled: Boolean) =
+        runModuleAction { repository.setMitmModuleEnabled(name, enabled) }
+
+    fun updateMitmModule(name: String) =
+        runModuleAction { repository.updateMitmModule(name) }
+
+    fun deleteMitmModule(name: String) =
+        runModuleAction { repository.deleteMitmModule(name) }
 
     fun openDnsManager() {
         _uiState.update { it.copy(overlay = OverlayScreen.DnsManager) }
@@ -592,9 +745,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openNodeEditor(originalName: String?, initialYamlMode: Boolean = false) {
+        val returnTo = _uiState.value.overlay
         _uiState.update {
             it.copy(
-                overlay = OverlayScreen.NodeEditor(originalName, initialYamlMode),
+                overlay = OverlayScreen.NodeEditor(originalName, initialYamlMode, returnTo = returnTo),
                 nodeEditLoading = true,
                 nodeSaveError = null,
                 nodeEditData = NodeEditData(

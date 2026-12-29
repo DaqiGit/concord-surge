@@ -1,6 +1,11 @@
 package io.concordsurge.ui
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,60 +20,60 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material.icons.outlined.ArrowDownward
-import androidx.compose.material.icons.outlined.ArrowUpward
-import androidx.compose.material.icons.outlined.Bolt
-import androidx.compose.material.icons.outlined.Description
-import androidx.compose.material.icons.outlined.Dns
-import androidx.compose.material.icons.outlined.EditNote
-import androidx.compose.material.icons.outlined.FileOpen
-import androidx.compose.material.icons.outlined.FolderCopy
-import androidx.compose.material.icons.outlined.Memory
-import androidx.compose.material.icons.outlined.Shield
-import androidx.compose.material.icons.outlined.SwapVert
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.layout
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.offset
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.concordsurge.shared.model.ProxyMode
 import io.concordsurge.shared.model.TrafficSnapshot
 import io.concordsurge.shared.model.VpnRunState
-import io.concordsurge.ui.theme.LockSlash
+import io.concordsurge.ui.theme.SurgePalette
 import kotlinx.coroutines.flow.StateFlow
+import kotlin.math.max
 
-/** The flows tick by themselves; only the card that shows one collects it. */
+/**
+ * Surge 6 for iOS Home screen:
+ * ambient deep-navy canvas, Surge logo + floating status pill, Activity mirrored bar waveform card,
+ * Network card with inline Outbound dropdown & link path, and compact 2-column Memory / DNS cards.
+ */
 @Composable
 fun DashboardScreen(
     state: MainUiState,
     traffic: StateFlow<TrafficSnapshot>,
+    trafficHistory: StateFlow<List<TrafficSample>>,
     memory: StateFlow<MemoryUsage>,
     counts: StateFlow<ActivityCounts>,
     onToggleVpn: () -> Unit,
-    onImportYaml: () -> Unit,
-    onOpenEditor: () -> Unit,
     onOpenProfilesManager: () -> Unit,
     onSelectMode: (ProxyMode) -> Unit,
     onReleaseMemory: () -> Unit,
-    onToggleMitmCapture: (Boolean) -> Unit,
-    onOpenMitmManager: () -> Unit,
-    onToggleLocalProxy: (Boolean) -> Unit,
+    onClearDnsCache: () -> Unit,
     onShowAllWarnings: () -> Unit,
     onOpenNotificationSettings: () -> Unit,
     onDisableBatteryOptimization: () -> Unit,
@@ -76,35 +81,79 @@ fun DashboardScreen(
     onDismissBatteryHint: () -> Unit,
     onJumpToTab: (AppTab) -> Unit,
 ) {
-    SurgeTabPage {
+    val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val ambientBg = if (dark) {
+        Brush.radialGradient(
+            colors = listOf(Color(0xFF10253A), Color(0xFF0A111C), Color(0xFF04060A)),
+            center = Offset(900f, 120f),
+            radius = 1500f,
+        )
+    } else {
+        Brush.verticalGradient(listOf(Color(0xFFEAF0F7), Color(0xFFF2F2F7)))
+    }
+
+    Box(modifier = Modifier.fillMaxSize().background(ambientBg)) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = ListBottomPadding),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = ListBottomPadding),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             item(key = "header") {
-                // The header brings its own margins, which the cards get from the list.
-                SurgeLargeHeader(title = "首页", modifier = Modifier.bleed(16.dp)) {
-                    SurgeCircleButton(Icons.Outlined.FolderCopy, "配置与订阅", onOpenProfilesManager)
+                SurgeHomeHeader(state = state, onToggleVpn = onToggleVpn)
+            }
+
+            state.status.lastError?.takeIf { it.isNotBlank() }?.let { error ->
+                item(key = "vpn_error") {
+                    NoticeCard(
+                        icon = Icons.Outlined.ErrorOutline,
+                        title = "运行异常",
+                        color = MaterialTheme.colorScheme.error,
+                    ) {
+                        Text(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    }
                 }
             }
-            item(key = "control") {
-                SurgeCardSurface(glow = SurgeTints.Green.takeIf { state.status.state == VpnRunState.RUNNING }) {
-                    VpnSection(state, onToggleVpn)
-                    SurgeIndentedDivider(start = 16.dp)
-                    LocalProxySection(state.status, state.ipcConnected, onToggleLocalProxy)
-                }
-            }
-            item(key = "mode") {
-                SurgePillSegments(
-                    options = ProxyMode.entries,
-                    selected = state.status.mode,
-                    label = ProxyMode::label,
-                    enabled = state.ipcConnected,
-                    onSelect = onSelectMode,
+
+            item(key = "activity") {
+                SurgeActivityCard(
+                    trafficFlow = traffic,
+                    historyFlow = trafficHistory,
+                    countsFlow = counts,
+                    dark = dark,
+                    onOpenRequests = { onJumpToTab(AppTab.REQUESTS) },
                 )
             }
-            item(key = "profile") { ProfileCard(state, onOpenProfilesManager, onImportYaml, onOpenEditor) }
+
+            item(key = "network") {
+                SurgeNetworkCard(
+                    state = state,
+                    dark = dark,
+                    onSelectMode = onSelectMode,
+                    onOpenProfiles = onOpenProfilesManager,
+                )
+            }
+
+            item(key = "bottom_tiles") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    CompactMemoryCard(
+                        flow = memory,
+                        dark = dark,
+                        onRelease = onReleaseMemory,
+                        modifier = Modifier.weight(1f),
+                    )
+                    CompactDnsCard(
+                        countsFlow = counts,
+                        memoryFlow = memory,
+                        dark = dark,
+                        onOpenDns = { onJumpToTab(AppTab.DNS) },
+                        onClearDns = onClearDnsCache,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
 
             val warnings = state.allWarnings ?: state.status.warnings
             if (warnings.isNotEmpty()) {
@@ -115,256 +164,308 @@ fun DashboardScreen(
             if (!state.notificationsEnabled) {
                 item(key = "notifications") { NotificationsOffCard(onOpenSettings = onOpenNotificationSettings) }
             }
-            item(key = "traffic") { TrafficCard(traffic) }
-            item(key = "activity") { ActivityCard(counts, onJumpToTab) }
+            if (state.status.engine.faults.isNotEmpty()) {
+                item(key = "engine_faults") { EngineFaultsBanner(state) }
+            }
             if (!state.batteryUnrestricted && !state.batteryHintDismissed) {
                 item(key = "battery") {
                     BatteryHintCard(onDisableBatteryOptimization, onOpenAppDetails, onDismissBatteryHint)
                 }
             }
-            item(key = "mitm") { MitmCard(state, onOpenMitmManager, onToggleMitmCapture) }
-            item(key = "memory") { MemoryCard(memory, onReleaseMemory) }
         }
     }
 }
 
-/** Wider than the list allows by [margin] on both sides. */
-private fun Modifier.bleed(margin: Dp) = layout { measurable, constraints ->
-    val extra = margin.roundToPx() * 2
-    val placeable = measurable.measure(constraints.offset(horizontal = extra))
-    layout(constraints.maxWidth, placeable.height) { placeable.place(-extra / 2, 0) }
+/** Surge 6 translucent glass card container used on the Home screen. */
+@Composable
+private fun SurgeHomeGlassCard(
+    dark: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null,
+    content: @Composable () -> Unit,
+) {
+    val shape = RoundedCornerShape(22.dp)
+    val bg = if (dark) Color(0xFF1C222E).copy(alpha = 0.72f) else Color.White.copy(alpha = 0.92f)
+    val borderColor = if (dark) Color.White.copy(alpha = 0.11f) else Color.Black.copy(alpha = 0.06f)
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(bg)
+            .border(BorderStroke(0.75.dp, borderColor), shape)
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
+    ) {
+        content()
+    }
 }
 
+/** Left: Surge colorful waveform logo + "Surge". Right: floating glass status pill ("● 运行中"). */
 @Composable
-private fun VpnSection(state: MainUiState, onToggleVpn: () -> Unit) {
+private fun SurgeHomeHeader(
+    state: MainUiState,
+    onToggleVpn: () -> Unit,
+) {
     val vpn = state.status.state
     val busy = vpn == VpnRunState.STARTING || vpn == VpnRunState.STOPPING
-    val running = vpn == VpnRunState.RUNNING
-    Column(modifier = Modifier.padding(16.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier.size(48.dp).background(
-                    shape = CircleShape,
-                    color = when (vpn) {
-                        VpnRunState.RUNNING -> SurgeTints.Green
-                        VpnRunState.ERROR -> MaterialTheme.colorScheme.error
-                        VpnRunState.STARTING, VpnRunState.STOPPING -> MaterialTheme.colorScheme.tertiary
-                        VpnRunState.STOPPED -> MaterialTheme.colorScheme.surfaceContainerHighest
-                    },
-                ),
+    val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val dotColor by animateColorAsState(
+        when (vpn) {
+            VpnRunState.RUNNING -> SurgePalette.green
+            VpnRunState.ERROR -> MaterialTheme.colorScheme.error
+            VpnRunState.STARTING, VpnRunState.STOPPING -> SurgePalette.amber
+            VpnRunState.STOPPED -> MaterialTheme.colorScheme.outline
+        },
+        label = "homeDot",
+    )
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        SurgeWaveLogo(modifier = Modifier.size(width = 24.dp, height = 22.dp))
+        Spacer(Modifier.width(10.dp))
+        Text(
+            text = "Surge",
+            fontSize = 30.sp,
+            lineHeight = 36.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = (-0.5).sp,
+            modifier = Modifier.weight(1f),
+        )
+        Surface(
+            onClick = onToggleVpn,
+            enabled = state.ipcConnected && !busy,
+            shape = CircleShape,
+            color = if (dark) Color(0xFF1F2633).copy(alpha = 0.88f) else Color.White,
+            border = BorderStroke(
+                0.75.dp,
+                if (dark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.08f),
+            ),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(
-                    if (running) Icons.Filled.Shield else Icons.Outlined.Shield,
-                    contentDescription = null,
-                    tint = if (vpn == VpnRunState.STOPPED) MaterialTheme.colorScheme.onSurfaceVariant else Color.White,
-                    modifier = Modifier.size(26.dp),
-                )
-            }
-            Spacer(Modifier.width(14.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = when (vpn) {
-                        VpnRunState.RUNNING -> "VPN 运行中"
-                        VpnRunState.STARTING -> "VPN 启动中…"
-                        VpnRunState.STOPPING -> "VPN 正在停止…"
-                        VpnRunState.ERROR -> "VPN 启动异常"
-                        VpnRunState.STOPPED -> "VPN 未启动"
-                    },
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
-                )
+                Box(Modifier.size(8.dp).background(dotColor, CircleShape))
                 Text(
                     text = when {
-                        !state.ipcConnected -> "正在连接核心服务…"
-                        running -> "${state.status.mode.label}模式，已接管系统流量"
-                        else -> "启动后接管系统流量"
+                        !state.ipcConnected -> "连接中"
+                        vpn == VpnRunState.RUNNING -> "运行中"
+                        vpn == VpnRunState.STARTING -> "启动中"
+                        vpn == VpnRunState.STOPPING -> "停止中"
+                        vpn == VpnRunState.ERROR -> "异常"
+                        else -> "未启动"
                     },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
                 )
             }
-            Spacer(Modifier.width(12.dp))
-            val stop = running || vpn == VpnRunState.STOPPING
-            Button(
-                onClick = onToggleVpn,
-                enabled = state.ipcConnected && !busy,
-                shape = CircleShape,
-                colors = if (stop) {
-                    ButtonDefaults.buttonColors(
-                        containerColor = SurgeTints.Green.copy(alpha = 0.22f),
-                        contentColor = MaterialTheme.colorScheme.secondary,
-                    )
-                } else {
-                    // Dark text: white is hard to read on this green.
-                    ButtonDefaults.buttonColors(containerColor = SurgeTints.Green, contentColor = Color(0xFF00210B))
-                },
-                contentPadding = PaddingValues(horizontal = 22.dp, vertical = 12.dp),
-            ) {
-                Text(if (stop) "停止" else "启动", fontWeight = FontWeight.Bold)
-            }
         }
-        state.status.lastError?.takeIf { it.isNotBlank() }?.let { error ->
-            Spacer(Modifier.height(10.dp))
-            Text(
-                text = error,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error,
-                maxLines = 4,
-                overflow = TextOverflow.Ellipsis,
+    }
+}
+
+/** Surge's 5-bar gradient waveform logo mark. */
+@Composable
+private fun SurgeWaveLogo(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val barColors = listOf(
+            Color(0xFFA855F7),
+            Color(0xFFEC4899),
+            Color(0xFF818CF8),
+            Color(0xFF38BDF8),
+            Color(0xFF60A5FA),
+        )
+        val heights = listOf(0.35f, 0.58f, 0.92f, 0.72f, 0.42f)
+        val barW = size.width / 8.5f
+        val gap = (size.width - barW * 5) / 4f
+        barColors.forEachIndexed { idx, color ->
+            val bh = size.height * heights[idx]
+            val x = idx * (barW + gap)
+            val y = (size.height - bh) / 2f
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(x, y),
+                size = Size(barW, bh),
+                cornerRadius = CornerRadius(barW / 2f, barW / 2f),
             )
         }
     }
 }
 
+/**
+ * Signature Surge 6 iOS Activity card:
+ * Download (blue) / Upload (orange), bidirectional mirrored bar waveform,
+ * -60s / peak / now scale, and Requests / Traffic / Connections counters.
+ */
 @Composable
-private fun ProfileCard(state: MainUiState, onOpen: () -> Unit, onImport: () -> Unit, onEdit: () -> Unit) {
-    SurgeCardSurface(onClick = onOpen) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            SurgeRowBadgeIcon(Icons.Outlined.Description, SurgeTints.Indigo)
-            Spacer(Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
+private fun SurgeActivityCard(
+    trafficFlow: StateFlow<TrafficSnapshot>,
+    historyFlow: StateFlow<List<TrafficSample>>,
+    countsFlow: StateFlow<ActivityCounts>,
+    dark: Boolean,
+    onOpenRequests: () -> Unit,
+) {
+    val traffic by trafficFlow.collectAsStateWithLifecycle()
+    val history by historyFlow.collectAsStateWithLifecycle()
+    val counts by countsFlow.collectAsStateWithLifecycle()
+
+    val peakDown = remember(history) { history.maxOfOrNull { it.downBps } ?: 0L }
+    val peakUp = remember(history) { history.maxOfOrNull { it.upBps } ?: 0L }
+    val downloadBlue = Color(0xFF2EA8FF)
+    val uploadOrange = Color(0xFFFF9F0A)
+
+    SurgeHomeGlassCard(dark = dark, onClick = onOpenRequests) {
+        Column(modifier = Modifier.fillMaxWidth().padding(18.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = "当前配置 · ${Formatters.formatBytes(state.profileMeta.sizeBytes)}",
-                    style = MaterialTheme.typography.bodySmall,
+                    text = "活动",
+                    style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(
-                    text = state.status.profileName,
-                    style = MaterialTheme.typography.bodyLarge,
                     fontWeight = FontWeight.SemiBold,
-                    maxLines = 2,
+                )
+                Spacer(Modifier.width(2.dp))
+                SurgeChevron()
+            }
+
+            Spacer(Modifier.height(14.dp))
+
+            Row(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "↓ 下载",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = downloadBlue,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = Formatters.formatRate(traffic.downBps),
+                        fontSize = 24.sp,
+                        lineHeight = 30.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "↑ 上传",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = uploadOrange,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = Formatters.formatRate(traffic.upBps),
+                        fontSize = 24.sp,
+                        lineHeight = 30.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+
+            MirroredTrafficBarChart(
+                samples = history,
+                downColor = downloadBlue,
+                upColor = uploadOrange,
+                modifier = Modifier.fillMaxWidth().height(74.dp),
+            )
+
+            Spacer(Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("-60 s", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    text = "峰值 ↓ ${Formatters.formatRate(peakDown)} ↑ ${Formatters.formatRate(peakUp)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                Text("现在", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            Spacer(Modifier.width(8.dp))
-            SurgeCircleActionButton(Icons.Outlined.FileOpen, "导入配置文件", onImport)
-            SurgeCircleActionButton(Icons.Outlined.EditNote, "编辑配置", onEdit)
-        }
-    }
-}
 
-@Composable
-private fun TrafficCard(flow: StateFlow<TrafficSnapshot>) {
-    val traffic by flow.collectAsStateWithLifecycle()
-    SurgeCardSurface {
-        Row(modifier = Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            RateBlock("上传", Icons.Outlined.ArrowUpward, SurgeTints.Green, traffic.upBps, traffic.totalUp, Modifier.weight(1f))
-            RateBlock("下载", Icons.Outlined.ArrowDownward, SurgeTints.Blue, traffic.downBps, traffic.totalDown, Modifier.weight(1f))
-        }
-    }
-}
+            Spacer(Modifier.height(12.dp))
+            ThinDivider()
+            Spacer(Modifier.height(12.dp))
 
-@Composable
-private fun RateBlock(label: String, icon: ImageVector, tint: Color, bps: Long, total: Long, modifier: Modifier) {
-    Column(modifier = modifier) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            SurgeRowBadgeIcon(icon, tint, size = 28.dp)
-            Spacer(Modifier.width(10.dp))
-            Text(label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        Spacer(Modifier.height(8.dp))
-        MetricValue(value = Formatters.formatRate(bps), sub = "累计 ${Formatters.formatBytes(total)}")
-    }
-}
-
-@Composable
-private fun ActivityCard(flow: StateFlow<ActivityCounts>, onJumpToTab: (AppTab) -> Unit) {
-    val counts by flow.collectAsStateWithLifecycle()
-    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        CountTile("活跃连接", Icons.Outlined.Bolt, SurgeTints.Orange, counts.active, Modifier.weight(1f)) { onJumpToTab(AppTab.REQUESTS) }
-        CountTile("最近请求", Icons.Outlined.SwapVert, SurgeTints.Blue, counts.requests, Modifier.weight(1f)) { onJumpToTab(AppTab.REQUESTS) }
-        CountTile("DNS 查询", Icons.Outlined.Dns, SurgeTints.Purple, counts.dns, Modifier.weight(1f)) { onJumpToTab(AppTab.DNS) }
-    }
-}
-
-@Composable
-private fun CountTile(title: String, icon: ImageVector, tint: Color, count: Int, modifier: Modifier, onClick: () -> Unit) {
-    SurgeCardSurface(modifier = modifier, onClick = onClick) {
-        Column(modifier = Modifier.padding(14.dp)) {
-            SurgeRowBadgeIcon(icon, tint, size = 28.dp)
-            Spacer(Modifier.height(10.dp))
-            Text(
-                text = count.toString(),
-                style = MaterialTheme.typography.titleLarge,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Text(
-                text = title,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-    }
-}
-
-@Composable
-private fun MitmCard(state: MainUiState, onOpen: () -> Unit, onToggleCapture: (Boolean) -> Unit) {
-    SurgeCardSurface {
-        SurgeListRow(
-            title = "记录 MITM 抓包",
-            icon = LockSlash,
-            tint = SurgeTints.Pink,
-            summary = when {
-                !state.mitmConfig.enable -> "MITM 未启用，点按进入设置"
-                !state.status.mitmTrusted -> "需要先安装并信任 CA 证书"
-                else -> "MITM 已启用，证书已信任"
-            },
-            onClick = onOpen,
-        ) {
-            SurgeIosSwitch(
-                checked = state.status.mitmCapture,
-                onCheckedChange = onToggleCapture,
-                enabled = state.ipcConnected,
-                label = "记录 MITM 抓包",
-            )
-        }
-    }
-}
-
-@Composable
-private fun MemoryCard(flow: StateFlow<MemoryUsage>, onRelease: () -> Unit) {
-    val usage by flow.collectAsStateWithLifecycle()
-    val core = usage.core
-    SurgeCardSurface {
-        SurgeCardHeader("内存占用", Icons.Outlined.Memory, SurgeTints.Teal) { SurgePillButton("释放", onRelease) }
-        SurgeIndentedDivider(start = 16.dp)
-        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                MetricBlock(
-                    label = "核心进程",
-                    value = Formatters.formatKbAsMb(core.corePssKb),
-                    sub = "私有 ${Formatters.formatKbAsMb(core.corePrivateDirtyKb)}",
-                    modifier = Modifier.weight(1f),
-                )
-                MetricBlock(
-                    label = "界面进程",
-                    value = Formatters.formatKbAsMb(usage.appPssKb),
-                    sub = "后台可回收",
-                    modifier = Modifier.weight(1f),
-                )
-                MetricBlock(
-                    label = "核心 RSS",
-                    value = Formatters.formatBytesAsMb(core.coreRssBytes),
-                    sub = core.dnsCacheEntries?.let { "DNS 缓存 $it" } ?: "含共享页",
-                    modifier = Modifier.weight(1f),
-                )
+            Row(modifier = Modifier.fillMaxWidth()) {
+                ActivityFooterStat("请求", counts.requests.toString(), Modifier.weight(1f))
+                ActivityFooterStat("流量", Formatters.formatBytes(traffic.totalUp + traffic.totalDown), Modifier.weight(1f))
+                ActivityFooterStat("连接", counts.active.toString(), Modifier.weight(1f))
             }
         }
     }
 }
 
+/** Surge 6 bidirectional mirrored bar waveform: blue bars up (download), orange bars down (upload). */
 @Composable
-private fun MetricBlock(
-    label: String,
-    value: String,
-    sub: String,
+private fun MirroredTrafficBarChart(
+    samples: List<TrafficSample>,
+    downColor: Color,
+    upColor: Color,
     modifier: Modifier = Modifier,
 ) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        if (w <= 0f || h <= 0f || samples.isEmpty()) return@Canvas
+
+        val count = samples.size
+        val centerY = h * 0.54f
+        val gap = 2.dp.toPx()
+        val barW = max(1.8.dp.toPx(), (w - gap * (count - 1)) / count)
+        val radius = CornerRadius(barW / 2f, barW / 2f)
+
+        var maxDown = 2048L
+        var maxUp = 2048L
+        for (s in samples) {
+            if (s.downBps > maxDown) maxDown = s.downBps
+            if (s.upBps > maxUp) maxUp = s.upBps
+        }
+        val maxUpH = centerY - 3.dp.toPx()
+        val maxDownH = (h - centerY) - 3.dp.toPx()
+        val minBar = 2.5.dp.toPx()
+
+        samples.forEachIndexed { idx, sample ->
+            val x = idx * (barW + gap)
+            val downRatio = (sample.downBps.toFloat() / maxDown.toFloat()).coerceIn(0f, 1f)
+            val upRatio = (sample.upBps.toFloat() / maxUp.toFloat()).coerceIn(0f, 1f)
+
+            val blueH = if (sample.downBps > 0L) max(minBar, downRatio * maxUpH) else minBar
+            val orangeH = if (sample.upBps > 0L) max(minBar, upRatio * maxDownH) else minBar
+
+            val blueAlpha = if (sample.downBps > 0L) 0.92f else 0.36f
+            val orangeAlpha = if (sample.upBps > 0L) 0.90f else 0.36f
+
+            // Download bar (upward from center)
+            drawRoundRect(
+                color = downColor.copy(alpha = blueAlpha),
+                topLeft = Offset(x, centerY - 1.dp.toPx() - blueH),
+                size = Size(barW, blueH),
+                cornerRadius = radius,
+            )
+            // Upload bar (downward from center)
+            drawRoundRect(
+                color = upColor.copy(alpha = orangeAlpha),
+                topLeft = Offset(x, centerY + 1.dp.toPx()),
+                size = Size(barW, orangeH),
+                cornerRadius = radius,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ActivityFooterStat(label: String, value: String, modifier: Modifier = Modifier) {
     Column(modifier = modifier) {
         Text(
             text = label,
@@ -372,26 +473,280 @@ private fun MetricBlock(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(Modifier.height(2.dp))
-        MetricValue(value, sub)
+        Text(
+            text = value,
+            style = MaterialTheme.typography.titleLarge,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/** Surge 6 Network card with IPv4/IPv6 badges, Outbound mode dropdown, and visual link bar. */
+@Composable
+private fun SurgeNetworkCard(
+    state: MainUiState,
+    dark: Boolean,
+    onSelectMode: (ProxyMode) -> Unit,
+    onOpenProfiles: () -> Unit,
+) {
+    var modeMenuOpen by remember { mutableStateOf(false) }
+    val running = state.status.state == VpnRunState.RUNNING
+    val localPort = state.status.engine.listeners.firstOrNull()?.address
+
+    SurgeHomeGlassCard(dark = dark) {
+        Column(modifier = Modifier.fillMaxWidth().padding(18.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "网络",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(Modifier.width(8.dp))
+                MiniTag("IPv4", MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.width(5.dp))
+                MiniTag("IPv6", MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.weight(1f))
+                Icon(
+                    Icons.Rounded.Refresh,
+                    contentDescription = "配置",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(19.dp).clickable(onClick = onOpenProfiles),
+                )
+            }
+
+            Spacer(Modifier.height(12.dp))
+
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onOpenProfiles),
+                ) {
+                    Text("配置", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = state.status.profileName,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Box(modifier = Modifier.weight(1f)) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(enabled = state.ipcConnected) { modeMenuOpen = true },
+                    ) {
+                        Text("出站", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Spacer(Modifier.height(2.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = state.status.mode.label,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                            )
+                            Icon(
+                                Icons.Rounded.KeyboardArrowDown,
+                                contentDescription = "切换出站模式",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                    ConcordMenu(expanded = modeMenuOpen, onDismissRequest = { modeMenuOpen = false }) {
+                        ProxyMode.entries.forEach { mode ->
+                            DropdownMenuItem(
+                                text = { Text(mode.label) },
+                                trailingIcon = if (mode == state.status.mode) {
+                                    { Icon(Icons.Rounded.Check, contentDescription = null, tint = MaterialTheme.colorScheme.primary) }
+                                } else {
+                                    null
+                                },
+                                onClick = {
+                                    modeMenuOpen = false
+                                    onSelectMode(mode)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(14.dp))
+
+            // Surge 6 visual network path indicator (Device -> Core -> Outbound)
+            NetworkPathBar(active = running, modifier = Modifier.fillMaxWidth().height(16.dp))
+
+            Spacer(Modifier.height(4.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("设备", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    if (running) "核心接管中" else "未接管",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(state.status.mode.label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+
+            Spacer(Modifier.height(12.dp))
+            ThinDivider()
+            Spacer(Modifier.height(10.dp))
+
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(
+                    text = "本地端口 ${localPort ?: "未开启"}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = if (state.mitmConfig.enable) "MITM 已启用" else "MITM 未启用",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
     }
 }
 
 @Composable
-private fun MetricValue(value: String, sub: String) {
-    Column {
-        Text(
-            text = value,
-            style = MaterialTheme.typography.titleMedium,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
+private fun NetworkPathBar(active: Boolean, modifier: Modifier = Modifier) {
+    val lineStart = if (active) Color(0xFF34D399) else Color(0xFF636366)
+    val lineEnd = if (active) Color(0xFF0A84FF) else Color(0xFF48484A)
+    Canvas(modifier = modifier) {
+        val cy = size.height / 2f
+        val r = 5.dp.toPx()
+        val midX = size.width * 0.36f
+        val endX = size.width - r
+        drawLine(
+            brush = Brush.horizontalGradient(listOf(lineStart, lineEnd)),
+            start = Offset(r, cy),
+            end = Offset(endX, cy),
+            strokeWidth = 2.dp.toPx(),
         )
-        Text(
-            text = sub,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        drawCircle(Color.White, radius = r, center = Offset(r, cy))
+        drawCircle(Color(0xFF141B26), radius = r, center = Offset(midX, cy))
+        drawCircle(lineStart, radius = r - 1.5.dp.toPx(), center = Offset(midX, cy))
+        drawCircle(Color(0xFF141B26), radius = r, center = Offset(endX, cy))
+        drawCircle(lineEnd, radius = r - 1.5.dp.toPx(), center = Offset(endX, cy))
+    }
+}
+
+@Composable
+private fun CompactMemoryCard(
+    flow: StateFlow<MemoryUsage>,
+    dark: Boolean,
+    onRelease: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val usage by flow.collectAsStateWithLifecycle()
+    SurgeHomeGlassCard(dark = dark, modifier = modifier) {
+        Column(modifier = Modifier.fillMaxWidth().padding(14.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "内存",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = "释放",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.clip(CircleShape).clickable(onClick = onRelease).padding(horizontal = 4.dp, vertical = 2.dp),
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = Formatters.formatKbAsMb(usage.core.corePssKb),
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = "核心 · 界面 ${Formatters.formatKbAsMb(usage.appPssKb)}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun CompactDnsCard(
+    countsFlow: StateFlow<ActivityCounts>,
+    memoryFlow: StateFlow<MemoryUsage>,
+    dark: Boolean,
+    onOpenDns: () -> Unit,
+    onClearDns: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val counts by countsFlow.collectAsStateWithLifecycle()
+    val usage by memoryFlow.collectAsStateWithLifecycle()
+    SurgeHomeGlassCard(dark = dark, modifier = modifier, onClick = onOpenDns) {
+        Column(modifier = Modifier.fillMaxWidth().padding(14.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "DNS",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    SurgeChevron()
+                }
+                Text(
+                    text = "清空",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.clip(CircleShape).clickable(onClick = onClearDns).padding(horizontal = 4.dp, vertical = 2.dp),
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = "${counts.dns}",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = usage.core.dnsCacheEntries?.let { "最近查询 · 缓存 $it" } ?: "最近查询记录",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun EngineFaultsBanner(state: MainUiState) {
+    NoticeCard(
+        icon = Icons.Outlined.ErrorOutline,
+        title = "本地服务异常",
+        color = MaterialTheme.colorScheme.error,
+    ) {
+        state.status.engine.faults.forEach { fault ->
+            Text(
+                text = "${fault.title}：${fault.reasonText}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
     }
 }

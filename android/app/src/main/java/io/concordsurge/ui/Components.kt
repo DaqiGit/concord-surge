@@ -126,7 +126,7 @@ import io.concordsurge.ui.theme.SurgePalette
 import io.concordsurge.ui.theme.extraColors
 
 /** Room the floating tab bar needs below the last item of a tab, without the system's own bar. */
-val SurgeBottomBarPadding = 104.dp
+val SurgeBottomBarPadding = 100.dp
 
 /** Set by the shell of the tabs, whose pages scroll on behind the floating bar. */
 val LocalListBottomPadding = staticCompositionLocalOf { 28.dp }
@@ -226,7 +226,7 @@ fun SectionCard(
 
 @Composable
 fun ThinDivider(modifier: Modifier = Modifier) =
-    HorizontalDivider(modifier = modifier, thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
+    HorizontalDivider(modifier = modifier, thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
 
 @Composable
 fun MiniTag(text: String, color: Color, modifier: Modifier = Modifier) {
@@ -732,22 +732,20 @@ fun SheetRow(icon: ImageVector, title: String, summary: String, onClick: () -> U
 
 // ---- Surge style: large titles, grouped lists and glass ----
 
-/** The title of a tab, with room for [SurgeCircleButton]s on the right. */
+/** The title of a tab, with generous iOS 26 top breathing room. */
 @Composable
 fun SurgeLargeHeader(title: String, modifier: Modifier = Modifier, actions: @Composable RowScope.() -> Unit = {}) {
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = 76.dp)
-            .padding(start = 20.dp, end = 16.dp, top = 16.dp, bottom = 10.dp),
+            .heightIn(min = 72.dp)
+            .padding(start = 20.dp, end = 16.dp, top = 20.dp, bottom = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             text = title,
-            fontSize = 32.sp,
-            lineHeight = 40.sp,
-            fontWeight = FontWeight.Bold,
+            style = MaterialTheme.typography.displaySmall,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f).semantics { heading() },
@@ -761,9 +759,9 @@ private fun glassFill(): Brush = MaterialTheme.extraColors.run { Brush.verticalG
 
 @Composable
 private fun glassEdge(): BorderStroke =
-    MaterialTheme.extraColors.run { BorderStroke(1.dp, Brush.verticalGradient(listOf(glassEdgeTop, glassEdgeBottom))) }
+    MaterialTheme.extraColors.run { BorderStroke(0.85.dp, Brush.verticalGradient(listOf(glassEdgeTop, glassEdgeBottom))) }
 
-/** A round button of glass, or solid blue for the main action of a page. */
+/** A crisp iOS nav-bar circular button (36 dp visual circle inside a 44 dp touch target). */
 @Composable
 fun SurgeCircleButton(
     icon: ImageVector,
@@ -778,7 +776,7 @@ fun SurgeCircleButton(
         contentAlignment = Alignment.Center,
         modifier = modifier
             .minimumInteractiveComponentSize()
-            .size(42.dp)
+            .size(36.dp)
             .alpha(if (enabled) 1f else 0.4f)
             .clip(CircleShape)
             .then(
@@ -794,7 +792,7 @@ fun SurgeCircleButton(
             icon,
             contentDescription = contentDescription,
             tint = tint,
-            modifier = Modifier.size(22.dp),
+            modifier = Modifier.size(19.dp),
         )
     }
 }
@@ -822,21 +820,32 @@ fun SurgeInsetGroup(
     }
 }
 
-/** A white icon on a coloured square. Without an [endColor] the square gets slightly lighter to one corner. */
+/** A jewel-like iOS 26 squircle icon tile with diagonal specular gradient and subtle glass rim. */
 @Composable
 fun SurgeIconTile(
     icon: ImageVector,
     color: Color,
     modifier: Modifier = Modifier,
-    endColor: Color = lerp(color, Color.White, 0.18f),
-    size: Dp = 30.dp,
+    endColor: Color = lerp(color, Color.Black, 0.16f),
+    size: Dp = 34.dp,
     shape: Shape = ConcordShapes.icon,
 ) {
+    val highlight = lerp(color, Color.White, 0.24f)
     Box(
         contentAlignment = Alignment.Center,
-        modifier = modifier.size(size).clip(shape).background(Brush.linearGradient(listOf(color, endColor))),
+        modifier = modifier
+            .size(size)
+            .clip(shape)
+            .background(Brush.linearGradient(listOf(highlight, color, endColor)))
+            .border(
+                BorderStroke(
+                    0.6.dp,
+                    Brush.linearGradient(listOf(Color.White.copy(alpha = 0.34f), Color.White.copy(alpha = 0.04f))),
+                ),
+                shape,
+            ),
     ) {
-        Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(size * 0.64f))
+        Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(size * 0.58f))
     }
 }
 
@@ -851,7 +860,7 @@ fun SurgeGroupedRow(
     modifier: Modifier = Modifier,
     icon: ImageVector? = null,
     iconColor: Color = SurgePalette.blue,
-    iconEndColor: Color = lerp(iconColor, Color.White, 0.18f),
+    iconEndColor: Color = lerp(iconColor, Color.Black, 0.16f),
     subtitle: String? = null,
     value: String = "",
     enabled: Boolean = true,
@@ -864,13 +873,13 @@ fun SurgeGroupedRow(
                 .fillMaxWidth()
                 .then(if (onClick != null) Modifier.clickable(enabled = enabled, onClick = onClick) else Modifier)
                 .alpha(if (enabled) 1f else 0.4f)
-                .heightIn(min = 52.dp)
-                .padding(horizontal = 16.dp, vertical = 9.dp),
+                .heightIn(min = 57.dp)
+                .padding(horizontal = 16.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (icon != null) {
                 SurgeIconTile(icon, iconColor, endColor = iconEndColor)
-                Spacer(Modifier.width(14.dp))
+                Spacer(Modifier.width(16.dp))
             }
             Column(Modifier.weight(1f)) {
                 Text(title, style = MaterialTheme.typography.bodyLarge)
@@ -896,16 +905,16 @@ fun SurgeGroupedRow(
                 Spacer(Modifier.width(12.dp))
                 trailing()
             } else if (onClick != null) {
-                Spacer(Modifier.width(4.dp))
+                Spacer(Modifier.width(6.dp))
                 Icon(
                     Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.outline,
-                    modifier = Modifier.size(22.dp),
+                    tint = MaterialTheme.colorScheme.outline.copy(alpha = 0.48f),
+                    modifier = Modifier.size(16.dp),
                 )
             }
         }
-        if (divider) ThinDivider(Modifier.padding(start = if (icon != null) 60.dp else 16.dp, end = 16.dp))
+        if (divider) ThinDivider(Modifier.padding(start = if (icon != null) 66.dp else 16.dp, end = 16.dp))
     }
 }
 
@@ -953,25 +962,31 @@ fun SurgeSwitch(
 @Immutable
 data class SurgeTab(val label: String, val icon: ImageVector)
 
-/** What is drawn behind glass can be blurred since Android 12. Before, glass is nearly opaque instead. */
+/** Android 12+ supports hardware RenderEffect blur. */
 private val CanBlur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
 
-/** Records the content in [layer], for [blurredBackdrop] to show it again. */
+/** Records page content into [layer] so the floating Liquid Glass tab bar can blur what scrolls behind it. */
 fun Modifier.recordBackdrop(layer: GraphicsLayer): Modifier = if (!CanBlur) this else drawWithContent {
     layer.record { this@drawWithContent.drawContent() }
     drawLayer(layer)
 }
 
-/** Shows the part of [backdrop] that lies behind this element, out of focus. */
+/**
+ * Hardware-blurred backdrop with a cached [BlurEffect] instance (zero per-frame allocations).
+ */
 @Composable
 private fun Modifier.blurredBackdrop(backdrop: GraphicsLayer): Modifier {
     if (!CanBlur) return this
+    val density = LocalDensity.current
+    val blurEffect = remember(density) {
+        val radius = with(density) { 22.dp.toPx() }
+        BlurEffect(radius, radius, TileMode.Clamp)
+    }
     val blurred = rememberGraphicsLayer()
     val canvas = MaterialTheme.colorScheme.background
     var origin by remember { mutableStateOf(Offset.Zero) }
     return onGloballyPositioned { origin = it.positionInRoot() }.drawBehind {
-        val radius = 18.dp.toPx()
-        blurred.renderEffect = BlurEffect(radius, radius, TileMode.Clamp)
+        blurred.renderEffect = blurEffect
         blurred.record {
             drawRect(canvas)
             translate(-origin.x, -origin.y) { drawLayer(backdrop) }
@@ -980,27 +995,31 @@ private fun Modifier.blurredBackdrop(backdrop: GraphicsLayer): Modifier {
     }
 }
 
-/** Floats above the system's navigation bar while the page, recorded in [backdrop], scrolls on behind it. */
+/**
+ * iOS 26 Liquid Glass floating capsule tab bar:
+ * real frosted backdrop blur (cached BlurEffect), crisp specular top rim,
+ * pure-white unselected icons and vivid blue selected icon inside a soft glass selection pill.
+ */
 @Composable
 fun SurgeFloatingGlassTabBar(
     tabs: List<SurgeTab>,
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
-    backdrop: GraphicsLayer,
+    backdrop: GraphicsLayer? = null,
     modifier: Modifier = Modifier,
 ) {
     BoxWithConstraints(
         modifier = modifier
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
             .navigationBarsPadding()
-            .padding(start = 20.dp, end = 20.dp, bottom = 10.dp)
-            .widthIn(max = 480.dp)
+            .padding(start = 18.dp, end = 18.dp, bottom = 10.dp)
+            .widthIn(max = 460.dp)
             .fillMaxWidth()
             .height(64.dp)
-            .shadow(16.dp, CircleShape)
+            .shadow(18.dp, CircleShape, ambientColor = Color.Black.copy(alpha = 0.36f), spotColor = Color.Black.copy(alpha = 0.45f))
             .clip(CircleShape)
-            .blurredBackdrop(backdrop)
-            .background(glassFill(), alpha = if (CanBlur) 0.74f else 1f)
+            .then(if (backdrop != null) Modifier.blurredBackdrop(backdrop) else Modifier)
+            .background(glassFill(), alpha = if (CanBlur && backdrop != null) 0.72f else 0.96f)
             .border(glassEdge(), CircleShape)
             // Keeps taps between two tabs from reaching the page below.
             .pointerInput(Unit) { detectTapGestures { } }
@@ -1009,7 +1028,7 @@ fun SurgeFloatingGlassTabBar(
         val tabWidth = maxWidth / tabs.size
         val position by animateDpAsState(
             targetValue = tabWidth * selectedIndex.coerceAtLeast(0),
-            animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
+            animationSpec = spring(dampingRatio = 0.84f, stiffness = Spring.StiffnessMedium),
             label = "tab",
         )
         if (selectedIndex >= 0) {
@@ -1018,13 +1037,28 @@ fun SurgeFloatingGlassTabBar(
                     .offset { IntOffset(position.roundToPx(), 0) }
                     .width(tabWidth)
                     .fillMaxHeight()
-                    .background(MaterialTheme.extraColors.glassSelection, CircleShape),
+                    .clip(CircleShape)
+                    .background(MaterialTheme.extraColors.glassSelection)
+                    .border(
+                        BorderStroke(
+                            0.5.dp,
+                            Brush.verticalGradient(
+                                listOf(Color.White.copy(alpha = 0.22f), Color.Transparent),
+                            ),
+                        ),
+                        CircleShape,
+                    ),
             )
         }
         Row(Modifier.fillMaxSize().selectableGroup()) {
             tabs.forEachIndexed { index, tab ->
                 val selected = index == selectedIndex
-                val color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                val iconColor = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                val textColor = if (selected) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.82f)
+                }
                 Column(
                     modifier = Modifier
                         .weight(1f)
@@ -1034,14 +1068,15 @@ fun SurgeFloatingGlassTabBar(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
-                    Icon(tab.icon, contentDescription = null, tint = color, modifier = Modifier.size(26.dp))
+                    Icon(tab.icon, contentDescription = null, tint = iconColor, modifier = Modifier.size(25.dp))
+                    Spacer(Modifier.height(1.dp))
                     Text(
                         text = tab.label,
                         // In dp, so that a large system font does not push it out of the bar.
-                        fontSize = with(LocalDensity.current) { 11.dp.toSp() },
-                        lineHeight = with(LocalDensity.current) { 14.dp.toSp() },
-                        fontWeight = FontWeight.Medium,
-                        color = color,
+                        fontSize = with(LocalDensity.current) { 10.5.dp.toSp() },
+                        lineHeight = with(LocalDensity.current) { 13.dp.toSp() },
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        color = textColor,
                         maxLines = 1,
                     )
                 }

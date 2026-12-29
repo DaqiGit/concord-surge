@@ -40,6 +40,14 @@ interface ICoreService {
     String getMitmConfigJson();
     String updateMitmConfigAndApply(boolean enable, boolean decryptTls, String caFingerprint, in String[] hostnames);
 
+    // Surge / Loon / QX / Stash MITM modules
+    LargeText listMitmModulesJson();
+    String installMitmModuleFromUrlJson(String url, String customName);
+    String installMitmModuleTextJson(String name, in LargeText text, String sourceUrl);
+    String setMitmModuleEnabledJson(String name, boolean enabled);
+    String updateMitmModuleJson(String name);
+    String deleteMitmModuleJson(String name);
+
     // Stage 3: Multi-profile & remote subscription management
     LargeText listProfilesJson();
     String createBlankProfileJson(String name);

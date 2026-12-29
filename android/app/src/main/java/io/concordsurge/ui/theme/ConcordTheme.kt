@@ -5,6 +5,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
+import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
@@ -13,7 +14,10 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import io.concordsurge.shared.model.ThemeMode
 
 /*
@@ -47,15 +51,15 @@ private val OledDark = darkColorScheme(
     onSurfaceVariant = Color(0xFF8E8E93),
     surfaceTint = Color(0xFF0A84FF),
     surfaceContainerLowest = Color(0xFF000001),
-    surfaceContainerLow = Color(0xFF121214),
-    surfaceContainer = Color(0xFF1C1C1E),
-    surfaceContainerHigh = Color(0xFF2C2C2E),
-    surfaceContainerHighest = Color(0xFF3A3A3C),
+    surfaceContainerLow = Color(0xFF101012),
+    surfaceContainer = Color(0xFF171719),
+    surfaceContainerHigh = Color(0xFF262629),
+    surfaceContainerHighest = Color(0xFF343438),
     inverseSurface = Color(0xFF3A3A3D),
     inverseOnSurface = Color(0xFFFFFFFF),
     inversePrimary = Color(0xFF6DB6FF),
     outline = Color(0xFF636366),
-    outlineVariant = Color(0x1AFFFFFF),
+    outlineVariant = Color(0x14FFFFFF),
     error = Color(0xFFFF453A),
     onError = Color(0xFFFFFFFF),
     errorContainer = Color(0xFF4A1613),
@@ -126,11 +130,11 @@ private val DarkExtras = ExtraColors(
     segmentThumb = Color(0xFF5B5B60),
     switchOn = Color(0xFF34C759),
     switchOff = Color(0xFF59595E),
-    glassTop = Color(0xF02E2E31),
-    glassBottom = Color(0xF21B1B1D),
-    glassEdgeTop = Color(0x4DFFFFFF),
-    glassEdgeBottom = Color(0x1FFFFFFF),
-    glassSelection = Color(0x80000000),
+    glassTop = Color(0xCC2C2D33),
+    glassBottom = Color(0xD618191D),
+    glassEdgeTop = Color(0x66FFFFFF),
+    glassEdgeBottom = Color(0x1AFFFFFF),
+    glassSelection = Color(0x2EFFFFFF),
 )
 
 private val LightExtras = ExtraColors(
@@ -139,11 +143,11 @@ private val LightExtras = ExtraColors(
     segmentThumb = Color(0xFFFFFFFF),
     switchOn = Color(0xFF34C759),
     switchOff = Color(0xFFD6D6DB),
-    glassTop = Color(0xF5FFFFFF),
-    glassBottom = Color(0xF2F7F7FA),
+    glassTop = Color(0xE8FFFFFF),
+    glassBottom = Color(0xE0F4F4F8),
     glassEdgeTop = Color(0xFFFFFFFF),
-    glassEdgeBottom = Color(0x1F000000),
-    glassSelection = Color(0x14000000),
+    glassEdgeBottom = Color(0x24000000),
+    glassSelection = Color(0x16000000),
 )
 
 private val LocalExtraColors = staticCompositionLocalOf { DarkExtras }
@@ -172,24 +176,97 @@ object SurgePalette {
     val mitmEnd = Color(0xFFA838A8)
 }
 
-/** The only corner sizes in the app. */
+/** The only corner sizes in the app — aligned to iOS 26 Surge inset-grouped surfaces. */
 object ConcordShapes {
-    val hero: Shape = RoundedCornerShape(24.dp)
-    val card: Shape = RoundedCornerShape(20.dp)
+    val hero: Shape = RoundedCornerShape(26.dp)
+    val card: Shape = RoundedCornerShape(26.dp)
     /** Anything that lies on a card, and banners. */
     val tile: Shape = RoundedCornerShape(14.dp)
-    /** The coloured square behind an icon. */
-    val icon: Shape = RoundedCornerShape(8.dp)
+    /** The glossy coloured squircle behind an icon (iOS 26 Settings / Surge style). */
+    val icon: Shape = RoundedCornerShape(10.dp)
     val chip: Shape = CircleShape
     val tag: Shape = RoundedCornerShape(6.dp)
 }
 
 private val MaterialShapes = Shapes(
-    extraSmall = RoundedCornerShape(12.dp),
-    small = RoundedCornerShape(12.dp),
-    medium = RoundedCornerShape(20.dp),
-    large = RoundedCornerShape(20.dp),
-    extraLarge = RoundedCornerShape(24.dp),
+    extraSmall = RoundedCornerShape(10.dp),
+    small = RoundedCornerShape(14.dp),
+    medium = RoundedCornerShape(22.dp),
+    large = RoundedCornerShape(26.dp),
+    extraLarge = RoundedCornerShape(28.dp),
+)
+
+/** Crisp iOS-proportioned typography with tighter tracking and tabular numerals for live metrics. */
+private val SurgeTypography = Typography(
+    displaySmall = TextStyle(
+        fontSize = 34.sp,
+        lineHeight = 40.sp,
+        fontWeight = FontWeight.Bold,
+        letterSpacing = (-0.6).sp,
+    ),
+    headlineSmall = TextStyle(
+        fontSize = 22.sp,
+        lineHeight = 28.sp,
+        fontWeight = FontWeight.Bold,
+        letterSpacing = (-0.3).sp,
+    ),
+    titleLarge = TextStyle(
+        fontSize = 20.sp,
+        lineHeight = 25.sp,
+        fontWeight = FontWeight.Bold,
+        letterSpacing = (-0.25).sp,
+    ),
+    titleMedium = TextStyle(
+        fontSize = 16.sp,
+        lineHeight = 21.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = (-0.15).sp,
+    ),
+    titleSmall = TextStyle(
+        fontSize = 14.sp,
+        lineHeight = 19.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = (-0.1).sp,
+    ),
+    bodyLarge = TextStyle(
+        fontSize = 16.sp,
+        lineHeight = 21.sp,
+        fontWeight = FontWeight.Normal,
+        letterSpacing = (-0.15).sp,
+    ),
+    bodyMedium = TextStyle(
+        fontSize = 14.sp,
+        lineHeight = 19.sp,
+        fontWeight = FontWeight.Normal,
+        letterSpacing = (-0.1).sp,
+    ),
+    bodySmall = TextStyle(
+        fontSize = 12.sp,
+        lineHeight = 16.sp,
+        fontWeight = FontWeight.Normal,
+        letterSpacing = 0.sp,
+    ),
+    labelLarge = TextStyle(
+        fontSize = 14.sp,
+        lineHeight = 18.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = (-0.1).sp,
+        fontFeatureSettings = "tnum",
+    ),
+    labelMedium = TextStyle(
+        fontSize = 12.sp,
+        lineHeight = 16.sp,
+        fontWeight = FontWeight.Medium,
+        letterSpacing = 0.sp,
+        fontFeatureSettings = "tnum",
+    ),
+    labelSmall = TextStyle(
+        fontSize = 11.sp,
+        lineHeight = 14.sp,
+        fontWeight = FontWeight.Medium,
+        letterSpacing = 0.1.sp,
+        fontFeatureSettings = "tnum",
+    ),
 )
 
 @Composable
@@ -205,6 +282,7 @@ fun ConcordSurgeTheme(dark: Boolean, content: @Composable () -> Unit) {
         MaterialTheme(
             colorScheme = if (dark) OledDark else CanvasLight,
             shapes = MaterialShapes,
+            typography = SurgeTypography,
             content = content,
         )
     }

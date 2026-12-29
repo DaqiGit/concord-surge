@@ -312,6 +312,26 @@ data class MitmConfigState(
 )
 
 @Serializable
+data class MitmModuleItem(
+    val name: String = "",
+    val path: String = "",
+    val enabled: Boolean = true,
+    val sourceUrl: String = "",
+    val description: String = "",
+    val author: String = "",
+    val arguments: Map<String, String> = emptyMap(),
+    val inForce: Boolean = false,
+    val problem: String? = null,
+    val hasInlineText: Boolean = false,
+)
+
+@Serializable
+data class MitmModulesOverview(
+    val modules: List<MitmModuleItem> = emptyList(),
+    val yamlParseError: String? = null,
+)
+
+@Serializable
 data class MitmActionInfo(
     val kind: String = "",
     val phase: String = "",

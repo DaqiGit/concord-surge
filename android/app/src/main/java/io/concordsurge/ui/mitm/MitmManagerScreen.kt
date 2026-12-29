@@ -468,7 +468,7 @@ private fun MitmConfigPage(
             text = if (trust.caExists) {
                 "生成新 CA 后将覆盖旧证书，之前安装的旧 CA 将立即失效，需要在系统安全设置中重新安装并信任新证书。"
             } else {
-                "将在 Concord 数据目录生成专属 RSA-2048 根证书（有效期 10 年）。"
+                "将在 Concord 数据目录生成专属 ECDSA P-256 根证书（有效期 10 年）。"
             },
             confirm = if (trust.caExists) "轮换" else "生成",
             destructive = trust.caExists,

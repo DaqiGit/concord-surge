@@ -19,6 +19,7 @@ import io.concordsurge.shared.model.Ipv6Mode
 import io.concordsurge.shared.model.MemoryBudget
 import io.concordsurge.shared.model.MemorySnapshot
 import io.concordsurge.shared.model.MitmConfigState
+import io.concordsurge.shared.model.MitmModulesOverview
 import io.concordsurge.shared.model.MitmTrustStatus
 import io.concordsurge.shared.model.NodeEditData
 import io.concordsurge.shared.model.OperationResult
@@ -212,6 +213,23 @@ class CoreIpcService : Service() {
                 hostnames = hostnames?.toList().orEmpty(),
             )
         }
+
+        override fun listMitmModulesJson() = LargeText(query(MitmModulesOverview()) { CoreRuntime.listMitmModules() })
+
+        override fun installMitmModuleFromUrlJson(url: String?, customName: String?): String =
+            operation { CoreRuntime.installMitmModuleFromUrl(url.orEmpty(), customName.orEmpty()) }
+
+        override fun installMitmModuleTextJson(name: String?, text: LargeText, sourceUrl: String?): String =
+            operation { CoreRuntime.installMitmModuleText(name.orEmpty(), text.value, sourceUrl.orEmpty()) }
+
+        override fun setMitmModuleEnabledJson(name: String?, enabled: Boolean): String =
+            operation { CoreRuntime.setMitmModuleEnabled(name.orEmpty(), enabled) }
+
+        override fun updateMitmModuleJson(name: String?): String =
+            operation { CoreRuntime.updateMitmModule(name.orEmpty()) }
+
+        override fun deleteMitmModuleJson(name: String?): String =
+            operation { CoreRuntime.deleteMitmModule(name.orEmpty()) }
 
         // ---- Profiles and subscriptions ----
 

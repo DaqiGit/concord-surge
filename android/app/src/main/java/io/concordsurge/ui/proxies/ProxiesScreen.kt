@@ -124,8 +124,11 @@ import io.concordsurge.ui.MonoText
 import io.concordsurge.ui.SearchField
 import io.concordsurge.ui.SheetRow
 import io.concordsurge.ui.SurgeCircleButton
+import io.concordsurge.ui.SurgeIndentedDivider
 import io.concordsurge.ui.SurgeLargeHeader
+import io.concordsurge.ui.SurgePillSegments
 import io.concordsurge.ui.YamlErrorBanner
+import io.concordsurge.ui.surgeGroupedRow
 import io.concordsurge.ui.theme.ConcordShapes
 import io.concordsurge.ui.theme.SurgePalette
 import io.concordsurge.ui.theme.extraColors
@@ -166,6 +169,7 @@ fun ProxiesScreen(
 
     Column(modifier = Modifier.fillMaxSize()) {
         SurgeLargeHeader("策略组") {
+            SurgeCircleButton(Icons.Outlined.CloudSync, "Providers 订阅集", onOpenProviders)
             ProxiesMenu(
                 state = state,
                 onAddNode = { onAddSheetChange(true) },
@@ -179,16 +183,13 @@ fun ProxiesScreen(
                 onOpenProviders = onOpenProviders,
             )
         }
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            ProxyPage.entries.forEach { CategoryPill(it.label, selected = page == it) { page = it } }
-            CategoryPill("Providers", selected = false, onClick = onOpenProviders)
-        }
+        SurgePillSegments(
+            options = ProxyPage.entries,
+            selected = page,
+            label = ProxyPage::label,
+            modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
+            onSelect = { page = it },
+        )
 
         overview.yamlParseError?.let { error ->
             YamlErrorBanner(error, onOpenEditor, Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp))
@@ -367,35 +368,6 @@ private fun ProxiesMenu(
 }
 
 @Composable
-private fun CategoryPill(text: String, selected: Boolean, onClick: () -> Unit) {
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = Modifier
-            .height(44.dp)
-            .clip(ConcordShapes.chip)
-            .then(
-                if (selected) {
-                    Modifier
-                        .background(MaterialTheme.colorScheme.surfaceContainer)
-                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, ConcordShapes.chip)
-                } else {
-                    Modifier
-                },
-            )
-            .selectable(selected = selected, role = Role.Tab, onClick = onClick)
-            .padding(horizontal = 18.dp),
-    ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.SemiBold,
-            color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-        )
-    }
-}
-
-@Composable
 private fun PolicyGroupGrid(state: MainUiState, testedGroup: String?, onOpenGroup: (String) -> Unit) {
     val overview = state.proxyOverview
     val groups = remember(overview.groups) {
@@ -498,7 +470,8 @@ private fun Modifier.proxiedGroupBackground(): Modifier = drawBehind {
     drawCircle(Color.White.copy(alpha = 0.11f), radius = size.width * 0.33f, center = center)
 }
 
-/** The members of one group. Its rows are lazy: a group can have hundreds of nodes. */
+/** Surge iOS style inset-grouped node list inside a policy group sheet. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PolicyGroupSheet(
     group: ProxyGroupItem,
@@ -514,17 +487,19 @@ private fun PolicyGroupSheet(
     val overview = state.proxyOverview
     val nodesByName = remember(overview.nodes) { overview.nodes.associateBy { it.name } }
     val groupNames = remember(overview.groups) { overview.groups.map { it.name }.toSet() }
-    val members = if (state.sortByDelay) sortByDelay(group.all, state.liveDelays) else group.all
-    val rows = members.chunked(2)
+    val members = remember(group.all, state.sortByDelay, state.liveDelays) {
+        if (state.sortByDelay) sortByDelay(group.all, state.liveDelays) else group.all
+    }
+    val haptics = LocalHapticFeedback.current
 
     ConcordSheet(title = group.name, onDismiss = onDismiss) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 16.dp, bottom = 8.dp),
+            modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 16.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(Modifier.weight(1f)) {
                 Text(
-                    text = "${groupTypeLabel(group.type)} · ${group.all.size} 个",
+                    text = "${groupTypeLabel(group.type)} · ${group.all.size} 个节点",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -545,85 +520,68 @@ private fun PolicyGroupSheet(
         }
         LazyColumn(
             modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 12.dp),
         ) {
-            items(rows) { row ->
-                Row(
-                    modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    row.forEach { name ->
-                        val node = nodesByName[name]
-                        ProxyTile(
-                            name = name,
-                            badge = node?.protocolBadge ?: builtinBadge(name, name in groupNames),
-                            selected = name == group.now,
-                            delayMs = state.liveDelays[name] ?: node?.delayMs,
-                            testing = name in state.testingProxies,
-                            onClick = { onSelect(name) },
-                            onLongClick = { onTestSingle(name) },
-                            modifier = Modifier.weight(1f).fillMaxHeight(),
-                        )
-                    }
-                    if (row.size == 1) Spacer(Modifier.weight(1f))
-                }
-            }
-        }
-    }
-}
+            items(members.size, key = { members[it] }) { index ->
+                val name = members[index]
+                val node = nodesByName[name]
+                val badge = node?.protocolBadge ?: builtinBadge(name, name in groupNames)
+                val selected = name == group.now
+                val delayMs = state.liveDelays[name] ?: node?.delayMs
+                val nodeTesting = name in state.testingProxies
 
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun ProxyTile(
-    name: String,
-    badge: String,
-    selected: Boolean,
-    delayMs: Int?,
-    testing: Boolean,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val haptics = LocalHapticFeedback.current
-    Surface(
-        shape = ConcordShapes.tile,
-        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
-        contentColor = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
-        border = if (selected) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
-        modifier = modifier.clip(ConcordShapes.tile).combinedClickable(
-            onLongClickLabel = "单独测速",
-            onLongClick = {
-                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                onLongClick()
-            },
-            onClick = onClick,
-        ),
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text(
-                text = name,
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = badge,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                LatencyBadge(delayMs = delayMs, testing = testing)
+                Column(
+                    modifier = Modifier
+                        .surgeGroupedRow(index, members.size)
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .combinedClickable(
+                                onLongClickLabel = "单独测速",
+                                onLongClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onTestSingle(name)
+                                },
+                                onClick = { onSelect(name) },
+                            )
+                            .padding(horizontal = 14.dp, vertical = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                text = name,
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = badge,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        LatencyBadge(delayMs = delayMs, testing = nodeTesting)
+                        Spacer(Modifier.width(8.dp))
+                        Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
+                            if (selected) {
+                                Icon(
+                                    Icons.Rounded.Check,
+                                    contentDescription = "已选中",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            }
+                        }
+                    }
+                    if (index < members.lastIndex) SurgeIndentedDivider(start = 14.dp, end = 14.dp)
+                }
             }
         }
     }
@@ -1004,7 +962,7 @@ private fun builtinBadge(name: String, isGroup: Boolean): String = when {
 }
 
 /** The core answers with Mihomo's names (`Selector`), profiles use others (`select`). */
-private fun groupTypeLabel(type: String): String = when (type.lowercase().replace("-", "")) {
+internal fun groupTypeLabel(type: String): String = when (type.lowercase().replace("-", "")) {
     "select", "selector" -> "手动"
     "urltest" -> "自动测速"
     "fallback" -> "故障转移"

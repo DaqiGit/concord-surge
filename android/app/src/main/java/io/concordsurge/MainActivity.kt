@@ -17,6 +17,14 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
@@ -35,7 +43,7 @@ import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.HomeRepairService
 import androidx.compose.material.icons.rounded.MoreHoriz
-import androidx.compose.material.icons.rounded.SwapVert
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
@@ -63,6 +71,7 @@ import io.concordsurge.shared.model.VpnConsentDenialKind
 import io.concordsurge.shared.model.VpnRunState
 import io.concordsurge.ui.AppTab
 import io.concordsurge.ui.ConcordSnackbarHost
+import io.concordsurge.ui.ConfigureScreen
 import io.concordsurge.ui.DashboardScreen
 import io.concordsurge.ui.LocalListBottomPadding
 import io.concordsurge.ui.LocalMessages
@@ -80,10 +89,12 @@ import io.concordsurge.ui.editor.YamlEditorScreen
 import io.concordsurge.ui.logs.LogsScreen
 import io.concordsurge.ui.mitm.HttpExchangeDetailScreen
 import io.concordsurge.ui.mitm.MitmManagerScreen
+import io.concordsurge.ui.mitm.ModulesScreen
 import io.concordsurge.ui.profiles.ProfilesScreen
 import io.concordsurge.ui.providers.ProvidersScreen
 import io.concordsurge.ui.proxies.NodeEditorScreen
 import io.concordsurge.ui.proxies.ProxiesScreen
+import io.concordsurge.ui.proxies.ProxyConfigScreen
 import io.concordsurge.ui.recordBackdrop
 import io.concordsurge.ui.requests.RequestDetailScreen
 import io.concordsurge.ui.requests.RequestsScreen
@@ -202,9 +213,21 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
         if (uri != null) viewModel.importProfileFrom(uri)
     }
 
+    val importModuleLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri != null) viewModel.importMitmModuleFromUri(uri)
+    }
+
     fun pickYamlFile() {
         runCatching {
             importYamlLauncher.launch(arrayOf("text/*", "application/x-yaml", "application/yaml", "*/*"))
+        }.onFailure { viewModel.showToast("系统没有提供文件选择器") }
+    }
+
+    fun pickModuleFile() {
+        runCatching {
+            importModuleLauncher.launch(arrayOf("text/*", "*/*"))
         }.onFailure { viewModel.showToast("系统没有提供文件选择器") }
     }
 
@@ -248,8 +271,37 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                 // Forms need the room above the keyboard; the tabs keep their bar below it.
                 .then(if (state.overlay != OverlayScreen.None) Modifier.imePadding() else Modifier),
         ) {
-            when (val overlay = state.overlay) {
-                is OverlayScreen.RequestDetail -> {
+            AnimatedContent(
+                targetState = state.overlay,
+                transitionSpec = {
+                    val push = overlayDepth(targetState) >= overlayDepth(initialState)
+                    val spec = tween<androidx.compose.ui.unit.IntOffset>(durationMillis = 260, easing = FastOutSlowInEasing)
+                    if (push) {
+                        (slideInHorizontally(spec) { it } + fadeIn(tween(180)))
+                            .togetherWith(slideOutHorizontally(spec) { -it / 4 } + fadeOut(tween(180)))
+                    } else {
+                        (slideInHorizontally(spec) { -it / 4 } + fadeIn(tween(180)))
+                            .togetherWith(slideOutHorizontally(spec) { it } + fadeOut(tween(180)))
+                    }
+                },
+                contentKey = { it::class },
+                label = "overlayTransition",
+            ) { overlay ->
+                when (overlay) {
+                    OverlayScreen.Requests -> pages.SaveableStateProvider("requests") {
+                        RequestsScreen(
+                            state = state,
+                            appInfoCache = viewModel.appInfoCache,
+                            onQueryChange = viewModel::updateRequestQuery,
+                            onFilterModeChange = viewModel::updateRequestFilterMode,
+                            onTogglePause = viewModel::toggleRequestsPaused,
+                            onClearHistory = viewModel::clearHistory,
+                            onSelectRequest = viewModel::openRequestDetail,
+                            onBack = viewModel::navigateBack,
+                        )
+                    }
+
+                    is OverlayScreen.RequestDetail -> {
                     val detail = state.detailRequest
                     if (detail != null) {
                         RequestDetailScreen(
@@ -282,6 +334,34 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                         onExportCa = viewModel::exportMitmCa,
                         onSearchGlobalExchanges = viewModel::searchGlobalMitmExchanges,
                         onOpenExchange = viewModel::openExchangeDetail,
+                    )
+                }
+
+                OverlayScreen.Modules -> {
+                    ModulesScreen(
+                        overview = state.mitmModules,
+                        busy = state.mitmModulesBusy,
+                        onBack = viewModel::navigateBack,
+                        onInstallFromUrl = viewModel::installMitmModuleFromUrl,
+                        onInstallFromText = viewModel::installMitmModuleFromText,
+                        onImportLocalFile = ::pickModuleFile,
+                        onToggleEnabled = viewModel::setMitmModuleEnabled,
+                        onUpdateModule = viewModel::updateMitmModule,
+                        onDeleteModule = viewModel::deleteMitmModule,
+                        onOpenEditor = viewModel::openYamlEditor,
+                    )
+                }
+
+                OverlayScreen.ProxyConfig -> {
+                    ProxyConfigScreen(
+                        state = state,
+                        onBack = viewModel::navigateBack,
+                        onAddNodeManual = { viewModel.openNodeEditor(null, false) },
+                        onAddNodeYaml = { viewModel.openNodeEditor(null, true) },
+                        onImportLinks = viewModel::openLinkImportDialog,
+                        onEditNode = { viewModel.openNodeEditor(it, false) },
+                        onOpenProviders = viewModel::openProviders,
+                        onOpenEditor = viewModel::openYamlEditor,
                     )
                 }
 
@@ -428,11 +508,10 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                     )
                 }
 
-                OverlayScreen.None -> {
+                OverlayScreen.None -> Box(Modifier.fillMaxSize()) {
                     val backdrop = rememberGraphicsLayer()
                     val systemBar = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
                     CompositionLocalProvider(LocalListBottomPadding provides SurgeBottomBarPadding + systemBar) {
-                        // Down to the edge of the screen: the pages show through behind the floating bar.
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -446,17 +525,14 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                                     AppTab.DASHBOARD -> DashboardScreen(
                                         state = state,
                                         traffic = viewModel.traffic,
+                                        trafficHistory = viewModel.trafficHistory,
                                         memory = viewModel.memory,
                                         counts = viewModel.counts,
                                         onToggleVpn = ::toggleVpn,
-                                        onImportYaml = ::pickYamlFile,
-                                        onOpenEditor = viewModel::openYamlEditor,
                                         onOpenProfilesManager = viewModel::openProfilesManager,
                                         onSelectMode = viewModel::setMode,
                                         onReleaseMemory = viewModel::releaseMemory,
-                                        onToggleMitmCapture = viewModel::setMitmCapture,
-                                        onOpenMitmManager = viewModel::openMitmManager,
-                                        onToggleLocalProxy = viewModel::toggleLocalProxy,
+                                        onClearDnsCache = viewModel::clearDnsCache,
                                         onShowAllWarnings = viewModel::showAllWarnings,
                                         onOpenNotificationSettings = ::openNotificationSettings,
                                         onDisableBatteryOptimization = ::disableBatteryOptimization,
@@ -465,18 +541,29 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                                         onJumpToTab = viewModel::selectTab,
                                     )
 
-                                    AppTab.REQUESTS -> RequestsScreen(
+                                    AppTab.CONFIGURE -> ConfigureScreen(
                                         state = state,
-                                        appInfoCache = viewModel.appInfoCache,
-                                        onQueryChange = viewModel::updateRequestQuery,
-                                        onFilterModeChange = viewModel::updateRequestFilterMode,
-                                        onTogglePause = viewModel::toggleRequestsPaused,
-                                        onClearHistory = viewModel::clearHistory,
-                                        onSelectRequest = viewModel::openRequestDetail,
+                                        onOpenProfilesManager = viewModel::openProfilesManager,
+                                        onOpenEditor = viewModel::openYamlEditor,
+                                        onImportYaml = ::pickYamlFile,
+                                        onSelectMode = viewModel::setMode,
+                                        onJumpToProxies = viewModel::openProxyConfig,
+                                        onOpenRulesManager = viewModel::openRulesManager,
+                                        onOpenDns = viewModel::openDnsManager,
+                                        onOpenDnsProbe = { viewModel.openDnsProbeDialog("") },
+                                        onToggleLocalProxy = viewModel::toggleLocalProxy,
+                                        onOpenSettings = viewModel::openSettings,
+                                        onToggleMitmCapture = viewModel::setMitmCapture,
+                                        onOpenRequests = viewModel::openRequests,
+                                        onOpenMitmManager = viewModel::openMitmManager,
+                                        onOpenModulesManager = viewModel::openModulesManager,
+                                        onOpenLogs = viewModel::openLogs,
+                                        onOpenProviders = viewModel::openProviders,
+                                        onOpenPerAppProxy = viewModel::openPerAppProxy,
                                     )
 
-                                    // Opens as a page of its own, see MainViewModel.selectTab.
-                                    AppTab.DNS -> Unit
+                                    // Opens as pages of their own, see MainViewModel.selectTab.
+                                    AppTab.REQUESTS, AppTab.DNS -> Unit
 
                                     AppTab.PROXIES -> ProxiesScreen(
                                         state = state,
@@ -503,10 +590,12 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
 
                                     AppTab.TOOLS -> ToolsScreen(
                                         state = state,
+                                        onOpenRequests = viewModel::openRequests,
                                         onOpenDns = viewModel::openDnsManager,
                                         onOpenDnsProbe = { viewModel.openDnsProbeDialog("") },
                                         onOpenLogs = viewModel::openLogs,
                                         onOpenMitmManager = viewModel::openMitmManager,
+                                        onOpenModulesManager = viewModel::openModulesManager,
                                         onOpenProfilesManager = viewModel::openProfilesManager,
                                         onOpenRulesManager = viewModel::openRulesManager,
                                         onOpenProviders = viewModel::openProviders,
@@ -539,9 +628,10 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .navigationBarsPadding()
-                            .padding(bottom = 80.dp),
+                            .padding(bottom = 76.dp),
                     )
                 }
+            }
             }
 
             if (state.overlay != OverlayScreen.None) {
@@ -595,9 +685,19 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
     }
 }
 
+private fun overlayDepth(overlay: OverlayScreen): Int = when (overlay) {
+    OverlayScreen.None -> 0
+    is OverlayScreen.RequestDetail,
+    is OverlayScreen.ExchangeDetail,
+    is OverlayScreen.NodeEditor,
+    is OverlayScreen.YamlEditor,
+    -> 2
+    else -> 1
+}
+
 private val BottomTabs = listOf(
     AppTab.DASHBOARD to Icons.Rounded.Home,
-    AppTab.REQUESTS to Icons.Rounded.SwapVert,
+    AppTab.CONFIGURE to Icons.Rounded.Settings,
     AppTab.PROXIES to Icons.Rounded.GridView,
     AppTab.TOOLS to Icons.Rounded.HomeRepairService,
     AppTab.MORE to Icons.Rounded.MoreHoriz,

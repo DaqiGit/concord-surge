@@ -9,6 +9,7 @@ import io.concordsurge.core.config.YamlBlocks.valueAfterColon
 import io.concordsurge.core.config.YamlBlocks.isKey as isYamlKey
 import io.concordsurge.shared.model.DnsMode
 import io.concordsurge.shared.model.MitmConfigState
+import io.concordsurge.shared.model.MitmModuleItem
 
 /**
  * Surgical line-based YAML editors that preserve comments, key ordering, and unknown
@@ -323,6 +324,152 @@ object YamlConfigEditor {
         upsertScalar("decrypt-tls", decryptTls.toString())
         upsertScalar("enable", enable.toString())
         upsertHostnames()
+
+        return lines.joinToString("\n") + "\n"
+    }
+
+    /**
+     * Reads `mitm.modules` from [yaml] via [SafeYaml]. Returns an empty list if absent.
+     * Throws [YamlParseException] if the document is not valid YAML.
+     */
+    @Suppress("UNCHECKED_CAST")
+    fun parseMitmModules(yaml: String): List<MitmModuleItem> {
+        val root = SafeYaml.load(yaml) as? Map<*, *> ?: return emptyList()
+        val mitm = root["mitm"] as? Map<*, *> ?: return emptyList()
+        val rawModules = mitm["modules"] as? List<*> ?: return emptyList()
+        return rawModules.mapNotNull { entry ->
+            val map = entry as? Map<*, *> ?: return@mapNotNull null
+            val name = map["name"]?.toString()?.trim().orEmpty()
+            if (name.isEmpty()) return@mapNotNull null
+            val path = map["path"]?.toString()?.trim().orEmpty()
+            val text = map["text"]?.toString()
+            val enabled = (map["enabled"] as? Boolean) ?: (map["enabled"]?.toString()?.lowercase() != "false")
+            val args = (map["arguments"] as? Map<*, *>)
+                ?.entries
+                ?.associate { (k, v) -> k.toString() to (v?.toString() ?: "") }
+                ?: emptyMap()
+            MitmModuleItem(
+                name = name,
+                path = path,
+                enabled = enabled,
+                arguments = args,
+                hasInlineText = !text.isNullOrBlank(),
+            )
+        }
+    }
+
+    /**
+     * Updates the `modules:` list inside top-level `mitm:`, preserving all other `mitm:` keys
+     * (`enable`, `decrypt-tls`, `ca-fingerprint`, `hostname`, `limits`, etc.), comments, and
+     * any inline `text:` or `attachments:` fields on untouched modules.
+     */
+    fun updateMitmModulesInYaml(
+        yaml: String,
+        modules: List<MitmModuleItem>,
+    ): String = editSection(yaml, "mitm") { writeMitmModules(yaml, modules) }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun writeMitmModules(yaml: String, modules: List<MitmModuleItem>): String {
+        // Preserve any raw `text` / `attachments` on existing entries that are still present.
+        val existingRawByName = runCatching {
+            val root = SafeYaml.load(yaml) as? Map<*, *> ?: return@runCatching emptyMap()
+            val mitm = root["mitm"] as? Map<*, *> ?: return@runCatching emptyMap()
+            val list = mitm["modules"] as? List<*> ?: return@runCatching emptyList<Pair<String, Map<*, *>>>().toMap()
+            list.mapNotNull { it as? Map<*, *> }
+                .mapNotNull { m -> m["name"]?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { it to m } }
+                .toMap()
+        }.getOrDefault(emptyMap())
+
+        val lines = normalizeLines(yaml)
+        var mitmIndex = findTopLevelKey(lines, "mitm")
+
+        if (mitmIndex == -1) {
+            if (modules.isEmpty()) return lines.joinToString("\n") + "\n"
+            if (lines.isNotEmpty() && lines.last().isNotBlank()) lines.add("")
+            lines.add("mitm:")
+            mitmIndex = lines.lastIndex
+        } else {
+            val headerValue = valueAfterColon(lines[mitmIndex])
+            if (headerValue.startsWith("{")) {
+                return writeMitmModules(YamlSections.expandFlowMapping(yaml, "mitm"), modules)
+            }
+            if (headerValue == "null" || headerValue == "~") {
+                lines[mitmIndex] = "mitm:"
+            }
+        }
+
+        val mitmEnd = findBlockEnd(lines, mitmIndex, parentIndent = 0)
+        var childIndent = 2
+        for (i in (mitmIndex + 1) until mitmEnd) {
+            val line = lines[i]
+            if (isBlankOrComment(line)) continue
+            val indent = leadingSpaces(line)
+            if (indent > 0) {
+                childIndent = indent
+                break
+            }
+        }
+
+        var foundIdx = -1
+        for (i in (mitmIndex + 1) until mitmEnd) {
+            val line = lines[i]
+            if (isBlankOrComment(line)) continue
+            if (leadingSpaces(line) == childIndent && isYamlKey(line.trimStart(), "modules")) {
+                foundIdx = i
+                break
+            }
+        }
+
+        val block = mutableListOf<String>()
+        val pad = " ".repeat(childIndent)
+        if (modules.isEmpty()) {
+            if (foundIdx != -1) {
+                val blockEnd = findBlockEnd(lines, foundIdx, parentIndent = childIndent)
+                for (r in (blockEnd - 1) downTo foundIdx) lines.removeAt(r)
+            }
+            return lines.joinToString("\n") + "\n"
+        }
+
+        block.add("${pad}modules:")
+        val itemPad = " ".repeat(childIndent + 2)
+        val fieldPad = " ".repeat(childIndent + 4)
+        val mapPad = " ".repeat(childIndent + 6)
+        modules.forEach { mod ->
+            block.add("$itemPad- name: ${quoteYaml(mod.name)}")
+            if (mod.path.isNotBlank()) {
+                block.add("${fieldPad}path: ${quoteYaml(mod.path)}")
+            } else {
+                val rawText = existingRawByName[mod.name]?.get("text")?.toString()
+                if (!rawText.isNullOrBlank()) {
+                    block.add("${fieldPad}text: |")
+                    rawText.replace("\r\n", "\n").split("\n").forEach { line ->
+                        block.add("$mapPad$line")
+                    }
+                }
+            }
+            block.add("${fieldPad}enabled: ${mod.enabled}")
+            if (mod.arguments.isNotEmpty()) {
+                block.add("${fieldPad}arguments:")
+                mod.arguments.forEach { (k, v) ->
+                    block.add("$mapPad${quoteYaml(k)}: ${quoteYaml(v)}")
+                }
+            }
+            val rawAttachments = existingRawByName[mod.name]?.get("attachments") as? Map<*, *>
+            if (!rawAttachments.isNullOrEmpty()) {
+                block.add("${fieldPad}attachments:")
+                rawAttachments.forEach { (k, v) ->
+                    block.add("$mapPad${quoteYaml(k.toString())}: ${quoteYaml(v?.toString().orEmpty())}")
+                }
+            }
+        }
+
+        if (foundIdx != -1) {
+            val blockEnd = findBlockEnd(lines, foundIdx, parentIndent = childIndent)
+            for (r in (blockEnd - 1) downTo foundIdx) lines.removeAt(r)
+            lines.addAll(foundIdx, block)
+        } else {
+            lines.addAll(mitmEnd, block)
+        }
 
         return lines.joinToString("\n") + "\n"
     }

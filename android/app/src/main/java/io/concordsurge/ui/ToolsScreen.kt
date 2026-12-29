@@ -9,9 +9,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.FolderCopy
 import androidx.compose.material.icons.rounded.MonitorHeart
 import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.TravelExplore
 import androidx.compose.runtime.Composable
@@ -25,10 +27,12 @@ import io.concordsurge.ui.theme.SurgePalette
 @Composable
 fun ToolsScreen(
     state: MainUiState,
+    onOpenRequests: () -> Unit,
     onOpenDns: () -> Unit,
     onOpenDnsProbe: () -> Unit,
     onOpenLogs: () -> Unit,
     onOpenMitmManager: () -> Unit,
+    onOpenModulesManager: () -> Unit,
     onOpenProfilesManager: () -> Unit,
     onOpenRulesManager: () -> Unit,
     onOpenProviders: () -> Unit,
@@ -43,6 +47,12 @@ fun ToolsScreen(
         item {
             SurgeLargeHeader(AppTab.TOOLS.label)
             SurgeInsetGroup(title = "当前状态", modifier = Modifier.padding(horizontal = 16.dp)) {
+                SurgeGroupedRow(
+                    title = "最近请求",
+                    icon = Icons.Rounded.SwapVert,
+                    iconColor = SurgePalette.amber,
+                    onClick = onOpenRequests,
+                )
                 SurgeGroupedRow(
                     title = "DNS 缓存与查询",
                     icon = Icons.Rounded.TravelExplore,
@@ -85,6 +95,13 @@ fun ToolsScreen(
                     iconColor = SurgePalette.amber,
                     value = state.status.profileName,
                     onClick = onOpenProfilesManager,
+                )
+                SurgeGroupedRow(
+                    title = "模块管理",
+                    icon = Icons.Rounded.Extension,
+                    iconColor = SurgePalette.purple,
+                    value = state.mitmModules.modules.size.takeIf { it > 0 }?.let { "$it 个" }.orEmpty(),
+                    onClick = onOpenModulesManager,
                 )
                 SurgeGroupedRow(
                     title = "规则管理",

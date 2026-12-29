@@ -29,9 +29,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Cancel
 import androidx.compose.material.icons.outlined.Check
-import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -64,33 +64,36 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.concordsurge.ui.theme.ConcordShapes
+import io.concordsurge.ui.theme.SurgePalette
 import io.concordsurge.ui.theme.extraColors
 
 /*
- * The Surge look of the dashboard, the requests, the DNS records and the pages behind the menus:
- * borderless cards with wide corners on a black (or cool grey) canvas.
+ * Unified Surge iOS surface primitives: borderless 16 dp inset cards on OLED black (or iOS
+ * cool grey) canvas, delegating shared controls (badges, switches, circular buttons) to the
+ * single canonical definitions in Components.kt.
  */
 
-private val CardCorner = 20.dp
+private val CardCorner = 26.dp
 private val CardShape = RoundedCornerShape(CardCorner)
 
 /** For whatever lies on a card. */
-val SurgeInsetShape = RoundedCornerShape(12.dp)
+val SurgeInsetShape = RoundedCornerShape(14.dp)
 
 /** Where the text of a row with a badge starts, and with it the line below the row. */
-private val BadgeTextIndent = 58.dp
+private val BadgeTextIndent = 66.dp
 
-/** Backgrounds of badges, the same in both themes. */
+/** Canonical badge tints, aligned with [SurgePalette]. */
 object SurgeTints {
-    val Blue = Color(0xFF0A84FF)
-    val Green = Color(0xFF34C759)
-    val Orange = Color(0xFFFF9500)
+    val Blue = SurgePalette.blue
+    val Green = SurgePalette.green
+    val Orange = SurgePalette.amber
     val Red = Color(0xFFFF453A)
-    val Purple = Color(0xFFAF52DE)
-    val Pink = Color(0xFFE8468F)
-    val Teal = Color(0xFF26A9C2)
-    val Indigo = Color(0xFF5E5CE6)
-    val Gray = Color(0xFF7C7C82)
+    val Purple = SurgePalette.purple
+    val Pink = SurgePalette.berry
+    val Teal = SurgePalette.sky
+    val Indigo = SurgePalette.indigo
+    val Gray = SurgePalette.gray
 }
 
 // ---- Theme and pages ----
@@ -133,11 +136,11 @@ fun SurgePageHeader(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = 60.dp)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+            .heightIn(min = 52.dp)
+            .padding(horizontal = 12.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        SurgeCircleActionButton(Icons.AutoMirrored.Outlined.ArrowBack, "返回", onBack)
+        SurgeCircleButton(Icons.AutoMirrored.Outlined.ArrowBack, "返回", onBack)
         Spacer(Modifier.width(8.dp))
         Column(Modifier.weight(1f)) {
             Text(
@@ -241,24 +244,15 @@ fun SurgeFootnote(text: String, modifier: Modifier = Modifier, color: Color = Ma
 @Composable
 fun SurgeIndentedDivider(modifier: Modifier = Modifier, start: Dp = BadgeTextIndent, end: Dp = 16.dp) = HorizontalDivider(
     modifier = modifier.padding(start = start, end = end),
-    thickness = 0.5.dp,
+    thickness = Dp.Hairline,
     color = MaterialTheme.colorScheme.outlineVariant,
 )
 
 // ---- Rows ----
 
 @Composable
-fun SurgeRowBadgeIcon(icon: ImageVector, tint: Color, modifier: Modifier = Modifier, size: Dp = 30.dp) {
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = modifier
-            .size(size)
-            .clip(RoundedCornerShape(size * 0.27f))
-            .background(Brush.linearGradient(listOf(lerp(tint, Color.Black, 0.14f), lerp(tint, Color.White, 0.10f)))),
-    ) {
-        Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(size * 0.62f))
-    }
-}
+fun SurgeRowBadgeIcon(icon: ImageVector, tint: Color, modifier: Modifier = Modifier, size: Dp = 34.dp) =
+    SurgeIconTile(icon = icon, color = tint, modifier = modifier, size = size)
 
 /** [trailing] takes the place of the arrow. */
 @Composable
@@ -278,14 +272,14 @@ fun SurgeListRow(
         modifier = modifier
             .fillMaxWidth()
             .then(if (onClick != null) Modifier.clickable(enabled = enabled, onClick = onClick) else Modifier)
-            .heightIn(min = 54.dp)
+            .heightIn(min = 57.dp)
             .alpha(if (enabled) 1f else 0.5f)
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .padding(horizontal = 16.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (icon != null) {
             SurgeRowBadgeIcon(icon, tint)
-            Spacer(Modifier.width(12.dp))
+            Spacer(Modifier.width(16.dp))
         }
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.bodyLarge)
@@ -301,7 +295,7 @@ fun SurgeListRow(
             Spacer(Modifier.width(12.dp))
             trailing()
         } else if (onClick != null) {
-            Spacer(Modifier.width(4.dp))
+            Spacer(Modifier.width(6.dp))
             SurgeChevron()
         }
     }
@@ -309,10 +303,10 @@ fun SurgeListRow(
 
 @Composable
 fun SurgeChevron(modifier: Modifier = Modifier) = Icon(
-    Icons.Outlined.ChevronRight,
+    Icons.AutoMirrored.Rounded.KeyboardArrowRight,
     contentDescription = null,
-    tint = MaterialTheme.colorScheme.outline,
-    modifier = modifier.size(20.dp),
+    tint = MaterialTheme.colorScheme.outline.copy(alpha = 0.48f),
+    modifier = modifier.size(16.dp),
 )
 
 /** One of several choices; a tick marks the chosen one. */
@@ -388,7 +382,7 @@ fun SurgeCardHeader(title: String, icon: ImageVector, tint: Color, trailing: @Co
 
 // ---- Controls ----
 
-/** [label] names the switch for screen readers. */
+/** [label] names the switch for screen readers. Delegates to the canonical [SurgeSwitch]. */
 @Composable
 fun SurgeIosSwitch(
     checked: Boolean,
@@ -396,29 +390,12 @@ fun SurgeIosSwitch(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     label: String? = null,
-) {
-    val track by animateColorAsState(
-        when {
-            checked -> MaterialTheme.extraColors.switchOn
-            else -> MaterialTheme.extraColors.switchOff
-        },
-        label = "track",
-    )
-    val shift by animateDpAsState(if (checked) 22.dp else 2.dp, label = "thumb")
-    Box(
-        contentAlignment = Alignment.CenterStart,
-        modifier = modifier
-            .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onCheckedChange)
-            .then(if (label != null) Modifier.semantics { contentDescription = label } else Modifier)
-            .minimumInteractiveComponentSize()
-            .alpha(if (enabled) 1f else 0.45f)
-            .size(width = 51.dp, height = 31.dp)
-            .clip(CircleShape)
-            .background(track),
-    ) {
-        Box(Modifier.offset(x = shift).size(27.dp).background(Color.White, CircleShape))
-    }
-}
+) = SurgeSwitch(
+    checked = checked,
+    onCheckedChange = onCheckedChange,
+    modifier = modifier.then(if (label != null) Modifier.semantics { contentDescription = label } else Modifier),
+    enabled = enabled,
+)
 
 @Composable
 fun SurgeCircleActionButton(
@@ -428,19 +405,14 @@ fun SurgeCircleActionButton(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     tint: Color = MaterialTheme.colorScheme.onSurface,
-) {
-    Surface(
-        onClick = onClick,
-        enabled = enabled,
-        shape = CircleShape,
-        color = if (isDark) Color.White.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.06f),
-        modifier = modifier.alpha(if (enabled) 1f else 0.4f),
-    ) {
-        Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
-            Icon(icon, contentDescription = contentDescription, tint = tint, modifier = Modifier.size(22.dp))
-        }
-    }
-}
+) = SurgeCircleButton(
+    icon = icon,
+    contentDescription = contentDescription,
+    onClick = onClick,
+    modifier = modifier,
+    enabled = enabled,
+    tint = tint,
+)
 
 /** A capsule in a shade of [tint], or full of it when [filled]. */
 @Composable
@@ -476,7 +448,7 @@ fun SurgePillButton(
     }
 }
 
-/** The track is translucent, so that it shows on the canvas as well as on a card. */
+/** iOS UISegmentedControl style selector. */
 @Composable
 fun <T> SurgePillSegments(
     options: List<T>,
@@ -487,25 +459,27 @@ fun <T> SurgePillSegments(
     onSelect: (T) -> Unit,
 ) {
     val dark = isDark
+    val outerShape = RoundedCornerShape(10.dp)
+    val thumbShape = RoundedCornerShape(8.dp)
     Row(
         modifier = modifier
             .fillMaxWidth()
             .alpha(if (enabled) 1f else 0.5f)
-            .clip(CircleShape)
-            .background(Color(0xFF767680).copy(alpha = if (dark) 0.28f else 0.14f))
-            .padding(3.dp),
+            .clip(outerShape)
+            .background(Color(0xFF767680).copy(alpha = if (dark) 0.24f else 0.12f))
+            .padding(2.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         options.forEach { option ->
             val chosen = option == selected
-            val thumb = if (dark) Color(0xFF5B5B60) else Color.White
+            val thumb = MaterialTheme.extraColors.segmentThumb
             val background by animateColorAsState(if (chosen) thumb else thumb.copy(alpha = 0f), label = "segment")
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .weight(1f)
-                    .height(40.dp)
-                    .clip(CircleShape)
+                    .height(34.dp)
+                    .clip(thumbShape)
                     .background(background)
                     .selectable(selected = chosen, enabled = enabled, role = Role.RadioButton) { if (!chosen) onSelect(option) }
                     .padding(horizontal = 6.dp),
@@ -514,7 +488,7 @@ fun <T> SurgePillSegments(
                     text = label(option),
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.onSurface,
+                    color = if (chosen) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )

@@ -29,6 +29,7 @@ import io.concordsurge.shared.model.MemorySnapshot
 import io.concordsurge.shared.model.MitmActionInfo
 import io.concordsurge.shared.model.MitmBodyPayload
 import io.concordsurge.shared.model.MitmConfigState
+import io.concordsurge.shared.model.MitmModulesOverview
 import io.concordsurge.shared.model.MitmExchangeDetail
 import io.concordsurge.shared.model.MitmExchangeSummary
 import io.concordsurge.shared.model.MitmQueryPage
@@ -515,6 +516,34 @@ class CoreRepository(private val appContext: Context) {
         runCatching { codec.decodeFromString<CoreStatus>(raw) }.getOrNull()?.also {
             _status.value = it
         }
+    }
+
+    // ---- Surge / Loon / QX / Stash MITM Modules ----
+
+    suspend fun listMitmModules(): MitmModulesOverview = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.listMitmModulesJson()?.value }.getOrNull()
+            ?: return@withContext MitmModulesOverview()
+        runCatching { codec.decodeFromString<MitmModulesOverview>(raw) }.getOrDefault(MitmModulesOverview())
+    }
+
+    suspend fun installMitmModuleFromUrl(url: String, customName: String = ""): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.installMitmModuleFromUrlJson(url, customName) }.getOrNull())
+    }
+
+    suspend fun installMitmModuleText(name: String, text: String, sourceUrl: String = ""): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.installMitmModuleTextJson(name, LargeText(text), sourceUrl) }.getOrNull())
+    }
+
+    suspend fun setMitmModuleEnabled(name: String, enabled: Boolean): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.setMitmModuleEnabledJson(name, enabled) }.getOrNull())
+    }
+
+    suspend fun updateMitmModule(name: String): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.updateMitmModuleJson(name) }.getOrNull())
+    }
+
+    suspend fun deleteMitmModule(name: String): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.deleteMitmModuleJson(name) }.getOrNull())
     }
 
     suspend fun syncMitmTrust(): MitmTrustStatus = withContext(Dispatchers.IO) {

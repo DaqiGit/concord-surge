@@ -208,7 +208,7 @@
 > 源码依据：`crates/mitm/src/ca.rs`、`crates/mitm/src/leave.rs`、`crates/mitm/src/capture.rs`、`crates/mitm/src/body_pool.rs`、`crates/mitm/src/limits.rs`、`crates/config/src/mitm/mod.rs`、`crates/api/src/control/mitm.rs`。
 
 1. **CA 证书生命周期与信任校验门控（极关键！）**：
-   - 存储位置：`$home/mitm/ca.crt` 与 `$home/mitm/ca.key`（RSA-2048，有效期 10 年，签发叶子证书使用统一 ECDSA P-256 密钥以降低签发开销，叶子有效期 45 天 / 15 天自动续期）。
+   - 存储位置：`$home/mitm/ca.crt` 与 `$home/mitm/ca.key`（ECDSA P-256，有效期 10 年，签发叶子证书使用统一 ECDSA P-256 密钥以降低签发开销，叶子有效期 45 天 / 15 天自动续期）。
    - RPC 接口：
      - `mitm.certificate`：查询当前 CA（返回 `{ pem, fingerprint, subject, not-before, not-after }` 或 `null`）
      - `mitm.generateCertificate`：生成/轮换新 CA（自动淘汰旧 CA 叶子与 TLS 会话，用户需重新安装信任）
