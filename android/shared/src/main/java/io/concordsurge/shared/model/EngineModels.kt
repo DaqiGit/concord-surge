@@ -89,11 +89,6 @@ data class ProviderListResult(
 const val NO_LOCAL_PORT = "no_local_port"
 const val SUGGESTED_LOCAL_PORT = 7890
 
-const val VPN_CONSENT_DENIED_TITLE = "没有获得 VPN 授权"
-const val VPN_CONSENT_DENIED_MESSAGE =
-    "如果刚才没有出现授权窗口，通常是其他代理应用开启了「始终开启的 VPN」，系统因此直接拒绝了请求。\n\n" +
-        "请在系统 VPN 设置里关闭那个应用的「始终开启的 VPN」，再回来启动。"
-
 /** What an app may read of Android's "always-on VPN", which refuses everybody else's request unasked. */
 data class AlwaysOnVpn(
     /** Null when there is none, or when it could not be read: see [readable]. */

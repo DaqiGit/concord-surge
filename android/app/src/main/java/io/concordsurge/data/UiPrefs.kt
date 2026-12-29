@@ -14,9 +14,4 @@ class UiPrefs(context: Context) {
     var dnsHintDismissed: Boolean
         get() = prefs.getBoolean("dns_hint_dismissed", false)
         set(value) = prefs.edit { putBoolean("dns_hint_dismissed", value) }
-
-    /** Names of the policy groups left open on the proxies page. */
-    var expandedGroups: Set<String>
-        get() = prefs.getStringSet("expanded_groups", null).orEmpty().toSet()
-        set(value) = prefs.edit { putStringSet("expanded_groups", value) }
 }

@@ -180,7 +180,6 @@ data class MainUiState(
     // Proxies, streaming delay tests, node editor, link import
     val proxyOverview: ProxyOverview = ProxyOverview(),
     val proxiesLoaded: Boolean = false,
-    val expandedGroups: Set<String> = emptySet(),
     val liveDelays: Map<String, Int> = emptyMap(),
     val testingProxies: Set<String> = emptySet(),
     val activeDelayRunId: String? = null,
@@ -254,7 +253,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             themeMode = SettingsStore(SettingsStore.fileIn(application.filesDir)).get().themeMode,
             batteryHintDismissed = prefs.batteryHintDismissed,
             dnsHintDismissed = prefs.dnsHintDismissed,
-            expandedGroups = prefs.expandedGroups,
         ),
     )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
@@ -689,12 +687,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // ---- Policy Groups, Delay Testing & Lossless Node CRUD ----
-
-    fun toggleGroup(name: String) {
-        val expanded = _uiState.value.expandedGroups.let { if (name in it) it - name else it + name }
-        prefs.expandedGroups = expanded
-        _uiState.update { it.copy(expandedGroups = expanded) }
-    }
 
     fun toggleSortByDelay() {
         _uiState.update { it.copy(sortByDelay = !it.sortByDelay) }

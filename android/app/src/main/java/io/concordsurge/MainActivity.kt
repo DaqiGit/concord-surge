@@ -19,11 +19,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
@@ -41,7 +39,6 @@ import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -54,6 +51,7 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -66,7 +64,6 @@ import io.concordsurge.shared.model.VpnRunState
 import io.concordsurge.ui.AppTab
 import io.concordsurge.ui.ConcordSnackbarHost
 import io.concordsurge.ui.DashboardScreen
-import io.concordsurge.ui.DetailTopBar
 import io.concordsurge.ui.LocalListBottomPadding
 import io.concordsurge.ui.LocalMessages
 import io.concordsurge.ui.LocalPortDialog
@@ -75,7 +72,6 @@ import io.concordsurge.ui.MoreScreen
 import io.concordsurge.ui.OverlayScreen
 import io.concordsurge.ui.SurgeBottomBarPadding
 import io.concordsurge.ui.SurgeFloatingGlassTabBar
-import io.concordsurge.ui.SurgeLargeHeader
 import io.concordsurge.ui.SurgeTab
 import io.concordsurge.ui.ToolsScreen
 import io.concordsurge.ui.dns.DnsProbeDialog
@@ -88,6 +84,7 @@ import io.concordsurge.ui.profiles.ProfilesScreen
 import io.concordsurge.ui.providers.ProvidersScreen
 import io.concordsurge.ui.proxies.NodeEditorScreen
 import io.concordsurge.ui.proxies.ProxiesScreen
+import io.concordsurge.ui.recordBackdrop
 import io.concordsurge.ui.requests.RequestDetailScreen
 import io.concordsurge.ui.requests.RequestsScreen
 import io.concordsurge.ui.rules.RulesScreen
@@ -289,22 +286,19 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                 }
 
                 OverlayScreen.DnsManager -> pages.SaveableStateProvider("dns") {
-                    Scaffold(topBar = { DetailTopBar(title = "DNS", onBack = viewModel::navigateBack) }) { padding ->
-                        Box(Modifier.padding(padding).consumeWindowInsets(padding)) {
-                            DnsScreen(
-                                state = state,
-                                onQueryChange = viewModel::updateDnsQuery,
-                                onFilterModeChange = viewModel::updateDnsFilterMode,
-                                onOpenProbeDialog = viewModel::openDnsProbeDialog,
-                                onClearDnsCache = viewModel::clearDnsCache,
-                                onFlushFakeIp = viewModel::flushFakeIp,
-                                onClearHistory = viewModel::clearHistory,
-                                onDismissHint = viewModel::dismissDnsHint,
-                                onAddQuickRule = viewModel::addQuickRule,
-                                onCopied = viewModel::showToast,
-                            )
-                        }
-                    }
+                    DnsScreen(
+                        state = state,
+                        onQueryChange = viewModel::updateDnsQuery,
+                        onFilterModeChange = viewModel::updateDnsFilterMode,
+                        onOpenProbeDialog = viewModel::openDnsProbeDialog,
+                        onClearDnsCache = viewModel::clearDnsCache,
+                        onFlushFakeIp = viewModel::flushFakeIp,
+                        onClearHistory = viewModel::clearHistory,
+                        onDismissHint = viewModel::dismissDnsHint,
+                        onAddQuickRule = viewModel::addQuickRule,
+                        onCopied = viewModel::showToast,
+                        onBack = viewModel::navigateBack,
+                    )
                 }
 
                 is OverlayScreen.ExchangeDetail -> {
@@ -435,55 +429,51 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                 }
 
                 OverlayScreen.None -> {
+                    val backdrop = rememberGraphicsLayer()
                     val systemBar = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
                     CompositionLocalProvider(LocalListBottomPadding provides SurgeBottomBarPadding + systemBar) {
                         // Down to the edge of the screen: the pages show through behind the floating bar.
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
+                                .recordBackdrop(backdrop)
                                 .windowInsetsPadding(
                                     WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
                                 ),
                         ) {
                             pages.SaveableStateProvider(state.selectedTab.name) {
                                 when (state.selectedTab) {
-                                    AppTab.DASHBOARD -> Column {
-                                        SurgeLargeHeader(state.selectedTab.label)
-                                        DashboardScreen(
-                                            state = state,
-                                            traffic = viewModel.traffic,
-                                            memory = viewModel.memory,
-                                            counts = viewModel.counts,
-                                            onToggleVpn = ::toggleVpn,
-                                            onImportYaml = ::pickYamlFile,
-                                            onOpenEditor = viewModel::openYamlEditor,
-                                            onOpenProfilesManager = viewModel::openProfilesManager,
-                                            onSelectMode = viewModel::setMode,
-                                            onReleaseMemory = viewModel::releaseMemory,
-                                            onToggleMitmCapture = viewModel::setMitmCapture,
-                                            onOpenMitmManager = viewModel::openMitmManager,
-                                            onToggleLocalProxy = viewModel::toggleLocalProxy,
-                                            onShowAllWarnings = viewModel::showAllWarnings,
-                                            onOpenNotificationSettings = ::openNotificationSettings,
-                                            onDisableBatteryOptimization = ::disableBatteryOptimization,
-                                            onOpenAppDetails = ::openAppDetails,
-                                            onDismissBatteryHint = viewModel::dismissBatteryHint,
-                                            onJumpToTab = viewModel::selectTab,
-                                        )
-                                    }
+                                    AppTab.DASHBOARD -> DashboardScreen(
+                                        state = state,
+                                        traffic = viewModel.traffic,
+                                        memory = viewModel.memory,
+                                        counts = viewModel.counts,
+                                        onToggleVpn = ::toggleVpn,
+                                        onImportYaml = ::pickYamlFile,
+                                        onOpenEditor = viewModel::openYamlEditor,
+                                        onOpenProfilesManager = viewModel::openProfilesManager,
+                                        onSelectMode = viewModel::setMode,
+                                        onReleaseMemory = viewModel::releaseMemory,
+                                        onToggleMitmCapture = viewModel::setMitmCapture,
+                                        onOpenMitmManager = viewModel::openMitmManager,
+                                        onToggleLocalProxy = viewModel::toggleLocalProxy,
+                                        onShowAllWarnings = viewModel::showAllWarnings,
+                                        onOpenNotificationSettings = ::openNotificationSettings,
+                                        onDisableBatteryOptimization = ::disableBatteryOptimization,
+                                        onOpenAppDetails = ::openAppDetails,
+                                        onDismissBatteryHint = viewModel::dismissBatteryHint,
+                                        onJumpToTab = viewModel::selectTab,
+                                    )
 
-                                    AppTab.REQUESTS -> Column {
-                                        SurgeLargeHeader(state.selectedTab.label)
-                                        RequestsScreen(
-                                            state = state,
-                                            appInfoCache = viewModel.appInfoCache,
-                                            onQueryChange = viewModel::updateRequestQuery,
-                                            onFilterModeChange = viewModel::updateRequestFilterMode,
-                                            onTogglePause = viewModel::toggleRequestsPaused,
-                                            onClearHistory = viewModel::clearHistory,
-                                            onSelectRequest = viewModel::openRequestDetail,
-                                        )
-                                    }
+                                    AppTab.REQUESTS -> RequestsScreen(
+                                        state = state,
+                                        appInfoCache = viewModel.appInfoCache,
+                                        onQueryChange = viewModel::updateRequestQuery,
+                                        onFilterModeChange = viewModel::updateRequestFilterMode,
+                                        onTogglePause = viewModel::toggleRequestsPaused,
+                                        onClearHistory = viewModel::clearHistory,
+                                        onSelectRequest = viewModel::openRequestDetail,
+                                    )
 
                                     // Opens as a page of its own, see MainViewModel.selectTab.
                                     AppTab.DNS -> Unit
@@ -542,6 +532,7 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                         tabs = BottomTabs.map { (tab, icon) -> SurgeTab(tab.label, icon) },
                         selectedIndex = BottomTabs.indexOfFirst { it.first == state.selectedTab },
                         onSelect = { viewModel.selectTab(BottomTabs[it].first) },
+                        backdrop = backdrop,
                         modifier = Modifier.align(Alignment.BottomCenter),
                     )
                     ConcordSnackbarHost(

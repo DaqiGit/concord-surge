@@ -45,8 +45,6 @@ import androidx.compose.ui.unit.dp
 import io.concordsurge.shared.model.CoreStatus
 import io.concordsurge.shared.model.CoreWarning
 import io.concordsurge.shared.model.SUGGESTED_LOCAL_PORT
-import io.concordsurge.shared.model.VPN_CONSENT_DENIED_MESSAGE
-import io.concordsurge.shared.model.VPN_CONSENT_DENIED_TITLE
 import io.concordsurge.shared.model.VpnRunState
 import io.concordsurge.shared.model.WarningLevel
 
@@ -289,16 +287,6 @@ fun BatteryHintCard(onAllow: () -> Unit, onOpenAppDetails: () -> Unit, onDismiss
             SurgePillButton("应用详情", onOpenAppDetails, tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
-}
-
-@Composable
-fun VpnConsentDeniedDialog(onOpenVpnSettings: () -> Unit, onDismiss: () -> Unit) {
-    ConcordDialog(
-        title = VPN_CONSENT_DENIED_TITLE,
-        onDismiss = onDismiss,
-        confirmButton = { Button(onClick = onOpenVpnSettings) { Text("打开系统 VPN 设置") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
-    ) { Text(VPN_CONSENT_DENIED_MESSAGE) }
 }
 
 @Composable

@@ -47,7 +47,6 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.GppBad
 import androidx.compose.material.icons.rounded.GppMaybe
-import androidx.compose.material.icons.rounded.NoEncryption
 import androidx.compose.material.icons.rounded.RemoveCircle
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material3.FilledTonalButton
@@ -101,6 +100,7 @@ import io.concordsurge.ui.UsageBar
 import io.concordsurge.ui.YamlErrorBanner
 import io.concordsurge.ui.requests.MitmExchangeRowCard
 import io.concordsurge.ui.theme.ConcordShapes
+import io.concordsurge.ui.theme.LockSlash
 import io.concordsurge.ui.theme.SurgePalette
 import io.concordsurge.ui.theme.extraColors
 import java.security.cert.CertificateFactory
@@ -437,7 +437,7 @@ private fun MitmConfigPage(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(Brush.verticalGradient(0f to canvas, 0.6f to canvas.copy(alpha = 0.85f), 1f to canvas.copy(alpha = 0f)))
+                .background(Brush.verticalGradient(0f to canvas, 0.72f to canvas.copy(alpha = 0.94f), 1f to canvas.copy(alpha = 0f)))
                 .statusBarsPadding()
                 .padding(horizontal = 13.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -507,7 +507,7 @@ private fun MitmHero(trust: MitmTrustStatus) {
         Column {
             Column(Modifier.padding(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 14.dp)) {
                 SurgeIconTile(
-                    icon = Icons.Rounded.NoEncryption,
+                    icon = LockSlash,
                     color = SurgePalette.mitmStart,
                     endColor = SurgePalette.mitmEnd,
                     size = 52.dp,

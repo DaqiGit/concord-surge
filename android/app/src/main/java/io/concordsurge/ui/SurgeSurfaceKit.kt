@@ -33,20 +33,16 @@ import androidx.compose.material.icons.outlined.Cancel
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -68,14 +64,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.concordsurge.ui.theme.extraColors
 
 /*
  * The Surge look of the dashboard, the requests, the DNS records and the pages behind the menus:
  * borderless cards with wide corners on a black (or cool grey) canvas.
  */
-
-/** Room for the floating bar below the last item of a tab. */
-val SurgeTabBottomPadding = 112.dp
 
 private val CardCorner = 20.dp
 private val CardShape = RoundedCornerShape(CardCorner)
@@ -101,75 +95,14 @@ object SurgeTints {
 
 // ---- Theme and pages ----
 
-private fun ColorScheme.toSurge(dark: Boolean): ColorScheme = if (dark) {
-    copy(
-        primary = Color(0xFF0A84FF),
-        onPrimary = Color.White,
-        secondary = Color(0xFF34C759),
-        onSecondary = Color(0xFF00210B),
-        // Tonal buttons. Close to surfaceContainerHigh but not equal: Material looks content colours
-        // up by value and would write blue on every tile.
-        secondaryContainer = Color(0xFF2C2C2F),
-        onSecondaryContainer = Color(0xFF409CFF),
-        tertiary = Color(0xFFFF9F0A),
-        background = Color.Black,
-        onBackground = Color.White,
-        surface = Color.Black,
-        onSurface = Color.White,
-        surfaceVariant = Color(0xFF242426),
-        onSurfaceVariant = Color(0xFF98989F),
-        surfaceContainer = Color(0xFF1C1C1E),
-        surfaceContainerHigh = Color(0xFF2C2C2E),
-        surfaceContainerHighest = Color(0xFF3A3A3C),
-        outline = Color(0xFF636366),
-        outlineVariant = Color(0xFF38383A),
-        error = Color(0xFFFF453A),
-    )
-} else {
-    // Text in the bright iOS colours is hard to read on white, so these are their darker variants.
-    copy(
-        primary = Color(0xFF006FDB),
-        onPrimary = Color.White,
-        secondary = Color(0xFF1F7F37),
-        onSecondary = Color.White,
-        secondaryContainer = Color(0xFFE9E9EF),
-        onSecondaryContainer = Color(0xFF0062C4),
-        tertiary = Color(0xFFA65300),
-        background = Color(0xFFF2F2F7),
-        onBackground = Color(0xFF1C1C1E),
-        surface = Color(0xFFF2F2F7),
-        onSurface = Color(0xFF1C1C1E),
-        surfaceVariant = Color(0xFFE8E8ED),
-        onSurfaceVariant = Color(0xFF66666B),
-        surfaceContainer = Color.White,
-        surfaceContainerHigh = Color(0xFFF2F2F6),
-        surfaceContainerHighest = Color(0xFFE5E5EB),
-        outline = Color(0xFF8E8E93),
-        outlineVariant = Color(0xFFE5E5EA),
-        error = Color(0xFFD70015),
-    )
-}
-
 /** The theme of the app decides, which may differ from the one of the system. */
 private val isDark: Boolean
     @Composable get() = MaterialTheme.colorScheme.background.luminance() < 0.5f
 
-/** Puts the Surge colours in the Material roles, so that shared components on a page follow them. */
+/** A page inside the tabs, or one that brings its own bars. The space of the system bars is up to the caller. */
 @Composable
-fun SurgeKitTheme(content: @Composable () -> Unit) {
-    val base = MaterialTheme.colorScheme
-    val dark = isDark
-    val colors = remember(base, dark) { base.toSurge(dark) }
-    MaterialTheme(colorScheme = colors, shapes = MaterialTheme.shapes, typography = MaterialTheme.typography) {
-        CompositionLocalProvider(LocalContentColor provides colors.onBackground, content = content)
-    }
-}
-
-/** A page inside the tabs. The space of the status bar is up to whoever shows the tabs. */
-@Composable
-fun SurgeTabPage(modifier: Modifier = Modifier, content: @Composable BoxScope.() -> Unit) = SurgeKitTheme {
+fun SurgeTabPage(modifier: Modifier = Modifier, content: @Composable BoxScope.() -> Unit) =
     Box(modifier.fillMaxSize().background(MaterialTheme.colorScheme.background), content = content)
-}
 
 /** A page on top of the tabs, with a way back. */
 @Composable
@@ -180,24 +113,20 @@ fun SurgeSecondaryPage(
     actions: @Composable RowScope.() -> Unit = {},
     bottomBar: @Composable () -> Unit = {},
     content: @Composable (PaddingValues) -> Unit,
-) = SurgeKitTheme {
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
-        contentColor = MaterialTheme.colorScheme.onBackground,
-        topBar = {
-            SurgePageHeader(title, Modifier.statusBarsPadding(), onBack = onBack, subtitle = subtitle, actions = actions)
-        },
-        bottomBar = bottomBar,
-        content = content,
-    )
-}
+) = Scaffold(
+    containerColor = MaterialTheme.colorScheme.background,
+    contentColor = MaterialTheme.colorScheme.onBackground,
+    topBar = { SurgePageHeader(title, onBack, Modifier.statusBarsPadding(), subtitle = subtitle, actions = actions) },
+    bottomBar = bottomBar,
+    content = content,
+)
 
-/** Large on a tab. With [onBack] it is one line next to the round back button. */
+/** The title next to the round back button. Tabs have a [SurgeLargeHeader] instead. */
 @Composable
 fun SurgePageHeader(
     title: String,
+    onBack: () -> Unit,
     modifier: Modifier = Modifier,
-    onBack: (() -> Unit)? = null,
     subtitle: String? = null,
     actions: @Composable RowScope.() -> Unit = {},
 ) {
@@ -205,21 +134,15 @@ fun SurgePageHeader(
         modifier = modifier
             .fillMaxWidth()
             .heightIn(min = 60.dp)
-            .padding(start = if (onBack == null) 20.dp else 12.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+            .padding(horizontal = 12.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (onBack != null) {
-            SurgeCircleActionButton(Icons.AutoMirrored.Outlined.ArrowBack, "返回", onBack)
-            Spacer(Modifier.width(8.dp))
-        }
+        SurgeCircleActionButton(Icons.AutoMirrored.Outlined.ArrowBack, "返回", onBack)
+        Spacer(Modifier.width(8.dp))
         Column(Modifier.weight(1f)) {
             Text(
                 text = title,
-                style = if (onBack == null) {
-                    MaterialTheme.typography.headlineLarge.copy(fontSize = 32.sp, lineHeight = 40.sp)
-                } else {
-                    MaterialTheme.typography.titleLarge
-                },
+                style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -476,9 +399,8 @@ fun SurgeIosSwitch(
 ) {
     val track by animateColorAsState(
         when {
-            checked -> SurgeTints.Green
-            isDark -> Color(0xFF59595E)
-            else -> Color(0xFFD5D5DA)
+            checked -> MaterialTheme.extraColors.switchOn
+            else -> MaterialTheme.extraColors.switchOff
         },
         label = "track",
     )

@@ -3,7 +3,6 @@ package io.concordsurge.ui.dns
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -67,7 +66,6 @@ import io.concordsurge.ui.SurgePageHeader
 import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgeRowBadgeIcon
 import io.concordsurge.ui.SurgeSearchBar
-import io.concordsurge.ui.SurgeTabBottomPadding
 import io.concordsurge.ui.SurgeTabPage
 import io.concordsurge.ui.SurgeTints
 import io.concordsurge.ui.rememberNewestFirstListState
@@ -87,15 +85,13 @@ fun DnsScreen(
     onDismissHint: () -> Unit,
     onAddQuickRule: (String) -> Unit,
     onCopied: (String) -> Unit,
-    onBack: (() -> Unit)? = null,
+    onBack: () -> Unit,
 ) {
-    // On top of the tabs the page has the screen to itself; as a tab it ends below the floating bar.
-    val bottomPadding = if (onBack == null) SurgeTabBottomPadding else ListBottomPadding
     var selectedRecord by remember { mutableStateOf<DnsRecord?>(null) }
 
-    SurgeTabPage(if (onBack == null) Modifier else Modifier.systemBarsPadding()) {
+    SurgeTabPage(Modifier.systemBarsPadding()) {
         Column(modifier = Modifier.fillMaxSize()) {
-            SurgePageHeader(title = "DNS", onBack = onBack) {
+            SurgePageHeader("DNS", onBack) {
                 SurgeCircleActionButton(Icons.Outlined.DeleteSweep, "清空历史", onClearHistory)
             }
             SurgeSearchBar(
@@ -144,28 +140,26 @@ fun DnsScreen(
 
             val filtered = state.dnsQuery.isNotBlank() || state.dnsFilterMode != DnsFilterMode.ALL
             if (state.dnsPage.items.isEmpty()) {
-                Box(Modifier.padding(bottom = bottomPadding)) {
-                    if (filtered) EmptyState(
-                        title = "暂无匹配的 DNS 记录",
-                        summary = "换一个搜索词或筛选条件",
-                        icon = Icons.Outlined.SearchOff,
-                        action = {
-                            SurgePillButton("清除筛选", onClick = {
-                                onQueryChange("")
-                                onFilterModeChange(DnsFilterMode.ALL)
-                            })
-                        },
-                    ) else EmptyState(
-                        title = "暂无 DNS 查询记录",
-                        summary = "启动代理或打开本地代理端口后显示",
-                        icon = Icons.Outlined.Dns,
-                    )
-                }
+                if (filtered) EmptyState(
+                    title = "暂无匹配的 DNS 记录",
+                    summary = "换一个搜索词或筛选条件",
+                    icon = Icons.Outlined.SearchOff,
+                    action = {
+                        SurgePillButton("清除筛选", onClick = {
+                            onQueryChange("")
+                            onFilterModeChange(DnsFilterMode.ALL)
+                        })
+                    },
+                ) else EmptyState(
+                    title = "暂无 DNS 查询记录",
+                    summary = "启动代理或打开本地代理端口后显示",
+                    icon = Icons.Outlined.Dns,
+                )
             } else {
                 LazyColumn(
                     state = rememberNewestFirstListState(state.dnsPage.items.first().id),
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = bottomPadding),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = ListBottomPadding),
                 ) {
                     itemsIndexed(
                         items = state.dnsPage.items,

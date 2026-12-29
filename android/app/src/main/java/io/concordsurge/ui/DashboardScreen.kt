@@ -25,7 +25,6 @@ import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.FolderCopy
-import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.SwapVert
@@ -51,6 +50,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.concordsurge.shared.model.ProxyMode
 import io.concordsurge.shared.model.TrafficSnapshot
 import io.concordsurge.shared.model.VpnRunState
+import io.concordsurge.ui.theme.LockSlash
 import kotlinx.coroutines.flow.StateFlow
 
 /** The flows tick by themselves; only the card that shows one collects it. */
@@ -79,13 +79,13 @@ fun DashboardScreen(
     SurgeTabPage {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = SurgeTabBottomPadding),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = ListBottomPadding),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             item(key = "header") {
                 // The header brings its own margins, which the cards get from the list.
-                SurgePageHeader(title = "首页", modifier = Modifier.bleed(16.dp)) {
-                    SurgeCircleActionButton(Icons.Outlined.FolderCopy, "配置与订阅", onOpenProfilesManager)
+                SurgeLargeHeader(title = "首页", modifier = Modifier.bleed(16.dp)) {
+                    SurgeCircleButton(Icons.Outlined.FolderCopy, "配置与订阅", onOpenProfilesManager)
                 }
             }
             item(key = "control") {
@@ -307,7 +307,7 @@ private fun MitmCard(state: MainUiState, onOpen: () -> Unit, onToggleCapture: (B
     SurgeCardSurface {
         SurgeListRow(
             title = "记录 MITM 抓包",
-            icon = Icons.Outlined.LockOpen,
+            icon = LockSlash,
             tint = SurgeTints.Pink,
             summary = when {
                 !state.mitmConfig.enable -> "MITM 未启用，点按进入设置"

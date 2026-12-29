@@ -11,7 +11,6 @@ import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.FolderCopy
 import androidx.compose.material.icons.rounded.MonitorHeart
-import androidx.compose.material.icons.rounded.NoEncryption
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.TravelExplore
@@ -20,6 +19,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import io.concordsurge.shared.model.PerAppConfig
 import io.concordsurge.shared.model.PerAppMode
+import io.concordsurge.ui.theme.LockSlash
 import io.concordsurge.ui.theme.SurgePalette
 
 @Composable
@@ -63,7 +63,7 @@ fun ToolsScreen(
                 )
                 SurgeGroupedRow(
                     title = "MITM 抓包与 CA",
-                    icon = Icons.Rounded.NoEncryption,
+                    icon = LockSlash,
                     iconColor = SurgePalette.mitmStart,
                     iconEndColor = SurgePalette.mitmEnd,
                     value = when {

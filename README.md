@@ -2,7 +2,7 @@
 
 A lightweight, pure-native Android proxy client (Kotlin + Jetpack Compose + dual-process `:core` isolation) powered by the [Concord](https://github.com/concord-net/concord) Rust proxy core, targeting Surge / Egern-grade network observability and HTTPS MITM debugging with minimal background memory overhead (target `:core` PSS 25–50 MB).
 
-Current version: **1.0.0** (`versionCode` 10), `arm64-v8a`, Android 8.0+.
+Current version: **1.1.0** (`versionCode` 11), `arm64-v8a`, Android 8.0+.
 
 ## License
 

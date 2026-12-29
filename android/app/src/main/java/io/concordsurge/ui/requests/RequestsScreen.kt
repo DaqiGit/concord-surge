@@ -49,16 +49,16 @@ import io.concordsurge.shared.model.RequestRecord
 import io.concordsurge.ui.ChipRow
 import io.concordsurge.ui.EmptyState
 import io.concordsurge.ui.Formatters
+import io.concordsurge.ui.ListBottomPadding
 import io.concordsurge.ui.MainUiState
 import io.concordsurge.ui.MiniTag
-import io.concordsurge.ui.SurgeCircleActionButton
+import io.concordsurge.ui.SurgeCircleButton
 import io.concordsurge.ui.SurgeFilterPill
 import io.concordsurge.ui.SurgeIndentedDivider
 import io.concordsurge.ui.SurgeInsetShape
-import io.concordsurge.ui.SurgePageHeader
+import io.concordsurge.ui.SurgeLargeHeader
 import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgeSearchBar
-import io.concordsurge.ui.SurgeTabBottomPadding
 import io.concordsurge.ui.SurgeTabPage
 import io.concordsurge.ui.rememberNewestFirstListState
 import io.concordsurge.ui.surgeGroupedRow
@@ -83,14 +83,14 @@ fun RequestsScreen(
 
     SurgeTabPage {
         Column(modifier = Modifier.fillMaxSize()) {
-            SurgePageHeader(title = "请求") {
-                SurgeCircleActionButton(
+            SurgeLargeHeader(title = "请求") {
+                SurgeCircleButton(
                     icon = if (state.requestsPaused) Icons.Outlined.PlayArrow else Icons.Outlined.Pause,
                     contentDescription = if (state.requestsPaused) "恢复滚动" else "暂停滚动",
                     onClick = onTogglePause,
                     tint = if (state.requestsPaused) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurface,
                 )
-                SurgeCircleActionButton(Icons.Outlined.DeleteSweep, "清空历史", onClearHistory)
+                SurgeCircleButton(Icons.Outlined.DeleteSweep, "清空历史", onClearHistory)
             }
             SurgeSearchBar(
                 query = state.requestQuery,
@@ -148,28 +148,26 @@ fun RequestsScreen(
 
             val filtered = state.requestQuery.isNotBlank() || state.requestFilterMode != RequestFilterMode.ALL
             if (displayedItems.isEmpty()) {
-                Box(Modifier.padding(bottom = SurgeTabBottomPadding)) {
-                    if (filtered) EmptyState(
-                        title = "暂无匹配请求",
-                        summary = "换一个搜索词或筛选条件",
-                        icon = Icons.Outlined.SearchOff,
-                        action = {
-                            SurgePillButton("清除筛选", onClick = {
-                                onQueryChange("")
-                                onFilterModeChange(RequestFilterMode.ALL)
-                            })
-                        },
-                    ) else EmptyState(
-                        title = "暂无请求记录",
-                        summary = "启动代理或打开本地代理端口后显示",
-                        icon = Icons.Outlined.SwapVert,
-                    )
-                }
+                if (filtered) EmptyState(
+                    title = "暂无匹配请求",
+                    summary = "换一个搜索词或筛选条件",
+                    icon = Icons.Outlined.SearchOff,
+                    action = {
+                        SurgePillButton("清除筛选", onClick = {
+                            onQueryChange("")
+                            onFilterModeChange(RequestFilterMode.ALL)
+                        })
+                    },
+                ) else EmptyState(
+                    title = "暂无请求记录",
+                    summary = "启动代理或打开本地代理端口后显示",
+                    icon = Icons.Outlined.SwapVert,
+                )
             } else {
                 LazyColumn(
                     state = rememberNewestFirstListState(displayedItems.first().id),
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = SurgeTabBottomPadding),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = ListBottomPadding),
                 ) {
                     itemsIndexed(displayedItems, key = { _, it -> it.id }) { index, record ->
                         Column(Modifier.surgeGroupedRow(index, displayedItems.size)) {

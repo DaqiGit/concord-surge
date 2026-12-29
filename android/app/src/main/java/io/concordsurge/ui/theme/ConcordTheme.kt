@@ -125,7 +125,7 @@ private val DarkExtras = ExtraColors(
     slow = Color(0xFFFF8A4C),
     segmentThumb = Color(0xFF5B5B60),
     switchOn = Color(0xFF34C759),
-    switchOff = Color(0xFF4A4A4E),
+    switchOff = Color(0xFF59595E),
     glassTop = Color(0xF02E2E31),
     glassBottom = Color(0xF21B1B1D),
     glassEdgeTop = Color(0x4DFFFFFF),
@@ -165,8 +165,8 @@ object SurgePalette {
     val gray = Color(0xFF7C7C82)
 
     /** Cards of the policy groups that lead through a proxy. */
-    val groupStart = Color(0xFF5B47C7)
-    val groupEnd = Color(0xFF3A2C8A)
+    val groupStart = Color(0xFF50309A)
+    val groupEnd = Color(0xFF38207F)
 
     val mitmStart = Color(0xFFE24C9A)
     val mitmEnd = Color(0xFFA838A8)
