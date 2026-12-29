@@ -14,12 +14,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.Rule
-import androidx.compose.material.icons.outlined.Cloud
+import androidx.compose.material.icons.automirrored.rounded.Rule
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.CloudQueue
 import androidx.compose.material.icons.outlined.MonitorHeart
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -59,12 +59,14 @@ fun ProvidersScreen(
 ) {
     val providers = result?.providers.orEmpty()
     SurgeSecondaryPage(
-        title = "Providers / 订阅集",
+        title = "Providers 订阅集",
+        subtitle = if (providers.isNotEmpty()) "共 ${providers.size} 个订阅集" else null,
         onBack = onBack,
         actions = {
             if (providers.isNotEmpty()) {
                 SurgePillButton(
                     text = if (busyWith == ALL_PROVIDERS) "更新中…" else "全部更新",
+                    filled = true,
                     onClick = onUpdateAll,
                     enabled = busyWith == null,
                 )
@@ -124,7 +126,7 @@ private fun ProviderRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         SurgeRowBadgeIcon(
-            icon = if (rules) Icons.AutoMirrored.Outlined.Rule else Icons.Outlined.Cloud,
+            icon = if (rules) Icons.AutoMirrored.Rounded.Rule else Icons.Rounded.Cloud,
             tint = if (rules) SurgeTints.Orange else SurgeTints.Blue,
             modifier = Modifier.align(Alignment.Top),
         )

@@ -1,6 +1,5 @@
 package io.concordsurge.ui.profiles
 
-import android.util.Base64
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,9 +15,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Check
-import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ContentPaste
@@ -29,13 +26,14 @@ import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material3.Button
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -47,7 +45,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -64,9 +61,14 @@ import io.concordsurge.ui.SheetRow
 import io.concordsurge.ui.SubscriptionUsageView
 import io.concordsurge.ui.SurgeCardSurface
 import io.concordsurge.ui.SurgeCircleActionButton
+import io.concordsurge.ui.SurgeCircleButton
+import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgeRowBadgeIcon
 import io.concordsurge.ui.SurgeSecondaryPage
+import io.concordsurge.ui.SurgeSectionLabel
+import io.concordsurge.ui.SurgeTextField
 import io.concordsurge.ui.SurgeTints
+import io.concordsurge.ui.theme.SurgePalette
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -94,8 +96,9 @@ fun ProfilesScreen(
 
     SurgeSecondaryPage(
         title = "配置与订阅",
+        subtitle = if (profiles.isNotEmpty()) "共 ${profiles.size} 份配置" else null,
         onBack = onBack,
-        actions = { SurgeCircleActionButton(Icons.Outlined.Add, "新增配置", { addSheetOpen = true }) },
+        actions = { SurgeCircleButton(Icons.Rounded.Add, "新增配置", { addSheetOpen = true }, isPrimary = true) },
     ) { innerPadding ->
         Column(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
             if (busy) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
@@ -103,23 +106,46 @@ fun ProfilesScreen(
                 EmptyState("正在读取配置", loading = true)
                 return@Column
             }
+            val activeProfiles = remember(profiles) { profiles.filter { it.active } }
+            val otherProfiles = remember(profiles) { profiles.filterNot { it.active } }
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = ListBottomPadding),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                items(profiles, key = { it.id }) { profile ->
-                    ProfileCard(
-                        profile = profile,
-                        busy = busy,
-                        deletable = profiles.size > 1,
-                        onSwitch = { onSwitchProfile(profile.id) },
-                        onUpdate = { onUpdateSubscription(profile.id) },
-                        onEdit = { onEditFullYaml(profile.id, profile.name) },
-                        onRename = { renameTarget = profile },
-                        onDuplicate = { onDuplicateProfile(profile.id) },
-                        onDelete = { deleteTarget = profile },
-                    )
+                if (activeProfiles.isNotEmpty()) {
+                    item(key = "active_label") { SurgeSectionLabel("当前使用") }
+                    items(activeProfiles, key = { it.id }) { profile ->
+                        ProfileCard(
+                            profile = profile,
+                            busy = busy,
+                            deletable = profiles.size > 1,
+                            onSwitch = { onSwitchProfile(profile.id) },
+                            onUpdate = { onUpdateSubscription(profile.id) },
+                            onEdit = { onEditFullYaml(profile.id, profile.name) },
+                            onRename = { renameTarget = profile },
+                            onDuplicate = { onDuplicateProfile(profile.id) },
+                            onDelete = { deleteTarget = profile },
+                        )
+                    }
+                }
+                if (otherProfiles.isNotEmpty()) {
+                    item(key = "other_label") {
+                        SurgeSectionLabel("其他配置 (${otherProfiles.size})", Modifier.padding(top = 8.dp))
+                    }
+                    items(otherProfiles, key = { it.id }) { profile ->
+                        ProfileCard(
+                            profile = profile,
+                            busy = busy,
+                            deletable = profiles.size > 1,
+                            onSwitch = { onSwitchProfile(profile.id) },
+                            onUpdate = { onUpdateSubscription(profile.id) },
+                            onEdit = { onEditFullYaml(profile.id, profile.name) },
+                            onRename = { renameTarget = profile },
+                            onDuplicate = { onDuplicateProfile(profile.id) },
+                            onDelete = { deleteTarget = profile },
+                        )
+                    }
                 }
             }
         }
@@ -135,21 +161,25 @@ fun ProfilesScreen(
                 icon = Icons.Outlined.CloudDownload,
                 title = "导入远程订阅",
                 summary = "Clash YAML、Base64 或分享链接订阅，后两种会自动转换",
+                iconColor = SurgePalette.blue,
             ) { choose { subDialogOpen = true } }
             SheetRow(
                 icon = Icons.Outlined.FileOpen,
                 title = "导入本地 YAML 文件",
                 summary = "从系统文件管理器选择 .yaml 或 .yml",
+                iconColor = SurgePalette.indigo,
             ) { choose(onImportLocalFile) }
             SheetRow(
                 icon = Icons.Outlined.ContentPaste,
                 title = "粘贴完整 YAML",
-                summary = "导入前先校验",
+                summary = "导入前先校验语法",
+                iconColor = SurgePalette.purple,
             ) { choose { pasteDialogOpen = true } }
             SheetRow(
                 icon = Icons.Outlined.Description,
                 title = "新建空白配置",
                 summary = "自带策略组和国内直连规则，加入节点就能用",
+                iconColor = SurgePalette.green,
             ) { choose { blankDialogOpen = true } }
         }
     }
@@ -161,24 +191,25 @@ fun ProfilesScreen(
             onDismiss = { blankDialogOpen = false },
             dismissOnClickOutside = false,
             confirmButton = {
-                Button(
+                SurgePillButton(
+                    text = "创建并启用",
+                    filled = true,
                     enabled = name.isNotBlank(),
                     onClick = {
                         blankDialogOpen = false
                         onCreateBlank(name.trim())
                     },
-                ) { Text("创建并启用") }
+                )
             },
             dismissButton = {
                 TextButton(onClick = { blankDialogOpen = false }) { Text("取消") }
             },
         ) {
-            OutlinedTextField(
+            SurgeTextField(
                 value = name,
                 onValueChange = { name = it },
-                label = { Text("配置名称") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
+                label = "配置名称",
+                placeholder = "手动节点配置.yaml",
             )
         }
     }
@@ -191,34 +222,33 @@ fun ProfilesScreen(
             onDismiss = { subDialogOpen = false },
             dismissOnClickOutside = false,
             confirmButton = {
-                Button(
+                SurgePillButton(
+                    text = "拉取并应用",
+                    filled = true,
                     enabled = url.isNotBlank(),
                     onClick = {
                         subDialogOpen = false
                         onImportSubscription(name.trim(), url.trim())
                     },
-                ) { Text("拉取并应用") }
+                )
             },
             dismissButton = {
                 TextButton(onClick = { subDialogOpen = false }) { Text("取消") }
             },
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text("配置名称（留空自动取域名）") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = url,
-                    onValueChange = { url = it },
-                    label = { Text("订阅链接 (https://...)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
+            SurgeTextField(
+                value = name,
+                onValueChange = { name = it },
+                label = "配置名称（可选）",
+                placeholder = "留空自动取订阅域名",
+            )
+            SurgeTextField(
+                value = url,
+                onValueChange = { url = it },
+                label = "订阅链接",
+                placeholder = "https://...",
+                monospace = true,
+            )
         }
     }
 
@@ -230,36 +260,36 @@ fun ProfilesScreen(
             onDismiss = { pasteDialogOpen = false },
             dismissOnClickOutside = false,
             confirmButton = {
-                Button(
+                SurgePillButton(
+                    text = "校验并导入",
+                    filled = true,
                     enabled = yaml.isNotBlank(),
                     onClick = {
                         pasteDialogOpen = false
                         onImportPastedYaml(name.trim(), yaml)
                     },
-                ) { Text("校验并导入") }
+                )
             },
             dismissButton = {
                 TextButton(onClick = { pasteDialogOpen = false }) { Text("取消") }
             },
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text("配置名称") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = yaml,
-                    onValueChange = { yaml = it },
-                    label = { Text("YAML 正文") },
-                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(220.dp),
-                )
-            }
+            SurgeTextField(
+                value = name,
+                onValueChange = { name = it },
+                label = "配置名称",
+                placeholder = "粘贴配置.yaml",
+            )
+            SurgeTextField(
+                value = yaml,
+                onValueChange = { yaml = it },
+                label = "YAML 正文",
+                placeholder = "proxies:\n  - ...",
+                singleLine = false,
+                minLines = 8,
+                maxLines = 14,
+                monospace = true,
+            )
         }
     }
 
@@ -270,24 +300,24 @@ fun ProfilesScreen(
             onDismiss = { renameTarget = null },
             dismissOnClickOutside = false,
             confirmButton = {
-                Button(
+                SurgePillButton(
+                    text = "保存",
+                    filled = true,
                     enabled = newName.isNotBlank(),
                     onClick = {
                         renameTarget = null
                         onRenameProfile(target.id, newName.trim())
                     },
-                ) { Text("保存") }
+                )
             },
             dismissButton = {
                 TextButton(onClick = { renameTarget = null }) { Text("取消") }
             },
         ) {
-            OutlinedTextField(
+            SurgeTextField(
                 value = newName,
                 onValueChange = { newName = it },
-                label = { Text("新名称") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
+                label = "新名称",
             )
         }
     }
@@ -321,11 +351,11 @@ private fun ProfileCard(
         onClick = if (!profile.active && !busy) onSwitch else null,
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, top = 12.dp, bottom = 12.dp, end = 10.dp),
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, top = 14.dp, bottom = 14.dp, end = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             SurgeRowBadgeIcon(
-                icon = if (remote) Icons.Outlined.Cloud else Icons.Outlined.Description,
+                icon = if (remote) Icons.Rounded.Cloud else Icons.Rounded.Description,
                 tint = if (remote) SurgeTints.Blue else SurgeTints.Indigo,
                 modifier = Modifier.align(Alignment.Top),
             )

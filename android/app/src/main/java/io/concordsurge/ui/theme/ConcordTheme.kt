@@ -112,8 +112,11 @@ data class ExtraColors(
     val slow: Color,
     /** The selected part of a segmented control. */
     val segmentThumb: Color,
+    val segmentTrack: Color,
     val switchOn: Color,
     val switchOff: Color,
+    /** Subtle top specular border for inset cards & glass controls. */
+    val cardBorder: Color,
     /** The floating tab bar and round buttons, top to bottom. */
     val glassTop: Color,
     val glassBottom: Color,
@@ -127,9 +130,11 @@ data class ExtraColors(
 private val DarkExtras = ExtraColors(
     violet = Color(0xFFBF7AFF),
     slow = Color(0xFFFF8A4C),
-    segmentThumb = Color(0xFF5B5B60),
+    segmentThumb = Color(0xFF3A3A3F),
+    segmentTrack = Color(0xFF1C1C1F),
     switchOn = Color(0xFF34C759),
-    switchOff = Color(0xFF59595E),
+    switchOff = Color(0xFF39393D),
+    cardBorder = Color(0x14FFFFFF),
     glassTop = Color(0xCC2C2D33),
     glassBottom = Color(0xD618191D),
     glassEdgeTop = Color(0x66FFFFFF),
@@ -141,8 +146,10 @@ private val LightExtras = ExtraColors(
     violet = Color(0xFF7F3FC9),
     slow = Color(0xFFB84A0E),
     segmentThumb = Color(0xFFFFFFFF),
+    segmentTrack = Color(0x1F767680),
     switchOn = Color(0xFF34C759),
     switchOff = Color(0xFFD6D6DB),
+    cardBorder = Color(0x0D000000),
     glassTop = Color(0xE8FFFFFF),
     glassBottom = Color(0xE0F4F4F8),
     glassEdgeTop = Color(0xFFFFFFFF),

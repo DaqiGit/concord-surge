@@ -94,6 +94,7 @@ fun RequestDetailScreen(
 
     SurgeSecondaryPage(
         title = record.displayHost,
+        subtitle = "#${record.id} · ${record.displayProtocol} · ${Formatters.formatClock(record.beganMs)}",
         onBack = onBack,
         actions = {
             if (record.active) {
@@ -113,11 +114,12 @@ fun RequestDetailScreen(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = ListBottomPadding),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            // 1. Summary Header Card (Qualitative status, App, Endpoints, Traffic)
+            // 1. Summary Header Card (Qualitative status, App, Metrics Strip, Endpoints)
             item {
-                SurgeCardSurface {
+                val statusColor = strategyColor(record)
+                SurgeCardSurface(glow = if (record.isFailed || record.isReject) statusColor else null) {
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(16.dp),
+                        modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         AppIconBadge(packageName = record.process, appInfoCache = appInfoCache, sizeDp = 42)
@@ -139,7 +141,6 @@ fun RequestDetailScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        val statusColor = strategyColor(record)
                         Surface(
                             shape = CircleShape,
                             color = statusColor.copy(alpha = 0.16f),
@@ -154,13 +155,20 @@ fun RequestDetailScreen(
                         }
                     }
 
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        RequestMetricTile("↓ 下载", Formatters.formatBytes(record.download), MaterialTheme.colorScheme.primary, Modifier.weight(1f))
+                        RequestMetricTile("↑ 上传", Formatters.formatBytes(record.upload), MaterialTheme.colorScheme.tertiary, Modifier.weight(1f))
+                        RequestMetricTile("耗时", totalDurationText, MaterialTheme.colorScheme.onSurface, Modifier.weight(1f))
+                    }
+
                     SurgeIndentedDivider(start = 16.dp)
                     SurgeKeyValueRow("Host / SNI", listOfNotNull(record.host, record.sniffHost).distinct().joinToString(" / ").ifBlank { record.displayHost })
                     SurgeKeyValueRow("目标地址", "${record.destinationIp ?: record.displayHost}:${record.destinationPort}")
                     SurgeKeyValueRow("源地址", "${record.sourceIp}:${record.sourcePort}")
-                    SurgeKeyValueRow("协议 / 入站", "${record.displayProtocol} (${record.network.uppercase()}) · ${record.inboundType}")
-                    SurgeKeyValueRow("耗时", totalDurationText)
-                    SurgeKeyValueRow("流量", "↑ ${Formatters.formatBytes(record.upload)}  ↓ ${Formatters.formatBytes(record.download)}", last = true)
+                    SurgeKeyValueRow("协议 / 入站", "${record.displayProtocol} (${record.network.uppercase()}) · ${record.inboundType}", last = true)
                     record.failure?.let { f ->
                         Text(
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
@@ -210,8 +218,39 @@ fun RequestDetailScreen(
                         record.ruleIndex?.let { append(" (#$it)") }
                     }
                     SurgeKeyValueRow("命中规则", ruleText)
-                    val visualChain = record.chains.asReversed().joinToString(" → ").ifBlank { "—" }
-                    SurgeKeyValueRow("策略链", visualChain, last = record.dnsMode == null)
+                    val hops = record.chains.asReversed()
+                    if (hops.isNotEmpty()) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text("策略链", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                hops.forEachIndexed { idx, hop ->
+                                    val hopColor = when {
+                                        hop.equals("DIRECT", true) -> MaterialTheme.colorScheme.secondary
+                                        hop.startsWith("REJECT", true) -> MaterialTheme.colorScheme.error
+                                        idx == hops.lastIndex -> MaterialTheme.colorScheme.primary
+                                        else -> MaterialTheme.extraColors.violet
+                                    }
+                                    MiniTag(hop, hopColor)
+                                    if (idx < hops.lastIndex) {
+                                        Text(
+                                            "→",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (record.dnsMode != null) SurgeIndentedDivider(start = 16.dp)
+                    } else {
+                        SurgeKeyValueRow("策略链", "—", last = record.dnsMode == null)
+                    }
                     if (record.dnsMode != null) {
                         SurgeKeyValueRow("DNS 模式", record.dnsMode!!, last = true)
                     }
@@ -226,8 +265,9 @@ fun RequestDetailScreen(
                     }
 
                     FlowRow(
-                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 14.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         SurgePillButton(
                             text = "一键直连",
@@ -412,6 +452,28 @@ fun MitmExchangeRowCard(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun RequestMetricTile(label: String, value: String, accent: Color, modifier: Modifier = Modifier) {
+    Surface(
+        shape = SurgeInsetShape,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = modifier,
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+            Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"),
+                fontWeight = FontWeight.Bold,
+                color = accent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

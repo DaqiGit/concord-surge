@@ -18,7 +18,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -275,13 +275,17 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                 targetState = state.overlay,
                 transitionSpec = {
                     val push = overlayDepth(targetState) >= overlayDepth(initialState)
-                    val spec = tween<androidx.compose.ui.unit.IntOffset>(durationMillis = 260, easing = FastOutSlowInEasing)
+                    // Apple UINavigationController-like crisp deceleration curve
+                    val iosEaseOut = CubicBezierEasing(0.28f, 0.85f, 0.22f, 1.0f)
+                    val slideSpec = tween<androidx.compose.ui.unit.IntOffset>(durationMillis = 270, easing = iosEaseOut)
                     if (push) {
-                        (slideInHorizontally(spec) { it } + fadeIn(tween(180)))
-                            .togetherWith(slideOutHorizontally(spec) { -it / 4 } + fadeOut(tween(180)))
+                        (slideInHorizontally(slideSpec) { it } + fadeIn(tween(150, easing = iosEaseOut)))
+                            .togetherWith(slideOutHorizontally(slideSpec) { -it / 4 } + fadeOut(tween(220, easing = iosEaseOut)))
+                            .apply { targetContentZIndex = 2f }
                     } else {
-                        (slideInHorizontally(spec) { -it / 4 } + fadeIn(tween(180)))
-                            .togetherWith(slideOutHorizontally(spec) { it } + fadeOut(tween(180)))
+                        (slideInHorizontally(slideSpec) { -it / 4 } + fadeIn(tween(200, easing = iosEaseOut)))
+                            .togetherWith(slideOutHorizontally(slideSpec) { it } + fadeOut(tween(220, easing = iosEaseOut)))
+                            .apply { targetContentZIndex = 0f }
                     }
                 },
                 contentKey = { it::class },

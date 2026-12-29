@@ -2,6 +2,7 @@ package io.concordsurge.ui.rules
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -25,9 +26,9 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Rule
-import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.ArrowUpward
 import androidx.compose.material.icons.outlined.Delete
@@ -35,12 +36,11 @@ import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.SearchOff
 import androidx.compose.material.icons.outlined.VerticalAlignTop
-import androidx.compose.material3.Button
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -61,6 +61,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import io.concordsurge.shared.model.RuleLine
 import io.concordsurge.shared.model.RulesOverview
+import io.concordsurge.ui.ChipRow
 import io.concordsurge.ui.ConcordChip
 import io.concordsurge.ui.ConcordDialog
 import io.concordsurge.ui.ConcordMenu
@@ -70,18 +71,36 @@ import io.concordsurge.ui.ListBottomPadding
 import io.concordsurge.ui.MiniTag
 import io.concordsurge.ui.MonoText
 import io.concordsurge.ui.SurgeBottomBar
-import io.concordsurge.ui.SurgeCircleActionButton
+import io.concordsurge.ui.SurgeCircleButton
+import io.concordsurge.ui.SurgeFilterPill
 import io.concordsurge.ui.SurgeIndentedDivider
 import io.concordsurge.ui.SurgeIosSwitch
 import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgePillSegments
 import io.concordsurge.ui.SurgeSearchBar
 import io.concordsurge.ui.SurgeSecondaryPage
+import io.concordsurge.ui.SurgeTextField
 import io.concordsurge.ui.YamlErrorBanner
 import io.concordsurge.ui.surgeGroupedRow
 import io.concordsurge.ui.theme.extraColors
 
 private enum class RulesPage { EDIT, ACTIVE }
+
+private enum class RuleTargetFilter(val label: String) {
+    ALL("全部"),
+    PROXY("代理/策略"),
+    DIRECT("直连"),
+    REJECT("拒绝"),
+}
+
+private fun matchesTargetFilter(target: String, filter: RuleTargetFilter): Boolean = when (filter) {
+    RuleTargetFilter.ALL -> true
+    RuleTargetFilter.DIRECT -> target.equals("DIRECT", ignoreCase = true)
+    RuleTargetFilter.REJECT -> target.startsWith("REJECT", ignoreCase = true)
+    RuleTargetFilter.PROXY -> target.isNotBlank() &&
+        !target.equals("DIRECT", ignoreCase = true) &&
+        !target.startsWith("REJECT", ignoreCase = true)
+}
 
 @Composable
 fun RulesScreen(
@@ -93,6 +112,7 @@ fun RulesScreen(
 ) {
     var page by rememberSaveable { mutableStateOf(RulesPage.EDIT) }
     var query by rememberSaveable { mutableStateOf("") }
+    var targetFilter by rememberSaveable { mutableStateOf(RuleTargetFilter.ALL) }
     // Without the rules of the profile there is nothing an edit could be based on.
     val parseError = overview.yamlParseError
     val editable = parseError == null && !saving
@@ -118,21 +138,34 @@ fun RulesScreen(
     BackHandler(enabled = dirty) { confirmLeave = true }
 
     SurgeSecondaryPage(
-        title = "规则管理",
+        title = "分流规则",
+        subtitle = "共 ${draftRules.size} 条配置规则 · ${overview.activeRules.size} 条已生效",
         onBack = { if (dirty) confirmLeave = true else onBack() },
         actions = {
-            SurgeCircleActionButton(Icons.Outlined.Add, "添加规则", { addDialogOpen = true }, enabled = editable)
+            SurgeCircleButton(Icons.Rounded.Add, "添加规则", { addDialogOpen = true }, isPrimary = true, enabled = editable)
         },
         bottomBar = {
             if (dirty) {
                 SurgeBottomBar(Modifier.navigationBarsPadding()) {
+                    Box(Modifier.size(8.dp).background(MaterialTheme.colorScheme.tertiary, CircleShape))
+                    Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "规则有未保存的修改",
+                        text = "有未保存的规则修改",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.tertiary,
                         modifier = Modifier.weight(1f),
                     )
-                    SurgePillButton(if (saving) "校验中…" else "保存并生效", ::save, filled = true, enabled = !saving)
+                    SurgePillButton(
+                        text = "还原",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        enabled = !saving,
+                        onClick = {
+                            draftRules.clear()
+                            draftRules.addAll(overview.yamlRules)
+                        },
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    SurgePillButton(if (saving) "校验中…" else "保存生效", ::save, filled = true, enabled = !saving)
                 }
             }
         },
@@ -148,21 +181,34 @@ fun RulesScreen(
             SurgeSearchBar(
                 query = query,
                 placeholder = "搜索规则类型、内容或策略",
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 2.dp),
                 onChange = { query = it },
             )
+            ChipRow(Modifier.padding(bottom = 4.dp)) {
+                RuleTargetFilter.entries.forEach { f ->
+                    SurgeFilterPill(f.label, targetFilter == f) { targetFilter = f }
+                }
+            }
             if (parseError != null) {
                 YamlErrorBanner(parseError, onOpenEditor, Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp))
             }
 
             val needle = query.trim()
+            val isFiltered = needle.isNotEmpty() || targetFilter != RuleTargetFilter.ALL
             if (page == RulesPage.EDIT) {
-                val lines = draftRules.withIndex().filter { needle.isEmpty() || it.value.contains(needle, ignoreCase = true) }
+                val lines = draftRules.withIndex().filter { (_, raw) ->
+                    val parsed = RuleLine.parse(raw)
+                    matchesTargetFilter(parsed.target, targetFilter) &&
+                        (needle.isEmpty() || raw.contains(needle, ignoreCase = true))
+                }
                 if (lines.isEmpty()) {
                     when {
                         parseError != null -> EmptyState("规则没有读出来", "可以在「已生效」查看正在使用的规则")
                         draftRules.isEmpty() -> EmptyState("暂无规则", "点右上角 + 添加规则", icon = Icons.AutoMirrored.Outlined.Rule)
-                        else -> NoMatch { query = "" }
+                        else -> NoMatch {
+                            query = ""
+                            targetFilter = RuleTargetFilter.ALL
+                        }
                     }
                 } else {
                     RuleList {
@@ -181,8 +227,8 @@ fun RulesScreen(
                                 RuleMenu(
                                     enabled = editable,
                                     // Places in a filtered list say nothing about the order.
-                                    canMoveUp = needle.isEmpty() && index > 0,
-                                    canMoveDown = needle.isEmpty() && index < draftRules.lastIndex,
+                                    canMoveUp = !isFiltered && index > 0,
+                                    canMoveDown = !isFiltered && index < draftRules.lastIndex,
                                     onMoveUp = { move(index, index - 1) },
                                     onMoveDown = { move(index, index + 1) },
                                     onMoveToTop = { move(index, 0) },
@@ -194,10 +240,13 @@ fun RulesScreen(
                     }
                 }
             } else {
-                val active = remember(overview.activeRules, needle) {
+                val active = remember(overview.activeRules, needle, targetFilter) {
                     overview.activeRules.filter { rule ->
-                        needle.isEmpty() ||
-                            listOf(rule.type, rule.payload, rule.target).any { it.contains(needle, ignoreCase = true) }
+                        matchesTargetFilter(rule.target, targetFilter) &&
+                            (
+                                needle.isEmpty() ||
+                                    listOf(rule.type, rule.payload, rule.target).any { it.contains(needle, ignoreCase = true) }
+                                )
                     }
                 }
                 when {
@@ -207,8 +256,11 @@ fun RulesScreen(
                         }
                     }
 
-                    needle.isEmpty() -> EmptyState("暂无生效规则", icon = Icons.AutoMirrored.Outlined.Rule)
-                    else -> NoMatch { query = "" }
+                    !isFiltered -> EmptyState("暂无生效规则", icon = Icons.AutoMirrored.Outlined.Rule)
+                    else -> NoMatch {
+                        query = ""
+                        targetFilter = RuleTargetFilter.ALL
+                    }
                 }
             }
         }
@@ -304,22 +356,28 @@ private fun RuleRow(
             )
             Spacer(Modifier.width(12.dp))
             Column(
-                modifier = Modifier.weight(1f).padding(vertical = 10.dp),
+                modifier = Modifier.weight(1f).padding(vertical = 11.dp),
                 verticalArrangement = Arrangement.spacedBy(5.dp),
             ) {
                 if (payload.isBlank()) {
-                    Text("其余全部流量", style = MaterialTheme.typography.bodySmall)
+                    Text("其余全部流量", style = MaterialTheme.typography.bodyMedium)
                 } else {
-                    MonoText(payload, maxLines = 3)
+                    MonoText(payload, maxLines = 2)
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     MiniTag(type, MaterialTheme.colorScheme.primary)
-                    if (target.isNotBlank()) MiniTag(target, targetColor(target), Modifier.weight(1f, fill = false))
                     params.forEach { MiniTag(it, MaterialTheme.colorScheme.onSurfaceVariant) }
                 }
             }
+            if (target.isNotBlank()) {
+                Spacer(Modifier.width(8.dp))
+                MiniTag(target, targetColor(target), Modifier.widthIn(max = 110.dp))
+            }
             actions()
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(if (onClick != null) 4.dp else 12.dp))
         }
         if (position < count - 1) SurgeIndentedDivider(start = 48.dp)
     }
@@ -419,7 +477,7 @@ private fun RuleEditorDialog(
             } else {
                 target.isNotBlank() && (isMatch || payload.isNotBlank())
             }
-            Button(enabled = valid, onClick = { onConfirm(line, atTop) }) { Text("确定") }
+            SurgePillButton(text = "确定", filled = true, enabled = valid, onClick = { onConfirm(line, atTop) })
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("取消") }
@@ -453,22 +511,24 @@ private fun RuleEditorDialog(
 
         val currentText = text
         if (currentText != null) {
-            OutlinedTextField(
+            SurgeTextField(
                 value = currentText,
                 onValueChange = { text = it.replace("\n", "") },
-                label = { Text("完整规则") },
-                supportingText = { Text("${compositeHelp(RuleLine.parse(currentText).type)}。保存时由核心校验。") },
-                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                modifier = Modifier.fillMaxWidth(),
+                label = "完整规则",
+                supportingText = "${compositeHelp(RuleLine.parse(currentText).type)}。保存时由核心校验。",
+                singleLine = false,
+                minLines = 3,
+                maxLines = 5,
+                monospace = true,
             )
         } else {
             if (!isMatch) {
-                OutlinedTextField(
+                SurgeTextField(
                     value = payload,
                     onValueChange = { payload = it },
-                    label = { Text("匹配内容") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    label = "匹配内容",
+                    placeholder = "example.com 或 192.168.0.0/16",
+                    monospace = true,
                 )
             }
 

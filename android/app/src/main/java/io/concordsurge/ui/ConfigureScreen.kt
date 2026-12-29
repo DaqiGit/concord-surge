@@ -1,9 +1,19 @@
 package io.concordsurge.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,10 +32,10 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.AltRoute
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.History
-import androidx.compose.material.icons.rounded.AltRoute
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CloudSync
@@ -43,6 +53,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -51,6 +62,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -60,6 +73,7 @@ import io.concordsurge.shared.model.ProxyMode
 import io.concordsurge.shared.model.VpnRunState
 import io.concordsurge.ui.theme.LockSlash
 import io.concordsurge.ui.theme.SurgePalette
+import io.concordsurge.ui.theme.extraColors
 
 private enum class ConfigureSection(val label: String) {
     GENERAL("通用"),
@@ -154,6 +168,7 @@ fun ConfigureScreen(
             }
 
             // Sub-tab pills: 通用 | 捕获 | 修改
+            val haptics = LocalHapticFeedback.current
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -163,33 +178,66 @@ fun ConfigureScreen(
             ) {
                 ConfigureSection.entries.forEach { tab ->
                     val selected = tab == section
+                    val interaction = remember { MutableInteractionSource() }
+                    val bg by animateColorAsState(
+                        if (selected) MaterialTheme.colorScheme.surfaceContainerHigh else Color.Transparent,
+                        label = "cfgTabBg",
+                    )
+                    val fg by animateColorAsState(
+                        if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                        label = "cfgTabFg",
+                    )
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
+                            .pressScale(interaction, pressedScale = 0.94f)
                             .height(34.dp)
                             .clip(CircleShape)
-                            .background(
-                                if (selected) MaterialTheme.colorScheme.surfaceContainerHigh else Color.Transparent,
+                            .background(bg)
+                            .then(
+                                if (selected) {
+                                    Modifier.border(BorderStroke(0.6.dp, MaterialTheme.extraColors.cardBorder), CircleShape)
+                                } else {
+                                    Modifier
+                                },
                             )
-                            .selectable(selected = selected, role = Role.Tab) { section = tab }
+                            .selectable(
+                                selected = selected,
+                                interactionSource = interaction,
+                                indication = null,
+                                role = Role.Tab,
+                            ) {
+                                if (!selected) {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    section = tab
+                                }
+                            }
                             .padding(horizontal = 16.dp),
                     ) {
                         Text(
                             text = tab.label,
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
-                            color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = fg,
                         )
                     }
                 }
             }
 
+            AnimatedContent(
+                targetState = section,
+                transitionSpec = {
+                    fadeIn(tween(180)).togetherWith(fadeOut(tween(140)))
+                },
+                label = "configureSection",
+                modifier = Modifier.fillMaxSize(),
+            ) { activeSection ->
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = ListBottomPadding),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                when (section) {
+                when (activeSection) {
                     ConfigureSection.GENERAL -> {
                         item(key = "outbound") {
                             OutboundModeCard(
@@ -347,18 +395,21 @@ fun ConfigureScreen(
                     }
                 }
             }
+            }
         }
     }
 }
 
 @Composable
 private fun HeaderCapsuleIcon(icon: ImageVector, contentDescription: String, onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
+            .pressScale(interaction, pressedScale = 0.88f)
             .size(36.dp)
             .clip(CircleShape)
-            .clickable(onClick = onClick),
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick),
     ) {
         Icon(
             icon,
@@ -382,11 +433,12 @@ private fun OutboundModeCard(
     val accent = Color(0xFF4C7EFF)
     val selectedBg = if (dark) Color(0xFF1A2B45) else Color(0xFFDCEBFF)
     val ordered = listOf(ProxyMode.DIRECT, ProxyMode.GLOBAL, ProxyMode.RULE)
+    val haptics = LocalHapticFeedback.current
 
-    SurgeCardSurface {
+    SurgeCardSurface(glow = accent) {
         Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Rounded.AltRoute, contentDescription = null, tint = accent, modifier = Modifier.size(20.dp))
+                Icon(Icons.AutoMirrored.Rounded.AltRoute, contentDescription = null, tint = accent, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.width(8.dp))
                 Text(
                     text = "出站模式",
@@ -399,6 +451,7 @@ private fun OutboundModeCard(
 
             ordered.forEach { mode ->
                 val isSelected = mode == selected
+                val rowBg by animateColorAsState(if (isSelected) selectedBg else Color.Transparent, label = "modeBg")
                 val summary = when (mode) {
                     ProxyMode.DIRECT -> "所有请求直接连接，不经过代理。"
                     ProxyMode.GLOBAL -> "所有请求均通过全局代理转发。"
@@ -407,10 +460,13 @@ private fun OutboundModeCard(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(if (isSelected) selectedBg else Color.Transparent)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(rowBg)
                         .selectable(selected = isSelected, enabled = enabled, role = Role.RadioButton) {
-                            if (!isSelected) onSelect(mode)
+                            if (!isSelected) {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onSelect(mode)
+                            }
                         }
                         .padding(horizontal = 12.dp, vertical = if (isSelected) 12.dp else 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -431,12 +487,16 @@ private fun OutboundModeCard(
                             style = MaterialTheme.typography.bodyLarge,
                             fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
                         )
-                        if (isSelected) {
-                            Spacer(Modifier.height(2.dp))
+                        AnimatedVisibility(
+                            visible = isSelected,
+                            enter = expandVertically(tween(180)) + fadeIn(tween(180)),
+                            exit = shrinkVertically(tween(140)) + fadeOut(tween(120)),
+                        ) {
                             Text(
                                 text = summary,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(top = 2.dp),
                             )
                         }
                     }
@@ -464,7 +524,7 @@ private fun ConfigureFeatureCard(
     trailing: (@Composable () -> Unit)? = null,
     actions: @Composable () -> Unit,
 ) {
-    SurgeCardSurface {
+    SurgeCardSurface(glow = accent) {
         Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -499,17 +559,21 @@ private fun ConfigureFeatureCard(
 
 @Composable
 private fun SurgeTintedPill(text: String, tint: Color, onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
     Surface(
         onClick = onClick,
+        interactionSource = interaction,
         shape = CircleShape,
         color = tint.copy(alpha = 0.16f),
         contentColor = tint,
+        border = BorderStroke(0.6.dp, tint.copy(alpha = 0.22f)),
+        modifier = Modifier.pressScale(interaction, pressedScale = 0.94f),
     ) {
         Text(
             text = text,
             style = MaterialTheme.typography.labelLarge,
             fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+            modifier = Modifier.padding(horizontal = 15.dp, vertical = 7.dp),
         )
     }
 }

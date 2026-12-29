@@ -2,15 +2,15 @@ package io.concordsurge.ui.mitm
 
 import android.util.Base64
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
@@ -36,11 +36,15 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.concordsurge.shared.model.MitmBodyPayload
 import io.concordsurge.shared.model.MitmExchangeDetail
+import io.concordsurge.ui.EmptyState
 import io.concordsurge.ui.Formatters
 import io.concordsurge.ui.ListBottomPadding
+import io.concordsurge.ui.MiniTag
 import io.concordsurge.ui.SurgeCardHeader
 import io.concordsurge.ui.SurgeCardSurface
 import io.concordsurge.ui.SurgeIndentedDivider
@@ -49,8 +53,8 @@ import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgePillSegments
 import io.concordsurge.ui.SurgeSecondaryPage
 import io.concordsurge.ui.SurgeTints
+import io.concordsurge.ui.theme.extraColors
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonElement
 
 private const val MAX_BODY_PREVIEW_BYTES = 256 * 1024 // 256 KB preview cap to protect :app PSS
 
@@ -79,7 +83,8 @@ fun HttpExchangeDetailScreen(
     }
 
     SurgeSecondaryPage(
-        title = detail?.let { "${it.summary.method} ${it.summary.host}" } ?: "HTTP 交易 #$exchangeId",
+        title = detail?.summary?.host?.ifBlank { "HTTP 交易 #$exchangeId" } ?: "HTTP 交易 #$exchangeId",
+        subtitle = detail?.let { "${it.summary.method} · ${it.proto} · #${it.summary.id}" },
         onBack = onBack,
     ) { padding ->
         Column(
@@ -96,16 +101,12 @@ fun HttpExchangeDetailScreen(
             )
 
             if (loading && detail == null) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("正在加载交易详情…", style = MaterialTheme.typography.bodySmall)
-                }
+                EmptyState("正在加载交易详情…", loading = true)
                 return@Column
             }
 
             if (detail == null) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("这条记录已被较新的内容替换。", style = MaterialTheme.typography.bodySmall)
-                }
+                EmptyState("交易记录已过期", "这条记录已被较新的抓包内容替换。", icon = Icons.Outlined.Http)
                 return@Column
             }
 
@@ -139,11 +140,42 @@ private fun OverviewTab(
     val clipboard = LocalClipboardManager.current
     val s = detail.summary
 
+    val statusColor = when {
+        s.error.isNotBlank() || s.statusClass == "failed" -> MaterialTheme.colorScheme.error
+        s.status in 200..299 -> MaterialTheme.colorScheme.secondary
+        s.status in 300..399 -> MaterialTheme.colorScheme.primary
+        s.status in 400..499 -> MaterialTheme.colorScheme.tertiary
+        s.status >= 500 -> MaterialTheme.colorScheme.error
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = ListBottomPadding),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
+        item {
+            SurgeCardSurface(glow = statusColor) {
+                Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        MiniTag(s.method.ifBlank { "HTTP" }, MaterialTheme.colorScheme.primary)
+                        MiniTag(
+                            text = if (s.status > 0) "${s.status} ${detail.reason}".trim() else s.statusClass.uppercase(),
+                            color = statusColor,
+                        )
+                        if (s.rewritten) MiniTag("REWRITE", MaterialTheme.extraColors.violet)
+                        Spacer(Modifier.weight(1f))
+                        Text(detail.proto, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ExchangeMetricTile("TTFB", "${detail.ttfbMs} ms", Modifier.weight(1f))
+                        ExchangeMetricTile("总耗时", "${s.durationMs} ms", Modifier.weight(1f))
+                        ExchangeMetricTile("响应", Formatters.formatBytes(s.responseSize), Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+
         item {
             InspectorCard("请求摘要", Icons.Outlined.Http, SurgeTints.Blue, trailing = {
                 SurgePillButton("复制 URL", icon = Icons.Outlined.ContentCopy, onClick = {
@@ -155,10 +187,7 @@ private fun OverviewTab(
                 if (detail.originalUrl.isNotBlank() && detail.originalUrl != s.url) {
                     MetaLine("原始 URL", detail.originalUrl)
                 }
-                MetaLine("方法 / 协议", "${s.method} · ${detail.proto}")
-                MetaLine("状态", if (s.status > 0) "${s.status} ${detail.reason}".trim() else s.statusClass)
-                MetaLine("TTFB / 总耗时", "${detail.ttfbMs} ms / ${s.durationMs} ms")
-                MetaLine("大小", "Req ${Formatters.formatBytes(s.requestSize)} · Resp ${Formatters.formatBytes(s.responseSize)}")
+                MetaLine("大小", "请求 ${Formatters.formatBytes(s.requestSize)} · 响应 ${Formatters.formatBytes(s.responseSize)}")
                 if (s.contentType.isNotBlank()) MetaLine("Content-Type", s.contentType)
                 if (!s.appProcess.isNullOrBlank()) MetaLine("应用", s.appProcess!!)
                 if (!s.answer.isNullOrBlank()) MetaLine("本地应答", s.answer!!)
@@ -214,13 +243,23 @@ private fun HeadersAndBodyTab(
                     Text("无 Header", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 } else {
                     SelectionContainer {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            headers.forEach { (name, values) ->
-                                Text(
-                                    text = "$name: ${values.joinToString(", ")}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontFamily = FontFamily.Monospace,
-                                )
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val entries = headers.entries.toList()
+                            entries.forEachIndexed { idx, (name, values) ->
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = name,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                    Text(
+                                        text = values.joinToString(", "),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontFamily = FontFamily.Monospace,
+                                    )
+                                }
+                                if (idx < entries.lastIndex) SurgeIndentedDivider(start = 0.dp, end = 0.dp)
                             }
                         }
                     }
@@ -340,6 +379,27 @@ private fun InspectorCard(
         SurgeCardHeader(title, icon, tint, trailing)
         SurgeIndentedDivider(start = 16.dp)
         Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) { content() }
+    }
+}
+
+@Composable
+private fun ExchangeMetricTile(label: String, value: String, modifier: Modifier = Modifier) {
+    Surface(
+        shape = SurgeInsetShape,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = modifier,
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+            Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"),
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 

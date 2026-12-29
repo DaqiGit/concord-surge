@@ -4,6 +4,17 @@ import android.content.Context
 import android.content.Intent
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -49,13 +60,10 @@ import androidx.compose.material.icons.rounded.GppBad
 import androidx.compose.material.icons.rounded.GppMaybe
 import androidx.compose.material.icons.rounded.RemoveCircle
 import androidx.compose.material.icons.rounded.Verified
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -91,9 +99,13 @@ import io.concordsurge.ui.MemoryUsage
 import io.concordsurge.ui.MonoText
 import io.concordsurge.ui.SearchField
 import io.concordsurge.ui.SurgeCircleButton
+import io.concordsurge.ui.SurgeFilterPill
 import io.concordsurge.ui.SurgeGroupedRow
 import io.concordsurge.ui.SurgeIconTile
 import io.concordsurge.ui.SurgeInsetGroup
+import io.concordsurge.ui.SurgePillButton
+import io.concordsurge.ui.SurgeSearchBar
+import io.concordsurge.ui.SurgeSecondaryPage
 import io.concordsurge.ui.SurgeSwitch
 import io.concordsurge.ui.ThinDivider
 import io.concordsurge.ui.UsageBar
@@ -141,53 +153,64 @@ fun MitmManagerScreen(
 
     if (showSessions) {
         BackHandler { showSessions = false }
-        Column(
-            Modifier
-                .fillMaxSize()
-                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                SurgeCircleButton(Icons.AutoMirrored.Rounded.ArrowBack, "返回", onClick = { showSessions = false })
-                Text(
-                    text = "HTTP 会话",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
-                )
-                SurgeCircleButton(
-                    icon = Icons.Outlined.Refresh,
-                    contentDescription = "刷新",
-                    onClick = {
-                        onSearchGlobalExchanges(
-                            state.mitmSearchText,
-                            state.mitmSearchMethod,
-                            state.mitmSearchStatus,
-                            state.mitmSearchKind,
-                            null,
-                        )
-                    },
-                )
+    }
+
+    AnimatedContent(
+        targetState = showSessions,
+        transitionSpec = {
+            val ease = CubicBezierEasing(0.28f, 0.85f, 0.22f, 1.0f)
+            val spec = tween<androidx.compose.ui.unit.IntOffset>(250, easing = ease)
+            if (targetState) {
+                (slideInHorizontally(spec) { it } + fadeIn(tween(150)))
+                    .togetherWith(slideOutHorizontally(spec) { -it / 4 } + fadeOut(tween(180)))
+            } else {
+                (slideInHorizontally(spec) { -it / 4 } + fadeIn(tween(180)))
+                    .togetherWith(slideOutHorizontally(spec) { it } + fadeOut(tween(180)))
             }
-            MitmGlobalCaptureSubTab(state = state, onSearch = onSearchGlobalExchanges, onOpenExchange = onOpenExchange)
+        },
+        label = "mitmSubPage",
+    ) { inSessions ->
+        if (inSessions) {
+            SurgeSecondaryPage(
+                title = "HTTP 会话",
+                subtitle = "已捕获 ${state.mitmQueryPage.held} 条 · 命中 ${state.mitmQueryPage.matched} 条",
+                onBack = { showSessions = false },
+                actions = {
+                    SurgeCircleButton(
+                        icon = Icons.Outlined.Refresh,
+                        contentDescription = "刷新",
+                        onClick = {
+                            onSearchGlobalExchanges(
+                                state.mitmSearchText,
+                                state.mitmSearchMethod,
+                                state.mitmSearchStatus,
+                                state.mitmSearchKind,
+                                null,
+                            )
+                        },
+                    )
+                },
+            ) { padding ->
+                Box(Modifier.fillMaxSize().padding(padding)) {
+                    MitmGlobalCaptureSubTab(state = state, onSearch = onSearchGlobalExchanges, onOpenExchange = onOpenExchange)
+                }
+            }
+        } else {
+            MitmConfigPage(
+                state = state,
+                memory = memory,
+                hostDrafts = hostDrafts,
+                newHostInput = newHostInput,
+                onNewHostInputChange = { newHostInput = it },
+                onBack = onBack,
+                onToggleCapture = onToggleCapture,
+                onSaveMitmConfig = onSaveMitmConfig,
+                onRecheckTrust = onRecheckTrust,
+                onGenerateCa = onGenerateCa,
+                onExportCa = onExportCa,
+                onOpenSessions = { showSessions = true },
+            )
         }
-    } else {
-        MitmConfigPage(
-            state = state,
-            memory = memory,
-            hostDrafts = hostDrafts,
-            newHostInput = newHostInput,
-            onNewHostInputChange = { newHostInput = it },
-            onBack = onBack,
-            onToggleCapture = onToggleCapture,
-            onSaveMitmConfig = onSaveMitmConfig,
-            onRecheckTrust = onRecheckTrust,
-            onGenerateCa = onGenerateCa,
-            onExportCa = onExportCa,
-            onOpenSessions = { showSessions = true },
-        )
     }
 }
 
@@ -284,14 +307,20 @@ private fun MitmConfigPage(
                         trailing = { ExpandIcon(showGuideSteps) },
                         onClick = { showGuideSteps = !showGuideSteps },
                     )
-                    if (showGuideSteps) {
-                        Text(
-                            text = INSTALL_GUIDE,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
-                        )
-                        ThinDivider(Modifier.padding(horizontal = 16.dp))
+                    AnimatedVisibility(
+                        visible = showGuideSteps,
+                        enter = expandVertically(tween(200)) + fadeIn(tween(160)),
+                        exit = shrinkVertically(tween(160)) + fadeOut(tween(120)),
+                    ) {
+                        Column {
+                            Text(
+                                text = INSTALL_GUIDE,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                            )
+                            ThinDivider(Modifier.padding(horizontal = 16.dp))
+                        }
                     }
                     SurgeGroupedRow(title = "重新检测信任", divider = false, onClick = onRecheckTrust)
                 }
@@ -560,7 +589,11 @@ private fun MitmHero(trust: MitmTrustStatus) {
                 }
                 if (trust.caExists) ExpandIcon(details)
             }
-            if (details && trust.caExists) {
+            AnimatedVisibility(
+                visible = details && trust.caExists,
+                enter = expandVertically(tween(200)) + fadeIn(tween(160)),
+                exit = shrinkVertically(tween(160)) + fadeOut(tween(120)),
+            ) {
                 Column(
                     modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -604,7 +637,7 @@ private fun MitmGlobalCaptureSubTab(
     val bottom = ListBottomPadding + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
     Column(modifier = Modifier.fillMaxSize()) {
-        SearchField(
+        SurgeSearchBar(
             query = state.mitmSearchText,
             placeholder = "搜索 URL、类型或应用",
             modifier = Modifier.padding(horizontal = 16.dp),
@@ -614,33 +647,26 @@ private fun MitmGlobalCaptureSubTab(
         )
 
         // Method + Status + Kind filter chips
-        ChipRow {
+        ChipRow(Modifier.padding(top = 2.dp)) {
             statuses.forEach { st ->
-                ConcordChip(st, state.mitmSearchStatus == st) {
-                        val next = if (state.mitmSearchStatus == st) null else st
-                        onSearch(state.mitmSearchText, state.mitmSearchMethod, next, state.mitmSearchKind, null)
+                SurgeFilterPill(st, state.mitmSearchStatus == st) {
+                    val next = if (state.mitmSearchStatus == st) null else st
+                    onSearch(state.mitmSearchText, state.mitmSearchMethod, next, state.mitmSearchKind, null)
                 }
             }
             methods.forEach { m ->
-                ConcordChip(m, state.mitmSearchMethod == m) {
-                        val next = if (state.mitmSearchMethod == m) null else m
-                        onSearch(state.mitmSearchText, next, state.mitmSearchStatus, state.mitmSearchKind, null)
+                SurgeFilterPill(m, state.mitmSearchMethod == m) {
+                    val next = if (state.mitmSearchMethod == m) null else m
+                    onSearch(state.mitmSearchText, next, state.mitmSearchStatus, state.mitmSearchKind, null)
                 }
             }
             kinds.forEach { k ->
-                ConcordChip(k, state.mitmSearchKind == k) {
-                        val next = if (state.mitmSearchKind == k) null else k
-                        onSearch(state.mitmSearchText, state.mitmSearchMethod, state.mitmSearchStatus, next, null)
+                SurgeFilterPill(k, state.mitmSearchKind == k) {
+                    val next = if (state.mitmSearchKind == k) null else k
+                    onSearch(state.mitmSearchText, state.mitmSearchMethod, state.mitmSearchStatus, next, null)
                 }
             }
         }
-
-        Text(
-            text = "已捕获 ${state.mitmQueryPage.held} 条 · 命中 ${state.mitmQueryPage.matched} 条 · 抓包状态：${if (state.mitmQueryPage.capturing) "开启" else "关闭"}",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-        )
 
         if (state.mitmGlobalExchanges.isEmpty()) {
             val filtered = state.mitmSearchText.isNotBlank() || state.mitmSearchMethod != null ||
@@ -651,7 +677,7 @@ private fun MitmGlobalCaptureSubTab(
                     summary = "换一个搜索词或筛选条件",
                     icon = Icons.Outlined.SearchOff,
                     action = {
-                        FilledTonalButton(onClick = { onSearch("", null, null, null, null) }) { Text("清除筛选") }
+                        SurgePillButton("清除筛选", onClick = { onSearch("", null, null, null, null) })
                     },
                 )
             } else {
@@ -664,7 +690,7 @@ private fun MitmGlobalCaptureSubTab(
         } else {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = bottom),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = bottom),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 items(state.mitmGlobalExchanges, key = { it.id }) { ex ->
@@ -673,19 +699,19 @@ private fun MitmGlobalCaptureSubTab(
                 val nextCursor = state.mitmQueryPage.nextBefore
                 if (nextCursor != null) {
                     item {
-                        OutlinedButton(
-                            onClick = {
-                                onSearch(
-                                    state.mitmSearchText,
-                                    state.mitmSearchMethod,
-                                    state.mitmSearchStatus,
-                                    state.mitmSearchKind,
-                                    nextCursor,
-                                )
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text("加载更多")
+                        Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                            SurgePillButton(
+                                text = "加载更多",
+                                onClick = {
+                                    onSearch(
+                                        state.mitmSearchText,
+                                        state.mitmSearchMethod,
+                                        state.mitmSearchStatus,
+                                        state.mitmSearchKind,
+                                        nextCursor,
+                                    )
+                                },
+                            )
                         }
                     }
                 }

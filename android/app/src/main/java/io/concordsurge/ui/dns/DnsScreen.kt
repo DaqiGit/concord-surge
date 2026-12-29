@@ -3,6 +3,7 @@ package io.concordsurge.ui.dns
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -17,19 +18,21 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.CleaningServices
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.LayersClear
 import androidx.compose.material.icons.outlined.SearchOff
 import androidx.compose.material.icons.outlined.TravelExplore
-import androidx.compose.material3.Button
+import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -52,21 +55,26 @@ import io.concordsurge.shared.model.DnsProbeResult
 import io.concordsurge.shared.model.DnsRecord
 import io.concordsurge.ui.ChipRow
 import io.concordsurge.ui.ConcordDialog
+import io.concordsurge.ui.ConcordMenu
+import io.concordsurge.ui.ConcordSheet
 import io.concordsurge.ui.EmptyState
 import io.concordsurge.ui.Formatters
 import io.concordsurge.ui.ListBottomPadding
 import io.concordsurge.ui.MainUiState
 import io.concordsurge.ui.MiniTag
 import io.concordsurge.ui.SurgeCardSurface
-import io.concordsurge.ui.SurgeCircleActionButton
+import io.concordsurge.ui.SurgeCircleButton
 import io.concordsurge.ui.SurgeFilterPill
 import io.concordsurge.ui.SurgeIndentedDivider
+import io.concordsurge.ui.SurgeInsetGroup
 import io.concordsurge.ui.SurgeInsetShape
+import io.concordsurge.ui.SurgeKeyValueRow
 import io.concordsurge.ui.SurgePageHeader
 import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgeRowBadgeIcon
 import io.concordsurge.ui.SurgeSearchBar
 import io.concordsurge.ui.SurgeTabPage
+import io.concordsurge.ui.SurgeTextField
 import io.concordsurge.ui.SurgeTints
 import io.concordsurge.ui.rememberNewestFirstListState
 import io.concordsurge.ui.surgeGroupedRow
@@ -88,11 +96,50 @@ fun DnsScreen(
     onBack: () -> Unit,
 ) {
     var selectedRecord by remember { mutableStateOf<DnsRecord?>(null) }
+    var menuOpen by remember { mutableStateOf(false) }
 
     SurgeTabPage(Modifier.systemBarsPadding()) {
         Column(modifier = Modifier.fillMaxSize()) {
-            SurgePageHeader("DNS", onBack) {
-                SurgeCircleActionButton(Icons.Outlined.DeleteSweep, "清空历史", onClearHistory)
+            SurgePageHeader(
+                title = "DNS",
+                subtitle = if (state.dnsPage.items.isNotEmpty()) "${state.dnsPage.items.size} 条查询记录" else null,
+                onBack = onBack,
+            ) {
+                SurgeCircleButton(
+                    icon = Icons.Outlined.TravelExplore,
+                    contentDescription = "实时探测",
+                    isPrimary = true,
+                    onClick = { onOpenProbeDialog(state.dnsQuery) },
+                )
+                Box {
+                    SurgeCircleButton(Icons.Rounded.MoreHoriz, "DNS 操作", onClick = { menuOpen = true })
+                    ConcordMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        DropdownMenuItem(
+                            text = { Text("清空 DNS 缓存") },
+                            leadingIcon = { Icon(Icons.Outlined.CleaningServices, contentDescription = null) },
+                            onClick = {
+                                menuOpen = false
+                                onClearDnsCache()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("清空 Fake-IP 映射") },
+                            leadingIcon = { Icon(Icons.Outlined.LayersClear, contentDescription = null) },
+                            onClick = {
+                                menuOpen = false
+                                onFlushFakeIp()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("清空查询历史", color = MaterialTheme.colorScheme.error) },
+                            leadingIcon = { Icon(Icons.Outlined.DeleteSweep, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+                            onClick = {
+                                menuOpen = false
+                                onClearHistory()
+                            },
+                        )
+                    }
+                }
             }
             SurgeSearchBar(
                 query = state.dnsQuery,
@@ -104,11 +151,6 @@ fun DnsScreen(
                 DnsFilterMode.entries.forEach { mode ->
                     SurgeFilterPill(mode.label, state.dnsFilterMode == mode) { onFilterModeChange(mode) }
                 }
-            }
-            ChipRow {
-                SurgePillButton("实时探测", { onOpenProbeDialog(state.dnsQuery) }, icon = Icons.Outlined.TravelExplore)
-                SurgePillButton("清缓存", onClearDnsCache, tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                SurgePillButton("清 Fake-IP", onFlushFakeIp, tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
 
             // Collapsible Fake-IP explanation banner
@@ -288,49 +330,50 @@ private fun DnsRecordDetailDialog(
     onCopied: (String) -> Unit,
 ) {
     val clipboard = LocalClipboardManager.current
-    ConcordDialog(
+    ConcordSheet(
         title = "${rec.domain} [${rec.qtype}]",
         onDismiss = onDismiss,
-        confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } },
     ) {
-        Text("发起方：${rec.initiator} · 耗时：${rec.delayMs} ms" + if (rec.cached) " (缓存命中)" else "", style = MaterialTheme.typography.bodySmall)
-        if (rec.upstream.isNotBlank()) {
-            Text("上游 DNS：${rec.upstream}", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
-        }
-        if (rec.rcode.isNotBlank()) {
-            Text("RCode：${rec.rcode}", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
-        }
-        if (rec.error.isNotBlank()) {
-            Text("错误：${rec.error}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-        }
-        if (rec.answers.isNotEmpty()) {
-            Text("应答记录 (${rec.answers.size})：", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-            rec.answers.forEach { ans ->
-                Text("• $ans", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            SurgeInsetGroup {
+                SurgeKeyValueRow("发起方", rec.initiator)
+                SurgeKeyValueRow("耗时", "${rec.delayMs} ms" + if (rec.cached) " (缓存)" else "")
+                if (rec.upstream.isNotBlank()) SurgeKeyValueRow("上游 DNS", rec.upstream)
+                if (rec.rcode.isNotBlank()) SurgeKeyValueRow("RCode", rec.rcode, last = rec.error.isBlank() && rec.answers.isEmpty())
+                if (rec.error.isNotBlank()) SurgeKeyValueRow("错误", rec.error, last = rec.answers.isEmpty())
+                if (rec.answers.isNotEmpty()) {
+                    SurgeKeyValueRow("应答 (${rec.answers.size})", rec.answers.joinToString("\n"), last = true)
+                }
             }
-        }
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            SurgePillButton(
-                text = "复制域名",
-                icon = Icons.Outlined.ContentCopy,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                onClick = {
-                    clipboard.setText(AnnotatedString(rec.domain))
-                    onCopied("已复制 ${rec.domain}")
-                },
-            )
-            SurgePillButton("探测 TTL", onProbe, tint = MaterialTheme.colorScheme.onSurfaceVariant)
-            SurgePillButton(
-                text = "直连",
-                tint = MaterialTheme.colorScheme.secondary,
-                onClick = { onAddQuickRule("DOMAIN,${rec.domain},DIRECT") },
-            )
-            SurgePillButton("代理", { onAddQuickRule("DOMAIN,${rec.domain},PROXY") })
-            SurgePillButton(
-                text = "拒绝",
-                tint = MaterialTheme.colorScheme.error,
-                onClick = { onAddQuickRule("DOMAIN,${rec.domain},REJECT") },
-            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                SurgePillButton(
+                    text = "复制域名",
+                    icon = Icons.Outlined.ContentCopy,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    onClick = {
+                        clipboard.setText(AnnotatedString(rec.domain))
+                        onCopied("已复制 ${rec.domain}")
+                    },
+                )
+                SurgePillButton("探测 TTL", onProbe, icon = Icons.Outlined.TravelExplore)
+                SurgePillButton(
+                    text = "一键直连",
+                    tint = MaterialTheme.colorScheme.secondary,
+                    onClick = { onAddQuickRule("DOMAIN,${rec.domain},DIRECT") },
+                )
+                SurgePillButton("一键代理", { onAddQuickRule("DOMAIN,${rec.domain},PROXY") })
+                SurgePillButton(
+                    text = "一键拒绝",
+                    tint = MaterialTheme.colorScheme.error,
+                    onClick = { onAddQuickRule("DOMAIN,${rec.domain},REJECT") },
+                )
+            }
         }
     }
 }
@@ -352,24 +395,23 @@ fun DnsProbeDialog(
         title = "实时 DNS 探测",
         onDismiss = onDismiss,
         confirmButton = {
-            Button(
-                onClick = { if (domain.isNotBlank()) onRunProbe(domain.trim(), qtype) },
+            SurgePillButton(
+                text = if (loading) "查询中…" else "查询",
+                filled = true,
                 enabled = !loading && domain.isNotBlank(),
-            ) {
-                Text("查询")
-            }
+                onClick = { if (domain.isNotBlank()) onRunProbe(domain.trim(), qtype) },
+            )
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("关闭") }
         },
     ) {
-        OutlinedTextField(
+        SurgeTextField(
             value = domain,
             onValueChange = { domain = it },
-            label = { Text("域名") },
-            placeholder = { Text("example.com") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
+            label = "域名",
+            placeholder = "example.com",
+            monospace = true,
         )
         Row(
             modifier = Modifier.horizontalScroll(rememberScrollState()),

@@ -20,11 +20,9 @@ import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.NotificationsOff
 import androidx.compose.material.icons.outlined.SettingsEthernet
 import androidx.compose.material.icons.outlined.WarningAmber
-import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -297,23 +295,24 @@ fun LocalPortDialog(title: String, confirm: String, busy: Boolean, onConfirm: (I
         title = title,
         onDismiss = onDismiss,
         confirmButton = {
-            Button(onClick = { port?.let(onConfirm) }, enabled = port != null && !busy) { Text(confirm) }
+            SurgePillButton(text = confirm, onClick = { port?.let(onConfirm) }, filled = true, enabled = port != null && !busy)
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
     ) {
         Text(
             text = "会在当前配置里写入 mixed-port，它同时支持 HTTP 和 SOCKS5。端口不能与其他代理应用相同。",
             style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        OutlinedTextField(
+        SurgeTextField(
             value = text,
             onValueChange = { text = it.filter(Char::isDigit).take(5) },
-            label = { Text("端口") },
-            supportingText = { Text("1024 到 65535") },
+            label = "监听端口",
+            placeholder = SUGGESTED_LOCAL_PORT.toString(),
+            supportingText = "有效范围 1024 ~ 65535",
             isError = port == null,
-            singleLine = true,
+            monospace = true,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-            modifier = Modifier.fillMaxWidth(),
         )
     }
 }

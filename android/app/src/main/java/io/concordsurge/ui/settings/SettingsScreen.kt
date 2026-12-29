@@ -10,17 +10,17 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.BatterySaver
-import androidx.compose.material.icons.outlined.Contrast
-import androidx.compose.material.icons.outlined.DeleteSweep
-import androidx.compose.material.icons.outlined.Dns
-import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material.icons.outlined.Language
-import androidx.compose.material.icons.outlined.Memory
-import androidx.compose.material.icons.outlined.Numbers
-import androidx.compose.material.icons.outlined.RestartAlt
-import androidx.compose.material.icons.outlined.SwapVert
-import androidx.compose.material.icons.outlined.VpnKey
+import androidx.compose.material.icons.rounded.BatterySaver
+import androidx.compose.material.icons.rounded.Contrast
+import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.Numbers
+import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.SwapVert
+import androidx.compose.material.icons.rounded.VpnKey
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -89,7 +89,7 @@ fun SettingsScreen(
             ) {
                 item {
                     Section("外观") {
-                        SurgeListRow("主题", icon = Icons.Outlined.Contrast, tint = SurgeTints.Purple)
+                        SurgeListRow("主题", icon = Icons.Rounded.Contrast, tint = SurgeTints.Purple)
                         CardSegments(ThemeMode.entries, state.themeMode, ThemeMode::label, onSelect = onSelectTheme)
                     }
                 }
@@ -127,14 +127,14 @@ fun SettingsScreen(
                         note = "IPv6：${settings.ipv6Mode.summary}。当前${if (state.status.ipv6) "已开启" else "已关闭"}，" +
                             "VPN 运行时修改会重建连接。",
                     ) {
-                        SurgeListRow("IPv6", icon = Icons.Outlined.Language, tint = SurgeTints.Blue)
+                        SurgeListRow("IPv6", icon = Icons.Rounded.Language, tint = SurgeTints.Blue)
                         CardSegments(Ipv6Mode.entries, settings.ipv6Mode, Ipv6Mode::label, enabled, onSelectIpv6Mode)
                         SurgeIndentedDivider(start = 16.dp)
                         LocalProxySection(state.status, state.ipcConnected, onToggleLocalProxy)
                         SurgeIndentedDivider()
                         SurgeListRow(
                             title = "设置代理端口",
-                            icon = Icons.Outlined.Numbers,
+                            icon = Icons.Rounded.Numbers,
                             tint = SurgeTints.Teal,
                             summary = "写入当前配置的 mixed-port",
                             enabled = enabled,
@@ -163,19 +163,19 @@ fun SettingsScreen(
                 }
                 item {
                     Section("历史与维护") {
-                        SurgeListRow("请求保留条数", icon = Icons.Outlined.SwapVert, tint = SurgeTints.Orange)
+                        SurgeListRow("请求保留条数", icon = Icons.Rounded.SwapVert, tint = SurgeTints.Orange)
                         CardSegments(CoreSettings.HISTORY_CHOICES, settings.maxRequests, Int::toString, enabled) {
                             onSetHistoryLimits(it, settings.maxDns)
                         }
                         SurgeIndentedDivider(start = 16.dp)
-                        SurgeListRow("DNS 保留条数", icon = Icons.Outlined.Dns, tint = SurgeTints.Blue)
+                        SurgeListRow("DNS 保留条数", icon = Icons.Rounded.Dns, tint = SurgeTints.Blue)
                         CardSegments(CoreSettings.HISTORY_CHOICES, settings.maxDns, Int::toString, enabled) {
                             onSetHistoryLimits(settings.maxRequests, it)
                         }
                         SurgeIndentedDivider(start = 16.dp)
                         SurgeListRow(
                             title = "释放核心内存",
-                            icon = Icons.Outlined.Memory,
+                            icon = Icons.Rounded.Memory,
                             tint = SurgeTints.Teal,
                             summary = "清理缓存，不影响现有连接",
                             enabled = enabled,
@@ -184,7 +184,7 @@ fun SettingsScreen(
                         SurgeIndentedDivider()
                         SurgeListRow(
                             title = "重置流量统计",
-                            icon = Icons.Outlined.RestartAlt,
+                            icon = Icons.Rounded.RestartAlt,
                             tint = SurgeTints.Green,
                             summary = "累计上传和下载从零开始",
                             enabled = enabled,
@@ -193,7 +193,7 @@ fun SettingsScreen(
                         SurgeIndentedDivider()
                         SurgeListRow(
                             title = "清空历史记录",
-                            icon = Icons.Outlined.DeleteSweep,
+                            icon = Icons.Rounded.DeleteSweep,
                             tint = SurgeTints.Red,
                             summary = "删除已结束的请求和 DNS 记录",
                             enabled = enabled,
@@ -209,7 +209,7 @@ fun SettingsScreen(
                     ) {
                         SurgeListRow(
                             title = "忽略电池优化",
-                            icon = Icons.Outlined.BatterySaver,
+                            icon = Icons.Rounded.BatterySaver,
                             tint = SurgeTints.Green,
                             summary = if (state.batteryUnrestricted) "已允许在后台持续运行" else "未允许，系统可能在后台结束代理",
                             value = if (state.batteryUnrestricted) "已允许" else "去设置",
@@ -218,7 +218,7 @@ fun SettingsScreen(
                         SurgeIndentedDivider()
                         SurgeListRow(
                             title = "应用详情",
-                            icon = Icons.Outlined.Info,
+                            icon = Icons.Rounded.Info,
                             tint = SurgeTints.Gray,
                             summary = "小米等系统要在这里允许自启动，并把省电策略设为无限制",
                             onClick = onOpenAppDetails,
@@ -226,7 +226,7 @@ fun SettingsScreen(
                         SurgeIndentedDivider()
                         SurgeListRow(
                             title = "始终开启的 VPN",
-                            icon = Icons.Outlined.VpnKey,
+                            icon = Icons.Rounded.VpnKey,
                             tint = SurgeTints.Indigo,
                             summary = "在系统 VPN 设置中打开后，开机自动启动代理",
                             onClick = onOpenVpnSettings,

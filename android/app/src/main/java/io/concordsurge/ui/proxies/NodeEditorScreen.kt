@@ -1,6 +1,12 @@
 package io.concordsurge.ui.proxies
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -15,27 +21,23 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Code
-import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Tune
-import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -45,20 +47,26 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import io.concordsurge.core.config.LosslessYamlNodeEditor
 import io.concordsurge.shared.model.NodeEditData
-import io.concordsurge.ui.ConcordCard
 import io.concordsurge.ui.ConcordChip
-import io.concordsurge.ui.DetailTopBar
 import io.concordsurge.ui.EmptyState
 import io.concordsurge.ui.ListBottomPadding
+import io.concordsurge.ui.SurgeCardSurface
+import io.concordsurge.ui.SurgeFilterPill
+import io.concordsurge.ui.SurgeInsetGroup
+import io.concordsurge.ui.SurgePillButton
+import io.concordsurge.ui.SurgeSecondaryPage
+import io.concordsurge.ui.SurgeSectionLabel
+import io.concordsurge.ui.SurgeSwitch
+import io.concordsurge.ui.SurgeTextField
 import io.concordsurge.ui.YamlErrorBanner
 import io.concordsurge.ui.theme.ConcordShapes
-import java.util.UUID
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 
@@ -160,66 +168,59 @@ fun NodeEditorScreen(
         onSavePatch(originalName, patch.toString(), removedKeys, groups)
     }
 
-    Scaffold(
-        topBar = {
-            DetailTopBar(title = if (isEditing) "编辑节点" else "添加节点", onBack = onBack) {
-                TextButton(
-                    onClick = {
-                        switchError = null
-                        if (!yamlMode) {
-                            // Take the form's edits along; unknown fields stay in the text.
-                            val (patch, removed) = form.patch(isEditing || editedInYaml, protocol)
-                            runCatching {
-                                LosslessYamlNodeEditor.patchNodeYaml(
-                                    nodeYaml = if (isEditing || editedInYaml) rawYamlText else "",
-                                    patch = patch,
-                                    removedKeys = removed.toSet(),
-                                )
-                            }.onSuccess {
-                                rawYamlText = it
-                                yamlMode = true
-                            }.onFailure { switchError = it.message }
-                        } else {
-                            runCatching { LosslessYamlNodeEditor.nodeYamlToJson(rawYamlText) }
-                                .onSuccess { node ->
-                                    val type = node.str("type")
-                                    val known = ProxyProtocol.fromWire(type)
-                                    unsupportedType = if (known == null) type ?: "未知" else null
-                                    if (known == null) {
-                                        switchError = "表单不支持 ${type ?: "未指定的"} 协议，请继续用 YAML 编辑"
-                                    } else {
-                                        protocol = known
-                                        form.load(node)
-                                        editedInYaml = true
-                                        yamlMode = false
-                                    }
+    SurgeSecondaryPage(
+        title = if (isEditing) "编辑节点" else "添加节点",
+        subtitle = if (yamlMode) "YAML 原文模式" else protocol.label,
+        onBack = onBack,
+        actions = {
+            SurgePillButton(
+                text = if (yamlMode) "表单" else "YAML",
+                icon = if (yamlMode) Icons.Outlined.Tune else Icons.Outlined.Code,
+                onClick = {
+                    switchError = null
+                    if (!yamlMode) {
+                        // Take the form's edits along; unknown fields stay in the text.
+                        val (patch, removed) = form.patch(isEditing || editedInYaml, protocol)
+                        runCatching {
+                            LosslessYamlNodeEditor.patchNodeYaml(
+                                nodeYaml = if (isEditing || editedInYaml) rawYamlText else "",
+                                patch = patch,
+                                removedKeys = removed.toSet(),
+                            )
+                        }.onSuccess {
+                            rawYamlText = it
+                            yamlMode = true
+                        }.onFailure { switchError = it.message }
+                    } else {
+                        runCatching { LosslessYamlNodeEditor.nodeYamlToJson(rawYamlText) }
+                            .onSuccess { node ->
+                                val type = node.str("type")
+                                val known = ProxyProtocol.fromWire(type)
+                                unsupportedType = if (known == null) type ?: "未知" else null
+                                if (known == null) {
+                                    switchError = "表单不支持 ${type ?: "未指定的"} 协议，请继续用 YAML 编辑"
+                                } else {
+                                    protocol = known
+                                    form.load(node)
+                                    editedInYaml = true
+                                    yamlMode = false
                                 }
-                                .onFailure { switchError = "YAML 无法解析，修正后才能切回表单：${it.message}" }
-                        }
-                    },
-                ) {
-                    Icon(
-                        imageVector = if (yamlMode) Icons.Outlined.Tune else Icons.Outlined.Code,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text(if (yamlMode) "表单" else "YAML")
-                }
-                Button(
-                    modifier = Modifier.padding(end = 12.dp),
-                    onClick = ::handleSave,
-                    enabled = !loading && !saving && editData.yamlParseError == null,
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                ) {
-                    Text(if (saving) "校验中…" else "保存")
-                }
-            }
+                            }
+                            .onFailure { switchError = "YAML 无法解析，修正后才能切回表单：${it.message}" }
+                    }
+                },
+            )
+            SurgePillButton(
+                text = if (saving) "校验中…" else "保存",
+                onClick = ::handleSave,
+                filled = true,
+                enabled = !loading && !saving && editData.yamlParseError == null,
+            )
         },
     ) { innerPadding ->
         if (loading) {
             Box(Modifier.padding(innerPadding)) { EmptyState("正在读取节点", loading = true) }
-            return@Scaffold
+            return@SurgeSecondaryPage
         }
 
         LazyColumn(
@@ -227,7 +228,7 @@ fun NodeEditorScreen(
                 .fillMaxSize()
                 .padding(innerPadding),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = ListBottomPadding),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
             editData.yamlParseError?.let { error ->
                 item { YamlErrorBanner(error, onOpenEditor = null) }
@@ -254,13 +255,11 @@ fun NodeEditorScreen(
 
             if (yamlMode) {
                 item {
-                    ConcordCard {
-                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(
-                                text = "节点 YAML",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                            )
+                    SurgeInsetGroup(
+                        title = "节点 YAML",
+                        footer = "可以修改表单里没有的自定义字段，保存前会先进行语法与核心校验。",
+                    ) {
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             unsupportedType?.let {
                                 Text(
                                     text = "协议：$it（没有对应的表单，请直接编辑 YAML）",
@@ -268,18 +267,13 @@ fun NodeEditorScreen(
                                     color = MaterialTheme.colorScheme.primary,
                                 )
                             }
-                            Text(
-                                text = "可以修改表单里没有的字段，保存前会先校验。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            OutlinedTextField(
+                            SurgeTextField(
                                 value = rawYamlText,
                                 onValueChange = { rawYamlText = it },
-                                textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(340.dp),
+                                singleLine = false,
+                                minLines = 14,
+                                maxLines = 24,
+                                monospace = true,
                             )
                         }
                     }
@@ -287,12 +281,8 @@ fun NodeEditorScreen(
             } else {
                 // 1. Protocol selector
                 item {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = "协议类型",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                    Column {
+                        SurgeSectionLabel("协议类型")
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -300,9 +290,9 @@ fun NodeEditorScreen(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             ProxyProtocol.entries.forEach { p ->
-                                ConcordChip(p.label, protocol == p) {
-                                        form.switchProtocol(from = protocol, to = p)
-                                        protocol = p
+                                SurgeFilterPill(p.label, protocol == p) {
+                                    form.switchProtocol(from = protocol, to = p)
+                                    protocol = p
                                 }
                             }
                         }
@@ -311,10 +301,8 @@ fun NodeEditorScreen(
 
                 // 2. Core fields card (6-8 fields)
                 item {
-                    ConcordCard {
-                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text("基本配置", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-
+                    SurgeInsetGroup(title = "基本配置") {
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             EditorTextField("节点名称", fields["name"].orEmpty()) { setField("name", it) }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 EditorTextField(
@@ -462,11 +450,17 @@ fun NodeEditorScreen(
 
                 // 3. Collapsible Advanced Options Card
                 item {
-                    ConcordCard {
+                    val chevronRotation by animateFloatAsState(
+                        targetValue = if (advancedExpanded) 180f else 0f,
+                        animationSpec = tween(200),
+                        label = "advChevron",
+                    )
+                    SurgeCardSurface {
                         Column(modifier = Modifier.padding(16.dp)) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .heightIn(min = 32.dp)
                                     .clickable { advancedExpanded = !advancedExpanded },
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
@@ -477,15 +471,21 @@ fun NodeEditorScreen(
                                     fontWeight = FontWeight.SemiBold,
                                 )
                                 Icon(
-                                    if (advancedExpanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-                                    contentDescription = null,
+                                    Icons.Outlined.ExpandMore,
+                                    contentDescription = if (advancedExpanded) "收起" else "展开",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.rotate(chevronRotation),
                                 )
                             }
 
-                            AnimatedVisibility(visible = advancedExpanded) {
+                            AnimatedVisibility(
+                                visible = advancedExpanded,
+                                enter = expandVertically(tween(220)) + fadeIn(tween(180)),
+                                exit = shrinkVertically(tween(180)) + fadeOut(tween(140)),
+                            ) {
                                 Column(
-                                    modifier = Modifier.padding(top = 12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    modifier = Modifier.padding(top = 14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
                                     when (protocol) {
                                         ProxyProtocol.SNELL -> {
@@ -632,15 +632,13 @@ fun NodeEditorScreen(
             // 4. Member Policy Groups multi-select chips (shared by Form & YAML modes)
             if (editData.availableGroups.isNotEmpty()) {
                 item {
-                    ConcordCard {
-                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("所属策略组", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                editData.availableGroups.forEach { g ->
-                                    ConcordChip(g, selectedGroups[g] == true) { selectedGroups[g] = !(selectedGroups[g] == true) }
-                                }
+                    SurgeInsetGroup(title = "所属策略组") {
+                        FlowRow(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            editData.availableGroups.forEach { g ->
+                                ConcordChip(g, selectedGroups[g] == true) { selectedGroups[g] = !(selectedGroups[g] == true) }
                             }
                         }
                     }
@@ -658,14 +656,13 @@ private fun EditorTextField(
     keyboardType: KeyboardType = KeyboardType.Text,
     onValueChange: (String) -> Unit,
 ) {
-    OutlinedTextField(
+    SurgeTextField(
         value = value,
         onValueChange = onValueChange,
-        label = { Text(label) },
-        singleLine = true,
+        label = label,
+        monospace = true,
         keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
-        textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier,
     )
 }
 
@@ -676,12 +673,17 @@ private fun EditorSwitchRow(
     onCheckedChange: (Boolean) -> Unit,
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 44.dp)
+            .toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange)
+            .padding(vertical = 2.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(label, style = MaterialTheme.typography.bodyMedium)
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+        Spacer(Modifier.width(12.dp))
+        SurgeSwitch(checked = checked, onCheckedChange = null)
     }
 }
 

@@ -2,15 +2,19 @@ package io.concordsurge.ui.editor
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldState
@@ -47,6 +51,7 @@ import io.concordsurge.ui.DiscardChangesDialog
 import io.concordsurge.ui.EditorSource
 import io.concordsurge.ui.Formatters
 import io.concordsurge.ui.NoticeCard
+import io.concordsurge.ui.SurgeBottomBar
 import io.concordsurge.ui.SurgeCardSurface
 import io.concordsurge.ui.SurgeCircleActionButton
 import io.concordsurge.ui.SurgePillButton
@@ -121,13 +126,40 @@ fun YamlEditorScreen(
         onBack = { if (!saving) leave() },
         actions = {
             SurgePillButton("校验", { check { onMessage("YAML 语法正确") } }, enabled = !checking && !saving)
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(4.dp))
             SurgePillButton(
                 text = if (saving) "保存中" else "保存",
                 onClick = { check(onSave) },
                 filled = true,
                 enabled = dirty && !checking && !saving,
             )
+        },
+        bottomBar = {
+            SurgeBottomBar(Modifier.navigationBarsPadding()) {
+                if (dirty) {
+                    Box(Modifier.size(7.dp).background(MaterialTheme.colorScheme.tertiary, CircleShape))
+                    Spacer(Modifier.width(8.dp))
+                }
+                Text(
+                    text = "${stats.lines} 行 · ${Formatters.formatBytes(stats.bytes)}" + if (dirty) " · 未保存" else "",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (dirty) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                SurgeCircleActionButton(
+                    icon = Icons.AutoMirrored.Outlined.Undo,
+                    contentDescription = "撤销",
+                    onClick = { draft.undoState.undo() },
+                    enabled = draft.undoState.canUndo && !saving,
+                )
+                Spacer(Modifier.width(4.dp))
+                SurgeCircleActionButton(
+                    icon = Icons.AutoMirrored.Outlined.Redo,
+                    contentDescription = "重做",
+                    onClick = { draft.undoState.redo() },
+                    enabled = draft.undoState.canRedo && !saving,
+                )
+            }
         },
     ) { padding ->
         Column(modifier = Modifier.fillMaxSize().padding(padding)) {
@@ -138,7 +170,7 @@ fun YamlEditorScreen(
                     focus.requestFocus()
                 }
             }
-            SurgeCardSurface(modifier = Modifier.weight(1f).padding(horizontal = 12.dp)) {
+            SurgeCardSurface(modifier = Modifier.weight(1f).padding(start = 12.dp, end = 12.dp, bottom = 8.dp)) {
                 BasicTextField(
                     state = draft,
                     readOnly = saving,
@@ -157,29 +189,6 @@ fun YamlEditorScreen(
                         .fillMaxSize()
                         .focusRequester(focus)
                         .padding(horizontal = 14.dp, vertical = 10.dp),
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(start = 24.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "${stats.lines} 行 · ${Formatters.formatBytes(stats.bytes)}" + if (dirty) " · 未保存" else "",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (dirty) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                )
-                SurgeCircleActionButton(
-                    icon = Icons.AutoMirrored.Outlined.Undo,
-                    contentDescription = "撤销",
-                    onClick = { draft.undoState.undo() },
-                    enabled = draft.undoState.canUndo && !saving,
-                )
-                SurgeCircleActionButton(
-                    icon = Icons.AutoMirrored.Outlined.Redo,
-                    contentDescription = "重做",
-                    onClick = { draft.undoState.redo() },
-                    enabled = draft.undoState.canRedo && !saving,
                 )
             }
         }

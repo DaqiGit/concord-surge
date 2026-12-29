@@ -2,15 +2,21 @@ package io.concordsurge.ui
 
 import android.os.Build
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -42,13 +48,16 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.outlined.Cancel
 import androidx.compose.material.icons.outlined.Clear
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -95,16 +104,19 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -135,6 +147,24 @@ val LocalListBottomPadding = staticCompositionLocalOf { 28.dp }
 val ListBottomPadding: Dp
     @Composable @ReadOnlyComposable get() = LocalListBottomPadding.current
 
+/** Tactile Apple-style scale feedback on pointer-down (GPU transform only, zero relayout). */
+@Composable
+fun Modifier.pressScale(
+    interactionSource: MutableInteractionSource,
+    pressedScale: Float = 0.965f,
+): Modifier {
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) pressedScale else 1f,
+        animationSpec = tween(durationMillis = if (pressed) 90 else 160, easing = FastOutSlowInEasing),
+        label = "pressScale",
+    )
+    return graphicsLayer {
+        scaleX = scale
+        scaleY = scale
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DetailTopBar(
@@ -160,9 +190,10 @@ fun DetailTopBar(
         },
         navigationIcon = {
             SurgeCircleButton(
-                icon = Icons.AutoMirrored.Outlined.ArrowBack,
+                icon = Icons.Rounded.ChevronLeft,
                 contentDescription = "返回",
                 onClick = onBack,
+                iconSize = 24.dp,
                 modifier = Modifier.padding(start = 8.dp, end = 4.dp),
             )
         },
@@ -186,7 +217,8 @@ fun ConcordCard(
             containerColor = MaterialTheme.colorScheme.surfaceContainer,
             contentColor = MaterialTheme.colorScheme.onSurface,
         ),
-        border = accent?.let { BorderStroke(1.5.dp, it) },
+        border = accent?.let { BorderStroke(1.5.dp, it) }
+            ?: BorderStroke(0.6.dp, MaterialTheme.extraColors.cardBorder),
         // Clipped first, so that the ripple keeps to the corners.
         modifier = modifier.fillMaxWidth().clip(ConcordShapes.card)
             .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
@@ -333,20 +365,41 @@ fun <T> SegmentedControl(
 /** Narrower than Material's chip, so that a whole filter row fits on a phone. */
 @Composable
 fun ConcordChip(text: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    val bg by animateColorAsState(
+        if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+        label = "chipBg",
+    )
+    val fg by animateColorAsState(
+        if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+        label = "chipFg",
+    )
     Box(
         contentAlignment = Alignment.Center,
         // The chip is 32 dp high, the area that reacts to touch 44 dp.
         modifier = modifier
+            .pressScale(interaction, pressedScale = 0.95f)
             .clip(ConcordShapes.chip)
-            .selectable(selected = selected, role = Role.Checkbox, onClick = onClick)
+            .selectable(
+                selected = selected,
+                interactionSource = interaction,
+                indication = null,
+                role = Role.Checkbox,
+                onClick = onClick,
+            )
             .padding(vertical = 6.dp),
     ) {
         Surface(
             shape = ConcordShapes.chip,
-            color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
-            contentColor = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+            color = bg,
+            contentColor = fg,
+            border = if (selected) {
+                BorderStroke(0.75.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
+            } else {
+                null
+            },
         ) {
-            Box(Modifier.height(32.dp).padding(horizontal = 11.dp), contentAlignment = Alignment.Center) {
+            Box(Modifier.height(32.dp).padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
                 Text(
                     text = text,
                     style = MaterialTheme.typography.labelMedium,
@@ -589,6 +642,111 @@ private fun InlineMessage() {
     }
 }
 
+/** Clean iOS inset-filled text field for dialogs & forms (replaces boxy Material OutlinedTextField). */
+@Composable
+fun SurgeTextField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    label: String? = null,
+    placeholder: String = "",
+    supportingText: String? = null,
+    isError: Boolean = false,
+    singleLine: Boolean = true,
+    minLines: Int = 1,
+    maxLines: Int = if (singleLine) 1 else Int.MAX_VALUE,
+    monospace: Boolean = false,
+    keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val borderColor by animateColorAsState(
+        when {
+            isError -> MaterialTheme.colorScheme.error
+            focused -> MaterialTheme.colorScheme.primary
+            else -> MaterialTheme.extraColors.cardBorder
+        },
+        label = "fieldBorder",
+    )
+    val textStyle = (if (monospace) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium).copy(
+        fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
+        color = MaterialTheme.colorScheme.onSurface,
+    )
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        if (!label.isNullOrBlank()) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 4.dp),
+            )
+        }
+        BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            singleLine = singleLine,
+            minLines = minLines,
+            maxLines = maxLines,
+            textStyle = textStyle,
+            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+            keyboardOptions = keyboardOptions,
+            interactionSource = interaction,
+            modifier = Modifier.fillMaxWidth(),
+            decorationBox = { field ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = if (singleLine) 44.dp else 96.dp)
+                        .clip(ConcordShapes.tile)
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                        .border(BorderStroke(if (focused || isError) 1.25.dp else 0.75.dp, borderColor), ConcordShapes.tile)
+                        .padding(
+                            start = 13.dp,
+                            end = if (singleLine && value.isNotEmpty()) 4.dp else 13.dp,
+                            top = if (singleLine) 0.dp else 10.dp,
+                            bottom = if (singleLine) 0.dp else 10.dp,
+                        ),
+                    verticalAlignment = if (singleLine) Alignment.CenterVertically else Alignment.Top,
+                ) {
+                    Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                        if (value.isEmpty() && placeholder.isNotEmpty()) {
+                            Text(
+                                text = placeholder,
+                                style = textStyle,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                                maxLines = if (singleLine) 1 else 4,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        field()
+                    }
+                    if (singleLine && value.isNotEmpty()) {
+                        IconButton(
+                            onClick = { onValueChange("") },
+                            modifier = Modifier.size(34.dp),
+                        ) {
+                            Icon(
+                                Icons.Outlined.Cancel,
+                                contentDescription = "清除",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                }
+            },
+        )
+        if (!supportingText.isNullOrBlank()) {
+            Text(
+                text = supportingText,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 4.dp),
+            )
+        }
+    }
+}
+
 /** [scroll] is for plain content; a dialog with a list of its own has to turn it off. */
 @Composable
 fun ConcordDialog(
@@ -603,17 +761,18 @@ fun ConcordDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(dismissOnClickOutside = dismissOnClickOutside),
+        shape = RoundedCornerShape(26.dp),
         containerColor = MaterialTheme.colorScheme.surfaceContainer,
         titleContentColor = MaterialTheme.colorScheme.onSurface,
         textContentColor = MaterialTheme.colorScheme.onSurface,
-        title = { Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold) },
+        title = { Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold) },
         text = {
             Column {
                 Column(
                     modifier = Modifier
                         .weight(1f, fill = false)
                         .then(if (scroll) Modifier.verticalScroll(rememberScrollState()) else Modifier),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                     content = content,
                 )
                 InlineMessage()
@@ -665,14 +824,24 @@ fun DiscardChangesDialog(onDismiss: () -> Unit, onDiscard: () -> Unit) = Confirm
 fun ConcordSheet(title: String, onDismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
         containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        dragHandle = {
+            Box(
+                modifier = Modifier
+                    .padding(top = 10.dp, bottom = 6.dp)
+                    .size(width = 38.dp, height = 4.5.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.36f)),
+            )
+        },
     ) {
         SheetSystemBars()
         Column(modifier = Modifier.padding(bottom = 24.dp)) {
             Text(
                 text = title,
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
             )
             // Above the content: the end of a long sheet is below the edge of the screen.
@@ -687,9 +856,10 @@ fun ConcordSheet(title: String, onDismiss: () -> Unit, content: @Composable Colu
 fun ConcordMenu(expanded: Boolean, onDismissRequest: () -> Unit, content: @Composable ColumnScope.() -> Unit) = DropdownMenu(
     expanded = expanded,
     onDismissRequest = onDismissRequest,
-    shape = ConcordShapes.tile,
+    shape = RoundedCornerShape(18.dp),
     containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    shadowElevation = 12.dp,
+    border = BorderStroke(0.75.dp, MaterialTheme.extraColors.cardBorder),
     content = content,
 )
 
@@ -712,21 +882,50 @@ private fun SheetSystemBars() {
 }
 
 @Composable
-fun SheetRow(icon: ImageVector, title: String, summary: String, onClick: () -> Unit) {
+fun SheetRow(
+    icon: ImageVector,
+    title: String,
+    summary: String,
+    iconColor: Color = SurgePalette.blue,
+    destructive: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val tint = if (destructive) Color(0xFFFF453A) else iconColor
     Row(
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 20.dp, vertical = 14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 3.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.55f))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-        Spacer(Modifier.width(16.dp))
+        SurgeIconTile(icon = icon, color = tint, size = 34.dp)
+        Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge)
             Text(
-                text = summary,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium,
+                color = if (destructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
             )
+            if (summary.isNotBlank()) {
+                Spacer(Modifier.height(1.dp))
+                Text(
+                    text = summary,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
+        Spacer(Modifier.width(8.dp))
+        Icon(
+            Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.outline.copy(alpha = 0.48f),
+            modifier = Modifier.size(16.dp),
+        )
     }
 }
 
@@ -770,29 +969,50 @@ fun SurgeCircleButton(
     modifier: Modifier = Modifier,
     isPrimary: Boolean = false,
     enabled: Boolean = true,
+    iconSize: Dp = 19.dp,
     tint: Color = if (isPrimary) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
 ) {
+    val interaction = remember { MutableInteractionSource() }
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
             .minimumInteractiveComponentSize()
+            .pressScale(interaction, pressedScale = 0.90f)
             .size(36.dp)
             .alpha(if (enabled) 1f else 0.4f)
             .clip(CircleShape)
             .then(
                 if (isPrimary) {
-                    Modifier.background(MaterialTheme.colorScheme.primary)
+                    Modifier
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(
+                                    lerp(MaterialTheme.colorScheme.primary, Color.White, 0.14f),
+                                    MaterialTheme.colorScheme.primary,
+                                ),
+                            ),
+                        )
+                        .border(
+                            BorderStroke(0.6.dp, Color.White.copy(alpha = 0.30f)),
+                            CircleShape,
+                        )
                 } else {
                     Modifier.background(glassFill()).border(glassEdge(), CircleShape)
                 },
             )
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
+            .clickable(
+                enabled = enabled,
+                interactionSource = interaction,
+                indication = null,
+                role = Role.Button,
+                onClick = onClick,
+            ),
     ) {
         Icon(
             icon,
             contentDescription = contentDescription,
             tint = tint,
-            modifier = Modifier.size(19.dp),
+            modifier = Modifier.size(iconSize),
         )
     }
 }
@@ -927,19 +1147,34 @@ fun SurgeSwitch(
     enabled: Boolean = true,
 ) {
     val colors = MaterialTheme.extraColors
+    val haptics = LocalHapticFeedback.current
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
     val track by animateColorAsState(if (checked) colors.switchOn else colors.switchOff, label = "track")
-    val thumb by animateDpAsState(if (checked) 22.dp else 2.dp, label = "thumb")
+    val thumbWidth by animateDpAsState(
+        targetValue = if (pressed && enabled) 31.dp else 27.dp,
+        animationSpec = spring(dampingRatio = 0.80f, stiffness = Spring.StiffnessMedium),
+        label = "thumbWidth",
+    )
+    val thumbX by animateDpAsState(
+        targetValue = if (checked) (49.dp - thumbWidth) else 2.dp,
+        animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMedium),
+        label = "thumbX",
+    )
     Box(
         modifier = modifier
             .then(
                 if (onCheckedChange != null) {
                     Modifier.minimumInteractiveComponentSize().toggleable(
                         value = checked,
-                        interactionSource = null,
+                        interactionSource = interaction,
                         indication = null,
                         enabled = enabled,
                         role = Role.Switch,
-                        onValueChange = onCheckedChange,
+                        onValueChange = { next ->
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onCheckedChange(next)
+                        },
                     )
                 } else {
                     Modifier
@@ -951,8 +1186,8 @@ fun SurgeSwitch(
     ) {
         Box(
             Modifier
-                .offset { IntOffset(thumb.roundToPx(), 2.dp.roundToPx()) }
-                .size(27.dp)
+                .offset { IntOffset(thumbX.roundToPx(), 2.dp.roundToPx()) }
+                .size(width = thumbWidth, height = 27.dp)
                 .shadow(2.dp, CircleShape)
                 .background(Color.White, CircleShape),
         )
@@ -1051,20 +1286,37 @@ fun SurgeFloatingGlassTabBar(
             )
         }
         Row(Modifier.fillMaxSize().selectableGroup()) {
+            val haptics = LocalHapticFeedback.current
             tabs.forEachIndexed { index, tab ->
                 val selected = index == selectedIndex
-                val iconColor = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-                val textColor = if (selected) {
-                    MaterialTheme.colorScheme.primary
-                } else {
-                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.82f)
-                }
+                val interaction = remember { MutableInteractionSource() }
+                val iconColor by animateColorAsState(
+                    if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                    label = "tabIcon",
+                )
+                val textColor by animateColorAsState(
+                    if (selected) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.82f)
+                    },
+                    label = "tabText",
+                )
                 Column(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
+                        .pressScale(interaction, pressedScale = 0.93f)
                         .clip(CircleShape)
-                        .selectable(selected = selected, role = Role.Tab) { onSelect(index) },
+                        .selectable(
+                            selected = selected,
+                            interactionSource = interaction,
+                            indication = null,
+                            role = Role.Tab,
+                        ) {
+                            if (!selected) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onSelect(index)
+                        },
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {

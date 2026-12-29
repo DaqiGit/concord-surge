@@ -10,6 +10,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -67,17 +68,14 @@ import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.SportsEsports
 import androidx.compose.material.icons.rounded.SwapHoriz
-import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -124,10 +122,15 @@ import io.concordsurge.ui.MonoText
 import io.concordsurge.ui.SearchField
 import io.concordsurge.ui.SheetRow
 import io.concordsurge.ui.SurgeCircleButton
+import io.concordsurge.ui.SurgeFilterPill
 import io.concordsurge.ui.SurgeIndentedDivider
 import io.concordsurge.ui.SurgeLargeHeader
+import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgePillSegments
+import io.concordsurge.ui.SurgeSearchBar
+import io.concordsurge.ui.SurgeTextField
 import io.concordsurge.ui.YamlErrorBanner
+import io.concordsurge.ui.pressScale
 import io.concordsurge.ui.surgeGroupedRow
 import io.concordsurge.ui.theme.ConcordShapes
 import io.concordsurge.ui.theme.SurgePalette
@@ -249,16 +252,19 @@ fun ProxiesScreen(
                 icon = Icons.Outlined.Tune,
                 title = "手动填写",
                 summary = "Snell、VLESS、Hysteria2、Trojan、SS、VMess、TUIC、WireGuard、Naive、HTTP、SOCKS5",
+                iconColor = SurgePalette.blue,
             ) { choose { onOpenNodeEditor(null, false) } }
             SheetRow(
                 icon = Icons.Outlined.Link,
                 title = "导入分享链接",
                 summary = "一次可以粘贴多条，解析后再勾选",
+                iconColor = SurgePalette.purple,
             ) { choose(onOpenLinkImport) }
             SheetRow(
                 icon = Icons.Outlined.Code,
                 title = "粘贴节点 YAML",
                 summary = "可以使用表单里没有的字段，保存前先校验",
+                iconColor = SurgePalette.indigo,
             ) { choose { onOpenNodeEditor(null, true) } }
         }
     }
@@ -407,12 +413,25 @@ private fun PolicyGroupCard(group: ProxyGroupItem, proxied: Boolean, delayMs: In
     val titleColor = if (proxied) Color.White else MaterialTheme.colorScheme.onSurface
     val subColor = if (proxied) Color.White.copy(alpha = 0.82f) else MaterialTheme.colorScheme.onSurfaceVariant
     val (emoji, title) = remember(group.name) { splitLeadingEmoji(group.name) }
+    val interaction = remember { MutableInteractionSource() }
+    val borderBrush = if (proxied) {
+        Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.24f), Color.White.copy(alpha = 0.04f)))
+    } else {
+        Brush.verticalGradient(listOf(MaterialTheme.extraColors.cardBorder, MaterialTheme.extraColors.cardBorder))
+    }
     Box(
         modifier = Modifier
             .fillMaxWidth()
+            .pressScale(interaction, pressedScale = 0.965f)
             .clip(ConcordShapes.card)
             .then(if (proxied) Modifier.proxiedGroupBackground() else Modifier.background(MaterialTheme.colorScheme.surfaceContainer))
-            .clickable(onClickLabel = "选择节点", onClick = onClick),
+            .border(BorderStroke(0.65.dp, borderBrush), ConcordShapes.card)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClickLabel = "选择节点",
+                onClick = onClick,
+            ),
     ) {
         Column(
             modifier = Modifier.fillMaxWidth().heightIn(min = 104.dp).padding(horizontal = 14.dp, vertical = 12.dp),
@@ -509,8 +528,8 @@ private fun PolicyGroupSheet(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            ConcordChip("按延迟", selected = state.sortByDelay, onClick = onToggleSortByDelay)
-            Spacer(Modifier.width(8.dp))
+            SurgeFilterPill("按延迟排序", selected = state.sortByDelay, onClick = onToggleSortByDelay)
+            Spacer(Modifier.width(6.dp))
             SurgeCircleButton(
                 icon = if (testing) Icons.Outlined.Stop else Icons.Outlined.Speed,
                 contentDescription = if (testing) "停止测速" else "测速整组",
@@ -518,9 +537,14 @@ private fun PolicyGroupSheet(
                 onClick = if (testing) onCancelTest else onTestAll,
             )
         }
+        if (testing) {
+            LinearProgressIndicator(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 2.dp),
+            )
+        }
         LazyColumn(
             modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 12.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 12.dp),
         ) {
             items(members.size, key = { members[it] }) { index ->
                 val name = members[index]
@@ -533,7 +557,13 @@ private fun PolicyGroupSheet(
                 Column(
                     modifier = Modifier
                         .surgeGroupedRow(index, members.size)
-                        .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                        .background(
+                            if (selected) {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHigh
+                            },
+                        ),
                 ) {
                     Row(
                         modifier = Modifier
@@ -544,9 +574,12 @@ private fun PolicyGroupSheet(
                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                     onTestSingle(name)
                                 },
-                                onClick = { onSelect(name) },
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onSelect(name)
+                                },
                             )
-                            .padding(horizontal = 14.dp, vertical = 11.dp),
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(Modifier.weight(1f)) {
@@ -615,38 +648,31 @@ private fun AllNodesView(
 
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 8.dp),
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            SearchField(
+            SurgeSearchBar(
                 query = search,
                 placeholder = "搜索节点、地址或策略组",
                 modifier = Modifier.weight(1f),
                 onChange = { search = it },
             )
-            FilledTonalButton(
-                onClick = { if (testing) onCancelDelayTest() else onRunBatchDelayTest(filtered.map { it.name }) },
+            SurgePillButton(
+                text = if (testing) "停止" else "测速",
+                icon = if (testing) Icons.Outlined.Stop else Icons.Outlined.Speed,
+                tint = if (testing) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                filled = !testing,
                 enabled = testing || filtered.isNotEmpty(),
-                shape = ConcordShapes.tile,
-                contentPadding = PaddingValues(horizontal = 14.dp),
-                modifier = Modifier.height(46.dp),
-            ) {
-                Icon(
-                    imageVector = if (testing) Icons.Outlined.Stop else Icons.Outlined.Speed,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                )
-                Spacer(Modifier.width(6.dp))
-                Text(if (testing) "停止" else "测速")
-            }
+                onClick = { if (testing) onCancelDelayTest() else onRunBatchDelayTest(filtered.map { it.name }) },
+            )
         }
 
         if (protocols.size > 1) {
             ChipRow {
-                ConcordChip("全部", protocol == null) { protocol = null }
+                SurgeFilterPill("全部", protocol == null) { protocol = null }
                 protocols.forEach { type ->
-                    ConcordChip(type.uppercase(), protocol == type) { protocol = if (protocol == type) null else type }
+                    SurgeFilterPill(type.uppercase(), protocol == type) { protocol = if (protocol == type) null else type }
                 }
             }
         } else {
@@ -660,10 +686,10 @@ private fun AllNodesView(
                 title = "无匹配节点",
                 icon = Icons.Outlined.SearchOff,
                 action = {
-                    FilledTonalButton(onClick = {
+                    SurgePillButton("清除筛选", onClick = {
                         search = ""
                         protocol = null
-                    }) { Text("清除筛选") }
+                    })
                 },
             )
         } else {
@@ -857,47 +883,47 @@ private fun LinkImportDialog(
                 ?.filterIndexed { idx, _ -> selectedIndices[idx] == true }
                 ?.map { it.rawJson }
                 .orEmpty()
-            Button(
+            SurgePillButton(
+                text = "导入 (${chosen.size})",
+                filled = true,
                 enabled = chosen.isNotEmpty(),
                 onClick = {
                     val groups = selectedGroups.filterValues { it }.keys.toList()
                     onImport(chosen, groups)
                 },
-            ) {
-                Text("导入 (${chosen.size})")
-            }
+            )
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("取消") }
         },
     ) {
-        OutlinedTextField(
+        SurgeTextField(
             value = rawText,
             onValueChange = { rawText = it },
-            label = { Text("每行一条分享链接 (vless://, ss://, trojan://, hy2://...)") },
-            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(110.dp),
+            label = "分享链接（每行一条）",
+            placeholder = "vless://, ss://, trojan://, hy2://...",
+            singleLine = false,
+            minLines = 4,
+            maxLines = 8,
+            monospace = true,
         )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(
+            SurgePillButton(
+                text = "粘贴剪贴板",
+                icon = Icons.Outlined.ContentPaste,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 onClick = {
                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                     val text = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
                     if (text.isNotBlank()) rawText = text
                 },
-            ) {
-                Icon(Icons.Outlined.ContentPaste, null, Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("粘贴剪贴板")
-            }
-            Button(
-                onClick = { onDecode(rawText) },
+            )
+            SurgePillButton(
+                text = if (loading) "解析中…" else "解析链接",
+                filled = true,
                 enabled = !loading && rawText.isNotBlank(),
-            ) {
-                Text(if (loading) "解析中…" else "解析链接")
-            }
+                onClick = { onDecode(rawText) },
+            )
         }
 
         if (result != null) {

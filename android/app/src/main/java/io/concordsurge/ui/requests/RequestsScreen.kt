@@ -1,5 +1,11 @@
 package io.concordsurge.ui.requests
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -21,7 +27,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.Pause
@@ -29,6 +34,7 @@ import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.SearchOff
 import androidx.compose.material.icons.outlined.SwapVert
+import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -105,7 +111,7 @@ fun RequestsScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (onBack != null) {
-                    SurgeCircleButton(Icons.AutoMirrored.Outlined.ArrowBack, "返回", onBack)
+                    SurgeCircleButton(Icons.Rounded.ChevronLeft, "返回", onBack, iconSize = 24.dp)
                 }
                 Spacer(Modifier.weight(1f))
                 SurgeCircleButton(
@@ -134,7 +140,11 @@ fun RequestsScreen(
                 modifier = Modifier.padding(start = 18.dp, end = 18.dp, top = 2.dp, bottom = 6.dp),
             )
 
-            if (searchOpen || state.requestQuery.isNotEmpty()) {
+            AnimatedVisibility(
+                visible = searchOpen || state.requestQuery.isNotEmpty(),
+                enter = expandVertically(tween(180)) + fadeIn(tween(150)),
+                exit = shrinkVertically(tween(150)) + fadeOut(tween(120)),
+            ) {
                 SurgeSearchBar(
                     query = state.requestQuery,
                     placeholder = "搜索域名、应用或策略",
@@ -154,7 +164,11 @@ fun RequestsScreen(
                 }
             }
 
-            if (state.requestsPaused) {
+            AnimatedVisibility(
+                visible = state.requestsPaused,
+                enter = expandVertically(tween(180)) + fadeIn(tween(150)),
+                exit = shrinkVertically(tween(150)) + fadeOut(tween(120)),
+            ) {
                 Surface(
                     onClick = onTogglePause,
                     color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.16f),

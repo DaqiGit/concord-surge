@@ -181,20 +181,25 @@ fun MoreScreen(
     }
 
     if (themeSheet) {
-        ConcordSheet(title = "外观", onDismiss = { themeSheet = false }) {
-            ThemeMode.entries.forEach { mode ->
-                OptionRow(
-                    title = mode.label,
-                    summary = when (mode) {
-                        ThemeMode.SYSTEM -> "和系统的深色模式一起切换"
-                        ThemeMode.DARK -> "纯黑背景，OLED 屏幕更省电"
-                        ThemeMode.LIGHT -> "浅灰背景与白色卡片"
-                    },
-                    selected = mode == state.themeMode,
-                    enabled = true,
-                ) {
-                    themeSheet = false
-                    onSelectTheme(mode)
+        ConcordSheet(title = "深色外观", onDismiss = { themeSheet = false }) {
+            SurgeInsetGroup(modifier = Modifier.padding(horizontal = 16.dp)) {
+                ThemeMode.entries.forEachIndexed { index, mode ->
+                    SurgeCheckRow(
+                        title = mode.label,
+                        summary = when (mode) {
+                            ThemeMode.SYSTEM -> "跟随系统深色模式自动切换"
+                            ThemeMode.DARK -> "纯黑画布，OLED 屏幕更省电"
+                            ThemeMode.LIGHT -> "浅灰分组画布与洁净白色卡片"
+                        },
+                        selected = mode == state.themeMode,
+                        enabled = true,
+                    ) {
+                        themeSheet = false
+                        onSelectTheme(mode)
+                    }
+                    if (index < ThemeMode.entries.lastIndex) {
+                        SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                    }
                 }
             }
         }
