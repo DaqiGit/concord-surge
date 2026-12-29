@@ -73,10 +73,12 @@ private const val MAX_LOG_LINES = 500
 const val ALL_PROVIDERS = "*"
 
 enum class AppTab(val label: String) {
-    DASHBOARD("仪表盘"),
+    DASHBOARD("首页"),
     REQUESTS("请求"),
+    /** Not a tab any more: selecting it opens [OverlayScreen.DnsManager]. */
     DNS("DNS"),
     PROXIES("代理"),
+    TOOLS("工具"),
     MORE("更多"),
 }
 
@@ -84,6 +86,7 @@ sealed class OverlayScreen {
     data object None : OverlayScreen()
     data class RequestDetail(val requestId: Long) : OverlayScreen()
     data object MitmManager : OverlayScreen()
+    data object DnsManager : OverlayScreen()
     data class ExchangeDetail(val exchangeId: Long, val returnTo: OverlayScreen) : OverlayScreen()
     data class NodeEditor(
         val originalName: String?,
@@ -328,10 +331,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             } else {
                                 refreshRequests()
                             }
-                        } else if (cur.selectedTab == AppTab.DNS) {
-                            refreshDns()
                         }
                     }
+
+                    OverlayScreen.DnsManager -> refreshDns()
 
                     else -> Unit
                 }
@@ -393,6 +396,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectTab(tab: AppTab) {
+        if (tab == AppTab.DNS) {
+            openDnsManager()
+            return
+        }
         _uiState.update { it.copy(selectedTab = tab, overlay = OverlayScreen.None) }
         viewModelScope.launch {
             when (tab) {
@@ -400,9 +407,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 AppTab.DASHBOARD -> refreshProfiles()
 
                 AppTab.REQUESTS -> if (!_uiState.value.requestsPaused) refreshRequests()
-                AppTab.DNS -> refreshDns()
+                AppTab.DNS -> Unit
                 AppTab.PROXIES -> refreshProxies()
-                AppTab.MORE -> inParallel(::refreshSettings, ::refreshMitmState, ::refreshProfiles, ::refreshRules)
+                AppTab.TOOLS, AppTab.MORE -> inParallel(::refreshSettings, ::refreshMitmState, ::refreshProfiles, ::refreshRules)
             }
         }
     }
@@ -433,6 +440,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             OverlayScreen.MitmManager,
+            OverlayScreen.DnsManager,
             OverlayScreen.RulesManager,
             OverlayScreen.ProfilesManager,
             OverlayScreen.Providers,
@@ -448,6 +456,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun openMitmManager() {
         _uiState.update { it.copy(overlay = OverlayScreen.MitmManager) }
         viewModelScope.launch { inParallel(::refreshMitmState, ::refreshMemory) }
+    }
+
+    fun openDnsManager() {
+        _uiState.update { it.copy(overlay = OverlayScreen.DnsManager) }
+        viewModelScope.launch { refreshDns() }
     }
 
     fun openRulesManager() {

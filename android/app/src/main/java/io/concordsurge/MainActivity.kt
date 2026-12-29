@@ -21,27 +21,30 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.Dashboard
-import androidx.compose.material.icons.outlined.Dns
-import androidx.compose.material.icons.outlined.Hub
-import androidx.compose.material.icons.outlined.MoreHoriz
-import androidx.compose.material.icons.outlined.SwapVert
+import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.HomeRepairService
+import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -55,7 +58,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -63,11 +66,18 @@ import io.concordsurge.shared.model.VpnRunState
 import io.concordsurge.ui.AppTab
 import io.concordsurge.ui.ConcordSnackbarHost
 import io.concordsurge.ui.DashboardScreen
+import io.concordsurge.ui.DetailTopBar
+import io.concordsurge.ui.LocalListBottomPadding
 import io.concordsurge.ui.LocalMessages
 import io.concordsurge.ui.LocalPortDialog
 import io.concordsurge.ui.MainViewModel
 import io.concordsurge.ui.MoreScreen
 import io.concordsurge.ui.OverlayScreen
+import io.concordsurge.ui.SurgeBottomBarPadding
+import io.concordsurge.ui.SurgeFloatingGlassTabBar
+import io.concordsurge.ui.SurgeLargeHeader
+import io.concordsurge.ui.SurgeTab
+import io.concordsurge.ui.ToolsScreen
 import io.concordsurge.ui.VpnConsentDeniedDialog
 import io.concordsurge.ui.dns.DnsProbeDialog
 import io.concordsurge.ui.dns.DnsScreen
@@ -233,12 +243,15 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
     // A page opened on top replaces the tabs: they get their scroll position and choices back after it.
     val pages = rememberSaveableStateHolder()
 
-    CompositionLocalProvider(LocalMessages provides messages) {
+    CompositionLocalProvider(
+        LocalMessages provides messages,
+        LocalContentColor provides MaterialTheme.colorScheme.onBackground,
+    ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(MaterialTheme.colorScheme.background)
-                // Forms need the room above the keyboard; the tabs keep their navigation bar below it.
+                // Forms need the room above the keyboard; the tabs keep their bar below it.
                 .then(if (state.overlay != OverlayScreen.None) Modifier.imePadding() else Modifier),
         ) {
             when (val overlay = state.overlay) {
@@ -276,6 +289,25 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                         onSearchGlobalExchanges = viewModel::searchGlobalMitmExchanges,
                         onOpenExchange = viewModel::openExchangeDetail,
                     )
+                }
+
+                OverlayScreen.DnsManager -> pages.SaveableStateProvider("dns") {
+                    Scaffold(topBar = { DetailTopBar(title = "DNS", onBack = viewModel::navigateBack) }) { padding ->
+                        Box(Modifier.padding(padding).consumeWindowInsets(padding)) {
+                            DnsScreen(
+                                state = state,
+                                onQueryChange = viewModel::updateDnsQuery,
+                                onFilterModeChange = viewModel::updateDnsFilterMode,
+                                onOpenProbeDialog = viewModel::openDnsProbeDialog,
+                                onClearDnsCache = viewModel::clearDnsCache,
+                                onFlushFakeIp = viewModel::flushFakeIp,
+                                onClearHistory = viewModel::clearHistory,
+                                onDismissHint = viewModel::dismissDnsHint,
+                                onAddQuickRule = viewModel::addQuickRule,
+                                onCopied = viewModel::showToast,
+                            )
+                        }
+                    }
                 }
 
                 is OverlayScreen.ExchangeDetail -> {
@@ -406,104 +438,64 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                 }
 
                 OverlayScreen.None -> {
-                    Scaffold(
-                        topBar = {
-                            TopAppBar(
-                                title = {
-                                    Text(
-                                        text = if (state.selectedTab == AppTab.DASHBOARD) "Concord Surge" else state.selectedTab.label,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                },
-                                actions = {
-                                    if (state.selectedTab == AppTab.PROXIES) {
-                                        IconButton(
-                                            onClick = { addNodeOpen = true },
-                                            enabled = state.proxyOverview.yamlParseError == null,
-                                        ) { Icon(Icons.Outlined.Add, contentDescription = "添加节点") }
-                                    }
-                                },
-                            )
-                        },
-                        snackbarHost = { ConcordSnackbarHost() },
-                        bottomBar = {
-                            NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
-                                AppTab.entries.forEach { tab ->
-                                    val icon = when (tab) {
-                                        AppTab.DASHBOARD -> Icons.Outlined.Dashboard
-                                        AppTab.REQUESTS -> Icons.Outlined.SwapVert
-                                        AppTab.DNS -> Icons.Outlined.Dns
-                                        AppTab.PROXIES -> Icons.Outlined.Hub
-                                        AppTab.MORE -> Icons.Outlined.MoreHoriz
-                                    }
-                                    NavigationBarItem(
-                                        selected = state.selectedTab == tab,
-                                        onClick = { viewModel.selectTab(tab) },
-                                        icon = { Icon(icon, contentDescription = tab.label) },
-                                        label = { Text(tab.label) },
-                                    )
-                                }
-                            }
-                        },
-                    ) { innerPadding ->
+                    val systemBar = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+                    CompositionLocalProvider(LocalListBottomPadding provides SurgeBottomBarPadding + systemBar) {
+                        // Down to the edge of the screen: the pages show through behind the floating bar.
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .padding(innerPadding),
+                                .windowInsetsPadding(
+                                    WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+                                ),
                         ) {
                             pages.SaveableStateProvider(state.selectedTab.name) {
                                 when (state.selectedTab) {
-                                    AppTab.DASHBOARD -> DashboardScreen(
-                                        state = state,
-                                        traffic = viewModel.traffic,
-                                        memory = viewModel.memory,
-                                        counts = viewModel.counts,
-                                        onToggleVpn = ::toggleVpn,
-                                        onImportYaml = ::pickYamlFile,
-                                        onOpenEditor = viewModel::openYamlEditor,
-                                        onOpenProfilesManager = viewModel::openProfilesManager,
-                                        onSelectMode = viewModel::setMode,
-                                        onReleaseMemory = viewModel::releaseMemory,
-                                        onToggleMitmCapture = viewModel::setMitmCapture,
-                                        onOpenMitmManager = viewModel::openMitmManager,
-                                        onToggleLocalProxy = viewModel::toggleLocalProxy,
-                                        onShowAllWarnings = viewModel::showAllWarnings,
-                                        onOpenNotificationSettings = ::openNotificationSettings,
-                                        onDisableBatteryOptimization = ::disableBatteryOptimization,
-                                        onOpenAppDetails = ::openAppDetails,
-                                        onDismissBatteryHint = viewModel::dismissBatteryHint,
-                                        onJumpToTab = viewModel::selectTab,
-                                    )
+                                    AppTab.DASHBOARD -> Column {
+                                        SurgeLargeHeader(state.selectedTab.label)
+                                        DashboardScreen(
+                                            state = state,
+                                            traffic = viewModel.traffic,
+                                            memory = viewModel.memory,
+                                            counts = viewModel.counts,
+                                            onToggleVpn = ::toggleVpn,
+                                            onImportYaml = ::pickYamlFile,
+                                            onOpenEditor = viewModel::openYamlEditor,
+                                            onOpenProfilesManager = viewModel::openProfilesManager,
+                                            onSelectMode = viewModel::setMode,
+                                            onReleaseMemory = viewModel::releaseMemory,
+                                            onToggleMitmCapture = viewModel::setMitmCapture,
+                                            onOpenMitmManager = viewModel::openMitmManager,
+                                            onToggleLocalProxy = viewModel::toggleLocalProxy,
+                                            onShowAllWarnings = viewModel::showAllWarnings,
+                                            onOpenNotificationSettings = ::openNotificationSettings,
+                                            onDisableBatteryOptimization = ::disableBatteryOptimization,
+                                            onOpenAppDetails = ::openAppDetails,
+                                            onDismissBatteryHint = viewModel::dismissBatteryHint,
+                                            onJumpToTab = viewModel::selectTab,
+                                        )
+                                    }
 
-                                    AppTab.REQUESTS -> RequestsScreen(
-                                        state = state,
-                                        appInfoCache = viewModel.appInfoCache,
-                                        onQueryChange = viewModel::updateRequestQuery,
-                                        onFilterModeChange = viewModel::updateRequestFilterMode,
-                                        onTogglePause = viewModel::toggleRequestsPaused,
-                                        onClearHistory = viewModel::clearHistory,
-                                        onSelectRequest = viewModel::openRequestDetail,
-                                    )
+                                    AppTab.REQUESTS -> Column {
+                                        SurgeLargeHeader(state.selectedTab.label)
+                                        RequestsScreen(
+                                            state = state,
+                                            appInfoCache = viewModel.appInfoCache,
+                                            onQueryChange = viewModel::updateRequestQuery,
+                                            onFilterModeChange = viewModel::updateRequestFilterMode,
+                                            onTogglePause = viewModel::toggleRequestsPaused,
+                                            onClearHistory = viewModel::clearHistory,
+                                            onSelectRequest = viewModel::openRequestDetail,
+                                        )
+                                    }
 
-                                    AppTab.DNS -> DnsScreen(
-                                        state = state,
-                                        onQueryChange = viewModel::updateDnsQuery,
-                                        onFilterModeChange = viewModel::updateDnsFilterMode,
-                                        onOpenProbeDialog = viewModel::openDnsProbeDialog,
-                                        onClearDnsCache = viewModel::clearDnsCache,
-                                        onFlushFakeIp = viewModel::flushFakeIp,
-                                        onClearHistory = viewModel::clearHistory,
-                                        onDismissHint = viewModel::dismissDnsHint,
-                                        onAddQuickRule = viewModel::addQuickRule,
-                                        onCopied = viewModel::showToast,
-                                    )
+                                    // Opens as a page of its own, see MainViewModel.selectTab.
+                                    AppTab.DNS -> Unit
 
                                     AppTab.PROXIES -> ProxiesScreen(
                                         state = state,
                                         addSheetOpen = addNodeOpen,
                                         onAddSheetChange = { addNodeOpen = it },
                                         onOpenProviders = viewModel::openProviders,
-                                        onToggleGroup = viewModel::toggleGroup,
                                         onSelectProxy = viewModel::selectProxy,
                                         onTestSingleProxy = viewModel::testSingleProxy,
                                         onRunBatchDelayTest = viewModel::runBatchDelayTest,
@@ -522,20 +514,45 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                                         onToast = viewModel::showToast,
                                     )
 
-                                    AppTab.MORE -> MoreScreen(
+                                    AppTab.TOOLS -> ToolsScreen(
                                         state = state,
+                                        onOpenDns = viewModel::openDnsManager,
+                                        onOpenDnsProbe = { viewModel.openDnsProbeDialog("") },
+                                        onOpenLogs = viewModel::openLogs,
+                                        onOpenMitmManager = viewModel::openMitmManager,
                                         onOpenProfilesManager = viewModel::openProfilesManager,
                                         onOpenRulesManager = viewModel::openRulesManager,
                                         onOpenProviders = viewModel::openProviders,
-                                        onOpenMitmManager = viewModel::openMitmManager,
                                         onOpenPerAppProxy = viewModel::openPerAppProxy,
-                                        onOpenLogs = viewModel::openLogs,
+                                        onOpenEditor = viewModel::openYamlEditor,
+                                    )
+
+                                    AppTab.MORE -> MoreScreen(
+                                        state = state,
+                                        onSelectTheme = viewModel::setThemeMode,
                                         onOpenSettings = viewModel::openSettings,
+                                        onOpenPerAppProxy = viewModel::openPerAppProxy,
+                                        onOpenVpnSettings = ::openVpnSettings,
+                                        onDisableBatteryOptimization = ::disableBatteryOptimization,
+                                        onOpenNotificationSettings = ::openNotificationSettings,
+                                        onOpenAppDetails = ::openAppDetails,
                                     )
                                 }
                             }
                         }
                     }
+                    SurgeFloatingGlassTabBar(
+                        tabs = BottomTabs.map { (tab, icon) -> SurgeTab(tab.label, icon) },
+                        selectedIndex = BottomTabs.indexOfFirst { it.first == state.selectedTab },
+                        onSelect = { viewModel.selectTab(BottomTabs[it].first) },
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                    )
+                    ConcordSnackbarHost(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(bottom = 80.dp),
+                    )
                 }
             }
 
@@ -580,3 +597,11 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
         }
     }
 }
+
+private val BottomTabs = listOf(
+    AppTab.DASHBOARD to Icons.Rounded.Home,
+    AppTab.REQUESTS to Icons.Rounded.SwapVert,
+    AppTab.PROXIES to Icons.Rounded.GridView,
+    AppTab.TOOLS to Icons.Rounded.HomeRepairService,
+    AppTab.MORE to Icons.Rounded.MoreHoriz,
+)

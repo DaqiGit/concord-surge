@@ -1,9 +1,15 @@
 package io.concordsurge.ui
 
 import android.os.Build
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -13,26 +19,39 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Clear
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -51,33 +70,57 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
 import io.concordsurge.shared.model.SubscriptionUsage
 import io.concordsurge.ui.theme.ConcordShapes
+import io.concordsurge.ui.theme.SurgePalette
 import io.concordsurge.ui.theme.extraColors
 
+/** Room the floating tab bar needs below the last item of a tab, without the system's own bar. */
+val SurgeBottomBarPadding = 104.dp
+
+/** Set by the shell of the tabs, whose pages scroll on behind the floating bar. */
+val LocalListBottomPadding = staticCompositionLocalOf { 28.dp }
+
 /** Space below the last item of a page. */
-val ListBottomPadding = 28.dp
+val ListBottomPadding: Dp
+    @Composable @ReadOnlyComposable get() = LocalListBottomPadding.current
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -103,9 +146,12 @@ fun DetailTopBar(
             }
         },
         navigationIcon = {
-            IconButton(onClick = onBack) {
-                Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
-            }
+            SurgeCircleButton(
+                icon = Icons.AutoMirrored.Outlined.ArrowBack,
+                contentDescription = "返回",
+                onClick = onBack,
+                modifier = Modifier.padding(start = 8.dp, end = 4.dp),
+            )
         },
         actions = actions,
     )
@@ -127,10 +173,7 @@ fun ConcordCard(
             containerColor = MaterialTheme.colorScheme.surfaceContainer,
             contentColor = MaterialTheme.colorScheme.onSurface,
         ),
-        border = BorderStroke(
-            if (accent == null) 1.dp else 1.5.dp,
-            accent ?: MaterialTheme.colorScheme.outlineVariant,
-        ),
+        border = accent?.let { BorderStroke(1.5.dp, it) },
         // Clipped first, so that the ripple keeps to the corners.
         modifier = modifier.fillMaxWidth().clip(ConcordShapes.card)
             .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
@@ -143,9 +186,9 @@ fun ConcordCard(
 fun SectionTitle(text: String, modifier: Modifier = Modifier) {
     Text(
         text = text,
-        style = MaterialTheme.typography.labelLarge,
+        fontSize = 13.sp,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = modifier.padding(start = 4.dp, bottom = 8.dp),
+        modifier = modifier.padding(start = 16.dp, bottom = 8.dp),
     )
 }
 
@@ -169,7 +212,7 @@ fun SectionCard(
 
 @Composable
 fun ThinDivider(modifier: Modifier = Modifier) =
-    HorizontalDivider(modifier = modifier, thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
+    HorizontalDivider(modifier = modifier, thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
 
 @Composable
 fun MiniTag(text: String, color: Color, modifier: Modifier = Modifier) {
@@ -237,8 +280,8 @@ fun <T> SegmentedControl(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .clip(ConcordShapes.tile)
-            .background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.7f))
+            .clip(ConcordShapes.chip)
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
             .padding(3.dp),
         horizontalArrangement = Arrangement.spacedBy(3.dp),
     ) {
@@ -262,7 +305,7 @@ fun <T> SegmentedControl(
                     fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Medium,
                     color = when {
                         !enabled -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f)
-                        chosen -> MaterialTheme.colorScheme.primary
+                        chosen -> MaterialTheme.colorScheme.onSurface
                         else -> MaterialTheme.colorScheme.onSurfaceVariant
                     },
                     maxLines = 1,
@@ -286,14 +329,10 @@ fun ConcordChip(text: String, selected: Boolean, modifier: Modifier = Modifier, 
     ) {
         Surface(
             shape = ConcordShapes.chip,
-            color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+            color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
             contentColor = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-            border = BorderStroke(
-                1.dp,
-                if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.5f) else MaterialTheme.colorScheme.outlineVariant,
-            ),
         ) {
-            Box(Modifier.height(32.dp).padding(horizontal = 9.dp), contentAlignment = Alignment.Center) {
+            Box(Modifier.height(32.dp).padding(horizontal = 11.dp), contentAlignment = Alignment.Center) {
                 Text(
                     text = text,
                     style = MaterialTheme.typography.labelMedium,
@@ -335,7 +374,7 @@ fun SearchField(query: String, placeholder: String, modifier: Modifier = Modifie
             Surface(
                 shape = ConcordShapes.tile,
                 color = MaterialTheme.colorScheme.surfaceContainer,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                contentColor = MaterialTheme.colorScheme.onSurface,
             ) {
                 Row(
                     modifier = Modifier.height(46.dp).padding(start = 12.dp),
@@ -405,7 +444,8 @@ fun EmptyState(
     icon: ImageVector? = null,
     action: (@Composable () -> Unit)? = null,
 ) {
-    BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+    // Centred in what the floating bar leaves free.
+    BoxWithConstraints(Modifier.fillMaxSize().padding(bottom = ListBottomPadding), contentAlignment = Alignment.Center) {
         // Little is left of the screen above an open keyboard.
         val compact = maxHeight < 260.dp
         Column(
@@ -621,8 +661,9 @@ fun ConcordSheet(title: String, onDismiss: () -> Unit, content: @Composable Colu
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
             )
+            // Above the content: the end of a long sheet is below the edge of the screen.
+            Box(Modifier.padding(start = 20.dp, end = 20.dp, bottom = 8.dp)) { InlineMessage() }
             content()
-            Box(Modifier.padding(horizontal = 20.dp)) { InlineMessage() }
         }
     }
 }
@@ -671,6 +712,296 @@ fun SheetRow(icon: ImageVector, title: String, summary: String, onClick: () -> U
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+    }
+}
+
+// ---- Surge style: large titles, grouped lists and glass ----
+
+/** The title of a tab, with room for [SurgeCircleButton]s on the right. */
+@Composable
+fun SurgeLargeHeader(title: String, modifier: Modifier = Modifier, actions: @Composable RowScope.() -> Unit = {}) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 76.dp)
+            .padding(start = 20.dp, end = 16.dp, top = 16.dp, bottom = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = title,
+            fontSize = 32.sp,
+            lineHeight = 40.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f).semantics { heading() },
+        )
+        actions()
+    }
+}
+
+@Composable
+private fun glassFill(): Brush = MaterialTheme.extraColors.run { Brush.verticalGradient(listOf(glassTop, glassBottom)) }
+
+@Composable
+private fun glassEdge(): BorderStroke =
+    MaterialTheme.extraColors.run { BorderStroke(1.dp, Brush.verticalGradient(listOf(glassEdgeTop, glassEdgeBottom))) }
+
+/** A round button of glass, or solid blue for the main action of a page. */
+@Composable
+fun SurgeCircleButton(
+    icon: ImageVector,
+    contentDescription: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    isPrimary: Boolean = false,
+    enabled: Boolean = true,
+) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .size(42.dp)
+            .alpha(if (enabled) 1f else 0.4f)
+            .clip(CircleShape)
+            .then(
+                if (isPrimary) {
+                    Modifier.background(MaterialTheme.colorScheme.primary)
+                } else {
+                    Modifier.background(glassFill()).border(glassEdge(), CircleShape)
+                },
+            )
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
+    ) {
+        Icon(
+            icon,
+            contentDescription = contentDescription,
+            tint = if (isPrimary) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.size(22.dp),
+        )
+    }
+}
+
+/** Rows in one rounded container, with a title above and an explanation below it. */
+@Composable
+fun SurgeInsetGroup(
+    modifier: Modifier = Modifier,
+    title: String? = null,
+    footer: String? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Column(modifier = modifier) {
+        if (title != null) SectionTitle(title)
+        ConcordCard(content = content)
+        if (footer != null) {
+            Text(
+                text = footer,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp),
+            )
+        }
+    }
+}
+
+/** A white icon on a coloured square. Without an [endColor] the square gets slightly lighter to one corner. */
+@Composable
+fun SurgeIconTile(
+    icon: ImageVector,
+    color: Color,
+    modifier: Modifier = Modifier,
+    endColor: Color = lerp(color, Color.White, 0.18f),
+    size: Dp = 30.dp,
+    shape: Shape = ConcordShapes.icon,
+) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier.size(size).clip(shape).background(Brush.linearGradient(listOf(color, endColor))),
+    ) {
+        Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(size * 0.64f))
+    }
+}
+
+/**
+ * One row of a [SurgeInsetGroup]. The [divider] below it starts where the text does; the last row
+ * goes without. [trailing] takes the place of the arrow.
+ */
+@Composable
+fun SurgeGroupedRow(
+    title: String,
+    onClick: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+    icon: ImageVector? = null,
+    iconColor: Color = SurgePalette.blue,
+    iconEndColor: Color = lerp(iconColor, Color.White, 0.18f),
+    subtitle: String? = null,
+    value: String = "",
+    enabled: Boolean = true,
+    divider: Boolean = true,
+    trailing: (@Composable () -> Unit)? = null,
+) {
+    Column(modifier) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (onClick != null) Modifier.clickable(enabled = enabled, onClick = onClick) else Modifier)
+                .alpha(if (enabled) 1f else 0.4f)
+                .heightIn(min = 52.dp)
+                .padding(horizontal = 16.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (icon != null) {
+                SurgeIconTile(icon, iconColor, endColor = iconEndColor)
+                Spacer(Modifier.width(14.dp))
+            }
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.bodyLarge)
+                if (!subtitle.isNullOrEmpty()) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            if (value.isNotEmpty()) {
+                Text(
+                    text = value,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(start = 12.dp).widthIn(max = 160.dp),
+                )
+            }
+            if (trailing != null) {
+                Spacer(Modifier.width(12.dp))
+                trailing()
+            } else if (onClick != null) {
+                Spacer(Modifier.width(4.dp))
+                Icon(
+                    Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.outline,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+        }
+        if (divider) ThinDivider(Modifier.padding(start = if (icon != null) 60.dp else 16.dp, end = 16.dp))
+    }
+}
+
+/** Without [onCheckedChange] it only shows the state, for a row that is itself the switch. */
+@Composable
+fun SurgeSwitch(
+    checked: Boolean,
+    onCheckedChange: ((Boolean) -> Unit)?,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+) {
+    val colors = MaterialTheme.extraColors
+    val track by animateColorAsState(if (checked) colors.switchOn else colors.switchOff, label = "track")
+    val thumb by animateDpAsState(if (checked) 22.dp else 2.dp, label = "thumb")
+    Box(
+        modifier = modifier
+            .then(
+                if (onCheckedChange != null) {
+                    Modifier.minimumInteractiveComponentSize().toggleable(
+                        value = checked,
+                        interactionSource = null,
+                        indication = null,
+                        enabled = enabled,
+                        role = Role.Switch,
+                        onValueChange = onCheckedChange,
+                    )
+                } else {
+                    Modifier
+                },
+            )
+            .size(width = 51.dp, height = 31.dp)
+            .alpha(if (enabled) 1f else 0.4f)
+            .background(track, CircleShape),
+    ) {
+        Box(
+            Modifier
+                .offset { IntOffset(thumb.roundToPx(), 2.dp.roundToPx()) }
+                .size(27.dp)
+                .shadow(2.dp, CircleShape)
+                .background(Color.White, CircleShape),
+        )
+    }
+}
+
+@Immutable
+data class SurgeTab(val label: String, val icon: ImageVector)
+
+/** Floats above the system's navigation bar while the page scrolls on behind it. */
+@Composable
+fun SurgeFloatingGlassTabBar(
+    tabs: List<SurgeTab>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    BoxWithConstraints(
+        modifier = modifier
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+            .navigationBarsPadding()
+            .padding(start = 20.dp, end = 20.dp, bottom = 10.dp)
+            .widthIn(max = 480.dp)
+            .fillMaxWidth()
+            .height(64.dp)
+            .shadow(16.dp, CircleShape)
+            .clip(CircleShape)
+            .background(glassFill())
+            .border(glassEdge(), CircleShape)
+            // Keeps taps between two tabs from reaching the page below.
+            .pointerInput(Unit) { detectTapGestures { } }
+            .padding(4.dp),
+    ) {
+        val tabWidth = maxWidth / tabs.size
+        val position by animateDpAsState(
+            targetValue = tabWidth * selectedIndex.coerceAtLeast(0),
+            animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
+            label = "tab",
+        )
+        if (selectedIndex >= 0) {
+            Box(
+                Modifier
+                    .offset { IntOffset(position.roundToPx(), 0) }
+                    .width(tabWidth)
+                    .fillMaxHeight()
+                    .background(MaterialTheme.extraColors.glassSelection, CircleShape),
+            )
+        }
+        Row(Modifier.fillMaxSize().selectableGroup()) {
+            tabs.forEachIndexed { index, tab ->
+                val selected = index == selectedIndex
+                val color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .clip(CircleShape)
+                        .selectable(selected = selected, role = Role.Tab) { onSelect(index) },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Icon(tab.icon, contentDescription = null, tint = color, modifier = Modifier.size(26.dp))
+                    Text(
+                        text = tab.label,
+                        // In dp, so that a large system font does not push it out of the bar.
+                        fontSize = with(LocalDensity.current) { 11.dp.toSp() },
+                        lineHeight = with(LocalDensity.current) { 14.dp.toSp() },
+                        fontWeight = FontWeight.Medium,
+                        color = color,
+                        maxLines = 1,
+                    )
+                }
+            }
         }
     }
 }

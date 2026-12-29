@@ -1,165 +1,202 @@
 package io.concordsurge.ui
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.Rule
-import androidx.compose.material.icons.outlined.Apps
-import androidx.compose.material.icons.outlined.ChevronRight
-import androidx.compose.material.icons.outlined.CloudSync
-import androidx.compose.material.icons.outlined.FolderCopy
-import androidx.compose.material.icons.outlined.Security
-import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.outlined.Terminal
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
+import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.BatteryChargingFull
+import androidx.compose.material.icons.rounded.Contrast
+import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Lan
+import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.Notifications
+import androidx.compose.material.icons.rounded.RocketLaunch
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.VpnKey
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import io.concordsurge.shared.model.PerAppMode
+import io.concordsurge.BuildConfig
+import io.concordsurge.shared.model.ThemeMode
+import io.concordsurge.shared.model.VpnRunState
+import io.concordsurge.ui.settings.versionLabel
+import io.concordsurge.ui.theme.SurgePalette
 
 @Composable
 fun MoreScreen(
     state: MainUiState,
-    onOpenProfilesManager: () -> Unit,
-    onOpenRulesManager: () -> Unit,
-    onOpenProviders: () -> Unit,
-    onOpenMitmManager: () -> Unit,
-    onOpenPerAppProxy: () -> Unit,
-    onOpenLogs: () -> Unit,
+    onSelectTheme: (ThemeMode) -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenPerAppProxy: () -> Unit,
+    onOpenVpnSettings: () -> Unit,
+    onDisableBatteryOptimization: () -> Unit,
+    onOpenNotificationSettings: () -> Unit,
+    onOpenAppDetails: () -> Unit,
 ) {
-    val settings = state.settings?.settings
-    val perApp = settings?.perApp
+    var themeSheet by remember { mutableStateOf(false) }
+    val loaded = state.settings
+    val settings = loaded?.settings
+    val group = Modifier.padding(horizontal = 16.dp)
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = ListBottomPadding),
-        verticalArrangement = Arrangement.spacedBy(20.dp),
+        contentPadding = PaddingValues(bottom = ListBottomPadding),
+        verticalArrangement = Arrangement.spacedBy(24.dp),
     ) {
         item {
-            SectionCard(title = "配置") {
-                MenuRow(
-                    icon = Icons.Outlined.FolderCopy,
-                    title = "配置与订阅",
-                    summary = state.status.profileName,
-                    value = if (state.profiles.isEmpty()) "" else "${state.profiles.size} 份",
-                    onClick = onOpenProfilesManager,
+            SurgeLargeHeader(AppTab.MORE.label)
+            SurgeInsetGroup(title = "外观", modifier = group) {
+                SurgeGroupedRow(
+                    title = "深色外观",
+                    icon = Icons.Rounded.Contrast,
+                    iconColor = SurgePalette.indigo,
+                    value = state.themeMode.label,
+                    divider = false,
+                    onClick = { themeSheet = true },
                 )
-                MenuDivider()
-                MenuRow(
-                    icon = Icons.AutoMirrored.Outlined.Rule,
-                    title = "规则管理",
-                    summary = "调整分流规则和顺序",
-                    value = if (state.rulesOverview.yamlParseError != null) "无法读取" else "${state.rulesOverview.yamlRules.size} 条",
-                    onClick = onOpenRulesManager,
-                )
-                MenuDivider()
-                MenuRow(
-                    icon = Icons.Outlined.CloudSync,
-                    title = "Providers / 订阅集",
-                    summary = "更新代理集和规则集，检查节点健康",
-                    onClick = onOpenProviders,
-                )
-                MenuDivider()
-                MenuRow(
-                    icon = Icons.Outlined.Apps,
-                    title = "分应用代理",
-                    summary = "选择哪些应用经过 VPN",
-                    value = when (perApp?.mode) {
-                        null -> ""
-                        PerAppMode.ALL -> perApp.mode.label
-                        else -> "${perApp.mode.label} ${perApp.packages.size} 个"
+            }
+        }
+        item {
+            SurgeInsetGroup(title = "网络与代理", modifier = group) {
+                SurgeGroupedRow(
+                    title = "DNS 模式",
+                    icon = Icons.Rounded.Dns,
+                    iconColor = SurgePalette.blue,
+                    value = when {
+                        loaded == null -> ""
+                        loaded.yamlParseError != null -> "无法读取"
+                        else -> loaded.dnsMode?.label ?: "配置未指定"
                     },
+                    onClick = onOpenSettings,
+                )
+                SurgeGroupedRow(
+                    title = "IPv6",
+                    icon = Icons.Rounded.Language,
+                    iconColor = SurgePalette.sky,
+                    value = settings?.ipv6Mode?.label.orEmpty(),
+                    onClick = onOpenSettings,
+                )
+                SurgeGroupedRow(
+                    title = "本地代理端口",
+                    icon = Icons.Rounded.Lan,
+                    iconColor = SurgePalette.green,
+                    value = when (state.status.localProxy) {
+                        VpnRunState.RUNNING -> "运行中"
+                        VpnRunState.STARTING -> "启动中"
+                        VpnRunState.STOPPING -> "停止中"
+                        VpnRunState.ERROR -> "出错"
+                        VpnRunState.STOPPED -> "未开启"
+                    },
+                    onClick = onOpenSettings,
+                )
+                SurgeGroupedRow(
+                    title = "分应用代理",
+                    icon = Icons.Rounded.Apps,
+                    iconColor = SurgePalette.coral,
+                    value = perAppLabel(settings?.perApp),
                     onClick = onOpenPerAppProxy,
                 )
-            }
-        }
-        item {
-            SectionCard(title = "诊断") {
-                MenuRow(
-                    icon = Icons.Outlined.Security,
-                    title = "MITM 抓包与 CA",
-                    summary = if (state.status.mitmCapture) "正在抓包" else "抓包已关闭",
-                    value = when {
-                        !state.mitmTrust.caExists -> "证书未生成"
-                        state.mitmTrust.trusted -> "证书已信任"
-                        else -> "证书未信任"
-                    },
-                    onClick = onOpenMitmManager,
-                )
-                MenuDivider()
-                MenuRow(
-                    icon = Icons.Outlined.Terminal,
-                    title = "核心日志",
-                    summary = "实时查看、筛选和复制",
-                    onClick = onOpenLogs,
+                SurgeGroupedRow(
+                    title = "始终开启的 VPN",
+                    icon = Icons.Rounded.VpnKey,
+                    iconColor = SurgePalette.purple,
+                    value = "系统设置",
+                    divider = false,
+                    onClick = onOpenVpnSettings,
                 )
             }
         }
         item {
-            SectionCard(title = "应用") {
-                MenuRow(
-                    icon = Icons.Outlined.Settings,
-                    title = "系统设置",
-                    summary = "外观、网络、内存、后台保活",
-                    value = "",
+            SurgeInsetGroup(
+                title = "内存与保活",
+                footer = "小米等系统还要在「自启动与省电策略」中允许自启动，并把省电策略设为无限制。",
+                modifier = group,
+            ) {
+                SurgeGroupedRow(
+                    title = "内存预设",
+                    icon = Icons.Rounded.Memory,
+                    iconColor = SurgePalette.magenta,
+                    value = settings?.memoryBudget?.let { "${it.label} ${it.megabytes} MB" }.orEmpty(),
+                    onClick = onOpenSettings,
+                )
+                SurgeGroupedRow(
+                    title = "历史记录上限",
+                    icon = Icons.Rounded.History,
+                    iconColor = SurgePalette.amber,
+                    value = settings?.let { "请求 ${it.maxRequests} · DNS ${it.maxDns}" }.orEmpty(),
+                    onClick = onOpenSettings,
+                )
+                SurgeGroupedRow(
+                    title = "忽略电池优化",
+                    icon = Icons.Rounded.BatteryChargingFull,
+                    iconColor = SurgePalette.green,
+                    value = if (state.batteryUnrestricted) "已允许" else "去设置",
+                    onClick = onDisableBatteryOptimization,
+                )
+                SurgeGroupedRow(
+                    title = "自启动与省电策略",
+                    icon = Icons.Rounded.RocketLaunch,
+                    iconColor = SurgePalette.coral,
+                    divider = false,
+                    onClick = onOpenAppDetails,
+                )
+            }
+        }
+        item {
+            SurgeInsetGroup(title = "关于与系统", modifier = group) {
+                SurgeGroupedRow(
+                    title = "通知",
+                    icon = Icons.Rounded.Notifications,
+                    iconColor = SurgePalette.berry,
+                    value = if (state.notificationsEnabled) "已开启" else "已关闭",
+                    onClick = onOpenNotificationSettings,
+                )
+                SurgeGroupedRow(
+                    title = "全部设置",
+                    icon = Icons.Rounded.Settings,
+                    iconColor = SurgePalette.gray,
+                    onClick = onOpenSettings,
+                )
+                SurgeGroupedRow(
+                    title = "关于 Concord Surge",
+                    icon = Icons.Rounded.Info,
+                    iconColor = SurgePalette.blue,
+                    subtitle = loaded?.let { "Concord Rust 核心 ${versionLabel(it.coreVersion)}" },
+                    value = versionLabel(BuildConfig.VERSION_NAME),
+                    divider = false,
                     onClick = onOpenSettings,
                 )
             }
         }
     }
-}
 
-@Composable
-private fun MenuDivider() = ThinDivider(Modifier.padding(start = 52.dp))
-
-@Composable
-private fun MenuRow(
-    icon: ImageVector,
-    title: String,
-    summary: String,
-    value: String = "",
-    onClick: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(icon, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
-        Spacer(Modifier.width(14.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge)
-            Text(
-                text = summary,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+    if (themeSheet) {
+        ConcordSheet(title = "外观", onDismiss = { themeSheet = false }) {
+            ThemeMode.entries.forEach { mode ->
+                OptionRow(
+                    title = mode.label,
+                    summary = when (mode) {
+                        ThemeMode.SYSTEM -> "和系统的深色模式一起切换"
+                        ThemeMode.DARK -> "纯黑背景，OLED 屏幕更省电"
+                        ThemeMode.LIGHT -> "浅灰背景与白色卡片"
+                    },
+                    selected = mode == state.themeMode,
+                    enabled = true,
+                ) {
+                    themeSheet = false
+                    onSelectTheme(mode)
+                }
+            }
         }
-        Spacer(Modifier.width(8.dp))
-        Text(
-            text = value,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Icon(Icons.Outlined.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
