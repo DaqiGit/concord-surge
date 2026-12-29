@@ -15,22 +15,18 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.AltRoute
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Http
+import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -39,10 +35,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.concordsurge.data.AppInfoCache
@@ -50,12 +50,18 @@ import io.concordsurge.data.AppVisualInfo
 import io.concordsurge.shared.model.DnsRecord
 import io.concordsurge.shared.model.MitmExchangeSummary
 import io.concordsurge.shared.model.RequestRecord
-import io.concordsurge.ui.ConcordCard
 import io.concordsurge.ui.Formatters
 import io.concordsurge.ui.ListBottomPadding
 import io.concordsurge.ui.MiniTag
-import io.concordsurge.ui.ThinDivider
-import io.concordsurge.ui.theme.ConcordShapes
+import io.concordsurge.ui.SurgeCardHeader
+import io.concordsurge.ui.SurgeCardSurface
+import io.concordsurge.ui.SurgeCircleActionButton
+import io.concordsurge.ui.SurgeIndentedDivider
+import io.concordsurge.ui.SurgeInsetShape
+import io.concordsurge.ui.SurgeKeyValueRow
+import io.concordsurge.ui.SurgePillButton
+import io.concordsurge.ui.SurgeSecondaryPage
+import io.concordsurge.ui.SurgeTints
 import io.concordsurge.ui.theme.extraColors
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -86,30 +92,18 @@ fun RequestDetailScreen(
         if (record.active) "活跃中 (${elapsed ?: "—"})" else elapsed ?: "—"
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Text(
-                        text = record.displayHost,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回")
-                    }
-                },
-                actions = {
-                    if (record.active) {
-                        IconButton(onClick = { onCloseConnection(record.id) }) {
-                            Icon(Icons.Outlined.Close, "断开连接", tint = MaterialTheme.colorScheme.error)
-                        }
-                    }
-                },
-            )
+    SurgeSecondaryPage(
+        title = record.displayHost,
+        onBack = onBack,
+        actions = {
+            if (record.active) {
+                SurgeCircleActionButton(
+                    icon = Icons.Outlined.Close,
+                    contentDescription = "断开连接",
+                    onClick = { onCloseConnection(record.id) },
+                    tint = MaterialTheme.colorScheme.error,
+                )
+            }
         },
     ) { padding ->
         LazyColumn(
@@ -117,13 +111,13 @@ fun RequestDetailScreen(
                 .fillMaxSize()
                 .padding(padding),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = ListBottomPadding),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             // 1. Summary Header Card (Qualitative status, App, Endpoints, Traffic)
             item {
-                DetailCard {
+                SurgeCardSurface {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().padding(16.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         AppIconBadge(packageName = record.process, appInfoCache = appInfoCache, sizeDp = 42)
@@ -147,7 +141,7 @@ fun RequestDetailScreen(
                         }
                         val statusColor = strategyColor(record)
                         Surface(
-                            shape = ConcordShapes.tile,
+                            shape = CircleShape,
                             color = statusColor.copy(alpha = 0.16f),
                         ) {
                             Text(
@@ -155,68 +149,73 @@ fun RequestDetailScreen(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = statusColor,
                                 fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                             )
                         }
                     }
 
-                    Spacer(Modifier.height(12.dp))
-                    KeyValueRow("Host / SNI", listOfNotNull(record.host, record.sniffHost).distinct().joinToString(" / ").ifBlank { record.displayHost })
-                    KeyValueRow("目标地址", "${record.destinationIp ?: record.displayHost}:${record.destinationPort}")
-                    KeyValueRow("源地址", "${record.sourceIp}:${record.sourcePort}")
-                    KeyValueRow("协议 / 入站", "${record.displayProtocol} (${record.network.uppercase()}) · ${record.inboundType}")
-                    KeyValueRow("耗时", totalDurationText)
-                    KeyValueRow("流量", "↑ ${Formatters.formatBytes(record.upload)}  ↓ ${Formatters.formatBytes(record.download)}")
+                    SurgeIndentedDivider(start = 16.dp)
+                    SurgeKeyValueRow("Host / SNI", listOfNotNull(record.host, record.sniffHost).distinct().joinToString(" / ").ifBlank { record.displayHost })
+                    SurgeKeyValueRow("目标地址", "${record.destinationIp ?: record.displayHost}:${record.destinationPort}")
+                    SurgeKeyValueRow("源地址", "${record.sourceIp}:${record.sourcePort}")
+                    SurgeKeyValueRow("协议 / 入站", "${record.displayProtocol} (${record.network.uppercase()}) · ${record.inboundType}")
+                    SurgeKeyValueRow("耗时", totalDurationText)
+                    SurgeKeyValueRow("流量", "↑ ${Formatters.formatBytes(record.upload)}  ↓ ${Formatters.formatBytes(record.download)}", last = true)
                     record.failure?.let { f ->
-                        Spacer(Modifier.height(4.dp))
                         Text(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                             text = "拨号失败 (${f.kind})：${f.message}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error,
                         )
                     }
                     record.end?.message?.takeIf { it.isNotBlank() && record.failure == null && !record.isReject }?.let { msg ->
-                        Spacer(Modifier.height(4.dp))
                         Text(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                             text = "关闭信息：$msg",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error,
                         )
                     }
                     if (record.active) {
-                        Spacer(Modifier.height(8.dp))
-                        OutlinedButton(
-                            onClick = { onCloseConnection(record.id) },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text("立即断开此连接", color = MaterialTheme.colorScheme.error)
-                        }
+                        SurgeIndentedDivider(start = 16.dp)
+                        Text(
+                            text = "立即断开此连接",
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.error,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(role = Role.Button) { onCloseConnection(record.id) }
+                                .padding(vertical = 14.dp),
+                        )
                     }
                 }
             }
 
             // 2. Rule & Policy Chain Card + One-Tap Routing Rules
             item {
-                DetailCard {
-                    Text(
-                        text = "规则与策略链",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Spacer(Modifier.height(8.dp))
+                SurgeCardSurface {
+                    SurgeCardHeader("规则与策略链", Icons.AutoMirrored.Outlined.AltRoute, SurgeTints.Green) {
+                        SurgePillButton("复制域名", icon = Icons.Outlined.ContentCopy, onClick = {
+                            clipboard.setText(AnnotatedString(record.displayHost))
+                            onCopied("已复制 ${record.displayHost}")
+                        })
+                    }
+                    SurgeIndentedDivider(start = 16.dp)
                     val ruleText = buildString {
                         append(record.rule.ifBlank { "—" })
                         if (record.rulePayload.isNotBlank()) append(", ${record.rulePayload}")
                         record.ruleIndex?.let { append(" (#$it)") }
                     }
-                    KeyValueRow("命中规则", ruleText)
+                    SurgeKeyValueRow("命中规则", ruleText)
                     val visualChain = record.chains.asReversed().joinToString(" → ").ifBlank { "—" }
-                    KeyValueRow("策略链", visualChain)
+                    SurgeKeyValueRow("策略链", visualChain, last = record.dnsMode == null)
                     if (record.dnsMode != null) {
-                        KeyValueRow("DNS 模式", record.dnsMode!!)
+                        SurgeKeyValueRow("DNS 模式", record.dnsMode!!, last = true)
                     }
 
-                    Spacer(Modifier.height(10.dp))
                     val targetHost = record.displayHost
                     val isIp = targetHost.matches(Regex("""^[\d.:a-fA-F]+$"""))
                     val ruleType = if (isIp) "IP-CIDR" else "DOMAIN"
@@ -227,74 +226,42 @@ fun RequestDetailScreen(
                     }
 
                     FlowRow(
+                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        OutlinedButton(
-                            onClick = {
-                                clipboard.setText(AnnotatedString(targetHost))
-                                onCopied("已复制 $targetHost")
-                            },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        ) {
-                            Icon(Icons.Outlined.ContentCopy, null, Modifier.size(14.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("复制域名", style = MaterialTheme.typography.labelMedium)
-                        }
-                        FilledTonalButton(
+                        SurgePillButton(
+                            text = "一键直连",
+                            tint = MaterialTheme.colorScheme.secondary,
                             onClick = { onAddQuickRule("$ruleType,$ruleTarget,DIRECT") },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        ) {
-                            Text("一键直连", style = MaterialTheme.typography.labelMedium)
-                        }
-                        FilledTonalButton(
+                        )
+                        SurgePillButton(
+                            text = "一键代理",
                             onClick = { onAddQuickRule("$ruleType,$ruleTarget,PROXY") },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        ) {
-                            Text("一键代理", style = MaterialTheme.typography.labelMedium)
-                        }
-                        OutlinedButton(
+                        )
+                        SurgePillButton(
+                            text = "一键拒绝",
+                            tint = MaterialTheme.colorScheme.error,
                             onClick = { onAddQuickRule("$ruleType,$ruleTarget,REJECT") },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        ) {
-                            Text("一键拒绝", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.tertiary)
-                        }
+                        )
                     }
                 }
             }
 
-            // 3. Timing Waterfall + Associated DNS Card
+            // 3. Timing Waterfall Card
             item {
-                DetailCard {
+                DetailCard("建连耗时", Icons.Outlined.Timer, SurgeTints.Orange) {
                     TimingWaterfallSection(timing = record.timing)
+                }
+            }
 
-                    Spacer(Modifier.height(12.dp))
-                    ThinDivider()
-                    Spacer(Modifier.height(10.dp))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Outlined.Dns, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = "关联 DNS 查询 (${associatedDns.size})",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
-                        OutlinedButton(
-                            onClick = { onProbeDns(record.displayHost) },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        ) {
-                            Text("实时探测", style = MaterialTheme.typography.labelSmall)
-                        }
-                    }
-
-                    Spacer(Modifier.height(6.dp))
+            // 4. Associated DNS Card
+            item {
+                DetailCard(
+                    title = "关联 DNS 查询 (${associatedDns.size})",
+                    icon = Icons.Outlined.Dns,
+                    tint = SurgeTints.Blue,
+                    trailing = { SurgePillButton("实时探测", onClick = { onProbeDns(record.displayHost) }) },
+                ) {
                     if (associatedDns.isEmpty()) {
                         Text(
                             text = if (record.isFakeIp) {
@@ -309,7 +276,7 @@ fun RequestDetailScreen(
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             associatedDns.forEach { dns ->
                                 Surface(
-                                    shape = ConcordShapes.tile,
+                                    shape = SurgeInsetShape,
                                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
@@ -351,19 +318,9 @@ fun RequestDetailScreen(
                 }
             }
 
-            // 4. MITM HTTP Exchanges Card (at bottom)
+            // 5. MITM HTTP Exchanges Card (at bottom)
             item {
-                DetailCard {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Outlined.Http, null, Modifier.size(18.dp), tint = MaterialTheme.extraColors.violet)
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = "MITM HTTP 交易 (${exchanges.size})",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                    Spacer(Modifier.height(8.dp))
+                DetailCard("MITM HTTP 交易 (${exchanges.size})", Icons.Outlined.Http, SurgeTints.Purple) {
                     when {
                         exchangesLoading -> Text(
                             text = "正在加载 HTTP 交易…",
@@ -407,13 +364,12 @@ fun MitmExchangeRowCard(
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
     Surface(
-        shape = ConcordShapes.tile,
+        onClick = onClick,
+        shape = SurgeInsetShape,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick),
+        modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(modifier = Modifier.padding(10.dp)) {
+        Column(modifier = Modifier.padding(12.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -461,33 +417,16 @@ fun MitmExchangeRowCard(
 }
 
 @Composable
-private fun DetailCard(content: @Composable () -> Unit) {
-    ConcordCard {
-        Column(modifier = Modifier.padding(16.dp)) {
-            content()
-        }
-    }
-}
-
-@Composable
-private fun KeyValueRow(key: String, value: String) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 2.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Text(
-            text = key,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.width(88.dp),
-        )
-        Text(
-            text = value,
-            style = MaterialTheme.typography.bodySmall,
-            fontFamily = FontFamily.Monospace,
-            modifier = Modifier.weight(1f),
-        )
+private fun DetailCard(
+    title: String,
+    icon: ImageVector,
+    tint: Color,
+    trailing: @Composable () -> Unit = {},
+    content: @Composable () -> Unit,
+) {
+    SurgeCardSurface {
+        SurgeCardHeader(title, icon, tint, trailing)
+        SurgeIndentedDivider(start = 16.dp)
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) { content() }
     }
 }

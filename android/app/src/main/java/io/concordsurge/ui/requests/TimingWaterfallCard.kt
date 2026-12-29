@@ -26,6 +26,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -36,7 +37,8 @@ import androidx.compose.ui.unit.dp
 import io.concordsurge.shared.model.ConnectionTiming
 import io.concordsurge.shared.model.TimingPhaseKey
 import io.concordsurge.shared.model.TimingWaterfall
-import io.concordsurge.ui.ThinDivider
+import io.concordsurge.ui.SurgeIndentedDivider
+import io.concordsurge.ui.SurgeInsetShape
 import io.concordsurge.ui.theme.extraColors
 
 @Composable
@@ -72,13 +74,14 @@ fun TimingWaterfallSection(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .clip(SurgeInsetShape)
                 .clickable { expanded = !expanded }
-                .padding(vertical = 2.dp),
+                .padding(vertical = 8.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "建连耗时 · 合计 ${TimingWaterfall.formatDurationUs(waterfall.totalSetupUs)}",
+                text = "合计 ${TimingWaterfall.formatDurationUs(waterfall.totalSetupUs)}",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
             )
@@ -128,7 +131,7 @@ fun TimingWaterfallSection(
                             .weight(1f)
                             .height(10.dp),
                     ) {
-                        val radius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+                        val radius = CornerRadius(5.dp.toPx(), 5.dp.toPx())
                         drawRoundRect(
                             color = trackBg,
                             topLeft = Offset.Zero,
@@ -160,7 +163,7 @@ fun TimingWaterfallSection(
 
         if (expanded && waterfall.milestones.isNotEmpty()) {
             Spacer(Modifier.height(10.dp))
-            ThinDivider()
+            SurgeIndentedDivider(start = 0.dp, end = 0.dp)
             Spacer(Modifier.height(8.dp))
             Text(
                 text = "各阶段相对连接建立的时间",

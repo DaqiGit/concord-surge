@@ -2,10 +2,10 @@ package io.concordsurge.ui.settings
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -13,15 +13,17 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.outlined.Apps
+import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material.icons.outlined.SearchOff
-import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -33,6 +35,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -41,13 +44,17 @@ import io.concordsurge.data.InstalledApp
 import io.concordsurge.shared.model.PerAppConfig
 import io.concordsurge.shared.model.PerAppMode
 import io.concordsurge.ui.ChipRow
-import io.concordsurge.ui.ConcordChip
-import io.concordsurge.ui.DetailTopBar
 import io.concordsurge.ui.DiscardChangesDialog
 import io.concordsurge.ui.EmptyState
-import io.concordsurge.ui.SearchField
-import io.concordsurge.ui.SegmentedControl
-import io.concordsurge.ui.theme.ConcordShapes
+import io.concordsurge.ui.SurgeBottomBar
+import io.concordsurge.ui.SurgeFilterPill
+import io.concordsurge.ui.SurgeIndentedDivider
+import io.concordsurge.ui.SurgeInsetShape
+import io.concordsurge.ui.SurgePillButton
+import io.concordsurge.ui.SurgePillSegments
+import io.concordsurge.ui.SurgeSearchBar
+import io.concordsurge.ui.SurgeSecondaryPage
+import io.concordsurge.ui.surgeGroupedRow
 
 enum class AppFilter(val label: String) { USER("用户应用"), SYSTEM("系统应用"), SELECTED("已选") }
 
@@ -94,35 +101,33 @@ fun PerAppProxyScreen(
     val leave = { if (dirty) confirmLeave = true else onBack() }
     BackHandler(enabled = dirty) { confirmLeave = true }
 
-    Scaffold(
-        topBar = { DetailTopBar(title = "分应用代理", onBack = leave) },
+    SurgeSecondaryPage(
+        title = "分应用代理",
+        onBack = leave,
         bottomBar = {
-            Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = when {
-                            invalid -> "至少选择一个应用"
-                            dirty && vpnRunning -> "保存后会重建 VPN，现有连接会中断"
-                            mode == PerAppMode.ALL -> "无需选择应用"
-                            else -> "已选 ${selected.size} 个应用"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (invalid) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Button(
-                        onClick = { onSave(PerAppConfig(mode, selected.sorted())) },
-                        enabled = dirty && !invalid && !saving,
-                    ) { Text(if (saving) "正在保存" else "保存") }
-                }
+            SurgeBottomBar(Modifier.navigationBarsPadding()) {
+                Text(
+                    text = when {
+                        invalid -> "至少选择一个应用"
+                        dirty && vpnRunning -> "保存后会重建 VPN，现有连接会中断"
+                        mode == PerAppMode.ALL -> "无需选择应用"
+                        else -> "已选 ${selected.size} 个应用"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (invalid) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                SurgePillButton(
+                    text = if (saving) "正在保存" else "保存",
+                    onClick = { onSave(PerAppConfig(mode, selected.sorted())) },
+                    filled = true,
+                    enabled = dirty && !invalid && !saving,
+                )
             }
         },
     ) { padding ->
         Column(modifier = Modifier.fillMaxSize().padding(padding)) {
-            SegmentedControl(
+            SurgePillSegments(
                 options = PerAppMode.entries,
                 selected = mode,
                 label = PerAppMode::label,
@@ -147,7 +152,7 @@ fun PerAppProxyScreen(
             val shown = remember(apps, filter, query, if (filter == AppFilter.SELECTED) selected else null) {
                 filterApps(apps, filter, selected, query)
             }
-            SearchField(
+            SurgeSearchBar(
                 query = query,
                 placeholder = "搜索应用名或包名",
                 modifier = Modifier.padding(horizontal = 16.dp),
@@ -158,7 +163,7 @@ fun PerAppProxyScreen(
             ChipRow(Modifier.padding(top = 4.dp)) {
                 AppFilter.entries.forEach { item ->
                     val label = if (item == AppFilter.SELECTED) "${item.label} ${selected.size}" else item.label
-                    ConcordChip(label, filter == item) { filter = item }
+                    SurgeFilterPill(label, filter == item) { filter = item }
                 }
             }
             Row(
@@ -185,14 +190,20 @@ fun PerAppProxyScreen(
                     icon = Icons.Outlined.SearchOff,
                 )
             } else {
-                LazyColumn(modifier = Modifier.fillMaxSize()) {
-                    items(shown, key = InstalledApp::packageName) { app ->
-                        AppRow(app, app.packageName in selected, appInfoCache) {
-                            selected = if (app.packageName in selected) {
-                                selected - app.packageName
-                            } else {
-                                selected + app.packageName
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                ) {
+                    itemsIndexed(shown, key = { _, it -> it.packageName }) { index, app ->
+                        Column(Modifier.surgeGroupedRow(index, shown.size)) {
+                            AppRow(app, app.packageName in selected, appInfoCache) {
+                                selected = if (app.packageName in selected) {
+                                    selected - app.packageName
+                                } else {
+                                    selected + app.packageName
+                                }
                             }
+                            if (index < shown.lastIndex) SurgeIndentedDivider(start = 64.dp)
                         }
                     }
                 }
@@ -211,8 +222,8 @@ private fun AppRow(app: InstalledApp, checked: Boolean, cache: AppInfoCache, onT
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onToggle)
-            .padding(start = 16.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+            .toggleable(value = checked, role = Role.Checkbox) { onToggle() }
+            .padding(horizontal = 16.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -222,7 +233,7 @@ private fun AppRow(app: InstalledApp, checked: Boolean, cache: AppInfoCache, onT
                 Image(bitmap = icon, contentDescription = null, modifier = Modifier.fillMaxSize())
             } else {
                 Surface(
-                    shape = ConcordShapes.tile,
+                    shape = SurgeInsetShape,
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     modifier = Modifier.fillMaxSize(),
                 ) {}
@@ -239,6 +250,10 @@ private fun AppRow(app: InstalledApp, checked: Boolean, cache: AppInfoCache, onT
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        Checkbox(checked = checked, onCheckedChange = { onToggle() })
+        Icon(
+            if (checked) Icons.Filled.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
+            contentDescription = null,
+            tint = if (checked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+        )
     }
 }

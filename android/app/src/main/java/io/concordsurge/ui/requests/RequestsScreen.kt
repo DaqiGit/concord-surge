@@ -1,8 +1,6 @@
 package io.concordsurge.ui.requests
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,8 +16,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.DeleteSweep
@@ -27,9 +25,7 @@ import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.SearchOff
 import androidx.compose.material.icons.outlined.SwapVert
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -51,15 +47,21 @@ import io.concordsurge.data.AppInfoCache
 import io.concordsurge.shared.model.RequestFilterMode
 import io.concordsurge.shared.model.RequestRecord
 import io.concordsurge.ui.ChipRow
-import io.concordsurge.ui.ConcordChip
 import io.concordsurge.ui.EmptyState
 import io.concordsurge.ui.Formatters
-import io.concordsurge.ui.ListBottomPadding
 import io.concordsurge.ui.MainUiState
 import io.concordsurge.ui.MiniTag
-import io.concordsurge.ui.SearchField
-import io.concordsurge.ui.ThinDivider
+import io.concordsurge.ui.SurgeCircleActionButton
+import io.concordsurge.ui.SurgeFilterPill
+import io.concordsurge.ui.SurgeIndentedDivider
+import io.concordsurge.ui.SurgeInsetShape
+import io.concordsurge.ui.SurgePageHeader
+import io.concordsurge.ui.SurgePillButton
+import io.concordsurge.ui.SurgeSearchBar
+import io.concordsurge.ui.SurgeTabBottomPadding
+import io.concordsurge.ui.SurgeTabPage
 import io.concordsurge.ui.rememberNewestFirstListState
+import io.concordsurge.ui.surgeGroupedRow
 import io.concordsurge.ui.theme.ConcordShapes
 import io.concordsurge.ui.theme.extraColors
 
@@ -79,114 +81,106 @@ fun RequestsScreen(
         state.requestsPage.items
     }
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            SearchField(
-                query = state.requestQuery,
-                placeholder = "搜索域名、应用或策略",
-                modifier = Modifier.weight(1f),
-                onChange = onQueryChange,
-            )
-            Spacer(Modifier.width(4.dp))
-            IconButton(onClick = onTogglePause) {
-                Icon(
-                    imageVector = if (state.requestsPaused) Icons.Outlined.PlayArrow else Icons.Outlined.Pause,
+    SurgeTabPage {
+        Column(modifier = Modifier.fillMaxSize()) {
+            SurgePageHeader(title = "请求") {
+                SurgeCircleActionButton(
+                    icon = if (state.requestsPaused) Icons.Outlined.PlayArrow else Icons.Outlined.Pause,
                     contentDescription = if (state.requestsPaused) "恢复滚动" else "暂停滚动",
+                    onClick = onTogglePause,
                     tint = if (state.requestsPaused) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurface,
                 )
+                SurgeCircleActionButton(Icons.Outlined.DeleteSweep, "清空历史", onClearHistory)
             }
-            IconButton(onClick = onClearHistory) {
-                Icon(
-                    imageVector = Icons.Outlined.DeleteSweep,
-                    contentDescription = "清空历史",
-                )
-            }
-        }
-
-        ChipRow {
-            RequestFilterMode.entries.forEach { mode ->
-                val active = state.requestsPage.activeCount
-                ConcordChip(
-                    text = if (mode == RequestFilterMode.ACTIVE && active > 0) "${mode.label} $active" else mode.label,
-                    selected = state.requestFilterMode == mode,
-                    onClick = { onFilterModeChange(mode) },
-                )
-            }
-        }
-
-        // Pause indicator banner
-        if (state.requestsPaused) {
-            Surface(
-                onClick = onTogglePause,
-                color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.16f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
-                shape = ConcordShapes.tile,
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = if (state.pausedNewRequests > 0) {
-                            "已暂停 · ${state.pausedNewRequests} 条新请求"
-                        } else {
-                            "已暂停滚动 · 点击恢复实时流"
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.tertiary,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = "恢复",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.Bold,
+            SurgeSearchBar(
+                query = state.requestQuery,
+                placeholder = "搜索域名、应用或策略",
+                modifier = Modifier.padding(horizontal = 16.dp),
+                onChange = onQueryChange,
+            )
+            ChipRow(Modifier.padding(vertical = 2.dp)) {
+                RequestFilterMode.entries.forEach { mode ->
+                    val active = state.requestsPage.activeCount
+                    SurgeFilterPill(
+                        text = if (mode == RequestFilterMode.ACTIVE && active > 0) "${mode.label} $active" else mode.label,
+                        selected = state.requestFilterMode == mode,
+                        onClick = { onFilterModeChange(mode) },
                     )
                 }
             }
-        }
 
-        Spacer(Modifier.height(4.dp))
+            // Pause indicator banner
+            if (state.requestsPaused) {
+                Surface(
+                    onClick = onTogglePause,
+                    color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.16f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    shape = SurgeInsetShape,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = if (state.pausedNewRequests > 0) {
+                                "已暂停 · ${state.pausedNewRequests} 条新请求"
+                            } else {
+                                "已暂停滚动 · 点击恢复实时流"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.tertiary,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "恢复",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+            }
 
-        val filtered = state.requestQuery.isNotBlank() || state.requestFilterMode != RequestFilterMode.ALL
-        if (displayedItems.isEmpty() && filtered) {
-            EmptyState(
-                title = "暂无匹配请求",
-                summary = "换一个搜索词或筛选条件",
-                icon = Icons.Outlined.SearchOff,
-                action = {
-                    FilledTonalButton(onClick = {
-                        onQueryChange("")
-                        onFilterModeChange(RequestFilterMode.ALL)
-                    }) { Text("清除筛选") }
-                },
-            )
-        } else if (displayedItems.isEmpty()) {
-            EmptyState(
-                title = "暂无请求记录",
-                summary = "启动代理或打开本地代理端口后显示",
-                icon = Icons.Outlined.SwapVert,
-            )
-        } else {
-            LazyColumn(
-                state = rememberNewestFirstListState(displayedItems.first().id),
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = ListBottomPadding),
-            ) {
-                items(displayedItems, key = { it.id }) { record ->
-                    CompactRequestRow(
-                        record = record,
-                        appInfoCache = appInfoCache,
-                        onClick = { onSelectRequest(record) },
+            Spacer(Modifier.height(4.dp))
+
+            val filtered = state.requestQuery.isNotBlank() || state.requestFilterMode != RequestFilterMode.ALL
+            if (displayedItems.isEmpty()) {
+                Box(Modifier.padding(bottom = SurgeTabBottomPadding)) {
+                    if (filtered) EmptyState(
+                        title = "暂无匹配请求",
+                        summary = "换一个搜索词或筛选条件",
+                        icon = Icons.Outlined.SearchOff,
+                        action = {
+                            SurgePillButton("清除筛选", onClick = {
+                                onQueryChange("")
+                                onFilterModeChange(RequestFilterMode.ALL)
+                            })
+                        },
+                    ) else EmptyState(
+                        title = "暂无请求记录",
+                        summary = "启动代理或打开本地代理端口后显示",
+                        icon = Icons.Outlined.SwapVert,
                     )
-                    ThinDivider()
+                }
+            } else {
+                LazyColumn(
+                    state = rememberNewestFirstListState(displayedItems.first().id),
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = SurgeTabBottomPadding),
+                ) {
+                    itemsIndexed(displayedItems, key = { _, it -> it.id }) { index, record ->
+                        Column(Modifier.surgeGroupedRow(index, displayedItems.size)) {
+                            CompactRequestRow(
+                                record = record,
+                                appInfoCache = appInfoCache,
+                                onClick = { onSelectRequest(record) },
+                            )
+                            if (index < displayedItems.lastIndex) SurgeIndentedDivider(start = 60.dp)
+                        }
+                    }
                 }
             }
         }
@@ -251,21 +245,11 @@ private fun CompactRequestRow(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .padding(vertical = 10.dp, horizontal = 10.dp),
+            .padding(vertical = 11.dp, horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // Left active indicator stripe
-        Box(
-            modifier = Modifier
-                .width(3.dp)
-                .height(38.dp)
-                .clip(RoundedCornerShape(2.dp))
-                .background(if (record.active) accentColor else Color.Transparent),
-        )
-        Spacer(Modifier.width(7.dp))
-
         AppIconBadge(packageName = record.process, appInfoCache = appInfoCache, sizeDp = 34)
-        Spacer(Modifier.width(10.dp))
+        Spacer(Modifier.width(12.dp))
 
         Column(modifier = Modifier.weight(1f)) {
             // Top row: Host + MITM/Fake-IP badges + Status/Duration
