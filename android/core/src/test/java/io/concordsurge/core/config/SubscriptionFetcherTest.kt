@@ -156,4 +156,51 @@ class SubscriptionFetcherTest {
             assertEquals("#!name=Direct\n", result.body)
         }
     }
+
+    @Test
+    fun encodeUrlIfNeededEscapesSpacesAndNonAsciiWithoutDoubleEncoding() {
+        assertEquals(
+            "https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color/Apple%20Music.png",
+            SubscriptionFetcher.encodeUrlIfNeeded("https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color/Apple Music.png"),
+        )
+        assertEquals(
+            "https://example.com/icons/%E5%BE%AE%E5%8D%9A.png?v=1&a=b%20c",
+            SubscriptionFetcher.encodeUrlIfNeeded("https://example.com/icons/微博.png?v=1&a=b%20c"),
+        )
+        assertEquals(
+            "https://example.com/%E5%BE%AE%E5%8D%9A.png",
+            SubscriptionFetcher.encodeUrlIfNeeded("https://example.com/%E5%BE%AE%E5%8D%9A.png"),
+        )
+    }
+
+    @Test
+    fun downloadBytesPreservesRawBinaryImageBytes() {
+        val binaryPayload = byteArrayOf(
+            0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0xFF.toByte(), 0x00, 0xFE.toByte(), 0x01,
+        )
+        ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { origin ->
+            var requestLine = ""
+            val worker = thread {
+                origin.accept().use { socket ->
+                    val reader = socket.getInputStream().bufferedReader()
+                    requestLine = reader.readLine().orEmpty()
+                    while (!reader.readLine().isNullOrEmpty()) { /* drain */ }
+                    val out = socket.getOutputStream()
+                    out.write(
+                        ("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n" +
+                            "Content-Length: ${binaryPayload.size}\r\nConnection: close\r\n\r\n").toByteArray(),
+                    )
+                    out.write(binaryPayload)
+                }
+            }
+            val result = SubscriptionFetcher.downloadBytes(
+                urlString = "http://127.0.0.1:${origin.localPort}/Apple Music.png",
+                userAgent = "Surge/5",
+            )
+            worker.join()
+            assertEquals(binaryPayload.toList(), result.bytes.toList())
+            assertTrue(requestLine, requestLine.startsWith("GET /Apple%20Music.png "))
+        }
+    }
 }

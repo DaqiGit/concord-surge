@@ -317,16 +317,23 @@ data class MitmConfigState(
 @Serializable
 data class MitmModuleItem(
     val name: String = "",
+    val title: String = "",
     val path: String = "",
     val enabled: Boolean = true,
     val sourceUrl: String = "",
     val description: String = "",
     val author: String = "",
+    val iconUrl: String = "",
+    val iconPath: String = "",
+    val iconColor: String = "",
     val arguments: Map<String, String> = emptyMap(),
     val inForce: Boolean = false,
     val problem: String? = null,
     val hasInlineText: Boolean = false,
-)
+) {
+    val displayTitle: String
+        get() = title.ifBlank { name }
+}
 
 @Serializable
 data class MitmModulesOverview(

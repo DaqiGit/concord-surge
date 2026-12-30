@@ -822,6 +822,7 @@ fun ConcordSheet(
     title: String,
     onDismiss: () -> Unit,
     skipPartiallyExpanded: Boolean = false,
+    leading: (@Composable () -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = skipPartiallyExpanded)
@@ -842,12 +843,21 @@ fun ConcordSheet(
     ) {
         SheetSystemBars()
         Column(modifier = Modifier.padding(bottom = 24.dp)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (leading != null) {
+                    leading()
+                    Spacer(Modifier.width(12.dp))
+                }
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f),
+                )
+            }
             // Above the content: the end of a long sheet is below the edge of the screen.
             Box(Modifier.padding(start = 20.dp, end = 20.dp, bottom = 8.dp)) { InlineMessage() }
             content()
@@ -1085,12 +1095,15 @@ fun SurgeGroupedRow(
     icon: ImageVector? = null,
     iconColor: Color = SurgePalette.blue,
     iconEndColor: Color = lerp(iconColor, Color.Black, 0.16f),
+    leading: (@Composable () -> Unit)? = null,
     subtitle: String? = null,
+    subtitleMaxLines: Int = Int.MAX_VALUE,
     value: String = "",
     enabled: Boolean = true,
     divider: Boolean = true,
     trailing: (@Composable () -> Unit)? = null,
 ) {
+    val hasLeading = leading != null || icon != null
     Column(modifier) {
         Row(
             modifier = Modifier
@@ -1101,7 +1114,10 @@ fun SurgeGroupedRow(
                 .padding(horizontal = 16.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (icon != null) {
+            if (leading != null) {
+                leading()
+                Spacer(Modifier.width(16.dp))
+            } else if (icon != null) {
                 SurgeIconTile(icon, iconColor, endColor = iconEndColor)
                 Spacer(Modifier.width(16.dp))
             }
@@ -1112,6 +1128,8 @@ fun SurgeGroupedRow(
                         text = subtitle,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = subtitleMaxLines,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -1138,7 +1156,7 @@ fun SurgeGroupedRow(
                 )
             }
         }
-        if (divider) ThinDivider(Modifier.padding(start = if (icon != null) 66.dp else 16.dp, end = 16.dp))
+        if (divider) ThinDivider(Modifier.padding(start = if (hasLeading) 66.dp else 16.dp, end = 16.dp))
     }
 }
 

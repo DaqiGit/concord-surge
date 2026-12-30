@@ -100,4 +100,26 @@ class YamlConfigEditorTest {
         assertEquals("", parsed.caFingerprint)
         assertEquals(listOf("*.httpbin.org"), parsed.hostnames)
     }
+
+    @Test
+    fun parseMitmModuleInlineTextsExtractsHeaderPayloads() {
+        val yaml = """
+            mitm:
+              modules:
+                - name: "inline-demo"
+                  enabled: true
+                  text: |
+                    #!name=内联模块标题
+                    #!icon=https://example.com/inline.png
+                    [MITM]
+                    hostname = %APPEND% example.com
+                - name: "file-demo"
+                  path: "modules/file-demo.sgmodule"
+                  enabled: true
+        """.trimIndent()
+
+        val inline = YamlConfigEditor.parseMitmModuleInlineTexts(yaml)
+        assertEquals(1, inline.size)
+        assertTrue(inline.getValue("inline-demo").contains("#!name=内联模块标题"))
+    }
 }

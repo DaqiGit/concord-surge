@@ -8,11 +8,13 @@ import android.provider.OpenableColumns
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import io.concordsurge.core.runtime.EngineParser
 import io.concordsurge.core.settings.SettingsStore
 import io.concordsurge.data.AppInfoCache
 import io.concordsurge.data.CaExporter
 import io.concordsurge.data.CoreRepository
 import io.concordsurge.data.InstalledApp
+import io.concordsurge.data.ModuleIconCache
 import io.concordsurge.data.UiPrefs
 import io.concordsurge.data.update.AppUpdateManager
 import io.concordsurge.data.update.AppUpdateUiState
@@ -39,6 +41,7 @@ import io.concordsurge.shared.model.MitmBodyPayload
 import io.concordsurge.shared.model.MitmConfigState
 import io.concordsurge.shared.model.MitmExchangeDetail
 import io.concordsurge.shared.model.MitmExchangeSummary
+import io.concordsurge.shared.model.MitmModuleHeaderParser
 import io.concordsurge.shared.model.MitmModulesOverview
 import io.concordsurge.shared.model.MitmQueryPage
 import io.concordsurge.shared.model.MitmTrustStatus
@@ -305,6 +308,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val repository = CoreRepository(application.applicationContext)
     val appInfoCache = AppInfoCache(application.applicationContext)
+    val moduleIconCache = ModuleIconCache(
+        context = application.applicationContext,
+        proxiesProvider = ::activeIconProxies,
+    )
     private val json = Json { ignoreUnknownKeys = true }
 
     private val prefs = UiPrefs(application)
@@ -597,8 +604,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun trimUiCaches(aggressive: Boolean) {
         if (aggressive) {
             appInfoCache.evictAll()
+            moduleIconCache.evictAll()
         } else {
             appInfoCache.trimToSize(16)
+            moduleIconCache.trimToSize(16)
         }
         _uiState.update { cur ->
             val ov = cur.overlay
@@ -752,23 +761,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun importMitmModuleFromUri(uri: Uri) {
         viewModelScope.launch {
             _uiState.update { it.copy(mitmModulesBusy = true) }
-            val (name, text) = withContext(Dispatchers.IO) {
+            val (displayName, text) = withContext(Dispatchers.IO) {
                 val resolver = getApplication<Application>().contentResolver
-                val displayName = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                val rawDisplayName = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
                     if (c.moveToFirst()) c.getString(0) else null
                 }.orEmpty()
-                    .removeSuffix(".sgmodule")
-                    .removeSuffix(".plugin")
-                    .removeSuffix(".stoverride")
-                    .removeSuffix(".txt")
+                val cleanedName = MitmModuleHeaderParser.stripModuleExtension(rawDisplayName)
                 val body = resolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
-                displayName to body
+                cleanedName to body
             }
             if (text.isBlank()) {
                 _uiState.update { it.copy(mitmModulesBusy = false, snackbarMessage = "所选模块文件为空") }
                 return@launch
             }
-            val res = repository.installMitmModuleText(name, text)
+            // Prefer the module's own header title (`#!name` / YAML `name`); fall back to filename only when absent.
+            val parsedTitle = MitmModuleHeaderParser.parse(text).title
+            val installName = if (parsedTitle.isNotBlank()) "" else displayName
+            val res = repository.installMitmModuleText(installName, text)
             inParallel(::refreshMitmModules, ::refreshMitmState)
             _uiState.update { it.copy(mitmModulesBusy = false, snackbarMessage = res.message) }
         }
@@ -778,10 +787,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         runModuleAction { repository.setMitmModuleEnabled(name, enabled) }
 
     fun updateMitmModule(name: String) =
-        runModuleAction { repository.updateMitmModule(name) }
+        runModuleAction {
+            val previous = _uiState.value.mitmModules.modules.firstOrNull { it.name == name }
+            val res = repository.updateMitmModule(name)
+            if (previous != null) {
+                moduleIconCache.invalidate(previous.iconPath, previous.iconUrl)
+            }
+            res
+        }
 
     fun deleteMitmModule(name: String) =
-        runModuleAction { repository.deleteMitmModule(name) }
+        runModuleAction {
+            val previous = _uiState.value.mitmModules.modules.firstOrNull { it.name == name }
+            val res = repository.deleteMitmModule(name)
+            if (previous != null) {
+                moduleIconCache.invalidate(previous.iconPath, previous.iconUrl)
+            }
+            res
+        }
+
+    private fun activeIconProxies(): List<java.net.Proxy> {
+        val st = _uiState.value.status
+        val running = st.engine.state == "running" ||
+            st.state == VpnRunState.RUNNING ||
+            st.localProxy == VpnRunState.RUNNING
+        if (!running) return emptyList()
+        val out = mutableListOf<java.net.Proxy>()
+        st.internalProxyPort.takeIf { it in 1..65535 }?.let { port ->
+            out += java.net.Proxy(java.net.Proxy.Type.HTTP, java.net.InetSocketAddress("127.0.0.1", port))
+        }
+        st.engine.listeners
+            .sortedBy {
+                when (it.service.lowercase()) {
+                    "mixed" -> 0
+                    "http" -> 1
+                    "socks" -> 2
+                    else -> 3
+                }
+            }
+            .mapNotNull(EngineParser::localProxyFromListener)
+            .forEach { proxy -> if (proxy !in out) out += proxy }
+        return out
+    }
 
     fun openDnsManager() {
         _uiState.update { it.copy(overlay = OverlayScreen.DnsManager, dnsConfigLoading = true, dnsConfigError = null) }

@@ -23,6 +23,12 @@ object SubscriptionFetcher {
 
     data class Download(val body: String, val usage: SubscriptionUsage?)
 
+    data class BinaryDownload(
+        val bytes: ByteArray,
+        val contentType: String?,
+        val usage: SubscriptionUsage?,
+    )
+
     class HttpStatusException(val code: Int, message: String = "拉取失败: HTTP $code") : IOException(message)
 
     /** Providers choose the format by client: `clash-verge` gets a full profile with rules. */
@@ -33,8 +39,29 @@ object SubscriptionFetcher {
         userAgent: String,
         proxies: List<Proxy> = emptyList(),
     ): Download {
-        val trimmed = urlString.trim()
-        val initial = URL(trimmed)
+        val binary = downloadBytes(
+            urlString = urlString,
+            userAgent = userAgent,
+            proxies = proxies,
+            maxBytes = MAX_SUBSCRIPTION_BYTES,
+        )
+        return Download(
+            body = binary.bytes.toString(Charsets.UTF_8),
+            usage = binary.usage,
+        )
+    }
+
+    fun downloadBytes(
+        urlString: String,
+        userAgent: String,
+        proxies: List<Proxy> = emptyList(),
+        maxBytes: Int = MAX_SUBSCRIPTION_BYTES,
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS,
+        accept: String = "*/*",
+    ): BinaryDownload {
+        val normalized = encodeUrlIfNeeded(urlString.trim())
+        val initial = URL(normalized)
         val scheme = initial.protocol.lowercase()
         require(scheme == "http" || scheme == "https") { "仅支持 http/https 链接" }
 
@@ -50,7 +77,15 @@ object SubscriptionFetcher {
         var firstError: Throwable? = null
         for (proxy in candidates) {
             try {
-                return downloadOnce(trimmed, userAgent, proxy)
+                return downloadBytesOnce(
+                    initialUrl = normalized,
+                    userAgent = userAgent,
+                    proxy = proxy,
+                    maxBytes = maxBytes,
+                    connectTimeoutMs = connectTimeoutMs,
+                    readTimeoutMs = readTimeoutMs,
+                    accept = accept,
+                )
             } catch (err: HttpStatusException) {
                 if (firstError == null) firstError = err
                 // Only fall back on proxy-level errors (407/502/503/504); real 4xx/5xx from origin stand.
@@ -63,24 +98,28 @@ object SubscriptionFetcher {
         throw firstError ?: IOException("下载失败")
     }
 
-    private fun downloadOnce(
+    private fun downloadBytesOnce(
         initialUrl: String,
         userAgent: String,
         proxy: Proxy?,
-    ): Download {
+        maxBytes: Int,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        accept: String,
+    ): BinaryDownload {
         var currentUrl = initialUrl
         for (hop in 0..MAX_REDIRECTS) {
-            val url = URL(currentUrl)
+            val url = URL(encodeUrlIfNeeded(currentUrl))
             val scheme = url.protocol.lowercase()
             require(scheme == "http" || scheme == "https") { "不支持的重定向协议: $scheme" }
 
             val conn = openConnection(url, proxy).apply {
                 requestMethod = "GET"
                 instanceFollowRedirects = false
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
                 setRequestProperty("User-Agent", userAgent)
-                setRequestProperty("Accept", "*/*")
+                setRequestProperty("Accept", accept)
                 setRequestProperty("Connection", "close")
             }
             try {
@@ -90,11 +129,15 @@ object SubscriptionFetcher {
                     if (location.isNullOrEmpty()) {
                         throw HttpStatusException(code, "重定向缺少 Location (HTTP $code)")
                     }
-                    currentUrl = URL(url, location).toString()
+                    currentUrl = URL(url, encodeUrlIfNeeded(location)).toString()
                     continue
                 }
                 if (code !in 200..299) {
                     throw HttpStatusException(code, "拉取失败: HTTP $code")
+                }
+                val contentLength = conn.contentLengthLong
+                if (contentLength > maxBytes) {
+                    throw IllegalStateException("内容超过大小上限")
                 }
                 val buffer = ByteArrayOutputStream()
                 conn.inputStream.use { input ->
@@ -104,14 +147,15 @@ object SubscriptionFetcher {
                         val read = input.read(chunk)
                         if (read <= 0) break
                         total += read
-                        if (total > MAX_SUBSCRIPTION_BYTES) {
-                            throw IllegalStateException("内容超过 10 MiB 上限")
+                        if (total > maxBytes) {
+                            throw IllegalStateException("内容超过大小上限")
                         }
                         buffer.write(chunk, 0, read)
                     }
                 }
-                return Download(
-                    body = buffer.toString(Charsets.UTF_8.name()),
+                return BinaryDownload(
+                    bytes = buffer.toByteArray(),
+                    contentType = conn.contentType,
                     usage = parseUserInfo(conn.getHeaderField("Subscription-Userinfo")),
                 )
             } finally {
@@ -120,6 +164,48 @@ object SubscriptionFetcher {
         }
         throw IOException("重定向次数过多")
     }
+
+    /**
+     * Percent-encodes raw spaces and non-ASCII characters (common in GitHub raw icon paths such as
+     * `Apple Music.png` or Chinese filenames) without double-encoding existing `%XX` sequences.
+     */
+    internal fun encodeUrlIfNeeded(raw: String): String {
+        var needsEncoding = false
+        for (c in raw) {
+            if (needsPercentEncoding(c)) {
+                needsEncoding = true
+                break
+            }
+        }
+        if (!needsEncoding) return raw
+        val out = StringBuilder(raw.length + 16)
+        var i = 0
+        while (i < raw.length) {
+            val cp = raw.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            if (charCount == 1 && !needsPercentEncoding(raw[i])) {
+                out.append(raw[i])
+            } else {
+                val utf8 = String(Character.toChars(cp)).toByteArray(Charsets.UTF_8)
+                for (b in utf8) {
+                    val v = b.toInt() and 0xFF
+                    out.append('%')
+                    out.append(HEX_DIGITS[v ushr 4])
+                    out.append(HEX_DIGITS[v and 0x0F])
+                }
+            }
+            i += charCount
+        }
+        return out.toString()
+    }
+
+    private fun needsPercentEncoding(c: Char): Boolean {
+        val code = c.code
+        if (code <= 0x20 || code >= 0x7F) return true
+        return c == '"' || c == '<' || c == '>' || c == '\\' || c == '^' || c == '`' || c == '{' || c == '|' || c == '}'
+    }
+
+    private val HEX_DIGITS = charArrayOf('0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F')
 
     private fun openConnection(url: URL, proxy: Proxy?): HttpURLConnection {
         val raw = if (proxy != null && !isLoopbackHost(url.host)) {

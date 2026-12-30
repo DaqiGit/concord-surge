@@ -1,6 +1,11 @@
 package io.concordsurge.ui.mitm
 
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,6 +36,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -38,10 +44,18 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.concordsurge.data.ModuleIconCache
 import io.concordsurge.shared.model.MitmModuleItem
 import io.concordsurge.shared.model.MitmModulesOverview
 import io.concordsurge.ui.ConcordDialog
@@ -64,12 +78,16 @@ import io.concordsurge.ui.SurgeSecondaryPage
 import io.concordsurge.ui.SurgeSwitch
 import io.concordsurge.ui.SurgeTextField
 import io.concordsurge.ui.YamlErrorBanner
+import io.concordsurge.ui.theme.ConcordShapes
 import io.concordsurge.ui.theme.SurgePalette
+import io.concordsurge.ui.theme.extraColors
 
 @Composable
 fun ModulesScreen(
     overview: MitmModulesOverview,
     busy: Boolean,
+    iconCache: ModuleIconCache,
+    proxyActive: Boolean,
     onBack: () -> Unit,
     onInstallFromUrl: (url: String, customName: String) -> Unit,
     onInstallFromText: (name: String, text: String) -> Unit,
@@ -83,7 +101,7 @@ fun ModulesScreen(
     var urlDialogOpen by remember { mutableStateOf(false) }
     var pasteDialogOpen by remember { mutableStateOf(false) }
     var selectedModule by remember { mutableStateOf<MitmModuleItem?>(null) }
-    var deleteConfirmName by remember { mutableStateOf<String?>(null) }
+    var deleteConfirmTarget by remember { mutableStateOf<MitmModuleItem?>(null) }
     var search by rememberSaveable { mutableStateOf("") }
 
     val editable = overview.yamlParseError == null
@@ -91,7 +109,8 @@ fun ModulesScreen(
     val shownModules = remember(overview.modules, search) {
         val needle = search.trim()
         if (needle.isEmpty()) overview.modules else overview.modules.filter {
-            it.name.contains(needle, ignoreCase = true) ||
+            it.displayTitle.contains(needle, ignoreCase = true) ||
+                it.name.contains(needle, ignoreCase = true) ||
                 it.description.contains(needle, ignoreCase = true) ||
                 it.author.contains(needle, ignoreCase = true)
         }
@@ -197,20 +216,22 @@ fun ModulesScreen(
                             shownModules.forEachIndexed { index, mod ->
                                 val summary = when {
                                     !mod.problem.isNullOrBlank() -> "异常：${mod.problem}"
-                                    mod.description.isNotBlank() -> mod.description
+                                    mod.description.isNotBlank() -> mod.description.replace('\n', ' ').trim()
                                     mod.sourceUrl.isNotBlank() -> mod.sourceUrl
                                     mod.path.isNotBlank() -> mod.path
                                     mod.hasInlineText -> "内联模块文本"
                                     else -> null
                                 }
                                 SurgeGroupedRow(
-                                    title = mod.name,
+                                    title = mod.displayTitle,
                                     subtitle = summary,
-                                    icon = Icons.Rounded.Extension,
-                                    iconColor = when {
-                                        !mod.problem.isNullOrBlank() -> Color(0xFFFF453A)
-                                        mod.enabled -> SurgePalette.purple
-                                        else -> SurgePalette.gray
+                                    subtitleMaxLines = 2,
+                                    leading = {
+                                        ModuleIconBadge(
+                                            module = mod,
+                                            iconCache = iconCache,
+                                            proxyActive = proxyActive,
+                                        )
                                     },
                                     divider = index < shownModules.lastIndex,
                                     onClick = { selectedModule = mod },
@@ -292,7 +313,7 @@ fun ModulesScreen(
                 value = name,
                 onValueChange = { name = it },
                 label = "自定义名称（可选）",
-                placeholder = "留空自动读取 #!name",
+                placeholder = "留空自动读取模块标题（#!name）",
             )
         }
     }
@@ -320,13 +341,13 @@ fun ModulesScreen(
                 value = name,
                 onValueChange = { name = it },
                 label = "模块名称（可选）",
-                placeholder = "留空自动读取 #!name",
+                placeholder = "留空自动读取模块标题（#!name）",
             )
             SurgeTextField(
                 value = text,
                 onValueChange = { text = it },
                 label = "模块原文",
-                placeholder = "#!name=My Module\n#!desc=...\n\n[MITM]\nhostname = %APPEND% ...",
+                placeholder = "#!name=My Module\n#!desc=...\n#!icon=https://...\n\n[MITM]\nhostname = %APPEND% ...",
                 singleLine = false,
                 minLines = 6,
                 maxLines = 12,
@@ -337,7 +358,19 @@ fun ModulesScreen(
 
     selectedModule?.let { mod ->
         val latest = overview.modules.firstOrNull { it.name == mod.name } ?: mod
-        ConcordSheet(title = latest.name, onDismiss = { selectedModule = null }) {
+        ConcordSheet(
+            title = latest.displayTitle,
+            onDismiss = { selectedModule = null },
+            leading = {
+                ModuleIconBadge(
+                    module = latest,
+                    iconCache = iconCache,
+                    proxyActive = proxyActive,
+                    size = 38.dp,
+                    shape = RoundedCornerShape(10.dp),
+                )
+            },
+        ) {
             if (latest.description.isNotBlank()) {
                 Text(
                     text = latest.description,
@@ -355,17 +388,23 @@ fun ModulesScreen(
                 )
             }
             Spacer(Modifier.height(6.dp))
+            val details = buildList {
+                add("状态" to if (latest.enabled) "已启用" else "已停用")
+                if (latest.name != latest.displayTitle) add("标识" to latest.name)
+                if (latest.author.isNotBlank()) add("作者" to latest.author)
+                if (latest.path.isNotBlank()) add("文件" to latest.path)
+                if (latest.sourceUrl.isNotBlank()) add("来源" to latest.sourceUrl)
+            }
             SurgeInsetGroup(modifier = Modifier.padding(horizontal = 14.dp)) {
-                SurgeKeyValueRow("状态", if (latest.enabled) "已启用" else "已停用", last = latest.author.isBlank() && latest.path.isBlank() && latest.sourceUrl.isBlank())
-                if (latest.author.isNotBlank()) SurgeKeyValueRow("作者", latest.author, last = latest.path.isBlank() && latest.sourceUrl.isBlank())
-                if (latest.path.isNotBlank()) SurgeKeyValueRow("文件", latest.path, last = latest.sourceUrl.isBlank())
-                if (latest.sourceUrl.isNotBlank()) SurgeKeyValueRow("来源", latest.sourceUrl, last = true)
+                details.forEachIndexed { idx, (key, value) ->
+                    SurgeKeyValueRow(key, value, last = idx == details.lastIndex)
+                }
             }
             Spacer(Modifier.height(10.dp))
             SheetRow(
                 icon = Icons.Outlined.Refresh,
                 title = if (latest.sourceUrl.isNotBlank()) "更新模块与远程脚本" else "刷新远程脚本资源",
-                summary = if (latest.sourceUrl.isNotBlank()) "重新下载模块文件并拉取引用脚本" else "让核心拉取模块引用的远程脚本",
+                summary = if (latest.sourceUrl.isNotBlank()) "重新下载模块文件、图标与引用脚本" else "让核心拉取模块引用的远程脚本",
                 iconColor = SurgePalette.blue,
             ) {
                 selectedModule = null
@@ -378,18 +417,123 @@ fun ModulesScreen(
                 destructive = true,
             ) {
                 selectedModule = null
-                deleteConfirmName = latest.name
+                deleteConfirmTarget = latest
             }
         }
     }
 
-    deleteConfirmName?.let { target ->
+    deleteConfirmTarget?.let { target ->
         ConfirmDialog(
-            title = "删除模块「$target」？",
+            title = "删除模块「${target.displayTitle}」？",
             text = "将从当前配置文件的 mitm.modules 中移除该模块并重新加载配置。",
             confirm = "删除",
-            onDismiss = { deleteConfirmName = null },
-            onConfirm = { onDeleteModule(target) },
+            onDismiss = { deleteConfirmTarget = null },
+            onConfirm = { onDeleteModule(target.name) },
         )
     }
+}
+
+@Composable
+private fun ModuleIconBadge(
+    module: MitmModuleItem,
+    iconCache: ModuleIconCache,
+    proxyActive: Boolean,
+    size: Dp = 34.dp,
+    shape: Shape = ConcordShapes.icon,
+) {
+    val hasRemoteOrCachedIcon = module.iconPath.isNotBlank() || module.iconUrl.isNotBlank()
+    val cacheRevision = iconCache.revision
+    var bitmap by remember(module.iconPath, module.iconUrl) {
+        mutableStateOf(
+            if (hasRemoteOrCachedIcon) iconCache.getCached(module.iconPath, module.iconUrl) else null,
+        )
+    }
+
+    LaunchedEffect(module.iconPath, module.iconUrl, proxyActive, cacheRevision) {
+        if (!hasRemoteOrCachedIcon) {
+            bitmap = null
+            return@LaunchedEffect
+        }
+        val loaded = iconCache.load(module.iconPath, module.iconUrl)
+        if (loaded != null) {
+            bitmap = loaded
+        }
+    }
+
+    val hasProblem = !module.problem.isNullOrBlank()
+    val fallbackColor = when {
+        hasProblem -> Color(0xFFFF453A)
+        !module.enabled -> SurgePalette.gray
+        else -> parseModuleHexColor(module.iconColor) ?: SurgePalette.purple
+    }
+    val disabledFilter = remember {
+        ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0.35f) })
+    }
+
+    Box(modifier = Modifier.size(size)) {
+        Crossfade(
+            targetState = bitmap,
+            animationSpec = tween(durationMillis = 180),
+            label = "moduleIcon",
+        ) { img ->
+            if (img != null) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clip(shape)
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                        .border(BorderStroke(0.6.dp, MaterialTheme.extraColors.cardBorder), shape),
+                ) {
+                    Image(
+                        bitmap = img,
+                        contentDescription = null,
+                        contentScale = ContentScale.Fit,
+                        colorFilter = if (module.enabled) null else disabledFilter,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .alpha(if (module.enabled) 1f else 0.6f),
+                    )
+                }
+            } else {
+                SurgeIconTile(
+                    icon = Icons.Rounded.Extension,
+                    color = fallbackColor,
+                    size = size,
+                    shape = shape,
+                )
+            }
+        }
+        if (hasProblem && bitmap != null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .size(10.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.surfaceContainer)
+                    .padding(1.5.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFFFF453A)),
+            )
+        }
+    }
+}
+
+internal fun parseModuleHexColor(raw: String): Color? {
+    val hex = raw.trim().removePrefix("#").removePrefix("0x").removePrefix("0X")
+    val argb = when (hex.length) {
+        3 -> {
+            val r = hex[0].digitToIntOrNull(16) ?: return null
+            val g = hex[1].digitToIntOrNull(16) ?: return null
+            val b = hex[2].digitToIntOrNull(16) ?: return null
+            (0xFFL shl 24) or ((r * 17L) shl 16) or ((g * 17L) shl 8) or (b * 17L)
+        }
+        6 -> {
+            val rgb = hex.toLongOrNull(16) ?: return null
+            (0xFFL shl 24) or rgb
+        }
+        8 -> hex.toLongOrNull(16) ?: return null
+        else -> return null
+    }
+    return Color(argb.toInt())
 }

@@ -27,6 +27,7 @@ import io.concordsurge.core.jni.ConcordNative
 import io.concordsurge.core.jni.ConcordPlatformHost
 import io.concordsurge.core.logs.LogBuffer
 import io.concordsurge.core.mitm.MitmHostOptions
+import io.concordsurge.core.mitm.MitmModuleIconStore
 import io.concordsurge.core.mitm.MitmTrustChecker
 import io.concordsurge.core.observability.ObservabilityStore
 import io.concordsurge.core.rpc.JsonRpcClient
@@ -46,6 +47,8 @@ import io.concordsurge.shared.model.Ipv6Mode
 import io.concordsurge.shared.model.MemoryBudget
 import io.concordsurge.shared.model.MemorySnapshot
 import io.concordsurge.shared.model.MitmConfigState
+import io.concordsurge.shared.model.MitmModuleHeaderMeta
+import io.concordsurge.shared.model.MitmModuleHeaderParser
 import io.concordsurge.shared.model.MitmModuleItem
 import io.concordsurge.shared.model.MitmModulesOverview
 import io.concordsurge.shared.model.MitmTrustStatus
@@ -235,6 +238,8 @@ object CoreRuntime {
     private fun mitmDir(): File = File(concordHomeDir(), "mitm").apply { mkdirs() }
 
     private fun mitmModulesDir(): File = File(mitmDir(), "modules").apply { mkdirs() }
+
+    private fun mitmIconsDir(): File = MitmModuleIconStore.iconsDirIn(requireContext().filesDir)
 
     private fun profilesDir(): File = File(concordHomeDir(), "profiles").apply { mkdirs() }
 
@@ -897,16 +902,34 @@ object CoreRuntime {
             }
         }
 
+        val inlineTexts = runCatching { YamlConfigEditor.parseMitmModuleInlineTexts(yaml) }.getOrDefault(emptyMap())
+        val iconsDir = mitmIconsDir()
         val enriched = parsed.map { item ->
             val file = if (item.path.isNotBlank()) File(mitmDir(), item.path) else null
-            val meta = if (file != null && file.isFile) parseModuleHeaderMeta(file.readText()) else ModuleHeaderMeta()
             val urlFile = if (file != null) File("${file.absolutePath}.url") else null
             val sourceUrl = if (urlFile != null && urlFile.isFile) urlFile.readText().trim() else ""
+            val rawText = when {
+                file != null && file.isFile -> runCatching { file.readText() }.getOrNull()
+                else -> inlineTexts[item.name]
+            }
+            val meta = if (!rawText.isNullOrBlank()) {
+                MitmModuleHeaderParser.parse(rawText, sourceUrl)
+            } else {
+                MitmModuleHeaderMeta()
+            }
+            val customNameFile = if (file != null) File("${file.absolutePath}.customname") else null
+            val hasCustomName = customNameFile != null && customNameFile.isFile
+            val resolvedTitle = if (hasCustomName) item.name else meta.title.ifBlank { item.name }
+            val (resolvedIconUrl, resolvedIconPath) = resolveModuleIconFields(iconsDir, meta.iconUrl)
             val live = liveByName[item.name]
             item.copy(
+                title = resolvedTitle,
                 sourceUrl = sourceUrl,
-                description = meta.desc,
+                description = meta.description,
                 author = meta.author,
+                iconUrl = resolvedIconUrl,
+                iconPath = resolvedIconPath,
+                iconColor = meta.iconColor,
                 inForce = live?.first ?: item.enabled,
                 problem = live?.second,
             )
@@ -920,51 +943,96 @@ object CoreRuntime {
             "请输入有效的 http/https 模块链接"
         }
         val download = downloadThroughActiveProxy(trimmedUrl, "Surge/5", isModule = true)
-        val fallbackName = trimmedUrl.substringBefore('?').substringBefore('#')
-            .substringAfterLast('/')
-            .removeSuffix(".sgmodule")
-            .removeSuffix(".plugin")
-            .removeSuffix(".stoverride")
-            .removeSuffix(".txt")
-            .trim()
+        val fallbackName = MitmModuleHeaderParser.fallbackNameFromUrl(trimmedUrl)
         installMitmModuleText(
-            name = customName.trim().ifBlank { fallbackName },
+            name = customName.trim(),
             text = download.body,
             sourceUrl = trimmedUrl,
+            fallbackName = fallbackName,
         )
     }
 
-    suspend fun installMitmModuleText(name: String, text: String, sourceUrl: String = ""): OperationResult =
+    suspend fun installMitmModuleText(
+        name: String,
+        text: String,
+        sourceUrl: String = "",
+        fallbackName: String = "",
+    ): OperationResult =
         withContext(Dispatchers.IO) {
             val cleanText = text.trim()
             require(cleanText.isNotEmpty()) { "模块内容不能为空" }
-            val meta = parseModuleHeaderMeta(cleanText)
-            val resolvedName = name.trim().ifBlank { meta.name }.ifBlank {
-                "module-${Integer.toHexString(cleanText.hashCode())}"
+            val cleanSourceUrl = sourceUrl.trim()
+            val meta = MitmModuleHeaderParser.parse(cleanText, cleanSourceUrl)
+            val explicitCustomName = name.trim()
+            val resolvedName = explicitCustomName
+                .ifBlank { meta.title }
+                .ifBlank { fallbackName.trim() }
+                .ifBlank { "module-${Integer.toHexString(cleanText.hashCode())}" }
+
+            val existingModules = runCatching {
+                val store = requireProfileStore()
+                YamlConfigEditor.parseMitmModules(store.readYaml(store.activeProfile().id))
+            }.getOrDefault(emptyList())
+            val replacedLegacyNames = if (cleanSourceUrl.isNotEmpty() && explicitCustomName.isEmpty()) {
+                existingModules.filter { mod ->
+                    mod.name != resolvedName &&
+                        mod.path.startsWith("modules/") &&
+                        run {
+                            val modFile = File(mitmDir(), mod.path)
+                            val modUrl = File("${modFile.absolutePath}.url")
+                                .takeIf { it.isFile }
+                                ?.let { runCatching { it.readText().trim() }.getOrNull() }
+                            val isCustomNamed = File("${modFile.absolutePath}.customname").isFile
+                            !isCustomNamed && modUrl == cleanSourceUrl
+                        }
+                }
+            } else {
+                emptyList()
             }
-            val safeFile = resolvedName
-                .replace(Regex("[^a-zA-Z0-9._\\u4e00-\\u9fa5-]"), "_")
-                .take(48)
-                .ifBlank { "module" }
-            val relPath = "modules/$safeFile.sgmodule"
+            val replacedNamesSet = replacedLegacyNames.mapTo(HashSet()) { it.name }
+            val relPath = chooseModuleRelPath(
+                resolvedName = resolvedName,
+                existing = existingModules.filterNot { it.name in replacedNamesSet },
+            )
             val targetFile = File(mitmDir(), relPath)
             targetFile.parentFile?.mkdirs()
             targetFile.writeAtomically((cleanText + "\n").toByteArray(Charsets.UTF_8))
+
             val urlSidecar = File("${targetFile.absolutePath}.url")
-            if (sourceUrl.isNotBlank()) {
-                urlSidecar.writeAtomically(sourceUrl.trim().toByteArray(Charsets.UTF_8))
+            if (cleanSourceUrl.isNotEmpty()) {
+                urlSidecar.writeAtomically(cleanSourceUrl.toByteArray(Charsets.UTF_8))
             } else if (urlSidecar.exists()) {
                 urlSidecar.delete()
             }
 
+            val customNameSidecar = File("${targetFile.absolutePath}.customname")
+            if (explicitCustomName.isNotEmpty() && explicitCustomName != meta.title) {
+                customNameSidecar.writeAtomically("1".toByteArray(Charsets.UTF_8))
+            } else if (customNameSidecar.exists()) {
+                customNameSidecar.delete()
+            }
+
+            if (meta.iconUrl.isNotBlank()) {
+                prefetchModuleIcon(meta.iconUrl, forceRefresh = false)
+            }
+
             editActiveProfile { yaml ->
                 val current = YamlConfigEditor.parseMitmModules(yaml)
-                val updated = current.filterNot { it.name == resolvedName } + MitmModuleItem(
+                val updated = current.filterNot { it.name == resolvedName || it.name in replacedNamesSet } + MitmModuleItem(
                     name = resolvedName,
                     path = relPath,
                     enabled = true,
                 )
                 YamlConfigEditor.updateMitmModulesInYaml(yaml, updated)
+            }
+
+            replacedLegacyNames.forEach { legacy ->
+                if (legacy.path != relPath && legacy.path.startsWith("modules/")) {
+                    val oldFile = File(mitmDir(), legacy.path)
+                    runCatching { oldFile.delete() }
+                    runCatching { File("${oldFile.absolutePath}.url").delete() }
+                    runCatching { File("${oldFile.absolutePath}.customname").delete() }
+                }
             }
 
             // Trigger Concord to fetch any remote JS scripts/resources referenced inside the module.
@@ -980,27 +1048,46 @@ object CoreRuntime {
         }
 
     suspend fun setMitmModuleEnabled(name: String, enabled: Boolean): OperationResult {
+        val label = runCatching {
+            listMitmModules().modules.firstOrNull { it.name == name }?.displayTitle
+        }.getOrNull().orEmpty().ifBlank { name }
         editActiveProfile { yaml ->
             val current = YamlConfigEditor.parseMitmModules(yaml)
             val updated = current.map { if (it.name == name) it.copy(enabled = enabled) else it }
             YamlConfigEditor.updateMitmModulesInYaml(yaml, updated)
         }
-        return OperationResult(ok = true, message = if (enabled) "已启用「$name」" else "已停用「$name」")
+        return OperationResult(ok = true, message = if (enabled) "已启用「$label」" else "已停用「$label」")
     }
 
     suspend fun updateMitmModule(name: String): OperationResult = withContext(Dispatchers.IO) {
         val overview = listMitmModules()
         val item = overview.modules.firstOrNull { it.name == name }
             ?: return@withContext OperationResult(ok = false, message = "未找到模块「$name」")
+        var latestTitle = item.displayTitle
         if (item.sourceUrl.isNotBlank()) {
             val download = downloadThroughActiveProxy(item.sourceUrl, "Surge/5", isModule = true)
+            val cleanText = download.body.trim()
             if (item.path.isNotBlank()) {
                 val targetFile = File(mitmDir(), item.path)
                 targetFile.parentFile?.mkdirs()
-                targetFile.writeAtomically((download.body.trim() + "\n").toByteArray(Charsets.UTF_8))
+                targetFile.writeAtomically((cleanText + "\n").toByteArray(Charsets.UTF_8))
+                val hasCustomName = File("${targetFile.absolutePath}.customname").isFile
+                val meta = MitmModuleHeaderParser.parse(cleanText, item.sourceUrl)
+                if (!hasCustomName && meta.title.isNotBlank()) latestTitle = meta.title
+                if (meta.iconUrl.isNotBlank()) {
+                    prefetchModuleIcon(meta.iconUrl, forceRefresh = true)
+                }
+            } else {
+                val meta = MitmModuleHeaderParser.parse(cleanText, item.sourceUrl)
+                if (meta.title.isNotBlank()) latestTitle = meta.title
+                if (meta.iconUrl.isNotBlank()) {
+                    prefetchModuleIcon(meta.iconUrl, forceRefresh = true)
+                }
             }
             // Re-apply active profile so Concord reloads the updated module text.
             editActiveProfile { it }
+        } else if (item.iconUrl.isNotBlank()) {
+            prefetchModuleIcon(item.iconUrl, forceRefresh = true)
         }
         runCatching {
             readyClient().call(
@@ -1009,15 +1096,18 @@ object CoreRuntime {
                 PROVIDER_TIMEOUT_MS,
             )
         }
-        OperationResult(ok = true, message = "已更新模块「$name」")
+        OperationResult(ok = true, message = "已更新模块「$latestTitle」")
     }
 
     suspend fun deleteMitmModule(name: String): OperationResult = withContext(Dispatchers.IO) {
-        val existing = runCatching {
+        val overviewBefore = runCatching { listMitmModules() }.getOrNull()
+        val existingItem = overviewBefore?.modules?.firstOrNull { it.name == name }
+        val existing = existingItem ?: runCatching {
             val store = requireProfileStore()
             YamlConfigEditor.parseMitmModules(store.readYaml(store.activeProfile().id))
                 .firstOrNull { it.name == name }
         }.getOrNull()
+        val label = existing?.displayTitle?.ifBlank { name } ?: name
 
         editActiveProfile { yaml ->
             val current = YamlConfigEditor.parseMitmModules(yaml)
@@ -1029,29 +1119,93 @@ object CoreRuntime {
             val file = File(mitmDir(), existing.path)
             runCatching { file.delete() }
             runCatching { File("${file.absolutePath}.url").delete() }
+            runCatching { File("${file.absolutePath}.customname").delete() }
         }
-        OperationResult(ok = true, message = "已删除模块「$name」")
+
+        runCatching { pruneUnusedModuleIcons() }
+        OperationResult(ok = true, message = "已删除模块「$label」")
     }
 
-    private data class ModuleHeaderMeta(val name: String = "", val desc: String = "", val author: String = "")
+    private fun chooseModuleRelPath(resolvedName: String, existing: List<MitmModuleItem>): String {
+        existing.firstOrNull { it.name == resolvedName && it.path.startsWith("modules/") }
+            ?.path
+            ?.takeIf { it.isNotBlank() }
+            ?.let { return it }
 
-    private fun parseModuleHeaderMeta(text: String): ModuleHeaderMeta {
-        var name = ""
-        var desc = ""
-        var author = ""
-        for (raw in text.lineSequence().take(40)) {
-            val line = raw.trim()
-            if (line.startsWith("#!name=", ignoreCase = true)) {
-                name = line.substringAfter('=').trim()
-            } else if (line.startsWith("#!desc=", ignoreCase = true)) {
-                desc = line.substringAfter('=').trim()
-            } else if (line.startsWith("#!author=", ignoreCase = true)) {
-                author = line.substringAfter('=').trim()
-            } else if (line.startsWith("[") && line.endsWith("]")) {
-                break
+        val base = resolvedName
+            .replace(Regex("[^a-zA-Z0-9._\\u4e00-\\u9fa5-]"), "_")
+            .replace(Regex("_+"), "_")
+            .trim('_', '.')
+            .take(48)
+            .ifBlank { "module" }
+        val candidate = "modules/$base.sgmodule"
+        val occupiedByOther = existing.any { it.name != resolvedName && it.path == candidate }
+        if (!occupiedByOther) return candidate
+        val suffix = sha256Hex(resolvedName.toByteArray(Charsets.UTF_8)).take(8)
+        return "modules/${base.take(39)}-$suffix.sgmodule"
+    }
+
+    private fun resolveModuleIconFields(iconsDir: File, iconSource: String): Pair<String, String> {
+        if (iconSource.isBlank()) return "" to ""
+        if (MitmModuleIconStore.isDataImageUri(iconSource)) {
+            val cached = runCatching { MitmModuleIconStore.ensureDataUriCached(iconsDir, iconSource) }.getOrNull()
+            return "" to cached?.absolutePath.orEmpty()
+        }
+        if (MitmModuleIconStore.isHttpUrl(iconSource)) {
+            val cached = MitmModuleIconStore.iconFileForSource(iconsDir, iconSource)
+                .takeIf { it.isFile && it.length() > 0L }
+            return iconSource to cached?.absolutePath.orEmpty()
+        }
+        return "" to ""
+    }
+
+    private fun prefetchModuleIcon(iconSource: String, forceRefresh: Boolean): File? {
+        val iconsDir = mitmIconsDir()
+        if (MitmModuleIconStore.isDataImageUri(iconSource)) {
+            return runCatching { MitmModuleIconStore.ensureDataUriCached(iconsDir, iconSource) }.getOrNull()
+        }
+        if (!MitmModuleIconStore.isHttpUrl(iconSource)) return null
+        val existing = MitmModuleIconStore.iconFileForSource(iconsDir, iconSource)
+        if (!forceRefresh && existing.isFile && existing.length() > 0L) return existing
+        return runCatching {
+            val download = SubscriptionFetcher.downloadBytes(
+                urlString = iconSource,
+                userAgent = "Surge/5",
+                proxies = activeDownloadProxies(),
+                maxBytes = MitmModuleIconStore.MAX_ICON_BYTES,
+                connectTimeoutMs = MitmModuleIconStore.ICON_CONNECT_TIMEOUT_MS,
+                readTimeoutMs = MitmModuleIconStore.ICON_READ_TIMEOUT_MS,
+                accept = "image/*,*/*;q=0.8",
+            )
+            MitmModuleIconStore.saveIfValid(iconsDir, iconSource, download.bytes)
+        }.onFailure { err ->
+            Log.w(TAG, "prefetchModuleIcon warning ($iconSource): ${err.message}")
+        }.getOrNull()
+    }
+
+    private fun pruneUnusedModuleIcons() {
+        val store = requireProfileStore()
+        val activeSources = LinkedHashSet<String>()
+        val (_, profiles) = store.listProfiles()
+        for (profile in profiles) {
+            val yaml = runCatching { store.readYaml(profile.id) }.getOrNull() ?: continue
+            val modules = runCatching { YamlConfigEditor.parseMitmModules(yaml) }.getOrDefault(emptyList())
+            val inlineTexts = runCatching { YamlConfigEditor.parseMitmModuleInlineTexts(yaml) }.getOrDefault(emptyMap())
+            for (mod in modules) {
+                val file = if (mod.path.isNotBlank()) File(mitmDir(), mod.path) else null
+                val urlFile = if (file != null) File("${file.absolutePath}.url") else null
+                val sourceUrl = if (urlFile != null && urlFile.isFile) runCatching { urlFile.readText().trim() }.getOrDefault("") else ""
+                val rawText = when {
+                    file != null && file.isFile -> runCatching { file.readText() }.getOrNull()
+                    else -> inlineTexts[mod.name]
+                }
+                if (!rawText.isNullOrBlank()) {
+                    val icon = MitmModuleHeaderParser.parse(rawText, sourceUrl).iconUrl
+                    if (icon.isNotBlank()) activeSources += icon
+                }
             }
         }
-        return ModuleHeaderMeta(name, desc, author)
+        MitmModuleIconStore.pruneUnusedIcons(mitmIconsDir(), activeSources)
     }
 
     private suspend fun editActiveProfile(edit: (String) -> String): CoreStatus = lifecycleMutex.withLock {

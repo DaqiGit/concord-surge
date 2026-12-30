@@ -961,11 +961,13 @@ internal class ControllerApi(private val context: Context) {
             "modules" to overview.modules.map { m ->
                 jsonOf(
                     "name" to m.name,
+                    "title" to m.displayTitle,
                     "enabled" to m.enabled,
                     "inForce" to m.inForce,
                     "sourceUrl" to m.sourceUrl,
                     "description" to m.description,
                     "author" to m.author,
+                    "iconUrl" to m.iconUrl,
                     "problem" to m.problem,
                 )
             },

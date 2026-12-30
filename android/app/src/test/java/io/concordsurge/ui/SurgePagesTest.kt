@@ -1,12 +1,16 @@
 package io.concordsurge.ui
 
+import androidx.compose.ui.graphics.Color
+import io.concordsurge.data.ModuleIconCache
 import io.concordsurge.shared.model.ProxyGroupItem
 import io.concordsurge.ui.mitm.caDisplayName
+import io.concordsurge.ui.mitm.parseModuleHexColor
 import io.concordsurge.ui.proxies.finalTarget
 import io.concordsurge.ui.proxies.leadsThroughProxy
 import io.concordsurge.ui.proxies.splitLeadingEmoji
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -53,6 +57,20 @@ class SurgePagesTest {
         assertEquals("ConcordSurge Generated CA 2A01ABE9 (ECDSA P-256)", caDisplayName("2a:01:ab:e9:ff", EC_PEM))
         assertEquals("ConcordSurge Generated CA 2A01ABE9", caDisplayName("2a01abe9ff", null))
         assertEquals("ConcordSurge Generated CA", caDisplayName(null, "not a certificate"))
+    }
+
+    @Test
+    fun moduleIconHexColorsAndDownscalingAreHandledCleanly() {
+        assertEquals(Color(0xFFFF3B30), parseModuleHexColor("#FF3B30"))
+        assertEquals(Color(0xFFFF00AA), parseModuleHexColor("#f0a"))
+        assertEquals(Color(0x80007AFF), parseModuleHexColor("0x80007AFF"))
+        assertNull(parseModuleHexColor("purple"))
+        assertNull(parseModuleHexColor(""))
+
+        assertEquals(4, ModuleIconCache.computeSampleSize(1024, 1024, 144))
+        assertEquals(1, ModuleIconCache.computeSampleSize(96, 96, 144))
+        assertEquals(144 to 72, ModuleIconCache.scaledDimensions(400, 200, 144))
+        assertEquals(64 to 64, ModuleIconCache.scaledDimensions(64, 64, 144))
     }
 
     private companion object {

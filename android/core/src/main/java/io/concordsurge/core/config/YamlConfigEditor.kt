@@ -359,6 +359,26 @@ object YamlConfigEditor {
     }
 
     /**
+     * Reads inline `text:` payloads from `mitm.modules` keyed by module name, so header metadata
+     * (`#!name`, `#!desc`, `#!icon`, etc.) can also be parsed for inline modules.
+     */
+    fun parseMitmModuleInlineTexts(yaml: String): Map<String, String> {
+        val root = SafeYaml.load(yaml) as? Map<*, *> ?: return emptyMap()
+        val mitm = root["mitm"] as? Map<*, *> ?: return emptyMap()
+        val rawModules = mitm["modules"] as? List<*> ?: return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        for (entry in rawModules) {
+            val map = entry as? Map<*, *> ?: continue
+            val name = map["name"]?.toString()?.trim().orEmpty()
+            val text = map["text"]?.toString()
+            if (name.isNotEmpty() && !text.isNullOrBlank()) {
+                out[name] = text
+            }
+        }
+        return out
+    }
+
+    /**
      * Updates the `modules:` list inside top-level `mitm:`, preserving all other `mitm:` keys
      * (`enable`, `decrypt-tls`, `ca-fingerprint`, `hostname`, `limits`, etc.), comments, and
      * any inline `text:` or `attachments:` fields on untouched modules.

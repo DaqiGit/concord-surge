@@ -345,9 +345,16 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                 }
 
                 OverlayScreen.Modules -> {
+                    val engineRunning = state.status.state == VpnRunState.RUNNING ||
+                        state.status.localProxy == VpnRunState.RUNNING ||
+                        state.status.engine.state == "running"
+                    val proxyReady = engineRunning &&
+                        (state.status.internalProxyPort in 1..65535 || state.status.engine.listeners.isNotEmpty())
                     ModulesScreen(
                         overview = state.mitmModules,
                         busy = state.mitmModulesBusy,
+                        iconCache = viewModel.moduleIconCache,
+                        proxyActive = proxyReady,
                         onBack = viewModel::navigateBack,
                         onInstallFromUrl = viewModel::installMitmModuleFromUrl,
                         onInstallFromText = viewModel::installMitmModuleFromText,
