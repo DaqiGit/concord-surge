@@ -54,6 +54,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.concordsurge.data.dns.DnsUpstreamTestState
 import io.concordsurge.shared.model.DnsConfigState
 import io.concordsurge.shared.model.DnsFilterMode
 import io.concordsurge.shared.model.DnsProbeRecord
@@ -111,6 +112,7 @@ fun DnsScreen(
     onClearHistory: () -> Unit,
     onDismissHint: () -> Unit,
     onSaveDnsConfig: (DnsConfigState) -> Unit,
+    onTestDnsUpstream: suspend (String) -> DnsUpstreamTestState,
     onOpenYamlEditor: () -> Unit,
     onAddQuickRule: (String) -> Unit,
     onAddTemporaryRule: (String) -> Unit,
@@ -230,6 +232,7 @@ fun DnsScreen(
                     onDraftChange = { draft = it },
                     onSave = onSaveDnsConfig,
                     onReset = { draft = state.dnsConfig },
+                    onTestUpstream = onTestDnsUpstream,
                     onOpenYamlEditor = onOpenYamlEditor,
                 )
             } else {

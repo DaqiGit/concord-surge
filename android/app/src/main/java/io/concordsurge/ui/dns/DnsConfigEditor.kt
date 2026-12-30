@@ -7,6 +7,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -31,6 +33,7 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -39,9 +42,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -52,8 +59,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import java.util.Locale
+import io.concordsurge.data.dns.DnsUpstreamTestController
+import io.concordsurge.data.dns.DnsUpstreamTestState
 import io.concordsurge.shared.model.DnsConfigState
 import io.concordsurge.shared.model.DnsPolicyEntry
+import io.concordsurge.ui.ConcordCard
 import io.concordsurge.ui.ConcordDialog
 import io.concordsurge.ui.ConcordSheet
 import io.concordsurge.ui.EmptyState
@@ -67,9 +79,11 @@ import io.concordsurge.ui.SurgeFormSwitchRow
 import io.concordsurge.ui.SurgeIndentedDivider
 import io.concordsurge.ui.SurgeInsetGroup
 import io.concordsurge.ui.SurgePillButton
+import io.concordsurge.ui.SurgeQuietAction
 import io.concordsurge.ui.SurgeTextField
 import io.concordsurge.ui.YamlErrorBanner
 import io.concordsurge.ui.pressScale
+import io.concordsurge.ui.theme.SurgeAlpha
 import io.concordsurge.ui.theme.SurgeHaptics.tick
 import io.concordsurge.ui.theme.extraColors
 
@@ -90,25 +104,30 @@ private val CACHE_ALGO_OPTIONS = listOf(
     "arc" to "ARC",
 )
 
-private val PURE_IP_DNS_PRESETS = listOf(
-    "223.5.5.5",
-    "119.29.29.29",
-    "114.114.114.114",
-    "1.1.1.1",
-    "8.8.8.8",
-    "system",
+internal data class DnsPresetOption(
+    val value: String,
+    val label: String = value,
 )
 
-private val GENERAL_DNS_PRESETS = listOf(
-    "https://dns.alidns.com/dns-query",
-    "quic://223.5.5.5",
-    "https://doh.pub/dns-query",
-    "https://1.1.1.1/dns-query",
-    "https://dns.google/dns-query",
-    "tls://8.8.8.8",
-    "223.5.5.5",
-    "119.29.29.29",
-    "system",
+internal val PURE_IP_DNS_PRESETS = listOf(
+    DnsPresetOption("223.5.5.5", "阿里 223.5.5.5"),
+    DnsPresetOption("119.29.29.29", "腾讯 119.29.29.29"),
+    DnsPresetOption("114.114.114.114", "114 DNS"),
+    DnsPresetOption("1.1.1.1", "Cloudflare 1.1.1.1"),
+    DnsPresetOption("8.8.8.8", "Google 8.8.8.8"),
+    DnsPresetOption("system", "system"),
+)
+
+internal val GENERAL_DNS_PRESETS = listOf(
+    DnsPresetOption("https://dns.alidns.com/dns-query", "阿里 DoH"),
+    DnsPresetOption("quic://223.5.5.5", "阿里 DoQ"),
+    DnsPresetOption("https://doh.pub/dns-query", "腾讯 DoH"),
+    DnsPresetOption("https://1.1.1.1/dns-query", "Cloudflare DoH"),
+    DnsPresetOption("https://dns.google/dns-query", "Google DoH"),
+    DnsPresetOption("tls://8.8.8.8", "Google DoT"),
+    DnsPresetOption("223.5.5.5", "223.5.5.5"),
+    DnsPresetOption("119.29.29.29", "119.29.29.29"),
+    DnsPresetOption("system", "system"),
 )
 
 private val FAKE_IP_FILTER_PRESETS = listOf(
@@ -119,67 +138,77 @@ private val FAKE_IP_FILTER_PRESETS = listOf(
     "+.stun.*.*.*",
     "time.*.com",
     "ntp.*.com",
-)
+).map { DnsPresetOption(it) }
 
 private enum class DnsListField(
     val title: String,
     val placeholder: String,
-    val hint: String,
-    val presets: List<String>,
+    val hint: String?,
+    val presets: List<DnsPresetOption>,
+    val isUpstream: Boolean,
 ) {
     NAMESERVER(
-        title = "默认 DNS (nameserver)",
-        placeholder = "https://dns.alidns.com/dns-query",
-        hint = "支持 UDP/TCP IP、https:// (DoH)、tls:// (DoT)、quic:// (DoQ)、system，也可附带 #代理名 参数。",
+        title = "默认 DNS",
+        placeholder = "udp://IP:53 或 https://...",
+        hint = null,
         presets = GENERAL_DNS_PRESETS,
+        isUpstream = true,
     ),
     DEFAULT_NAMESERVER(
-        title = "引导 DNS (default-nameserver)",
+        title = "引导 DNS",
         placeholder = "223.5.5.5",
-        hint = "仅支持纯 IP 地址或 system，用于解析 DoH / DoT / DoQ 服务器自身域名。",
+        hint = "仅支持纯 IP 或 system",
         presets = PURE_IP_DNS_PRESETS,
+        isUpstream = true,
     ),
     FALLBACK(
         title = "Fallback DNS",
         placeholder = "https://1.1.1.1/dns-query",
-        hint = "当 nameserver 返回非预期结果时，结合 fallback-filter 选用此处上游。",
+        hint = null,
         presets = GENERAL_DNS_PRESETS,
+        isUpstream = true,
     ),
     PROXY_SERVER_NAMESERVER(
-        title = "节点域名 DNS (proxy-server-nameserver)",
+        title = "代理节点 DNS",
         placeholder = "https://doh.pub/dns-query",
-        hint = "专用于解析代理节点服务器的域名。开启 respect-rules 时必填。",
+        hint = "解析代理节点域名",
         presets = GENERAL_DNS_PRESETS,
+        isUpstream = true,
     ),
     DIRECT_NAMESERVER(
-        title = "直连 DNS (direct-nameserver)",
+        title = "直连 DNS",
         placeholder = "223.5.5.5",
-        hint = "专用于 DIRECT 规则命中的域名解析，留空时回退至默认 nameserver。",
+        hint = null,
         presets = GENERAL_DNS_PRESETS,
+        isUpstream = true,
     ),
     FAKE_IP_FILTER(
         title = "Fake-IP 过滤列表",
         placeholder = "*.lan",
-        hint = "黑名单模式下命中的域名返回真实 IP；规则模式下使用 DOMAIN-SUFFIX,xxx,real-ip 语法。",
+        hint = "黑名单模式返回真实 IP；规则模式用 DOMAIN-SUFFIX,xxx,real-ip",
         presets = FAKE_IP_FILTER_PRESETS,
+        isUpstream = false,
     ),
     FALLBACK_GEOSITE(
         title = "Fallback Filter · GeoSite",
         placeholder = "gfw",
-        hint = "命中这些 GeoSite 分类的域名将使用 Fallback DNS 结果。",
-        presets = listOf("gfw", "geolocation-!cn"),
+        hint = "命中分类的域名改用 Fallback DNS",
+        presets = listOf("gfw", "geolocation-!cn").map { DnsPresetOption(it) },
+        isUpstream = false,
     ),
     FALLBACK_IPCIDR(
         title = "Fallback Filter · IP-CIDR",
         placeholder = "240.0.0.0/4",
-        hint = "若默认 DNS 解析到这些网段（如污染 IP），则改用 Fallback 结果。",
-        presets = listOf("240.0.0.0/4", "0.0.0.0/32", "127.0.0.1/32"),
+        hint = "命中这些网段时改用 Fallback DNS",
+        presets = listOf("240.0.0.0/4", "0.0.0.0/32", "127.0.0.1/32").map { DnsPresetOption(it) },
+        isUpstream = false,
     ),
     FALLBACK_DOMAIN(
         title = "Fallback Filter · 域名",
         placeholder = "+.google.com",
-        hint = "匹配这些域名的查询强制使用 Fallback DNS 结果。",
-        presets = listOf("+.google.com", "+.facebook.com", "+.youtube.com", "+.github.com"),
+        hint = "匹配域名强制使用 Fallback DNS",
+        presets = listOf("+.google.com", "+.facebook.com", "+.youtube.com", "+.github.com").map { DnsPresetOption(it) },
+        isUpstream = false,
     ),
 }
 
@@ -218,6 +247,7 @@ internal fun DnsConfigEditorPane(
     onDraftChange: (DnsConfigState) -> Unit,
     onSave: (DnsConfigState) -> Unit,
     onReset: () -> Unit,
+    onTestUpstream: suspend (String) -> DnsUpstreamTestState,
     onOpenYamlEditor: () -> Unit,
 ) {
     var editingList by remember { mutableStateOf<DnsListField?>(null) }
@@ -566,6 +596,7 @@ internal fun DnsConfigEditorPane(
         DnsListEditorSheet(
             field = field,
             initialItems = currentItems,
+            onTestUpstream = onTestUpstream,
             onDismiss = { editingList = null },
             onSave = { updated ->
                 val next = when (field) {
@@ -661,6 +692,7 @@ internal fun DnsConfigEditorPane(
 private fun DnsListEditorSheet(
     field: DnsListField,
     initialItems: List<String>,
+    onTestUpstream: suspend (String) -> DnsUpstreamTestState,
     onDismiss: () -> Unit,
     onSave: (List<String>) -> Unit,
 ) {
@@ -668,31 +700,63 @@ private fun DnsListEditorSheet(
     var items by remember(field) { mutableStateOf(initialItems) }
     var input by remember(field) { mutableStateOf("") }
     val haptics = LocalHapticFeedback.current
+    val testScope = rememberCoroutineScope()
+    val latestTester by rememberUpdatedState(onTestUpstream)
+    val testController = remember(field) {
+        DnsUpstreamTestController(
+            scope = testScope,
+            runner = { upstream -> latestTester(upstream) },
+        )
+    }
+    val testStates by testController.states.collectAsStateWithLifecycle()
+
+    LaunchedEffect(field, items) {
+        if (field.isUpstream) {
+            testController.syncItems(items)
+        }
+    }
+    DisposableEffect(field, testController) {
+        onDispose { testController.cancelAll() }
+    }
+
+    fun updateItems(next: List<String>) {
+        items = next
+        if (field.isUpstream) {
+            testController.syncItems(next)
+        }
+    }
 
     fun addInput() {
         val added = input.split('\n', ',').map(String::trim).filter(String::isNotEmpty)
         if (added.isNotEmpty()) {
-            items = (items + added).distinct()
+            updateItems((items + added).distinct())
             input = ""
         }
     }
 
-    ConcordSheet(title = field.title, skipPartiallyExpanded = true, onDismiss = onDismiss) {
+    fun dismissSheet() {
+        testController.cancelAll()
+        onDismiss()
+    }
+
+    ConcordSheet(title = field.title, skipPartiallyExpanded = true, onDismiss = ::dismissSheet) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f, fill = false)
-                    .heightIn(max = 480.dp)
+                    .heightIn(max = 520.dp)
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text(
-                    text = field.hint,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                if (!field.hint.isNullOrBlank()) {
+                    Text(
+                        text = field.hint,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -720,11 +784,65 @@ private fun DnsListEditorSheet(
                 // Show configured items right above presets so quick-adding gives immediate visual confirmation.
                 if (items.isEmpty()) {
                     Text(
-                        text = "当前已配置列表为空，可手动输入或点下方快捷添加",
+                        text = if (field.isUpstream) "暂无上游，可手输或点选预设" else "暂无配置项，可手输或点选预设",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(vertical = 2.dp),
                     )
+                } else if (field.isUpstream) {
+                    Column {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 16.dp, end = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "已配置 (${items.size})",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (items.size > 1) {
+                                val anyTesting = items.any { testStates[it.trim()] is DnsUpstreamTestState.Testing }
+                                SurgeQuietAction(
+                                    text = if (anyTesting) "停止测试" else "全部测试",
+                                    tint = if (anyTesting) {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    } else {
+                                        MaterialTheme.colorScheme.primary
+                                    },
+                                    onClick = {
+                                        haptics.tick()
+                                        if (anyTesting) testController.cancelAll() else testController.testAll(items)
+                                    },
+                                )
+                            }
+                        }
+                        ConcordCard {
+                            items.forEachIndexed { idx, value ->
+                                val state = testStates[value.trim()]
+                                DnsUpstreamConfiguredRow(
+                                    value = value,
+                                    testState = state,
+                                    onTestClick = {
+                                        haptics.tick()
+                                        if (state is DnsUpstreamTestState.Testing) {
+                                            testController.cancel(value)
+                                        } else {
+                                            testController.test(value)
+                                        }
+                                    },
+                                    onDeleteClick = {
+                                        haptics.tick()
+                                        updateItems(items.filterIndexed { i, _ -> i != idx })
+                                    },
+                                )
+                                if (idx < items.lastIndex) SurgeIndentedDivider(start = 14.dp, end = 14.dp)
+                            }
+                        }
+                    }
                 } else {
                     SurgeInsetGroup(title = "已配置 (${items.size})") {
                         items.forEachIndexed { idx, value ->
@@ -746,7 +864,7 @@ private fun DnsListEditorSheet(
                                 IconButton(
                                     onClick = {
                                         haptics.tick()
-                                        items = items.filterIndexed { i, _ -> i != idx }
+                                        updateItems(items.filterIndexed { i, _ -> i != idx })
                                     },
                                 ) {
                                     Icon(
@@ -764,7 +882,7 @@ private fun DnsListEditorSheet(
 
                 if (field.presets.isNotEmpty()) {
                     Text(
-                        text = "常用快捷添加（点击即可加入或移除）",
+                        text = "常用预设",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -773,13 +891,16 @@ private fun DnsListEditorSheet(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         field.presets.forEach { preset ->
-                            val active = preset in items
+                            val active = preset.value in items
                             DnsPresetChip(
-                                text = preset,
+                                text = preset.label,
                                 selected = active,
+                                monospace = !field.isUpstream,
                                 onClick = {
                                     haptics.tick()
-                                    items = if (active) items - preset else (items + preset).distinct()
+                                    updateItems(
+                                        if (active) items - preset.value else (items + preset.value).distinct(),
+                                    )
                                 },
                             )
                         }
@@ -801,11 +922,12 @@ private fun DnsListEditorSheet(
                 horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                TextButton(onClick = onDismiss) { Text("取消") }
+                TextButton(onClick = ::dismissSheet) { Text("取消") }
                 SurgePillButton(
                     text = "完成 (${items.size})",
                     filled = true,
                     onClick = {
+                        testController.cancelAll()
                         val pending = input.split('\n', ',').map(String::trim).filter(String::isNotEmpty)
                         onSave((items + pending).distinct())
                     },
@@ -815,10 +937,177 @@ private fun DnsListEditorSheet(
     }
 }
 
+internal fun formatUpstreamLatencyLabel(latencyMs: Long): String =
+    if (latencyMs < 1L) "<1 ms" else "$latencyMs ms"
+
+internal fun formatUpstreamTimeoutDetail(timeoutMs: Long): String =
+    if (timeoutMs % 1000L == 0L) {
+        "超过 ${timeoutMs / 1000L}s 未响应"
+    } else {
+        "超过 ${String.format(Locale.US, "%.1f", timeoutMs / 1000.0)}s 未响应"
+    }
+
+@Composable
+private fun DnsUpstreamConfiguredRow(
+    value: String,
+    testState: DnsUpstreamTestState?,
+    onTestClick: () -> Unit,
+    onDeleteClick: () -> Unit,
+) {
+    val detailText = when (testState) {
+        is DnsUpstreamTestState.Success -> testState.detail.takeIf(String::isNotBlank)
+        is DnsUpstreamTestState.Timeout -> testState.detail.takeIf(String::isNotBlank)
+            ?: formatUpstreamTimeoutDetail(testState.timeoutMs)
+        is DnsUpstreamTestState.Failed -> testState.message.takeIf(String::isNotBlank)
+        is DnsUpstreamTestState.Unsupported -> testState.message.takeIf(String::isNotBlank)
+        DnsUpstreamTestState.Testing, null -> null
+    }
+    val detailColor = when (testState) {
+        is DnsUpstreamTestState.Failed, is DnsUpstreamTestState.Timeout -> MaterialTheme.colorScheme.error
+        is DnsUpstreamTestState.Unsupported -> MaterialTheme.colorScheme.tertiary
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = value,
+                style = MaterialTheme.typography.bodyMedium,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (detailText != null) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = detailText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = detailColor,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        Spacer(Modifier.width(8.dp))
+        DnsUpstreamTestBadge(state = testState, onClick = onTestClick)
+        IconButton(
+            onClick = onDeleteClick,
+            modifier = Modifier.size(40.dp),
+        ) {
+            Icon(
+                Icons.Outlined.DeleteOutline,
+                contentDescription = "删除",
+                tint = MaterialTheme.colorScheme.error,
+                modifier = Modifier.size(19.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun DnsUpstreamTestBadge(
+    state: DnsUpstreamTestState?,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val testing = state is DnsUpstreamTestState.Testing
+    val (bg, fg, label) = when (state) {
+        null -> Triple(
+            MaterialTheme.colorScheme.primary.copy(alpha = SurgeAlpha.Tint),
+            MaterialTheme.colorScheme.primary,
+            "测试",
+        )
+        DnsUpstreamTestState.Testing -> Triple(
+            MaterialTheme.colorScheme.surfaceContainerHighest,
+            MaterialTheme.colorScheme.onSurfaceVariant,
+            "测速中",
+        )
+        is DnsUpstreamTestState.Success -> when {
+            state.latencyMs < 150L -> Triple(
+                MaterialTheme.colorScheme.surfaceContainerHighest,
+                MaterialTheme.colorScheme.onSurfaceVariant,
+                formatUpstreamLatencyLabel(state.latencyMs),
+            )
+            state.latencyMs <= 400L -> Triple(
+                MaterialTheme.colorScheme.tertiary.copy(alpha = SurgeAlpha.Tint),
+                MaterialTheme.colorScheme.tertiary,
+                formatUpstreamLatencyLabel(state.latencyMs),
+            )
+            else -> Triple(
+                MaterialTheme.colorScheme.error.copy(alpha = SurgeAlpha.Tint),
+                MaterialTheme.colorScheme.error,
+                formatUpstreamLatencyLabel(state.latencyMs),
+            )
+        }
+        is DnsUpstreamTestState.Timeout -> Triple(
+            MaterialTheme.colorScheme.error.copy(alpha = SurgeAlpha.Tint),
+            MaterialTheme.colorScheme.error,
+            "超时",
+        )
+        is DnsUpstreamTestState.Failed -> Triple(
+            MaterialTheme.colorScheme.error.copy(alpha = SurgeAlpha.Tint),
+            MaterialTheme.colorScheme.error,
+            "失败",
+        )
+        is DnsUpstreamTestState.Unsupported -> Triple(
+            MaterialTheme.colorScheme.tertiary.copy(alpha = SurgeAlpha.Tint),
+            MaterialTheme.colorScheme.tertiary,
+            "不支持",
+        )
+    }
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .heightIn(min = 40.dp)
+            .pressScale(interaction, pressedScale = 0.94f)
+            .clip(CircleShape)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClickLabel = if (testing) "取消测试" else "测试 DNS 上游连接",
+                onClick = onClick,
+            )
+            .padding(vertical = 5.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(bg)
+                .padding(horizontal = 10.dp, vertical = 5.dp),
+        ) {
+            if (testing) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(11.dp),
+                    strokeWidth = 1.6.dp,
+                    color = fg,
+                )
+            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = fg,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+    }
+}
+
 @Composable
 private fun DnsPresetChip(
     text: String,
     selected: Boolean,
+    monospace: Boolean = false,
     onClick: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
@@ -869,7 +1158,7 @@ private fun DnsPresetChip(
         Text(
             text = text,
             style = MaterialTheme.typography.labelMedium,
-            fontFamily = FontFamily.Monospace,
+            fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
             color = fg,
             maxLines = 1,

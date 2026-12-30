@@ -16,6 +16,9 @@ import io.concordsurge.data.CoreRepository
 import io.concordsurge.data.InstalledApp
 import io.concordsurge.data.ModuleIconCache
 import io.concordsurge.data.UiPrefs
+import io.concordsurge.data.dns.AndroidSystemDnsResolver
+import io.concordsurge.data.dns.DefaultDnsUpstreamTester
+import io.concordsurge.data.dns.DnsUpstreamTestState
 import io.concordsurge.data.update.AppUpdateManager
 import io.concordsurge.data.update.AppUpdateUiState
 import io.concordsurge.data.update.UpdateCheckState
@@ -312,6 +315,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val moduleIconCache = ModuleIconCache(
         context = application.applicationContext,
         proxiesProvider = ::activeIconProxies,
+    )
+    private val dnsUpstreamTester = DefaultDnsUpstreamTester(
+        systemDnsResolver = AndroidSystemDnsResolver(application.applicationContext),
+        proxyDohProber = repository::probeDohThroughProxy,
     )
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -883,6 +890,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val cfg = repository.fetchDnsConfig()
         _uiState.update { it.copy(dnsConfig = cfg, dnsConfigLoading = false) }
     }
+
+    suspend fun testDnsUpstream(upstream: String): DnsUpstreamTestState =
+        dnsUpstreamTester.test(upstream)
 
     fun saveDnsConfig(config: DnsConfigState) {
         viewModelScope.launch {

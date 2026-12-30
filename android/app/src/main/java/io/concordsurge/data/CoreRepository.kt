@@ -9,6 +9,7 @@ import android.os.IBinder
 import android.os.SystemClock
 import android.util.Log
 import io.concordsurge.core.ipc.CoreIpcService
+import io.concordsurge.data.dns.ProxyDohProbeResponse
 import io.concordsurge.shared.ipc.ICoreCallback
 import io.concordsurge.shared.ipc.ICoreService
 import io.concordsurge.shared.ipc.LargeText
@@ -582,6 +583,61 @@ class CoreRepository(private val appContext: Context) {
                 asn = asn,
                 asOrg = asOrg,
                 error = error,
+            )
+        }
+    }
+
+    suspend fun probeDohThroughProxy(
+        url: String,
+        proxyName: String,
+        timeoutMs: Int = 4000,
+    ): ProxyDohProbeResponse {
+        val params = buildJsonObject {
+            put("url", url)
+            put("proxy", proxyName)
+            put("method", "GET")
+            put("headers", buildJsonObject {
+                put("Accept", "application/dns-message")
+            })
+            put("timeoutMs", timeoutMs.coerceIn(500, 15_000))
+            put("followRedirects", false)
+        }.toString()
+        val res = invokeRpc("probe.http", params)
+        if (!res.ok || res.resultJson.isNullOrBlank()) {
+            return ProxyDohProbeResponse(
+                rpcOk = false,
+                rpcErrorKind = res.errorKind,
+                rpcErrorMessage = res.errorMessage,
+            )
+        }
+        return runCatching {
+            val obj = json.parseToJsonElement(res.resultJson!!).jsonObject
+            val chains = (obj["chains"] as? JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.content?.takeIf(String::isNotBlank) }
+                ?: emptyList()
+            val contentType = (obj["headers"] as? JsonObject)?.entries
+                ?.firstOrNull { (k, _) -> k.equals("content-type", ignoreCase = true) }
+                ?.value
+                ?.let { (it as? JsonPrimitive)?.content }
+            val bodyPreview = (obj["bodyPreview"] as? JsonPrimitive)
+                ?.takeIf { it !is JsonNull }
+                ?.content
+                .orEmpty()
+            ProxyDohProbeResponse(
+                rpcOk = true,
+                status = (obj["status"] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.intOrNull,
+                delayMs = (obj["delayMs"] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.longOrNull,
+                contentType = contentType,
+                bodyNotEmpty = bodyPreview.isNotEmpty(),
+                chains = chains,
+                errorKind = (obj["errorKind"] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.content?.takeIf(String::isNotBlank),
+                error = (obj["error"] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.content?.takeIf(String::isNotBlank),
+            )
+        }.getOrElse { err ->
+            ProxyDohProbeResponse(
+                rpcOk = false,
+                rpcErrorKind = "decode",
+                rpcErrorMessage = err.message ?: "DoH 响应解码失败",
             )
         }
     }

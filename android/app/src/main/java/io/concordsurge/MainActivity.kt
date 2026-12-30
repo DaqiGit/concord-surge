@@ -404,6 +404,7 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                         onClearHistory = viewModel::clearHistory,
                         onDismissHint = viewModel::dismissDnsHint,
                         onSaveDnsConfig = viewModel::saveDnsConfig,
+                        onTestDnsUpstream = viewModel::testDnsUpstream,
                         onOpenYamlEditor = viewModel::openYamlEditor,
                         onAddQuickRule = viewModel::addQuickRule,
                         onAddTemporaryRule = viewModel::addTemporaryRule,
