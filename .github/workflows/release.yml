@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version_name:
-        description: 'Version name (e.g. 1.2.0; defaults to tag or 1.1.0-ci)'
+        description: 'Version name (e.g. 1.2.2; defaults to tag or 1.1.0-ci)'
         required: false
         default: ''
       version_code:
@@ -24,6 +24,11 @@ on:
         type: boolean
         required: false
         default: true
+      rebuild_core:
+        description: 'Force rebuilding native Rust/Go .so libraries instead of reusing cache'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -33,16 +38,125 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-core:
-    name: Build Rust Core (arm64-v8a)
+  build-android-and-release:
+    name: Build Signed APK & Publish Release
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository with submodules
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          submodules: recursive
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Compute native core cache key
+        id: native-hash
+        run: |
+          set -euo pipefail
+          CONCORD_REV="$(git rev-parse HEAD:third_party/concord)"
+          KEY="$(
+            {
+              echo "ndk=28.2.13676358"
+              echo "concord=${CONCORD_REV}"
+              git ls-files -s -- \
+                core-jni \
+                patches \
+                scripts/build-concord-android.sh \
+                scripts/build-jni-android.sh \
+                scripts/build-tsnet-android.sh
+            } | sha256sum | awk '{print $1}'
+          )"
+          echo "key=${KEY}" >> "$GITHUB_OUTPUT"
+          echo "Native core key: ${KEY} (concord=${CONCORD_REV::12})"
+
+      - name: Restore cached native libraries
+        id: core-cache
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.rebuild_core) }}
+        uses: actions/cache/restore@v4
+        with:
+          path: android/core/src/main/jniLibs/arm64-v8a
+          key: libconcord-arm64-v1-${{ steps.native-hash.outputs.key }}
+
+      - name: Reuse prebuilt native libraries from previous release (if unchanged)
+        id: core-ready
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_REBUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.rebuild_core }}
+        run: |
+          set -euo pipefail
+          JNI_DIR="android/core/src/main/jniLibs/arm64-v8a"
+          has_all_libs() {
+            [[ -s "${JNI_DIR}/libconcord.so" && -s "${JNI_DIR}/libconcord_jni.so" && -s "${JNI_DIR}/libconcord_tsnet.so" ]]
+          }
+
+          if [[ "${FORCE_REBUILD}" != "true" ]] && has_all_libs; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "Reused native libraries from Actions cache."
+            ls -lh "${JNI_DIR}"
+            exit 0
+          fi
+
+          if [[ "${FORCE_REBUILD}" == "true" ]]; then
+            rm -rf "${JNI_DIR}"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "Forced native core rebuild requested."
+            exit 0
+          fi
+
+          CURRENT_TAG=""
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            CURRENT_TAG="${GITHUB_REF_NAME}"
+          fi
+
+          ATTEMPTS=0
+          for tag in $(git tag --list 'v*' --sort=-creatordate); do
+            [[ "$tag" == "$CURRENT_TAG" ]] && continue
+            if ! git diff --quiet "$tag" HEAD -- \
+                third_party/concord \
+                core-jni \
+                patches \
+                scripts/build-concord-android.sh \
+                scripts/build-jni-android.sh \
+                scripts/build-tsnet-android.sh; then
+              continue
+            fi
+
+            ATTEMPTS=$((ATTEMPTS + 1))
+            if (( ATTEMPTS > 3 )); then
+              break
+            fi
+
+            echo "Native inputs match ${tag}; trying to extract prebuilt .so files from its release APK..."
+            TMP_DIR="$(mktemp -d)"
+            if gh release download "$tag" --repo "${GITHUB_REPOSITORY}" --pattern '*.apk' --dir "$TMP_DIR"; then
+              PREV_APK="$(find "$TMP_DIR" -maxdepth 1 -name '*.apk' | head -n 1)"
+              if [[ -n "$PREV_APK" ]]; then
+                mkdir -p "${JNI_DIR}"
+                if unzip -o -j "$PREV_APK" \
+                    'lib/arm64-v8a/libconcord.so' \
+                    'lib/arm64-v8a/libconcord_jni.so' \
+                    'lib/arm64-v8a/libconcord_tsnet.so' \
+                    -d "${JNI_DIR}" && has_all_libs; then
+                  rm -rf "$TMP_DIR"
+                  echo "ready=true" >> "$GITHUB_OUTPUT"
+                  echo "Reused native libraries extracted from release ${tag}."
+                  ls -lh "${JNI_DIR}"
+                  exit 0
+                fi
+              fi
+            fi
+            rm -rf "$TMP_DIR" "${JNI_DIR}"
+            echo "::warning::Could not extract native libraries from ${tag}; trying next candidate."
+          done
+
+          echo "ready=false" >> "$GITHUB_OUTPUT"
+          echo "No reusable native libraries found; compiling native core from source."
+
+      - name: Initialize third_party/concord submodule
+        if: steps.core-ready.outputs.ready != 'true'
+        run: git submodule update --init --recursive
 
       - name: Install Android NDK 28.2.13676358 & CMake
+        if: steps.core-ready.outputs.ready != 'true'
         run: |
           SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
           SDKMGR="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
@@ -56,22 +170,26 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Install Rust toolchain & aarch64-linux-android target
+        if: steps.core-ready.outputs.ready != 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
 
       - name: Cache Cargo dependencies
+        if: steps.core-ready.outputs.ready != 'true'
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: third_party/concord -> target
 
       - name: Setup Go for tsnet
+        if: steps.core-ready.outputs.ready != 'true'
         uses: actions/setup-go@v5
         with:
           go-version-file: third_party/concord/crates/tsnet/go/go.mod
           cache-dependency-path: third_party/concord/crates/tsnet/go/go.sum
 
       - name: Build arm64-v8a libconcord.so, libconcord_jni.so & libconcord_tsnet.so
+        if: steps.core-ready.outputs.ready != 'true'
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/28.2.13676358
         run: |
@@ -79,65 +197,13 @@ jobs:
           bash scripts/build-jni-android.sh --profile release
           bash scripts/build-tsnet-android.sh --api 26
 
-      - name: Upload native core artifacts
-        uses: actions/upload-artifact@v4
+      - name: Save native libraries to cache
+        if: steps.core-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
         with:
-          name: libconcord-arm64
-          path: |
-            native/jniLibs/arm64-v8a/libconcord.so
-            native/jniLibs/arm64-v8a/libconcord_jni.so
-            native/jniLibs/arm64-v8a/libconcord_tsnet.so
-          retention-days: 7
-
-  build-cli:
-    name: Build concord-cli binaries
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: cli/go.mod
-          cache-dependency-path: cli/go.mod
-
-      - name: Test & build concord-cli
-        run: |
-          cd cli
-          go vet ./...
-          go test -count=1 ./...
-          mkdir -p ../dist/cli
-          GOOS=darwin  GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o ../dist/cli/concord-cli-darwin-arm64  ./cmd/concord-cli
-          GOOS=linux   GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o ../dist/cli/concord-cli-linux-amd64   ./cmd/concord-cli
-          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o ../dist/cli/concord-cli-android-arm64 ./cmd/concord-cli
-
-      - name: Upload CLI binaries
-        uses: actions/upload-artifact@v4
-        with:
-          name: concord-cli-binaries
-          path: dist/cli/
-          retention-days: 7
-
-  build-android-and-release:
-    name: Build Signed APK & Publish Release
-    needs: [build-core, build-cli]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Download libconcord.so
-        uses: actions/download-artifact@v4
-        with:
-          name: libconcord-arm64
           path: android/core/src/main/jniLibs/arm64-v8a
-
-      - name: Download concord-cli binaries
-        uses: actions/download-artifact@v4
-        with:
-          name: concord-cli-binaries
-          path: dist/cli
+          key: libconcord-arm64-v1-${{ steps.native-hash.outputs.key }}
 
       - name: Setup JDK 17
         uses: actions/setup-java@v4
@@ -217,7 +283,7 @@ jobs:
           chmod +x gradlew
           ./gradlew :shared:testDebugUnitTest :core:testDebugUnitTest :app:testDebugUnitTest :app:assembleRelease --no-daemon
 
-      - name: Package release assets, SHA256SUMS, and latest.json
+      - name: Package APK release assets, SHA256SUMS, and latest.json
         id: pkg
         run: |
           mkdir -p dist/release
@@ -244,9 +310,8 @@ jobs:
           done
 
           cp "$SRC_APK" "dist/release/${APK_NAME}"
-          cp dist/cli/* dist/release/
 
-          (cd dist/release && sha256sum * > SHA256SUMS.txt)
+          (cd dist/release && sha256sum "${APK_NAME}" > SHA256SUMS.txt)
           APK_SHA="$(sha256sum "dist/release/${APK_NAME}" | awk '{print $1}')"
           APK_SIZE="$(stat -c%s "dist/release/${APK_NAME}")"
           PUBLISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
