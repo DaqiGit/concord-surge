@@ -197,7 +197,10 @@ class CoreIpcService : Service() {
         override fun clearObservabilityHistory() = CoreRuntime.clearHistory()
 
         override fun getPolicyStatsJson() =
-            LargeText(codec.encodeToString(CoreRuntime.getPolicyStatsSnapshot()))
+            LargeText(codec.encodeToString(CoreRuntime.getPolicyStatsSnapshot(includeDetails = true)))
+
+        override fun getPolicyStatsSummaryJson() =
+            LargeText(codec.encodeToString(CoreRuntime.getPolicyStatsSnapshot(includeDetails = false)))
 
         override fun resetPolicyStats() = CoreRuntime.resetPolicyStats()
 
@@ -513,7 +516,20 @@ class CoreIpcService : Service() {
         }
         scope.launch {
             CoreRuntime.counts.collect { c ->
-                broadcast { it.onObservabilityChanged(c.activeConnections, c.recentRequests, c.recentDns) }
+                // Keep counting in `:core` while backgrounded, but avoid waking the UI process
+                // over Binder until it returns to the foreground.
+                if (CoreRuntime.isUiVisibleNow()) {
+                    broadcast {
+                        it.onObservabilityChanged(
+                            c.activeConnections,
+                            c.recentRequests,
+                            c.recentDns,
+                            c.requestsRevision,
+                            c.dnsRevision,
+                            c.statsRevision,
+                        )
+                    }
+                }
                 // Busy devices open dozens of connections a second; the state flow keeps the latest.
                 delay(OBSERVABILITY_INTERVAL_MS)
             }

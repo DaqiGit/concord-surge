@@ -198,7 +198,10 @@ internal class PolicyStatsTracker(
         // on the next snapshot resync, while every newly opened connection after reset counts from 0.
     }
 
-    fun snapshot(activeRecords: Collection<RequestRecord>): PolicyStatsSnapshot {
+    fun snapshot(
+        activeRecords: Collection<RequestRecord>,
+        includeDetails: Boolean = true,
+    ): PolicyStatsSnapshot {
         val nowSec = clockMs() / 1000L
 
         val activeExitCount = HashMap<String, Int>()
@@ -231,6 +234,7 @@ internal class PolicyStatsTracker(
                     activeCount = activeExitCount[b.name] ?: 0,
                     activeUp = activeExitUp[b.name] ?: 0L,
                     activeDown = activeExitDown[b.name] ?: 0L,
+                    includeDetails = includeDetails,
                 )
             }
             .sortedWith(compareByDescending<PolicyHitItem> { it.hits }.thenByDescending { it.recentMinuteHits }.thenBy { it.name })
@@ -242,19 +246,28 @@ internal class PolicyStatsTracker(
                     activeCount = activeGroupCount[b.name] ?: 0,
                     activeUp = activeGroupUp[b.name] ?: 0L,
                     activeDown = activeGroupDown[b.name] ?: 0L,
+                    includeDetails = includeDetails,
                 )
             }
             .sortedWith(compareByDescending<PolicyHitItem> { it.hits }.thenByDescending { it.recentMinuteHits }.thenBy { it.name })
 
-        val hotRejectTargets = rejectHostBuckets.values
-            .map { it.toModel(nowSec) }
-            .sortedWith(compareByDescending<HitTargetItem> { it.recentMinuteHits }.thenByDescending { it.hits })
-            .take(TOP_REJECT_TARGETS)
+        val hotRejectTargets = if (includeDetails) {
+            rejectHostBuckets.values
+                .map { it.toModel(nowSec) }
+                .sortedWith(compareByDescending<HitTargetItem> { it.recentMinuteHits }.thenByDescending { it.hits })
+                .take(TOP_REJECT_TARGETS)
+        } else {
+            emptyList()
+        }
 
-        val hotRejectApps = rejectAppBuckets.values
-            .map { it.toModel(nowSec) }
-            .sortedWith(compareByDescending<HitTargetItem> { it.recentMinuteHits }.thenByDescending { it.hits })
-            .take(TOP_REJECT_APPS)
+        val hotRejectApps = if (includeDetails) {
+            rejectAppBuckets.values
+                .map { it.toModel(nowSec) }
+                .sortedWith(compareByDescending<HitTargetItem> { it.recentMinuteHits }.thenByDescending { it.hits })
+                .take(TOP_REJECT_APPS)
+        } else {
+            emptyList()
+        }
 
         val storms = buildList {
             for (item in exits) {
@@ -265,12 +278,20 @@ internal class PolicyStatsTracker(
                     item.peakPerMinute >= STORM_PEAK_PER_MIN -> "peak"
                     else -> null
                 } ?: continue
-                val topHost = item.topHosts.maxWithOrNull(
-                    compareBy<HitTargetItem> { it.recentMinuteHits }.thenBy { it.hits },
-                )
-                val topApp = item.topApps.maxWithOrNull(
-                    compareBy<HitTargetItem> { it.recentMinuteHits }.thenBy { it.hits },
-                )
+                val topHost = if (includeDetails) {
+                    item.topHosts.maxWithOrNull(
+                        compareBy<HitTargetItem> { it.recentMinuteHits }.thenBy { it.hits },
+                    )
+                } else {
+                    null
+                }
+                val topApp = if (includeDetails) {
+                    item.topApps.maxWithOrNull(
+                        compareBy<HitTargetItem> { it.recentMinuteHits }.thenBy { it.hits },
+                    )
+                } else {
+                    null
+                }
                 add(
                     StormAlert(
                         policy = item.name,
@@ -287,10 +308,14 @@ internal class PolicyStatsTracker(
             }
         }.sortedWith(compareByDescending<StormAlert> { it.recentMinuteHits }.thenByDescending { it.peakPerMinute })
 
-        val hotDnsDomains = dnsDomainBuckets.values
-            .map { it.toModel(nowSec) }
-            .sortedWith(compareByDescending<DnsStormTarget> { it.recentMinuteHits }.thenByDescending { it.hits })
-            .take(TOP_DNS_DOMAINS)
+        val hotDnsDomains = if (includeDetails) {
+            dnsDomainBuckets.values
+                .map { it.toModel(nowSec) }
+                .sortedWith(compareByDescending<DnsStormTarget> { it.recentMinuteHits }.thenByDescending { it.hits })
+                .take(TOP_DNS_DOMAINS)
+        } else {
+            emptyList()
+        }
 
         return PolicyStatsSnapshot(
             sinceMs = sinceMs,
@@ -396,24 +421,38 @@ internal class PolicyStatsTracker(
             closedDown += down
         }
 
-        fun toModel(nowSec: Long, activeCount: Int, activeUp: Long, activeDown: Long): PolicyHitItem {
+        fun toModel(
+            nowSec: Long,
+            activeCount: Int,
+            activeUp: Long,
+            activeDown: Long,
+            includeDetails: Boolean,
+        ): PolicyHitItem {
             val recent = rate.sum(nowSec)
-            if (recent > peakPerMinute) peakPerMinute = recent
-            val topHosts = hosts.values
-                .map { it.toModel(nowSec) }
-                .sortedWith(compareByDescending<HitTargetItem> { it.recentMinuteHits }.thenByDescending { it.hits })
-                .take(TOP_PER_POLICY)
-            val topApps = apps.values
-                .map { it.toModel(nowSec) }
-                .sortedWith(compareByDescending<HitTargetItem> { it.recentMinuteHits }.thenByDescending { it.hits })
-                .take(TOP_PER_POLICY)
+            val effectivePeak = maxOf(peakPerMinute, recent)
+            val topHosts = if (includeDetails) {
+                hosts.values
+                    .map { it.toModel(nowSec) }
+                    .sortedWith(compareByDescending<HitTargetItem> { it.recentMinuteHits }.thenByDescending { it.hits })
+                    .take(TOP_PER_POLICY)
+            } else {
+                emptyList()
+            }
+            val topApps = if (includeDetails) {
+                apps.values
+                    .map { it.toModel(nowSec) }
+                    .sortedWith(compareByDescending<HitTargetItem> { it.recentMinuteHits }.thenByDescending { it.hits })
+                    .take(TOP_PER_POLICY)
+            } else {
+                emptyList()
+            }
             return PolicyHitItem(
                 name = name,
                 category = category,
                 isGroup = isGroup,
                 hits = hits,
                 recentMinuteHits = recent,
-                peakPerMinute = peakPerMinute,
+                peakPerMinute = effectivePeak,
                 activeCount = activeCount,
                 uploadBytes = closedUp + activeUp,
                 downloadBytes = closedDown + activeDown,

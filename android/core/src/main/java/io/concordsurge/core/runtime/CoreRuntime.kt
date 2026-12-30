@@ -1721,7 +1721,8 @@ object CoreRuntime {
 
     fun clearHistory() = updateCounts(observability.clearHistory())
 
-    fun getPolicyStatsSnapshot(): PolicyStatsSnapshot = observability.policyStatsSnapshot()
+    fun getPolicyStatsSnapshot(includeDetails: Boolean = true): PolicyStatsSnapshot =
+        observability.policyStatsSnapshot(includeDetails = includeDetails)
 
     fun resetPolicyStats() = updateCounts(observability.resetPolicyStats())
 

@@ -84,6 +84,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -356,7 +357,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var updateCheckJob: Job? = null
     private var updateDownloadJob: Job? = null
     private var pendingInstallAfterPerm: String? = null
-    private var lastObservabilityRefreshMs = 0L
+    private var lastRequestsRefreshMs = 0L
+    private var lastDnsRefreshMs = 0L
+    private var lastPolicyStatsRefreshMs = 0L
 
     private val uiVisible = MutableStateFlow(false)
 
@@ -450,47 +453,85 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // Throttle observability refreshes to at most 4 Hz under burst traffic to keep Binder IPC calm.
+        // Request updates only refresh Requests / RequestDetail (never DNS), and pause while backgrounded.
         viewModelScope.launch {
-            repository.observabilityTick.collect {
+            repository.requestsRevision.drop(1).collect {
                 val cur = _uiState.value
-                val needsRefresh = when (cur.overlay) {
-                    is OverlayScreen.RequestDetail,
-                    OverlayScreen.Requests,
-                    OverlayScreen.DnsManager,
-                    is OverlayScreen.PolicyStats,
-                    -> true
-                    OverlayScreen.None -> cur.selectedTab == AppTab.DASHBOARD ||
-                        cur.selectedTab == AppTab.PROXIES ||
-                        cur.selectedTab == AppTab.TOOLS
-                    else -> false
-                }
-                if (!needsRefresh) return@collect
-
-                if (cur.overlay == OverlayScreen.Requests && cur.requestsPaused) {
-                    _uiState.update { it.copy(pausedNewRequests = it.pausedNewRequests + 1) }
-                    return@collect
-                }
-
-                val now = SystemClock.elapsedRealtime()
-                val minInterval = if (cur.overlay == OverlayScreen.None) 1_500L else 250L
-                val waitMs = minInterval - (now - lastObservabilityRefreshMs)
-                if (waitMs > 0L) delay(waitMs)
-                lastObservabilityRefreshMs = SystemClock.elapsedRealtime()
-
-                when (val overlay = _uiState.value.overlay) {
-                    is OverlayScreen.RequestDetail -> refreshRequestDetail(overlay.requestId, reloadExchanges = false)
-                    OverlayScreen.Requests -> if (!_uiState.value.requestsPaused) refreshRequests()
-                    OverlayScreen.DnsManager -> refreshDns()
-                    is OverlayScreen.PolicyStats -> refreshPolicyStats()
-                    OverlayScreen.None -> {
-                        val tab = _uiState.value.selectedTab
-                        if (tab == AppTab.DASHBOARD || tab == AppTab.PROXIES || tab == AppTab.TOOLS) {
-                            refreshPolicyStats()
+                when (
+                    val action = ObservabilityRefreshPolicy.decideRequestsTick(
+                        uiVisible = uiVisible.value,
+                        overlay = cur.overlay,
+                        requestsPaused = cur.requestsPaused,
+                    )
+                ) {
+                    ObservabilityRefreshAction.None -> return@collect
+                    ObservabilityRefreshAction.IncrementPausedRequests -> {
+                        _uiState.update { it.copy(pausedNewRequests = it.pausedNewRequests + 1) }
+                        return@collect
+                    }
+                    ObservabilityRefreshAction.RefreshRequests,
+                    is ObservabilityRefreshAction.RefreshRequestDetail,
+                    -> {
+                        val now = SystemClock.elapsedRealtime()
+                        val waitMs = ObservabilityRefreshPolicy.ACTIVE_OVERLAY_INTERVAL_MS - (now - lastRequestsRefreshMs)
+                        if (waitMs > 0L) delay(waitMs)
+                        if (!uiVisible.value) return@collect
+                        lastRequestsRefreshMs = SystemClock.elapsedRealtime()
+                        when (val latestOverlay = _uiState.value.overlay) {
+                            OverlayScreen.Requests -> if (!_uiState.value.requestsPaused) refreshRequests()
+                            is OverlayScreen.RequestDetail -> refreshRequestDetail(latestOverlay.requestId, reloadExchanges = false)
+                            else -> Unit
                         }
                     }
                     else -> Unit
                 }
+            }
+        }
+
+        // DNS updates only refresh DnsManager (never Requests), and pause while backgrounded.
+        viewModelScope.launch {
+            repository.dnsRevision.drop(1).collect {
+                val cur = _uiState.value
+                if (
+                    ObservabilityRefreshPolicy.decideDnsTick(
+                        uiVisible = uiVisible.value,
+                        overlay = cur.overlay,
+                    ) != ObservabilityRefreshAction.RefreshDns
+                ) {
+                    return@collect
+                }
+                val now = SystemClock.elapsedRealtime()
+                val waitMs = ObservabilityRefreshPolicy.ACTIVE_OVERLAY_INTERVAL_MS - (now - lastDnsRefreshMs)
+                if (waitMs > 0L) delay(waitMs)
+                if (!uiVisible.value) return@collect
+                lastDnsRefreshMs = SystemClock.elapsedRealtime()
+                if (_uiState.value.overlay == OverlayScreen.DnsManager) refreshDns()
+            }
+        }
+
+        // Policy stats use lightweight summary on tabs/proxy config and full details only on PolicyStats.
+        viewModelScope.launch {
+            repository.statsRevision.drop(1).collect {
+                val cur = _uiState.value
+                val action = ObservabilityRefreshPolicy.decideStatsTick(
+                    uiVisible = uiVisible.value,
+                    overlay = cur.overlay,
+                    selectedTab = cur.selectedTab,
+                ) as? ObservabilityRefreshAction.RefreshPolicyStats ?: return@collect
+
+                val now = SystemClock.elapsedRealtime()
+                val waitMs = action.minIntervalMs - (now - lastPolicyStatsRefreshMs)
+                if (waitMs > 0L) delay(waitMs)
+                if (!uiVisible.value) return@collect
+                lastPolicyStatsRefreshMs = SystemClock.elapsedRealtime()
+
+                val latest = _uiState.value
+                val latestAction = ObservabilityRefreshPolicy.decideStatsTick(
+                    uiVisible = uiVisible.value,
+                    overlay = latest.overlay,
+                    selectedTab = latest.selectedTab,
+                ) as? ObservabilityRefreshAction.RefreshPolicyStats ?: return@collect
+                refreshPolicyStats(detailed = latestAction.detailed)
             }
         }
 
@@ -500,7 +541,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 visible && state.ipcConnected && state.overlay is OverlayScreen.PolicyStats
             }.distinctUntilChanged().collectLatest { showing ->
                 while (showing) {
-                    refreshPolicyStats()
+                    refreshPolicyStats(detailed = true)
                     delay(2_000L)
                 }
             }
@@ -643,12 +684,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             when (tab) {
                 // The memory figures are sampled by the loop that runs while this tab is shown.
-                AppTab.DASHBOARD -> inParallel(::refreshProfiles, ::refreshMitmState, ::refreshRules, ::refreshPolicyStats, ::refreshTailscale)
+                AppTab.DASHBOARD -> inParallel(::refreshProfiles, ::refreshMitmState, ::refreshRules, ::refreshPolicyStatsSummary, ::refreshTailscale)
                 AppTab.CONFIGURE -> inParallel(::refreshProfiles, ::refreshSettings, ::refreshMitmState, ::refreshRules, ::refreshMitmModules, ::refreshTailscale)
 
                 AppTab.REQUESTS, AppTab.DNS -> Unit
-                AppTab.PROXIES -> inParallel(::refreshProxies, ::refreshPolicyStats)
-                AppTab.TOOLS, AppTab.MORE -> inParallel(::refreshSettings, ::refreshMitmState, ::refreshProfiles, ::refreshRules, ::refreshPolicyStats, ::refreshTailscale)
+                AppTab.PROXIES -> inParallel(::refreshProxies, ::refreshPolicyStatsSummary)
+                AppTab.TOOLS, AppTab.MORE -> inParallel(::refreshSettings, ::refreshMitmState, ::refreshProfiles, ::refreshRules, ::refreshPolicyStatsSummary, ::refreshTailscale)
             }
         }
     }
@@ -735,7 +776,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openProxyConfig() {
         _uiState.update { it.copy(overlay = OverlayScreen.ProxyConfig) }
-        viewModelScope.launch { refreshProxies() }
+        viewModelScope.launch { inParallel(::refreshProxies, ::refreshPolicyStatsSummary) }
     }
 
     private suspend fun refreshMitmModules() {
@@ -1164,7 +1205,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val returnTo = _uiState.value.overlay
         _uiState.update { it.copy(overlay = OverlayScreen.PolicyStats(returnTo = returnTo)) }
         viewModelScope.launch {
-            refreshPolicyStats()
+            refreshPolicyStats(detailed = true)
             if (_uiState.value.rulesOverview.availableTargets.isEmpty()) refreshRules()
         }
     }
@@ -1185,13 +1226,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun resetPolicyStats() {
         viewModelScope.launch {
             repository.resetPolicyStats()
-            refreshPolicyStats()
+            refreshPolicyStats(detailed = ObservabilityRefreshPolicy.needsDetailedPolicyStats(_uiState.value.overlay))
             showToast("策略使用统计已重置")
         }
     }
 
-    private suspend fun refreshPolicyStats() {
-        repository.fetchPolicyStats()?.let { _policyStats.value = it }
+    private suspend fun refreshPolicyStatsSummary() {
+        refreshPolicyStats(detailed = false)
+    }
+
+    private suspend fun refreshPolicyStats(detailed: Boolean = true) {
+        repository.fetchPolicyStats(includeDetails = detailed)?.let { _policyStats.value = it }
     }
 
     fun updateControllerConfig(
@@ -1641,7 +1686,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshPolicyStatsNow() {
-        viewModelScope.launch { refreshPolicyStats() }
+        viewModelScope.launch {
+            refreshPolicyStats(detailed = ObservabilityRefreshPolicy.needsDetailedPolicyStats(_uiState.value.overlay))
+        }
     }
 
     suspend fun lookupDnsForDiagnostics(host: String) = repository.lookupDns(host)
@@ -2271,6 +2318,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         if (!cur.requestsPaused) add(::refreshRequests)
                         add(::refreshRules)
                     }
+                    is OverlayScreen.RequestDetail -> {
+                        add { refreshRequestDetail(ov.requestId, reloadExchanges = false) }
+                    }
                     OverlayScreen.DnsManager -> {
                         add(::refreshDns)
                         add(::refreshDnsConfig)
@@ -2280,13 +2330,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     OverlayScreen.Modules -> add(::refreshMitmModules)
                     OverlayScreen.RulesManager -> add(::refreshRules)
                     OverlayScreen.ProfilesManager -> add(::refreshProfiles)
-                    OverlayScreen.ProxyConfig -> add(::refreshProxies)
+                    OverlayScreen.ProxyConfig -> {
+                        add(::refreshProxies)
+                        add(::refreshPolicyStatsSummary)
+                    }
                     OverlayScreen.Providers -> add(::refreshProviders)
-                    is OverlayScreen.PolicyStats -> add(::refreshPolicyStats)
+                    is OverlayScreen.PolicyStats -> add { refreshPolicyStats(detailed = true) }
                     OverlayScreen.None -> when (cur.selectedTab) {
                         AppTab.DASHBOARD -> {
                             add(::refreshProfiles)
-                            add(::refreshPolicyStats)
+                            add(::refreshPolicyStatsSummary)
                         }
                         AppTab.CONFIGURE -> {
                             add(::refreshProfiles)
@@ -2296,13 +2349,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         AppTab.PROXIES -> {
                             add(::refreshProxies)
-                            add(::refreshPolicyStats)
+                            add(::refreshPolicyStatsSummary)
                         }
                         AppTab.TOOLS -> {
                             add(::refreshMitmState)
                             add(::refreshRules)
                             add(::refreshMitmModules)
-                            add(::refreshPolicyStats)
+                            add(::refreshPolicyStatsSummary)
                         }
                         AppTab.MORE -> add(::refreshProfiles)
                         AppTab.REQUESTS, AppTab.DNS -> Unit

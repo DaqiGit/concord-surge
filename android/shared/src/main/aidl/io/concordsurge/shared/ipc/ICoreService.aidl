@@ -35,6 +35,7 @@ interface ICoreService {
     String closeConnection(long id);
     void clearObservabilityHistory();
     LargeText getPolicyStatsJson();
+    LargeText getPolicyStatsSummaryJson();
     void resetPolicyStats();
 
     String syncMitmTrustJson();

@@ -11,6 +11,9 @@ import io.concordsurge.shared.model.PolicyStatsSnapshot
 import io.concordsurge.shared.model.RequestFilterMode
 import io.concordsurge.shared.model.RequestPage
 import io.concordsurge.shared.model.RequestRecord
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -27,7 +30,7 @@ class ObservabilityStore(
     private var maxRequests: Int = CoreSettings.DEFAULT_HISTORY,
     private var maxDns: Int = CoreSettings.DEFAULT_HISTORY,
 ) {
-    private val lock = Any()
+    private val rwLock = ReentrantReadWriteLock(true)
 
     // Active connections keyed by Concord's monotonic connection id.
     private val active = LinkedHashMap<Long, RequestRecord>()
@@ -50,34 +53,45 @@ class ObservabilityStore(
         val recentDns: Int,
         /** Moves with every change: once the rings are full the sizes alone stand still. */
         val revision: Long = 0L,
+        /** Moves only when connection/request records change. */
+        val requestsRevision: Long = 0L,
+        /** Moves only when DNS records change. */
+        val dnsRevision: Long = 0L,
+        /** Moves when policy stats change (connections, DNS, or policy stats reset). */
+        val statsRevision: Long = 0L,
     )
 
     private var revision = 0L
+    private var requestsRevision = 0L
+    private var dnsRevision = 0L
+    private var statsRevision = 0L
 
-    fun counts(): Counts = synchronized(lock) { countsLocked() }
+    fun counts(): Counts = rwLock.read { countsLocked() }
 
-    fun activeRecords(): List<RequestRecord> = synchronized(lock) { active.values.toList() }
+    fun activeRecords(): List<RequestRecord> = rwLock.read { active.values.toList() }
 
-    fun closedRecords(): List<RequestRecord> = synchronized(lock) { closedHistory.toList() }
+    fun closedRecords(): List<RequestRecord> = rwLock.read { closedHistory.toList() }
 
-    fun policyStatsSnapshot(): PolicyStatsSnapshot = synchronized(lock) {
-        policyStats.snapshot(active.values)
+    fun policyStatsSnapshot(includeDetails: Boolean = true): PolicyStatsSnapshot = rwLock.read {
+        policyStats.snapshot(active.values, includeDetails = includeDetails)
     }
 
-    fun resetPolicyStats(): Counts = synchronized(lock) {
+    fun policyStatsSummary(): PolicyStatsSnapshot = policyStatsSnapshot(includeDetails = false)
+
+    fun resetPolicyStats(): Counts = rwLock.write {
         policyStats.reset()
-        changedLocked()
+        changedLocked(statsChanged = true)
     }
 
-    fun setLimits(maxRequests: Int, maxDns: Int): Counts = synchronized(lock) {
+    fun setLimits(maxRequests: Int, maxDns: Int): Counts = rwLock.write {
         this.maxRequests = maxRequests
         this.maxDns = maxDns
         evictClosedLocked()
         evictDnsLocked()
-        changedLocked()
+        changedLocked(requestsChanged = true, dnsChanged = true)
     }
 
-    fun applyConnectionSnapshot(snapshot: JsonElement?): Counts = synchronized(lock) {
+    fun applyConnectionSnapshot(snapshot: JsonElement?): Counts = rwLock.write {
         val previous = LinkedHashMap(active)
         active.clear()
         val now = System.currentTimeMillis()
@@ -112,7 +126,7 @@ class ObservabilityStore(
             policyStats.recordClosed(closedRecord)
         }
         evictClosedLocked()
-        changedLocked()
+        changedLocked(requestsChanged = true, statsChanged = true)
     }
 
     /**
@@ -122,7 +136,7 @@ class ObservabilityStore(
      * 3. `ended` (attaches end reason / timestamp / message)
      * 4. `closed` (moves entry from active table into bounded history ring buffer)
      */
-    fun applyConnectionDelta(deltaObj: JsonObject): Counts = synchronized(lock) {
+    fun applyConnectionDelta(deltaObj: JsonObject): Counts = rwLock.write {
         val now = System.currentTimeMillis()
         val opened = deltaObj["opened"] as? JsonArray
         if (opened != null) {
@@ -193,21 +207,27 @@ class ObservabilityStore(
             evictClosedLocked()
         }
 
-        changedLocked()
+        changedLocked(requestsChanged = true, statsChanged = true)
     }
 
-    fun appendDnsEntries(entries: List<JsonElement>): Counts = synchronized(lock) {
+    fun appendDnsEntries(entries: List<JsonElement>): Counts = rwLock.write {
+        var added = 0
         for (elem in entries) {
             val obj = elem as? JsonObject ?: continue
             val rec = parseDnsEntry(obj) ?: continue
             dnsHistory.addLast(rec)
             policyStats.recordDns(rec)
+            added++
         }
         evictDnsLocked()
-        changedLocked()
+        if (added > 0) {
+            changedLocked(dnsChanged = true, statsChanged = true)
+        } else {
+            countsLocked()
+        }
     }
 
-    fun getRequestById(id: Long): RequestRecord? = synchronized(lock) {
+    fun getRequestById(id: Long): RequestRecord? = rwLock.read {
         active[id]?.let { return it }
         for (i in closedHistory.indices.reversed()) {
             val rec = closedHistory[i]
@@ -216,7 +236,7 @@ class ObservabilityStore(
         null
     }
 
-    fun getDnsByIds(ids: LongArray): List<DnsRecord> = synchronized(lock) {
+    fun getDnsByIds(ids: LongArray): List<DnsRecord> = rwLock.read {
         if (ids.isEmpty()) return emptyList()
         val wanted = ids.toHashSet()
         val found = HashMap<Long, DnsRecord>(wanted.size)
@@ -251,25 +271,52 @@ class ObservabilityStore(
         filterMode: RequestFilterMode = RequestFilterMode.ALL,
         limit: Int = 100,
         offset: Int = 0,
-    ): RequestPage = synchronized(lock) {
+    ): RequestPage {
+        // Hold read lock only long enough to snapshot immutable record references; filtering,
+        // sorting, and pagination happen outside the lock so writers are never blocked.
+        val activeSnapshot: ArrayList<RequestRecord>
+        val closedSnapshot: ArrayList<RequestRecord>?
+        rwLock.read {
+            activeSnapshot = ArrayList(active.values)
+            closedSnapshot = if (filterMode == RequestFilterMode.ACTIVE) null else ArrayList(closedHistory)
+        }
+
         val needle = query.trim().lowercase()
-        val combined = ArrayList<RequestRecord>(
-            if (filterMode == RequestFilterMode.ACTIVE) active.size else active.size + closedHistory.size,
-        )
-        combined.addAll(active.values)
-        if (filterMode != RequestFilterMode.ACTIVE) combined.addAll(closedHistory)
+        val hasNeedle = needle.isNotEmpty()
+        val asciiNeedle = hasNeedle && isAscii(needle)
+        val estimatedCapacity = if (filterMode == RequestFilterMode.ALL && !hasNeedle) {
+            activeSnapshot.size + (closedSnapshot?.size ?: 0)
+        } else {
+            minOf(activeSnapshot.size + (closedSnapshot?.size ?: 0), 256)
+        }
+        val filtered = ArrayList<RequestRecord>(estimatedCapacity)
+        for (rec in activeSnapshot) {
+            if (matchesFilterMode(rec, filterMode) && (!hasNeedle || matchesRequest(rec, needle, asciiNeedle))) {
+                filtered.add(rec)
+            }
+        }
+        if (closedSnapshot != null) {
+            for (rec in closedSnapshot) {
+                if (matchesFilterMode(rec, filterMode) && (!hasNeedle || matchesRequest(rec, needle, asciiNeedle))) {
+                    filtered.add(rec)
+                }
+            }
+        }
         // Newest first by id, which Concord counts up. Neither a snapshot nor the order in which
         // connections end says anything about when they began, and a row should not jump on ending.
-        combined.sortByDescending { it.id }
-        val filtered = combined.filter { rec ->
-            matchesFilterMode(rec, filterMode) && (needle.isEmpty() || matchesRequest(rec, needle))
-        }
+        filtered.sortByDescending { it.id }
+
         val safeOffset = offset.coerceAtLeast(0).coerceAtMost(filtered.size)
         val safeLimit = limit.coerceIn(1, 500)
         val end = (safeOffset + safeLimit).coerceAtMost(filtered.size)
-        RequestPage(
-            items = filtered.subList(safeOffset, end),
-            activeCount = active.size,
+        val pageItems = if (safeOffset == 0 && end == filtered.size) {
+            filtered
+        } else {
+            ArrayList(filtered.subList(safeOffset, end))
+        }
+        return RequestPage(
+            items = pageItems,
+            activeCount = activeSnapshot.size,
             totalCount = filtered.size,
         )
     }
@@ -290,28 +337,38 @@ class ObservabilityStore(
         filterMode: DnsFilterMode = DnsFilterMode.ALL,
         limit: Int = 100,
         offset: Int = 0,
-    ): DnsPage = synchronized(lock) {
+    ): DnsPage {
+        val dnsSnapshot = rwLock.read { ArrayList(dnsHistory) }
         val needle = query.trim().lowercase()
-        val reversed = ArrayList<DnsRecord>(dnsHistory.size)
-        for (i in dnsHistory.indices.reversed()) {
-            val rec = dnsHistory[i]
-            if (matchesDnsFilterMode(rec, filterMode) && (needle.isEmpty() || matchesDns(rec, needle))) {
+        val hasNeedle = needle.isNotEmpty()
+        val asciiNeedle = hasNeedle && isAscii(needle)
+        val reversed = ArrayList<DnsRecord>(
+            if (filterMode == DnsFilterMode.ALL && !hasNeedle) dnsSnapshot.size else minOf(dnsSnapshot.size, 256),
+        )
+        for (i in dnsSnapshot.lastIndex downTo 0) {
+            val rec = dnsSnapshot[i]
+            if (matchesDnsFilterMode(rec, filterMode) && (!hasNeedle || matchesDns(rec, needle, asciiNeedle))) {
                 reversed.add(rec)
             }
         }
         val safeOffset = offset.coerceAtLeast(0).coerceAtMost(reversed.size)
         val safeLimit = limit.coerceIn(1, 500)
         val end = (safeOffset + safeLimit).coerceAtMost(reversed.size)
-        DnsPage(
-            items = reversed.subList(safeOffset, end),
+        val pageItems = if (safeOffset == 0 && end == reversed.size) {
+            reversed
+        } else {
+            ArrayList(reversed.subList(safeOffset, end))
+        }
+        return DnsPage(
+            items = pageItems,
             totalCount = reversed.size,
         )
     }
 
-    fun clearHistory(): Counts = synchronized(lock) {
+    fun clearHistory(): Counts = rwLock.write {
         closedHistory.clear()
         dnsHistory.clear()
-        changedLocked()
+        changedLocked(requestsChanged = true, dnsChanged = true)
     }
 
     private fun evictDnsLocked() {
@@ -325,8 +382,15 @@ class ObservabilityStore(
         }
     }
 
-    private fun changedLocked(): Counts {
+    private fun changedLocked(
+        requestsChanged: Boolean = false,
+        dnsChanged: Boolean = false,
+        statsChanged: Boolean = false,
+    ): Counts {
         revision++
+        if (requestsChanged) requestsRevision++
+        if (dnsChanged) dnsRevision++
+        if (statsChanged) statsRevision++
         return countsLocked()
     }
 
@@ -335,6 +399,9 @@ class ObservabilityStore(
         recentRequests = active.size + closedHistory.size,
         recentDns = dnsHistory.size,
         revision = revision,
+        requestsRevision = requestsRevision,
+        dnsRevision = dnsRevision,
+        statsRevision = statsRevision,
     )
 
     private fun matchesFilterMode(rec: RequestRecord, mode: RequestFilterMode): Boolean =
@@ -356,30 +423,62 @@ class ObservabilityStore(
             DnsFilterMode.APP -> rec.initiator.equals("app", ignoreCase = true)
         }
 
-    private fun matchesRequest(rec: RequestRecord, needle: String): Boolean {
-        if (rec.displayHost.lowercase().contains(needle)) return true
-        if (rec.host?.lowercase()?.contains(needle) == true) return true
-        if (rec.sniffHost?.lowercase()?.contains(needle) == true) return true
-        if (rec.destinationIp?.lowercase()?.contains(needle) == true) return true
-        if (rec.process?.lowercase()?.contains(needle) == true) return true
-        if (rec.rule.lowercase().contains(needle)) return true
-        if (rec.rulePayload.lowercase().contains(needle)) return true
-        if (rec.chains.any { it.lowercase().contains(needle) }) return true
-        if (rec.failure?.kind?.lowercase()?.contains(needle) == true) return true
-        if (rec.failure?.message?.lowercase()?.contains(needle) == true) return true
-        if (rec.end?.reason?.lowercase()?.contains(needle) == true) return true
-        if (rec.end?.message?.lowercase()?.contains(needle) == true) return true
+    private fun matchesRequest(rec: RequestRecord, needleLower: String, asciiNeedle: Boolean): Boolean {
+        if (rec.displayHost.containsIgnoreCaseFast(needleLower, asciiNeedle)) return true
+        if (rec.host?.containsIgnoreCaseFast(needleLower, asciiNeedle) == true) return true
+        if (rec.sniffHost?.containsIgnoreCaseFast(needleLower, asciiNeedle) == true) return true
+        if (rec.destinationIp?.containsIgnoreCaseFast(needleLower, asciiNeedle) == true) return true
+        if (rec.process?.containsIgnoreCaseFast(needleLower, asciiNeedle) == true) return true
+        if (rec.rule.containsIgnoreCaseFast(needleLower, asciiNeedle)) return true
+        if (rec.rulePayload.containsIgnoreCaseFast(needleLower, asciiNeedle)) return true
+        if (rec.chains.any { it.containsIgnoreCaseFast(needleLower, asciiNeedle) }) return true
+        if (rec.failure?.kind?.containsIgnoreCaseFast(needleLower, asciiNeedle) == true) return true
+        if (rec.failure?.message?.containsIgnoreCaseFast(needleLower, asciiNeedle) == true) return true
+        if (rec.end?.reason?.containsIgnoreCaseFast(needleLower, asciiNeedle) == true) return true
+        if (rec.end?.message?.containsIgnoreCaseFast(needleLower, asciiNeedle) == true) return true
         return false
     }
 
-    private fun matchesDns(rec: DnsRecord, needle: String): Boolean {
-        if (rec.domain.lowercase().contains(needle)) return true
-        if (rec.qtype.lowercase().contains(needle)) return true
-        if (rec.initiator.lowercase().contains(needle)) return true
-        if (rec.upstream.lowercase().contains(needle)) return true
-        if (rec.rcode.lowercase().contains(needle)) return true
-        if (rec.error.lowercase().contains(needle)) return true
-        if (rec.answers.any { it.lowercase().contains(needle) }) return true
+    private fun matchesDns(rec: DnsRecord, needleLower: String, asciiNeedle: Boolean): Boolean {
+        if (rec.domain.containsIgnoreCaseFast(needleLower, asciiNeedle)) return true
+        if (rec.qtype.containsIgnoreCaseFast(needleLower, asciiNeedle)) return true
+        if (rec.initiator.containsIgnoreCaseFast(needleLower, asciiNeedle)) return true
+        if (rec.upstream.containsIgnoreCaseFast(needleLower, asciiNeedle)) return true
+        if (rec.rcode.containsIgnoreCaseFast(needleLower, asciiNeedle)) return true
+        if (rec.error.containsIgnoreCaseFast(needleLower, asciiNeedle)) return true
+        if (rec.answers.any { it.containsIgnoreCaseFast(needleLower, asciiNeedle) }) return true
+        return false
+    }
+
+    private fun isAscii(s: String): Boolean {
+        for (i in s.indices) {
+            if (s[i].code >= 128) return false
+        }
+        return true
+    }
+
+    private fun String.containsIgnoreCaseFast(needleLower: String, asciiNeedle: Boolean): Boolean {
+        if (!asciiNeedle) return contains(needleLower, ignoreCase = true)
+        val nLen = needleLower.length
+        val maxStart = length - nLen
+        if (maxStart < 0) return false
+        val first = needleLower[0]
+        val firstUpper = if (first in 'a'..'z') (first.code - 32).toChar() else first
+        var i = 0
+        while (i <= maxStart) {
+            val c0 = this[i]
+            if (c0 == first || c0 == firstUpper) {
+                var j = 1
+                while (j < nLen) {
+                    val hc = this[i + j]
+                    val nc = needleLower[j]
+                    if (hc != nc && !(nc in 'a'..'z' && hc.code == nc.code - 32)) break
+                    j++
+                }
+                if (j == nLen) return true
+            }
+            i++
+        }
         return false
     }
 

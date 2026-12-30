@@ -221,4 +221,158 @@ class ObservabilityStoreTest {
         assertEquals(false, store.getRequestById(1)!!.active)
         assertEquals(1, store.setLimits(maxRequests = 1, maxDns = 1).recentRequests)
     }
+
+    @Test
+    fun revisionsMoveIndependentlyForRequestsDnsAndPolicyStats() {
+        val store = ObservabilityStore(maxRequests = 20, maxDns = 20)
+        val c0 = store.counts()
+        assertEquals(0L, c0.requestsRevision)
+        assertEquals(0L, c0.dnsRevision)
+        assertEquals(0L, c0.statsRevision)
+
+        val connDelta = json.parseToJsonElement(
+            """{"opened":[{"id":1,"start":100,"network":"tcp","sourceIp":"10.0.0.1","sourcePort":1000,"destinationPort":443,"host":"a.test","inboundType":"tun","chains":["DIRECT"],"rule":"MATCH","upload":0,"download":0}]}""",
+        ).jsonObject
+        val c1 = store.applyConnectionDelta(connDelta)
+        assertEquals(1L, c1.requestsRevision)
+        assertEquals(0L, c1.dnsRevision)
+        assertEquals(1L, c1.statsRevision)
+
+        val dnsBatch = json.parseToJsonElement(
+            """[{"id":10,"domain":"a.test","type":"A","initiator":"app","upstream":"1.1.1.1","cached":false,"answers":["1.1.1.1"],"rcode":"NOERROR","error":"","delay":5,"time":100}]""",
+        ).jsonArray
+        val c2 = store.appendDnsEntries(dnsBatch)
+        assertEquals(1L, c2.requestsRevision)
+        assertEquals(1L, c2.dnsRevision)
+        assertEquals(2L, c2.statsRevision)
+
+        // Empty DNS batch must not bump any revision.
+        val c2Empty = store.appendDnsEntries(emptyList())
+        assertEquals(c2, c2Empty)
+
+        // Resetting policy stats only bumps statsRevision.
+        val c3 = store.resetPolicyStats()
+        assertEquals(1L, c3.requestsRevision)
+        assertEquals(1L, c3.dnsRevision)
+        assertEquals(3L, c3.statsRevision)
+
+        // Clearing history bumps both request and DNS revisions.
+        val c4 = store.clearHistory()
+        assertEquals(2L, c4.requestsRevision)
+        assertEquals(2L, c4.dnsRevision)
+        assertEquals(3L, c4.statsRevision)
+    }
+
+    @Test
+    fun paginationCaseInsensitiveSearchAndActiveCountSemanticsArePreserved() {
+        val store = ObservabilityStore(maxRequests = 50, maxDns = 50)
+        // Open 1..6; close 2 and 5 out of order; keep 1, 3, 4, 6 active.
+        val delta = json.parseToJsonElement(
+            """
+            {
+              "opened": [
+                {"id": 1, "start": 10, "host": "Alpha.Example.COM", "chains": ["HK-01", "PROXY"], "rule": "DOMAIN", "process": "com.AppOne"},
+                {"id": 2, "start": 20, "host": "beta.example.com", "chains": ["DIRECT"], "rule": "GEOIP"},
+                {"id": 3, "start": 30, "host": "Gamma.Example.com", "chains": ["HK-01", "PROXY"], "rule": "DOMAIN"},
+                {"id": 4, "start": 40, "host": "delta.other.org", "chains": ["REJECT"], "rule": "DOMAIN"},
+                {"id": 5, "start": 50, "host": "epsilon.Example.com", "chains": ["HK-01", "PROXY"], "rule": "DOMAIN"},
+                {"id": 6, "start": 60, "host": "zeta.example.com", "chains": ["HK-01", "PROXY"], "rule": "DOMAIN"}
+              ],
+              "ended": [
+                {"id": 5, "reason": "finished", "endedAt": 55},
+                {"id": 2, "reason": "finished", "endedAt": 65}
+              ],
+              "closed": [5, 2]
+            }
+            """.trimIndent(),
+        ).jsonObject
+        store.applyConnectionDelta(delta)
+
+        // Filter PROXY + case-insensitive query "EXAMPLE.COM": matches 6, 5, 3, 1 (total 4), activeCount is still 4.
+        val page1 = store.queryRequestsFiltered(
+            query = "  EXAMPLE.COM ",
+            filterMode = RequestFilterMode.PROXY,
+            limit = 2,
+            offset = 0,
+        )
+        assertEquals(4, page1.activeCount)
+        assertEquals(4, page1.totalCount)
+        assertEquals(listOf(6L, 5L), page1.items.map { it.id })
+
+        val page2 = store.queryRequestsFiltered(
+            query = "example.com",
+            filterMode = RequestFilterMode.PROXY,
+            limit = 2,
+            offset = 2,
+        )
+        assertEquals(4, page2.activeCount)
+        assertEquals(4, page2.totalCount)
+        assertEquals(listOf(3L, 1L), page2.items.map { it.id })
+
+        // Out-of-bounds offset clamps cleanly.
+        val pageEmpty = store.queryRequestsFiltered(
+            query = "example.com",
+            filterMode = RequestFilterMode.PROXY,
+            limit = 2,
+            offset = 99,
+        )
+        assertEquals(4, pageEmpty.totalCount)
+        assertTrue(pageEmpty.items.isEmpty())
+
+        // DNS pagination + case-insensitive query.
+        val dnsBatch = json.parseToJsonElement(
+            """
+            [
+              {"id": 1, "domain": "One.Test", "type": "A", "initiator": "app", "upstream": "1.1.1.1", "cached": false, "answers": ["1.1.1.1"], "rcode": "NOERROR", "error": "", "delay": 5, "time": 100},
+              {"id": 2, "domain": "Two.TEST", "type": "AAAA", "initiator": "app", "upstream": "1.1.1.1", "cached": false, "answers": ["::1"], "rcode": "NOERROR", "error": "", "delay": 6, "time": 200},
+              {"id": 3, "domain": "Three.test", "type": "A", "initiator": "app", "upstream": "1.1.1.1", "cached": false, "answers": ["2.2.2.2"], "rcode": "NOERROR", "error": "", "delay": 7, "time": 300}
+            ]
+            """.trimIndent(),
+        ).jsonArray
+        store.appendDnsEntries(dnsBatch)
+
+        val dnsPage = store.queryDnsFiltered(query = "TEST", filterMode = DnsFilterMode.APP, limit = 2, offset = 1)
+        assertEquals(3, dnsPage.totalCount)
+        assertEquals(listOf(2L, 1L), dnsPage.items.map { it.id })
+    }
+
+    @Test
+    fun concurrentReadersAndWritersRemainConsistent() {
+        val store = ObservabilityStore(maxRequests = 200, maxDns = 200)
+        val errors = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+        val writer = Thread {
+            runCatching {
+                for (i in 1..150) {
+                    val delta = json.parseToJsonElement(
+                        """{"opened":[{"id":$i,"start":$i,"host":"h$i.test","chains":["HK-01","PROXY"],"rule":"MATCH","upload":10,"download":20}],"closed":[${if (i > 10) i - 10 else 0}]}""",
+                    ).jsonObject
+                    store.applyConnectionDelta(delta)
+                    val dns = json.parseToJsonElement(
+                        """[{"id":$i,"domain":"d$i.test","type":"A","initiator":"app","upstream":"1.1.1.1","cached":false,"answers":["1.1.1.1"],"rcode":"NOERROR","error":"","delay":3,"time":$i}]""",
+                    ).jsonArray
+                    store.appendDnsEntries(dns)
+                }
+            }.onFailure(errors::add)
+        }
+        val readers = List(3) {
+            Thread {
+                runCatching {
+                    repeat(150) {
+                        val reqPage = store.queryRequestsFiltered(query = "test", limit = 50)
+                        assertTrue(reqPage.items.size <= 50)
+                        val dnsPage = store.queryDnsFiltered(query = "test", limit = 50)
+                        assertTrue(dnsPage.items.size <= 50)
+                        val summary = store.policyStatsSummary()
+                        val full = store.policyStatsSnapshot(includeDetails = true)
+                        assertTrue(full.totalHits >= 0L && summary.totalHits >= 0L)
+                    }
+                }.onFailure(errors::add)
+            }
+        }
+        writer.start()
+        readers.forEach { it.start() }
+        writer.join(10_000L)
+        readers.forEach { it.join(10_000L) }
+        assertTrue("Unexpected concurrency errors: $errors", errors.isEmpty())
+    }
 }

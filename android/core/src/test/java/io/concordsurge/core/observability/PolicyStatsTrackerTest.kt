@@ -233,4 +233,89 @@ class PolicyStatsTrackerTest {
         tracker.reset()
         assertTrue(tracker.snapshot(emptyList()).exitPolicies.isEmpty())
     }
+
+    @Test
+    fun lightweightSnapshotPreservesSummaryMetricsAndStormsWhileOmittingHeavyDetails() {
+        var now = 6_000_000L
+        val tracker = PolicyStatsTracker { now }
+
+        val activeProxy = record(1, listOf("HK-01", "Proxy"), host = "api.example.com", startMs = now, up = 128, down = 1024)
+        tracker.recordOpened(activeProxy)
+        tracker.recordTrafficDelta(activeProxy, deltaUp = 128, deltaDown = 1024, elapsedMs = 1_000L)
+
+        for (i in 2..25) {
+            val rej = record(
+                id = i.toLong(),
+                chains = listOf("REJECT", "AdBlock"),
+                host = "ads.noisy.test",
+                process = "com.noisy.app",
+                uid = 10300,
+                startMs = now,
+            )
+            tracker.recordOpened(rej)
+            tracker.recordClosed(rej)
+            now += 1_000L
+        }
+
+        tracker.recordDns(
+            DnsRecord(
+                id = 1L,
+                domain = "dns.example.com",
+                cached = false,
+                rcode = "NXDOMAIN",
+                timeMs = now,
+            ),
+        )
+
+        val full = tracker.snapshot(listOf(activeProxy), includeDetails = true)
+        val light = tracker.snapshot(listOf(activeProxy), includeDetails = false)
+
+        // All top-level counters & storm detection semantics match identically.
+        assertEquals(full.sinceMs, light.sinceMs)
+        assertEquals(full.totalHits, light.totalHits)
+        assertEquals(full.proxyHits, light.proxyHits)
+        assertEquals(full.directHits, light.directHits)
+        assertEquals(full.rejectHits, light.rejectHits)
+        assertEquals(full.rejectRecentMinute, light.rejectRecentMinute)
+        assertEquals(full.rejectPeakPerMinute, light.rejectPeakPerMinute)
+        assertEquals(full.dnsTotalHits, light.dnsTotalHits)
+        assertEquals(full.dnsRecentMinute, light.dnsRecentMinute)
+        assertEquals(full.dnsPeakPerMinute, light.dnsPeakPerMinute)
+        assertEquals(full.dnsFailedHits, light.dnsFailedHits)
+        assertEquals(full.hasActiveStorm, light.hasActiveStorm)
+        assertTrue(light.hasActiveStorm)
+
+        // Exit & group policy metrics (hits, bytes, peaks, activeCount) match, while topHosts/topApps are omitted.
+        assertEquals(full.exitPolicies.map { it.name }, light.exitPolicies.map { it.name })
+        assertEquals(full.groupPolicies.map { it.name }, light.groupPolicies.map { it.name })
+        for (i in full.exitPolicies.indices) {
+            val f = full.exitPolicies[i]
+            val l = light.exitPolicies[i]
+            assertEquals(f.hits, l.hits)
+            assertEquals(f.recentMinuteHits, l.recentMinuteHits)
+            assertEquals(f.peakPerMinute, l.peakPerMinute)
+            assertEquals(f.activeCount, l.activeCount)
+            assertEquals(f.uploadBytes, l.uploadBytes)
+            assertEquals(f.downloadBytes, l.downloadBytes)
+            assertEquals(f.peakUploadBps, l.peakUploadBps)
+            assertEquals(f.peakDownloadBps, l.peakDownloadBps)
+            assertTrue(f.topHosts.isNotEmpty())
+            assertTrue(l.topHosts.isEmpty())
+            assertTrue(l.topApps.isEmpty())
+        }
+
+        // Storms keep policy/severity/rates, while heavy detail lists are empty in lightweight mode.
+        assertEquals(full.storms.size, light.storms.size)
+        assertEquals(full.storms.first().policy, light.storms.first().policy)
+        assertEquals(full.storms.first().severity, light.storms.first().severity)
+        assertEquals(full.storms.first().recentMinuteHits, light.storms.first().recentMinuteHits)
+        assertEquals("ads.noisy.test", full.storms.first().topHost)
+        assertEquals(null, light.storms.first().topHost)
+        assertTrue(full.hotRejectTargets.isNotEmpty())
+        assertTrue(light.hotRejectTargets.isEmpty())
+        assertTrue(full.hotRejectApps.isNotEmpty())
+        assertTrue(light.hotRejectApps.isEmpty())
+        assertTrue(full.hotDnsDomains.isNotEmpty())
+        assertTrue(light.hotDnsDomains.isEmpty())
+    }
 }

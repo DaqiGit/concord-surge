@@ -117,8 +117,14 @@ class CoreRepository(private val appContext: Context) {
     private val _traffic = MutableStateFlow(TrafficSnapshot())
     val traffic: StateFlow<TrafficSnapshot> = _traffic.asStateFlow()
 
-    private val _observabilityTick = MutableStateFlow(0L)
-    val observabilityTick: StateFlow<Long> = _observabilityTick.asStateFlow()
+    private val _requestsRevision = MutableStateFlow(0L)
+    val requestsRevision: StateFlow<Long> = _requestsRevision.asStateFlow()
+
+    private val _dnsRevision = MutableStateFlow(0L)
+    val dnsRevision: StateFlow<Long> = _dnsRevision.asStateFlow()
+
+    private val _statsRevision = MutableStateFlow(0L)
+    val statsRevision: StateFlow<Long> = _statsRevision.asStateFlow()
 
     private val _delayUpdates = MutableSharedFlow<DelayUpdateEvent>(extraBufferCapacity = 4096)
     val delayUpdates: SharedFlow<DelayUpdateEvent> = _delayUpdates.asSharedFlow()
@@ -140,7 +146,14 @@ class CoreRepository(private val appContext: Context) {
                 .onSuccess { _traffic.value = it }
         }
 
-        override fun onObservabilityChanged(activeConnections: Int, recentRequests: Int, recentDns: Int) {
+        override fun onObservabilityChanged(
+            activeConnections: Int,
+            recentRequests: Int,
+            recentDns: Int,
+            requestsRevision: Long,
+            dnsRevision: Long,
+            statsRevision: Long,
+        ) {
             _status.update {
                 it.copy(
                     activeConnections = activeConnections,
@@ -148,7 +161,9 @@ class CoreRepository(private val appContext: Context) {
                     recentDnsCount = recentDns,
                 )
             }
-            _observabilityTick.value = System.nanoTime()
+            _requestsRevision.value = requestsRevision
+            _dnsRevision.value = dnsRevision
+            _statsRevision.value = statsRevision
         }
 
         override fun onDelayResult(runId: String?, proxyName: String?, delayMs: Int, done: Boolean) {
@@ -1063,8 +1078,11 @@ class CoreRepository(private val appContext: Context) {
         Unit
     }
 
-    suspend fun fetchPolicyStats(): PolicyStatsSnapshot? = withContext(Dispatchers.IO) {
-        val raw = runCatching { service?.getPolicyStatsJson()?.value }.getOrNull() ?: return@withContext null
+    suspend fun fetchPolicyStats(includeDetails: Boolean = true): PolicyStatsSnapshot? = withContext(Dispatchers.IO) {
+        val raw = runCatching {
+            val rpc = if (includeDetails) service?.getPolicyStatsJson() else service?.getPolicyStatsSummaryJson()
+            rpc?.value
+        }.getOrNull() ?: return@withContext null
         runCatching { codec.decodeFromString<PolicyStatsSnapshot>(raw) }.getOrNull()
     }
 
