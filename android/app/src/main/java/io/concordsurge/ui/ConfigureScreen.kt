@@ -41,6 +41,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lan
 import androidx.compose.material.icons.rounded.PushPin
@@ -70,8 +71,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.concordsurge.shared.model.ProxyMode
+import io.concordsurge.shared.model.TailscaleState
 import io.concordsurge.shared.model.VpnRunState
 import io.concordsurge.ui.theme.LockSlash
+import io.concordsurge.ui.theme.SurgeHaptics.tick
+import io.concordsurge.ui.theme.SurgeMotion
 import io.concordsurge.ui.theme.SurgePalette
 import io.concordsurge.ui.theme.extraColors
 
@@ -97,6 +101,8 @@ fun ConfigureScreen(
     onOpenRulesManager: () -> Unit,
     onOpenDns: () -> Unit,
     onOpenDnsProbe: () -> Unit,
+    onOpenTailscale: () -> Unit,
+    onToggleTailscale: (Boolean) -> Unit,
     onToggleLocalProxy: (Boolean) -> Unit,
     onOpenSettings: () -> Unit,
     onToggleMitmCapture: (Boolean) -> Unit,
@@ -226,9 +232,7 @@ fun ConfigureScreen(
 
             AnimatedContent(
                 targetState = section,
-                transitionSpec = {
-                    fadeIn(tween(180)).togetherWith(fadeOut(tween(140)))
-                },
+                transitionSpec = { SurgeMotion.sectionCrossfade() },
                 label = "configureSection",
                 modifier = Modifier.fillMaxSize(),
             ) { activeSection ->
@@ -254,10 +258,44 @@ fun ConfigureScreen(
                                 icon = Icons.Rounded.Explore,
                                 accent = SurgePalette.green,
                                 title = "DNS",
-                                description = "查看 DNS 缓存与解析历史，或对指定域名发起实时解析探测。",
+                                description = "修改上游 DNS、Fake-IP、分流策略，查看解析历史或发起实时探测。",
                                 actions = {
-                                    SurgeTintedPill("DNS 缓存", SurgePalette.green, onOpenDns)
+                                    SurgeTintedPill("DNS 设置", SurgePalette.green, onOpenDns)
                                     SurgeTintedPill("实时探测", SurgePalette.green, onOpenDnsProbe)
+                                },
+                            )
+                        }
+                        item(key = "tailscale") {
+                            val tsOv = state.tailscaleOverview
+                            val tsEnabled = tsOv?.config?.enable == true
+                            val tsStatus = tsOv?.status
+                            val tsDesc = when {
+                                !tsEnabled -> "内置 Tailscale 组网，可与代理 VPN 共存，并支持通过 Tailscale IP 访问 MCP 控制器。"
+                                tsStatus?.state == TailscaleState.RUNNING -> buildString {
+                                    append("已连接")
+                                    tsStatus.ipv4?.let { append(" · $it") }
+                                    if (tsStatus.tailnetName.isNotBlank()) append(" (${tsStatus.tailnetName})")
+                                    if (tsStatus.peers.isNotEmpty()) append(" · ${tsStatus.onlinePeersCount}/${tsStatus.peers.size} 台设备在线")
+                                }
+                                tsStatus?.state == TailscaleState.NEEDS_LOGIN -> "等待登录授权，点击进入获取登录链接。"
+                                tsStatus?.state == TailscaleState.NEEDS_APPROVAL -> "已登录，等待 tailnet 管理员批准。"
+                                tsStatus?.state == TailscaleState.FAILED -> tsStatus.error.ifBlank { "Tailscale 连接失败，点击查看详情。" }
+                                else -> "已启用，${tsStatus?.state?.label ?: "等待服务启动"}。"
+                            }
+                            ConfigureFeatureCard(
+                                icon = Icons.Rounded.Hub,
+                                accent = SurgePalette.sky,
+                                title = "Tailscale",
+                                description = tsDesc,
+                                trailing = {
+                                    SurgeSwitch(
+                                        checked = tsEnabled,
+                                        onCheckedChange = onToggleTailscale,
+                                        enabled = state.ipcConnected && !state.tailscaleBusy,
+                                    )
+                                },
+                                actions = {
+                                    SurgeTintedPill("状态与设置", SurgePalette.sky, onOpenTailscale)
                                 },
                             )
                         }
@@ -489,8 +527,8 @@ private fun OutboundModeCard(
                         )
                         AnimatedVisibility(
                             visible = isSelected,
-                            enter = expandVertically(tween(180)) + fadeIn(tween(180)),
-                            exit = shrinkVertically(tween(140)) + fadeOut(tween(120)),
+                            enter = SurgeMotion.disclosureEnter(),
+                            exit = SurgeMotion.disclosureExit(),
                         ) {
                             Text(
                                 text = summary,

@@ -14,9 +14,18 @@ import io.concordsurge.data.CaExporter
 import io.concordsurge.data.CoreRepository
 import io.concordsurge.data.InstalledApp
 import io.concordsurge.data.UiPrefs
+import io.concordsurge.data.update.AppUpdateManager
+import io.concordsurge.data.update.AppUpdateUiState
+import io.concordsurge.data.update.UpdateCheckState
+import io.concordsurge.data.update.UpdateConfig
+import io.concordsurge.data.update.UpdateDownloadState
+import io.concordsurge.data.update.UpdatePrefs
+import io.concordsurge.data.update.UpdateReleaseInfo
+import io.concordsurge.shared.model.ControllerState
 import io.concordsurge.shared.model.CoreStatus
 import io.concordsurge.shared.model.CoreWarning
 import io.concordsurge.shared.model.DecodeLinksResult
+import io.concordsurge.shared.model.DnsConfigState
 import io.concordsurge.shared.model.DnsFilterMode
 import io.concordsurge.shared.model.DnsMode
 import io.concordsurge.shared.model.DnsPage
@@ -38,9 +47,12 @@ import io.concordsurge.shared.model.NodeEditData
 import io.concordsurge.shared.model.NodeReferences
 import io.concordsurge.shared.model.OperationResult
 import io.concordsurge.shared.model.PerAppConfig
+import io.concordsurge.shared.model.PolicyStatsSnapshot
 import io.concordsurge.shared.model.ProfileItem
 import io.concordsurge.shared.model.ProfileMeta
 import io.concordsurge.shared.model.ProviderListResult
+import io.concordsurge.shared.model.ProxyGroupDraft
+import io.concordsurge.shared.model.ProxyGroupEditData
 import io.concordsurge.shared.model.ProxyMode
 import io.concordsurge.shared.model.ProxyOverview
 import io.concordsurge.shared.model.RequestFilterMode
@@ -48,6 +60,9 @@ import io.concordsurge.shared.model.RequestPage
 import io.concordsurge.shared.model.RequestRecord
 import io.concordsurge.shared.model.RulesOverview
 import io.concordsurge.shared.model.SettingsState
+import io.concordsurge.shared.model.TailscaleConfig
+import io.concordsurge.shared.model.TailscaleOverview
+import io.concordsurge.shared.model.TailscalePingResult
 import io.concordsurge.shared.model.ThemeMode
 import io.concordsurge.shared.model.TrafficSnapshot
 import io.concordsurge.shared.model.VpnConsentDenial
@@ -104,12 +119,21 @@ sealed class OverlayScreen {
         val returnTo: OverlayScreen = None,
     ) : OverlayScreen()
 
+    data class GroupEditor(
+        val originalName: String?,
+        val returnTo: OverlayScreen = None,
+    ) : OverlayScreen()
+
     data object RulesManager : OverlayScreen()
     data object ProfilesManager : OverlayScreen()
     data object Providers : OverlayScreen()
     data object PerAppProxy : OverlayScreen()
     data object Logs : OverlayScreen()
     data object Settings : OverlayScreen()
+    data class PolicyStats(val returnTo: OverlayScreen = None) : OverlayScreen()
+    data class ControllerSettings(val returnTo: OverlayScreen = None) : OverlayScreen()
+    data class Tailscale(val returnTo: OverlayScreen = None) : OverlayScreen()
+    data class AppUpdate(val returnTo: OverlayScreen = None) : OverlayScreen()
     data class YamlEditor(val returnTo: OverlayScreen) : OverlayScreen()
 }
 
@@ -167,16 +191,27 @@ data class MainUiState(
     val detailExchanges: List<MitmExchangeSummary> = emptyList(),
     val detailExchangesLoading: Boolean = false,
 
-    // DNS screen + Probe state
+    // DNS screen + Config Editor + Probe state
     val dnsPage: DnsPage = DnsPage(),
     val dnsQuery: String = "",
     val dnsFilterMode: DnsFilterMode = DnsFilterMode.ALL,
     val dnsHintDismissed: Boolean = false,
+    val dnsConfig: DnsConfigState = DnsConfigState(),
+    val dnsConfigLoading: Boolean = false,
+    val dnsConfigSaving: Boolean = false,
+    val dnsConfigError: String? = null,
     val dnsProbeOpen: Boolean = false,
     val dnsProbeInitialDomain: String = "",
     val dnsProbeLoading: Boolean = false,
     val dnsProbeResult: DnsProbeResult? = null,
     val dnsProbeError: String? = null,
+
+    // Tailscale state
+    val tailscaleOverview: TailscaleOverview? = null,
+    val tailscaleBusy: Boolean = false,
+    val tailscaleLoginLoading: Boolean = false,
+    val tailscalePingResults: Map<String, TailscalePingResult> = emptyMap(),
+    val tailscalePingingAddrs: Set<String> = emptySet(),
 
     // MITM manager + Modules + Global capture + Exchange detail state
     val mitmTrust: MitmTrustStatus = MitmTrustStatus(),
@@ -209,6 +244,11 @@ data class MainUiState(
     val nodeSaving: Boolean = false,
     val nodeSaveError: String? = null,
 
+    val groupEditData: ProxyGroupEditData = ProxyGroupEditData(),
+    val groupEditLoading: Boolean = false,
+    val groupSaving: Boolean = false,
+    val groupSaveError: String? = null,
+
     val linkImportOpen: Boolean = false,
     val linkImportLoading: Boolean = false,
     val decodeLinksResult: DecodeLinksResult? = null,
@@ -227,9 +267,12 @@ data class MainUiState(
     val activeProfileId: String = "",
     val profilesBusy: Boolean = false,
 
-    // Settings, per-app proxy, core logs
+    // Settings, per-app proxy, core logs, remote controller
     val settings: SettingsState? = null,
     val settingsBusy: Boolean = false,
+    val controllerState: ControllerState? = null,
+    val controllerBusy: Boolean = false,
+    val appUpdate: AppUpdateUiState = AppUpdateUiState(),
     val installedApps: List<InstalledApp>? = null,
     val perAppSaving: Boolean = false,
     val logs: List<LogRecord> = emptyList(),
@@ -265,6 +308,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val json = Json { ignoreUnknownKeys = true }
 
     private val prefs = UiPrefs(application)
+    private val updatePrefs = UpdatePrefs(application)
 
     private val _uiState = MutableStateFlow(
         MainUiState(
@@ -272,9 +316,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             themeMode = SettingsStore(SettingsStore.fileIn(application.filesDir)).get().themeMode,
             batteryHintDismissed = prefs.batteryHintDismissed,
             dnsHintDismissed = prefs.dnsHintDismissed,
+            appUpdate = AppUpdateUiState(config = updatePrefs.load()),
         ),
     )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
+
+    val updateManager = AppUpdateManager(
+        context = application,
+        proxyProvider = {
+            _uiState.value.status.internalProxyPort.takeIf { it in 1..65535 }?.let { port ->
+                java.net.Proxy(java.net.Proxy.Type.HTTP, java.net.InetSocketAddress("127.0.0.1", port))
+            }
+        },
+    )
 
     // Whatever ticks by itself has a flow of its own, collected by the card that shows it.
     val traffic: StateFlow<TrafficSnapshot> = repository.traffic
@@ -288,7 +342,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _counts = MutableStateFlow(ActivityCounts())
     val counts: StateFlow<ActivityCounts> = _counts.asStateFlow()
 
+    private val _policyStats = MutableStateFlow(PolicyStatsSnapshot())
+    val policyStats: StateFlow<PolicyStatsSnapshot> = _policyStats.asStateFlow()
+
     private var refreshJob: Job? = null
+    private var updateCheckJob: Job? = null
+    private var updateDownloadJob: Job? = null
+    private var pendingInstallAfterPerm: String? = null
     private var lastObservabilityRefreshMs = 0L
 
     private val uiVisible = MutableStateFlow(false)
@@ -391,7 +451,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     is OverlayScreen.RequestDetail,
                     OverlayScreen.Requests,
                     OverlayScreen.DnsManager,
+                    is OverlayScreen.PolicyStats,
                     -> true
+                    OverlayScreen.None -> cur.selectedTab == AppTab.DASHBOARD ||
+                        cur.selectedTab == AppTab.PROXIES ||
+                        cur.selectedTab == AppTab.TOOLS
                     else -> false
                 }
                 if (!needsRefresh) return@collect
@@ -402,7 +466,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 val now = SystemClock.elapsedRealtime()
-                val waitMs = 250L - (now - lastObservabilityRefreshMs)
+                val minInterval = if (cur.overlay == OverlayScreen.None) 1_500L else 250L
+                val waitMs = minInterval - (now - lastObservabilityRefreshMs)
                 if (waitMs > 0L) delay(waitMs)
                 lastObservabilityRefreshMs = SystemClock.elapsedRealtime()
 
@@ -410,7 +475,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     is OverlayScreen.RequestDetail -> refreshRequestDetail(overlay.requestId, reloadExchanges = false)
                     OverlayScreen.Requests -> if (!_uiState.value.requestsPaused) refreshRequests()
                     OverlayScreen.DnsManager -> refreshDns()
+                    is OverlayScreen.PolicyStats -> refreshPolicyStats()
+                    OverlayScreen.None -> {
+                        val tab = _uiState.value.selectedTab
+                        if (tab == AppTab.DASHBOARD || tab == AppTab.PROXIES || tab == AppTab.TOOLS) {
+                            refreshPolicyStats()
+                        }
+                    }
                     else -> Unit
+                }
+            }
+        }
+
+        // Keep 60-second storm rate counters decaying smoothly while PolicyStats is open.
+        viewModelScope.launch {
+            combine(uiVisible, uiState) { visible, state ->
+                visible && state.ipcConnected && state.overlay is OverlayScreen.PolicyStats
+            }.distinctUntilChanged().collectLatest { showing ->
+                while (showing) {
+                    refreshPolicyStats()
+                    delay(2_000L)
+                }
+            }
+        }
+
+        // Poll Tailscale status while Tailscale or ControllerSettings page is on screen so login URL & IP update live.
+        viewModelScope.launch {
+            combine(uiVisible, uiState) { visible, state ->
+                visible && state.ipcConnected &&
+                    (state.overlay is OverlayScreen.Tailscale || state.overlay is OverlayScreen.ControllerSettings)
+            }.distinctUntilChanged().collectLatest { showing ->
+                while (showing) {
+                    val ov = _uiState.value.overlay
+                    if (ov is OverlayScreen.Tailscale) {
+                        refreshTailscale()
+                    } else if (ov is OverlayScreen.ControllerSettings) {
+                        refreshControllerState()
+                    }
+                    delay(2_000L)
                 }
             }
         }
@@ -449,6 +551,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val unseen = UnseenErrors()
             repository.status.collect { status -> unseen.next(status)?.let(::showToast) }
         }
+
+        // Silent background update check on cold launch (throttled to once every 6 hours).
+        viewModelScope.launch {
+            val cfg = _uiState.value.appUpdate.config
+            val cooldownMs = 6L * 60 * 60 * 1000
+            if (cfg.autoCheckOnLaunch && System.currentTimeMillis() - cfg.lastCheckedMs >= cooldownMs) {
+                delay(3_500L)
+                checkForAppUpdate(silent = true)
+            }
+        }
     }
 
     override fun onCleared() {
@@ -466,6 +578,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(batteryUnrestricted = unrestricted) }
             // Before the connection stands, the collector above does it.
             if (repository.connected.value) startRefresh()
+        } else {
+            // Drop off-screen UI caches promptly when backgrounded so the UI process stays lean.
+            trimUiCaches(aggressive = false)
+        }
+    }
+
+    fun onTrimMemory(level: Int) {
+        @Suppress("DEPRECATION")
+        val aggressive = level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+            level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+        if (aggressive || level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            trimUiCaches(aggressive = aggressive)
+        }
+    }
+
+    private fun trimUiCaches(aggressive: Boolean) {
+        if (aggressive) {
+            appInfoCache.evictAll()
+        } else {
+            appInfoCache.trimToSize(16)
+        }
+        _uiState.update { cur ->
+            val ov = cur.overlay
+            cur.copy(
+                allWarnings = null,
+                installedApps = if (ov == OverlayScreen.PerAppProxy) cur.installedApps else null,
+                requestsPage = if (ov == OverlayScreen.Requests || cur.requestsPaused) cur.requestsPage else RequestPage(),
+                dnsPage = if (ov == OverlayScreen.DnsManager) cur.dnsPage else DnsPage(),
+                logs = if (ov == OverlayScreen.Logs) cur.logs else emptyList(),
+                mitmGlobalExchanges = if (ov == OverlayScreen.MitmManager) cur.mitmGlobalExchanges else emptyList(),
+                mitmQueryPage = if (ov == OverlayScreen.MitmManager) cur.mitmQueryPage else MitmQueryPage(),
+                detailRequest = if (ov is OverlayScreen.RequestDetail) cur.detailRequest else null,
+                detailDns = if (ov is OverlayScreen.RequestDetail) cur.detailDns else emptyList(),
+                detailExchanges = if (ov is OverlayScreen.RequestDetail) cur.detailExchanges else emptyList(),
+                exchangeDetail = if (ov is OverlayScreen.ExchangeDetail) cur.exchangeDetail else null,
+                exchangeRequestBody = if (ov is OverlayScreen.ExchangeDetail) cur.exchangeRequestBody else null,
+                exchangeResponseBody = if (ov is OverlayScreen.ExchangeDetail) cur.exchangeResponseBody else null,
+                providers = if (ov == OverlayScreen.Providers) cur.providers else null,
+            )
         }
     }
 
@@ -482,12 +634,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             when (tab) {
                 // The memory figures are sampled by the loop that runs while this tab is shown.
-                AppTab.DASHBOARD -> inParallel(::refreshProfiles, ::refreshMitmState, ::refreshRules)
-                AppTab.CONFIGURE -> inParallel(::refreshProfiles, ::refreshSettings, ::refreshMitmState, ::refreshRules, ::refreshMitmModules)
+                AppTab.DASHBOARD -> inParallel(::refreshProfiles, ::refreshMitmState, ::refreshRules, ::refreshPolicyStats, ::refreshTailscale)
+                AppTab.CONFIGURE -> inParallel(::refreshProfiles, ::refreshSettings, ::refreshMitmState, ::refreshRules, ::refreshMitmModules, ::refreshTailscale)
 
                 AppTab.REQUESTS, AppTab.DNS -> Unit
-                AppTab.PROXIES -> refreshProxies()
-                AppTab.TOOLS, AppTab.MORE -> inParallel(::refreshSettings, ::refreshMitmState, ::refreshProfiles, ::refreshRules)
+                AppTab.PROXIES -> inParallel(::refreshProxies, ::refreshPolicyStats)
+                AppTab.TOOLS, AppTab.MORE -> inParallel(::refreshSettings, ::refreshMitmState, ::refreshProfiles, ::refreshRules, ::refreshPolicyStats, ::refreshTailscale)
             }
         }
     }
@@ -496,6 +648,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(overlay = OverlayScreen.Requests) }
         viewModelScope.launch {
             if (!_uiState.value.requestsPaused) refreshRequests()
+            if (_uiState.value.rulesOverview.availableTargets.isEmpty()) refreshRules()
         }
     }
 
@@ -518,6 +671,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             is OverlayScreen.NodeEditor -> _uiState.update {
                 it.copy(overlay = current.returnTo, nodeSaveError = null)
+            }
+
+            is OverlayScreen.GroupEditor -> _uiState.update {
+                it.copy(overlay = current.returnTo, groupSaveError = null)
+            }
+
+            is OverlayScreen.ControllerSettings -> _uiState.update {
+                it.copy(overlay = current.returnTo)
+            }
+
+            is OverlayScreen.Tailscale -> _uiState.update {
+                it.copy(overlay = current.returnTo)
+            }
+
+            is OverlayScreen.PolicyStats -> _uiState.update {
+                it.copy(overlay = current.returnTo)
+            }
+
+            is OverlayScreen.AppUpdate -> _uiState.update {
+                it.copy(overlay = current.returnTo)
             }
 
             is OverlayScreen.YamlEditor -> _uiState.update {
@@ -611,8 +784,111 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         runModuleAction { repository.deleteMitmModule(name) }
 
     fun openDnsManager() {
-        _uiState.update { it.copy(overlay = OverlayScreen.DnsManager) }
-        viewModelScope.launch { refreshDns() }
+        _uiState.update { it.copy(overlay = OverlayScreen.DnsManager, dnsConfigLoading = true, dnsConfigError = null) }
+        viewModelScope.launch {
+            inParallel(::refreshDns, ::refreshDnsConfig)
+            if (_uiState.value.rulesOverview.availableTargets.isEmpty()) refreshRules()
+        }
+    }
+
+    suspend fun refreshDnsConfig() {
+        val cfg = repository.fetchDnsConfig()
+        _uiState.update { it.copy(dnsConfig = cfg, dnsConfigLoading = false) }
+    }
+
+    fun saveDnsConfig(config: DnsConfigState) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(dnsConfigSaving = true, dnsConfigError = null) }
+            val res = repository.saveDnsConfig(config)
+            if (res.ok) {
+                inParallel(::refreshDnsConfig, ::refreshSettings)
+                _uiState.update {
+                    it.copy(
+                        dnsConfigSaving = false,
+                        dnsConfigError = null,
+                        snackbarMessage = res.message.ifBlank { "DNS 配置已保存并生效" },
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        dnsConfigSaving = false,
+                        dnsConfigError = res.message.ifBlank { "保存 DNS 配置失败" },
+                    )
+                }
+            }
+        }
+    }
+
+    fun openTailscale() {
+        val returnTo = _uiState.value.overlay
+        _uiState.update { it.copy(overlay = OverlayScreen.Tailscale(returnTo = returnTo)) }
+        viewModelScope.launch { refreshTailscale() }
+    }
+
+    private suspend fun refreshTailscale() {
+        val overview = repository.fetchTailscaleOverview() ?: return
+        _uiState.update { it.copy(tailscaleOverview = overview) }
+    }
+
+    fun saveTailscaleConfig(config: TailscaleConfig) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(tailscaleBusy = true) }
+            val res = repository.updateTailscaleConfig(config)
+            inParallel(::refreshTailscale, ::refreshSettings, ::refreshControllerState, ::refreshRules)
+            _uiState.update {
+                it.copy(
+                    tailscaleBusy = false,
+                    snackbarMessage = res.message.ifBlank { if (res.ok) "Tailscale 配置已更新" else "更新 Tailscale 失败" },
+                )
+            }
+        }
+    }
+
+    fun tailscaleLogin(onLoginUrlReady: (String) -> Unit = {}) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(tailscaleLoginLoading = true) }
+            val res = repository.tailscaleLogin()
+            refreshTailscale()
+            _uiState.update {
+                it.copy(
+                    tailscaleLoginLoading = false,
+                    snackbarMessage = res.message,
+                )
+            }
+            val url = res.data?.takeIf { it.isNotBlank() }
+                ?: _uiState.value.tailscaleOverview?.status?.loginUrl?.takeIf { it.isNotBlank() }
+            if (url != null) onLoginUrlReady(url)
+        }
+    }
+
+    fun tailscaleLogout() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(tailscaleBusy = true) }
+            val res = repository.tailscaleLogout()
+            inParallel(::refreshTailscale, ::refreshControllerState)
+            _uiState.update {
+                it.copy(
+                    tailscaleBusy = false,
+                    snackbarMessage = res.message,
+                )
+            }
+        }
+    }
+
+    fun pingTailscalePeer(addr: String) {
+        val clean = addr.trim()
+        if (clean.isEmpty() || clean in _uiState.value.tailscalePingingAddrs) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(tailscalePingingAddrs = it.tailscalePingingAddrs + clean) }
+            val res = repository.tailscalePing(clean)
+            _uiState.update {
+                it.copy(
+                    tailscalePingingAddrs = it.tailscalePingingAddrs - clean,
+                    tailscalePingResults = it.tailscalePingResults + (clean to res),
+                )
+            }
+        }
     }
 
     fun openRulesManager() {
@@ -659,7 +935,255 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openSettings() {
         _uiState.update { it.copy(overlay = OverlayScreen.Settings) }
-        viewModelScope.launch { refreshSettings() }
+        viewModelScope.launch { inParallel(::refreshSettings, ::refreshControllerState) }
+    }
+
+    fun openControllerSettings() {
+        val returnTo = _uiState.value.overlay
+        _uiState.update { it.copy(overlay = OverlayScreen.ControllerSettings(returnTo = returnTo)) }
+        viewModelScope.launch { refreshControllerState() }
+    }
+
+    fun openAppUpdate() {
+        val returnTo = _uiState.value.overlay
+        _uiState.update {
+            it.copy(
+                overlay = OverlayScreen.AppUpdate(returnTo = returnTo),
+                appUpdate = it.appUpdate.copy(
+                    needsInstallPermission = it.appUpdate.needsInstallPermission && !updateManager.canInstallPackages(),
+                ),
+            )
+        }
+        if (_uiState.value.appUpdate.checkState is UpdateCheckState.Idle) {
+            checkForAppUpdate(silent = false)
+        }
+    }
+
+    fun saveUpdateConfig(config: UpdateConfig) {
+        val saved = updatePrefs.save(config)
+        _uiState.update {
+            it.copy(
+                appUpdate = it.appUpdate.copy(
+                    config = saved,
+                    checkState = UpdateCheckState.Idle,
+                    downloadState = UpdateDownloadState.Idle,
+                ),
+            )
+        }
+        showToast("更新源配置已保存")
+    }
+
+    fun checkForAppUpdate(silent: Boolean = false) {
+        if (updateCheckJob?.isActive == true) return
+        val config = _uiState.value.appUpdate.config
+        if (!silent) {
+            _uiState.update {
+                it.copy(appUpdate = it.appUpdate.copy(checkState = UpdateCheckState.Checking))
+            }
+        }
+        updateCheckJob = viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            runCatching { updateManager.checkForUpdate(config) }
+                .onSuccess { res ->
+                    updatePrefs.recordChecked(now)
+                    val updatedConfig = config.copy(lastCheckedMs = now)
+                    val nextCheck = when (res) {
+                        is AppUpdateManager.CheckResult.UpdateAvailable ->
+                            UpdateCheckState.UpdateAvailable(res.release, now)
+                        is AppUpdateManager.CheckResult.UpToDate ->
+                            UpdateCheckState.UpToDate(now, res.latest)
+                    }
+                    _uiState.update {
+                        it.copy(
+                            appUpdate = it.appUpdate.copy(
+                                config = updatedConfig,
+                                checkState = nextCheck,
+                            ),
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    if (!silent) {
+                        _uiState.update {
+                            it.copy(
+                                appUpdate = it.appUpdate.copy(
+                                    checkState = UpdateCheckState.Error(
+                                        message = err.message?.takeIf { m -> m.isNotBlank() } ?: "检查更新失败",
+                                        checkedAtMs = now,
+                                    ),
+                                ),
+                            )
+                        }
+                    }
+                }
+        }
+    }
+
+    fun downloadAppUpdate(release: UpdateReleaseInfo) {
+        if (updateDownloadJob?.isActive == true) return
+        val config = _uiState.value.appUpdate.config
+        _uiState.update {
+            it.copy(
+                appUpdate = it.appUpdate.copy(
+                    downloadState = UpdateDownloadState.Downloading(release, 0L, release.apkSizeBytes),
+                    needsInstallPermission = false,
+                ),
+            )
+        }
+        updateDownloadJob = viewModelScope.launch {
+            runCatching {
+                updateManager.downloadAndVerify(
+                    release = release,
+                    config = config,
+                    onProgress = { read, total ->
+                        _uiState.update {
+                            it.copy(
+                                appUpdate = it.appUpdate.copy(
+                                    downloadState = UpdateDownloadState.Downloading(release, read, total),
+                                ),
+                            )
+                        }
+                    },
+                    onVerifying = {
+                        _uiState.update {
+                            it.copy(
+                                appUpdate = it.appUpdate.copy(
+                                    downloadState = UpdateDownloadState.Verifying(release),
+                                ),
+                            )
+                        }
+                    },
+                )
+            }.onSuccess { ready ->
+                _uiState.update {
+                    it.copy(appUpdate = it.appUpdate.copy(downloadState = ready))
+                }
+                installReadyApk(ready.filePath)
+            }.onFailure { err ->
+                if (err is kotlinx.coroutines.CancellationException) {
+                    _uiState.update {
+                        it.copy(appUpdate = it.appUpdate.copy(downloadState = UpdateDownloadState.Idle))
+                    }
+                    showToast("已取消下载")
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            appUpdate = it.appUpdate.copy(
+                                downloadState = UpdateDownloadState.Error(
+                                    err.message?.takeIf { m -> m.isNotBlank() } ?: "下载或校验失败",
+                                ),
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun cancelAppUpdateDownload() {
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
+    }
+
+    fun installReadyApk(filePath: String) {
+        when (val res = updateManager.launchInstaller(filePath)) {
+            AppUpdateManager.InstallLaunchResult.Launched -> {
+                pendingInstallAfterPerm = null
+                _uiState.update { it.copy(appUpdate = it.appUpdate.copy(needsInstallPermission = false)) }
+            }
+            AppUpdateManager.InstallLaunchResult.PermissionRequired -> {
+                pendingInstallAfterPerm = filePath
+                _uiState.update { it.copy(appUpdate = it.appUpdate.copy(needsInstallPermission = true)) }
+                showToast("请先开启「允许安装未知应用」权限")
+            }
+            is AppUpdateManager.InstallLaunchResult.Failed -> {
+                showToast(res.message)
+            }
+        }
+    }
+
+    fun refreshInstallPermissionState() {
+        val granted = updateManager.canInstallPackages()
+        if (granted && _uiState.value.appUpdate.needsInstallPermission) {
+            _uiState.update { it.copy(appUpdate = it.appUpdate.copy(needsInstallPermission = false)) }
+            pendingInstallAfterPerm?.let { path ->
+                pendingInstallAfterPerm = null
+                installReadyApk(path)
+            }
+        }
+    }
+
+    fun openPolicyStats() {
+        val returnTo = _uiState.value.overlay
+        _uiState.update { it.copy(overlay = OverlayScreen.PolicyStats(returnTo = returnTo)) }
+        viewModelScope.launch {
+            refreshPolicyStats()
+            if (_uiState.value.rulesOverview.availableTargets.isEmpty()) refreshRules()
+        }
+    }
+
+    fun openRequestsFiltered(query: String, filterMode: RequestFilterMode) {
+        _uiState.update {
+            it.copy(
+                overlay = OverlayScreen.Requests,
+                requestQuery = query,
+                requestFilterMode = filterMode,
+                requestsPaused = false,
+                pausedNewRequests = 0,
+            )
+        }
+        viewModelScope.launch { refreshRequests() }
+    }
+
+    fun resetPolicyStats() {
+        viewModelScope.launch {
+            repository.resetPolicyStats()
+            refreshPolicyStats()
+            showToast("策略使用统计已重置")
+        }
+    }
+
+    private suspend fun refreshPolicyStats() {
+        repository.fetchPolicyStats()?.let { _policyStats.value = it }
+    }
+
+    fun updateControllerConfig(
+        enabled: Boolean? = null,
+        bindAddress: String? = null,
+        port: Int? = null,
+        keepAliveInBackground: Boolean? = null,
+    ) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(controllerBusy = true) }
+            val res = repository.updateControllerConfig(enabled, bindAddress, port, keepAliveInBackground)
+            res.onSuccess { st ->
+                _uiState.update { it.copy(controllerState = st) }
+            }.onFailure { err ->
+                _uiState.update { it.copy(snackbarMessage = err.message ?: "更新控制器配置失败") }
+            }
+            // Wait briefly for ControllerService foreground start & socket bind to report live state.
+            delay(180L)
+            refreshControllerState()
+            _uiState.update { it.copy(controllerBusy = false) }
+        }
+    }
+
+    fun regenerateControllerToken() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(controllerBusy = true) }
+            val res = repository.regenerateControllerToken()
+            res.onSuccess { st ->
+                _uiState.update { it.copy(controllerState = st, snackbarMessage = "已重新生成访问令牌") }
+            }.onFailure { err ->
+                _uiState.update { it.copy(snackbarMessage = err.message ?: "重新生成令牌失败") }
+            }
+            _uiState.update { it.copy(controllerBusy = false) }
+        }
+    }
+
+    private suspend fun refreshControllerState() {
+        val loaded = repository.fetchControllerState() ?: return
+        _uiState.update { it.copy(controllerState = loaded) }
     }
 
     fun openLogs() {
@@ -777,6 +1301,71 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     nodeEditData = data,
                     nodeEditLoading = false,
                 )
+            }
+        }
+    }
+
+    fun openGroupEditor(originalName: String?) {
+        val returnTo = _uiState.value.overlay
+        _uiState.update {
+            it.copy(
+                overlay = OverlayScreen.GroupEditor(originalName, returnTo = returnTo),
+                groupEditLoading = true,
+                groupSaveError = null,
+                groupEditData = ProxyGroupEditData(),
+            )
+        }
+        viewModelScope.launch {
+            val data = repository.getProxyGroupEditData(originalName)
+            _uiState.update {
+                it.copy(
+                    groupEditData = data,
+                    groupEditLoading = false,
+                )
+            }
+        }
+    }
+
+    fun saveProxyGroup(originalName: String?, draft: ProxyGroupDraft) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(groupSaving = true, groupSaveError = null) }
+            val res = repository.upsertProxyGroup(originalName, draft)
+            if (res.ok) {
+                inParallel(::refreshProxies, ::refreshProfiles, ::refreshRules)
+                _uiState.update { state ->
+                    val back = (state.overlay as? OverlayScreen.GroupEditor)?.returnTo ?: OverlayScreen.None
+                    state.copy(
+                        groupSaving = false,
+                        overlay = back,
+                        snackbarMessage = res.message,
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(groupSaving = false, groupSaveError = res.message)
+                }
+            }
+        }
+    }
+
+    fun deleteProxyGroup(groupName: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(groupSaving = true, groupSaveError = null) }
+            val res = repository.deleteProxyGroup(groupName)
+            if (res.ok) {
+                inParallel(::refreshProxies, ::refreshProfiles, ::refreshRules)
+                _uiState.update { state ->
+                    val back = (state.overlay as? OverlayScreen.GroupEditor)?.returnTo ?: OverlayScreen.None
+                    state.copy(
+                        groupSaving = false,
+                        overlay = back,
+                        snackbarMessage = res.message,
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(groupSaving = false, groupSaveError = res.message)
+                }
             }
         }
     }
@@ -913,10 +1502,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (res.ok) {
                 refreshProxies()
                 refreshProfiles()
-                _uiState.update {
-                    it.copy(
+                _uiState.update { state ->
+                    val back = (state.overlay as? OverlayScreen.NodeEditor)?.returnTo ?: OverlayScreen.None
+                    state.copy(
                         nodeSaving = false,
-                        overlay = OverlayScreen.None,
+                        overlay = back,
                         snackbarMessage = res.message,
                     )
                 }
@@ -939,10 +1529,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (res.ok) {
                 refreshProxies()
                 refreshProfiles()
-                _uiState.update {
-                    it.copy(
+                _uiState.update { state ->
+                    val back = (state.overlay as? OverlayScreen.NodeEditor)?.returnTo ?: OverlayScreen.None
+                    state.copy(
                         nodeSaving = false,
-                        overlay = OverlayScreen.None,
+                        overlay = back,
                         snackbarMessage = res.message,
                     )
                 }
@@ -1025,6 +1616,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (res.ok) {
                 refreshProxies()
                 refreshProfiles()
+                val closeNewNodeEditor = _uiState.value.overlay.let {
+                    it is OverlayScreen.NodeEditor && it.originalName == null
+                }
                 _uiState.update {
                     it.copy(
                         linkImportOpen = false,
@@ -1032,6 +1626,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         snackbarMessage = res.message,
                     )
                 }
+                if (closeNewNodeEditor) navigateBack()
             } else {
                 _uiState.update { it.copy(snackbarMessage = res.message) }
             }
@@ -1291,10 +1886,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun releaseMemory() {
         viewModelScope.launch {
+            trimUiCaches(aggressive = true)
             val snap = repository.releaseMemory()
             val appPss = repository.readAppProcessPssKb()
             _memory.update { MemoryUsage(appPss, snap ?: it.core) }
-            showToast(if (snap == null) "核心服务未连接" else "已释放核心内存")
+            showToast(if (snap == null) "核心服务未连接" else "已释放核心与界面缓存内存")
         }
     }
 
@@ -1327,6 +1923,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val error = if (updated == null) "核心服务未连接" else updated.lastError
             val msg = if (error != null) "添加规则失败：$error" else "已添加规则并生效：$ruleLine"
             _uiState.update { it.copy(snackbarMessage = msg) }
+        }
+    }
+
+    fun addTemporaryRule(ruleLine: String) {
+        viewModelScope.launch {
+            val res = repository.addTemporaryRule(ruleLine)
+            val msg = if (res.ok) res.message else "添加临时规则失败：${res.message}"
+            _uiState.update { it.copy(snackbarMessage = msg) }
+        }
+    }
+
+    fun bypassApp(packageName: String) {
+        viewModelScope.launch {
+            val res = repository.bypassAppInPerApp(packageName)
+            refreshSettings()
+            _uiState.update { it.copy(snackbarMessage = res.message) }
         }
     }
 
@@ -1575,21 +2187,62 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun refreshAfterProfileChange() =
         inParallel(::refreshProfileMeta, ::refreshProfiles, ::refreshProxies, ::refreshRules, ::refreshMitmState)
 
-    /** Becoming visible and getting connected happen together at a start; one refresh is enough. */
+    /** Becoming visible and getting connected happen together at a start; fetch only what's needed on screen. */
     private fun startRefresh() {
         if (refreshJob?.isActive == true) return
         refreshJob = viewModelScope.launch {
-            inParallel(
-                { repository.fetchStatus() },
-                ::refreshProfileMeta,
-                ::refreshProfiles,
-                ::refreshSettings,
-                ::refreshRequests,
-                ::refreshDns,
-                ::refreshProxies,
-                ::refreshRules,
-                ::refreshMitmState,
-            )
+            val cur = _uiState.value
+            val tasks = buildList<suspend () -> Unit> {
+                add { repository.fetchStatus() }
+                add(::refreshProfileMeta)
+                add(::refreshSettings)
+                add(::refreshControllerState)
+                add(::refreshTailscale)
+                when (val ov = cur.overlay) {
+                    OverlayScreen.Requests -> {
+                        if (!cur.requestsPaused) add(::refreshRequests)
+                        add(::refreshRules)
+                    }
+                    OverlayScreen.DnsManager -> {
+                        add(::refreshDns)
+                        add(::refreshDnsConfig)
+                        add(::refreshRules)
+                    }
+                    OverlayScreen.MitmManager -> add(::refreshMitmState)
+                    OverlayScreen.Modules -> add(::refreshMitmModules)
+                    OverlayScreen.RulesManager -> add(::refreshRules)
+                    OverlayScreen.ProfilesManager -> add(::refreshProfiles)
+                    OverlayScreen.ProxyConfig -> add(::refreshProxies)
+                    OverlayScreen.Providers -> add(::refreshProviders)
+                    is OverlayScreen.PolicyStats -> add(::refreshPolicyStats)
+                    OverlayScreen.None -> when (cur.selectedTab) {
+                        AppTab.DASHBOARD -> {
+                            add(::refreshProfiles)
+                            add(::refreshPolicyStats)
+                        }
+                        AppTab.CONFIGURE -> {
+                            add(::refreshProfiles)
+                            add(::refreshMitmState)
+                            add(::refreshRules)
+                            add(::refreshMitmModules)
+                        }
+                        AppTab.PROXIES -> {
+                            add(::refreshProxies)
+                            add(::refreshPolicyStats)
+                        }
+                        AppTab.TOOLS -> {
+                            add(::refreshMitmState)
+                            add(::refreshRules)
+                            add(::refreshMitmModules)
+                            add(::refreshPolicyStats)
+                        }
+                        AppTab.MORE -> add(::refreshProfiles)
+                        AppTab.REQUESTS, AppTab.DNS -> Unit
+                    }
+                    else -> Unit
+                }
+            }
+            inParallel(*tasks.toTypedArray())
         }
     }
 

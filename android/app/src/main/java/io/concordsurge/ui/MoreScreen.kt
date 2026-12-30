@@ -11,6 +11,7 @@ import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Contrast
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Lan
@@ -18,6 +19,8 @@ import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.RocketLaunch
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.VpnKey
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -36,7 +39,11 @@ import io.concordsurge.ui.theme.SurgePalette
 fun MoreScreen(
     state: MainUiState,
     onSelectTheme: (ThemeMode) -> Unit,
+    onOpenDns: () -> Unit,
+    onOpenTailscale: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenControllerSettings: () -> Unit,
+    onOpenAppUpdate: () -> Unit,
     onOpenPerAppProxy: () -> Unit,
     onOpenVpnSettings: () -> Unit,
     onDisableBatteryOptimization: () -> Unit,
@@ -69,7 +76,7 @@ fun MoreScreen(
         item {
             SurgeInsetGroup(title = "网络与代理", modifier = group) {
                 SurgeGroupedRow(
-                    title = "DNS 模式",
+                    title = "DNS 设置",
                     icon = Icons.Rounded.Dns,
                     iconColor = SurgePalette.blue,
                     value = when {
@@ -77,7 +84,14 @@ fun MoreScreen(
                         loaded.yamlParseError != null -> "无法读取"
                         else -> loaded.dnsMode?.label ?: "配置未指定"
                     },
-                    onClick = onOpenSettings,
+                    onClick = onOpenDns,
+                )
+                SurgeGroupedRow(
+                    title = "Tailscale",
+                    icon = Icons.Rounded.Hub,
+                    iconColor = SurgePalette.sky,
+                    value = tailscaleBadge(state),
+                    onClick = onOpenTailscale,
                 )
                 SurgeGroupedRow(
                     title = "IPv6",
@@ -105,6 +119,17 @@ fun MoreScreen(
                     iconColor = SurgePalette.coral,
                     value = perAppLabel(settings?.perApp),
                     onClick = onOpenPerAppProxy,
+                )
+                SurgeGroupedRow(
+                    title = "远程控制 (MCP / CLI)",
+                    icon = Icons.Rounded.Terminal,
+                    iconColor = SurgePalette.indigo,
+                    value = when {
+                        state.controllerState?.status?.running == true -> "运行中 :${state.controllerState.config.port}"
+                        state.controllerState?.config?.enabled == true -> "已开启"
+                        else -> "未开启"
+                    },
+                    onClick = onOpenControllerSettings,
                 )
                 SurgeGroupedRow(
                     title = "始终开启的 VPN",
@@ -166,6 +191,15 @@ fun MoreScreen(
                     icon = Icons.Rounded.Settings,
                     iconColor = SurgePalette.gray,
                     onClick = onOpenSettings,
+                )
+                val avail = state.appUpdate.availableRelease
+                SurgeGroupedRow(
+                    title = "应用更新",
+                    icon = Icons.Rounded.SystemUpdate,
+                    iconColor = if (avail != null) SurgePalette.green else SurgePalette.sky,
+                    subtitle = avail?.let { "发现新版本 v${it.versionName}，点击下载安装" },
+                    value = if (avail != null) "新版本 v${avail.versionName}" else versionLabel(BuildConfig.VERSION_NAME),
+                    onClick = onOpenAppUpdate,
                 )
                 SurgeGroupedRow(
                     title = "关于 Concord Surge",

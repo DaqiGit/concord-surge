@@ -6,9 +6,11 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,6 +29,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Rule
 import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.Pause
@@ -50,6 +53,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -73,7 +77,11 @@ import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgeSearchBar
 import io.concordsurge.ui.SurgeTabPage
 import io.concordsurge.ui.rememberNewestFirstListState
+import io.concordsurge.ui.rules.QuickAddRuleSheet
+import io.concordsurge.ui.rules.QuickRuleTargetContext
 import io.concordsurge.ui.theme.ConcordShapes
+import io.concordsurge.ui.theme.SurgeHaptics.longPress
+import io.concordsurge.ui.theme.SurgeHaptics.tick
 import io.concordsurge.ui.theme.SurgePalette
 import io.concordsurge.ui.theme.extraColors
 
@@ -86,20 +94,40 @@ import io.concordsurge.ui.theme.extraColors
 fun RequestsScreen(
     state: MainUiState,
     appInfoCache: AppInfoCache,
+    availableTargets: List<String>,
+    mitmEnabled: Boolean,
     onQueryChange: (String) -> Unit,
     onFilterModeChange: (RequestFilterMode) -> Unit,
     onTogglePause: () -> Unit,
     onClearHistory: () -> Unit,
     onSelectRequest: (RequestRecord) -> Unit,
+    onAddQuickRule: (String) -> Unit,
+    onAddTemporaryRule: (String) -> Unit,
+    onBypassApp: (String) -> Unit,
     onBack: (() -> Unit)? = null,
 ) {
     var searchOpen by rememberSaveable { mutableStateOf(state.requestQuery.isNotEmpty()) }
+    var quickRuleTarget by remember { mutableStateOf<QuickRuleTargetContext?>(null) }
     val displayedItems = if (state.requestsPaused) {
         state.pausedRequestSnapshot
     } else {
         state.requestsPage.items
     }
     val snapshotNowMs = remember(displayedItems) { System.currentTimeMillis() }
+
+    fun openQuickRule(record: RequestRecord) {
+        val suggested = when {
+            record.exitNode.equals("REJECT", ignoreCase = true) -> "REJECT-DROP"
+            record.isReject -> "DIRECT"
+            else -> "REJECT-DROP"
+        }
+        quickRuleTarget = QuickRuleTargetContext(
+            host = record.sniffHost?.takeIf { it.isNotBlank() } ?: record.host?.takeIf { it.isNotBlank() },
+            ip = record.destinationIp,
+            process = record.process,
+            suggestedPolicy = suggested,
+        )
+    }
 
     SurgeTabPage(if (onBack != null) Modifier.systemBarsPadding() else Modifier) {
         Column(modifier = Modifier.fillMaxSize()) {
@@ -237,6 +265,7 @@ fun RequestsScreen(
                             nowMs = snapshotNowMs,
                             appInfoCache = appInfoCache,
                             onClick = { onSelectRequest(record) },
+                            onQuickRule = { openQuickRule(record) },
                         )
                         if (index < displayedItems.lastIndex) {
                             SurgeIndentedDivider(start = 58.dp, end = 0.dp)
@@ -244,6 +273,18 @@ fun RequestsScreen(
                     }
                 }
             }
+        }
+
+        quickRuleTarget?.let { target ->
+            QuickAddRuleSheet(
+                target = target,
+                availableTargets = availableTargets,
+                mitmEnabled = mitmEnabled,
+                onDismiss = { quickRuleTarget = null },
+                onAddPermanentRule = onAddQuickRule,
+                onAddTemporaryRule = onAddTemporaryRule,
+                onBypassApp = onBypassApp,
+            )
         }
     }
 }
@@ -287,13 +328,16 @@ fun AppIconBadge(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SurgeFlatRequestRow(
     record: RequestRecord,
     nowMs: Long,
     appInfoCache: AppInfoCache,
     onClick: () -> Unit,
+    onQuickRule: () -> Unit,
 ) {
+    val haptics = LocalHapticFeedback.current
     val statusDotColor = when {
         record.isFailed || record.isReject -> MaterialTheme.colorScheme.error
         record.active -> SurgePalette.amber
@@ -310,7 +354,13 @@ private fun SurgeFlatRequestRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = {
+                    haptics.longPress()
+                    onQuickRule()
+                },
+            )
             .padding(start = 14.dp, end = 10.dp, top = 9.dp, bottom = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -395,6 +445,23 @@ private fun SurgeFlatRequestRow(
         }
 
         Spacer(Modifier.width(4.dp))
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(CircleShape)
+                .clickable {
+                    haptics.tick()
+                    onQuickRule()
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Outlined.Rule,
+                contentDescription = "快捷添加规则",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp),
+            )
+        }
         SurgeChevron()
     }
 }

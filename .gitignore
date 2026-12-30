@@ -17,7 +17,7 @@ target/
 **/target/
 core-jni/target/
 
-# Large native shared libraries, APK outputs, and build caches (keep headers & schema contracts)
+# Large native shared libraries, APK outputs, CLI binaries, and build caches (keep headers & schema contracts)
 *.so
 *.dylib
 *.dll
@@ -26,6 +26,7 @@ core-jni/target/
 *.aab
 native/jniLibs/
 android/core/src/main/jniLibs/
+cli/bin/
 .cache/
 
 # Android signing / secrets

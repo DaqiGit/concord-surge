@@ -1,0 +1,133 @@
+package io.concordsurge.core.controller
+
+import android.content.Context
+import android.content.SharedPreferences
+import io.concordsurge.shared.model.CONTROLLER_ANY_ADDRESS
+import io.concordsurge.shared.model.CONTROLLER_LOOPBACK_ADDRESS
+import io.concordsurge.shared.model.ControllerConfig
+import io.concordsurge.shared.model.DEFAULT_CONTROLLER_PORT
+import io.concordsurge.shared.model.MAX_CONTROLLER_PORT
+import io.concordsurge.shared.model.MIN_CONTROLLER_PORT
+import io.concordsurge.core.runtime.CoreRuntime
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.net.NetworkInterface
+import java.security.SecureRandom
+
+internal val CONTROLLER_PORTS = MIN_CONTROLLER_PORT..MAX_CONTROLLER_PORT
+
+internal fun isControllerBindAddress(value: String): Boolean =
+    value == CONTROLLER_LOOPBACK_ADDRESS || value == CONTROLLER_ANY_ADDRESS
+
+internal fun generateControllerToken(random: SecureRandom = SecureRandom()): String =
+    ByteArray(16).also(random::nextBytes).joinToString("") { "%02x".format(it) }
+
+/** Whether [addr] is in Tailscale's CGNAT IPv4 range `100.64.0.0/10` or ULA IPv6 `fd7a:115c:a1e0::/48`. */
+internal fun isTailscaleIp(addr: InetAddress): Boolean = when (addr) {
+    is Inet4Address -> {
+        val b = addr.address
+        b.size == 4 && (b[0].toInt() and 0xFF) == 100 && (b[1].toInt() and 0xC0) == 64
+    }
+    is Inet6Address -> {
+        val b = addr.address
+        b.size == 16 &&
+            (b[0].toInt() and 0xFF) == 0xFD &&
+            (b[1].toInt() and 0xFF) == 0x7A &&
+            (b[2].toInt() and 0xFF) == 0x11 &&
+            (b[3].toInt() and 0xFF) == 0x5C &&
+            (b[4].toInt() and 0xFF) == 0xA1 &&
+            (b[5].toInt() and 0xFF) == 0xE0
+    }
+    else -> false
+}
+
+/** Where another device on the LAN can reach this one: tunnels lead back to Concord itself. */
+internal fun localAddresses(): List<String> = runCatching {
+    NetworkInterface.getNetworkInterfaces().asSequence()
+        .filter { it.isUp && !it.isLoopback && !it.isPointToPoint && !it.name.startsWith("tun") && !it.name.startsWith("tailscale") }
+        .flatMap { it.inetAddresses.asSequence() }
+        .filterIsInstance<Inet4Address>()
+        .filterNot { it.isLinkLocalAddress || isTailscaleIp(it) }
+        .mapNotNull { it.hostAddress }
+        .distinct()
+        .toList()
+}.getOrDefault(emptyList())
+
+/**
+ * Tailscale addresses assigned to this device, combining Concord's built-in `mesh.tailscale`
+ * node addresses with any kernel/system Tailscale tunnel interface (`100.64.0.0/10` or
+ * `fd7a:115c:a1e0::/48`). IPv4 addresses are listed before IPv6.
+ */
+internal fun tailscaleAddresses(): List<String> {
+    val combined = LinkedHashSet<String>()
+    CoreRuntime.tailscaleStatus.value.tailscaleIps
+        .map { it.substringBefore('%').trim() }
+        .filter { it.isNotEmpty() }
+        .forEach(combined::add)
+    runCatching {
+        NetworkInterface.getNetworkInterfaces().asSequence()
+            .filter { it.isUp && !it.isLoopback }
+            .flatMap { it.inetAddresses.asSequence() }
+            .filter(::isTailscaleIp)
+            .mapNotNull { it.hostAddress?.substringBefore('%') }
+            .forEach(combined::add)
+    }
+    return combined.sortedBy { if (':' in it) 1 else 0 }
+}
+
+internal object ControllerSettings {
+    private const val PREFERENCES = "concord_surge_mcp_controller"
+    private const val ENABLED = "enabled"
+    private const val BIND_ADDRESS = "bindAddress"
+    private const val PORT = "port"
+    private const val TOKEN = "token"
+    private const val KEEP_ALIVE = "keepAliveInBackground"
+
+    private fun preferences(context: Context): SharedPreferences =
+        context.applicationContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+
+    @Synchronized
+    fun get(context: Context): ControllerConfig {
+        val stored = preferences(context)
+        val token = stored.getString(TOKEN, null)?.takeIf { it.isNotBlank() } ?: regenerateToken(context)
+        return ControllerConfig(
+            enabled = stored.getBoolean(ENABLED, false),
+            bindAddress = stored.getString(BIND_ADDRESS, null)?.takeIf(::isControllerBindAddress)
+                ?: CONTROLLER_LOOPBACK_ADDRESS,
+            port = stored.getInt(PORT, DEFAULT_CONTROLLER_PORT).takeIf { it in CONTROLLER_PORTS }
+                ?: DEFAULT_CONTROLLER_PORT,
+            token = token,
+            keepAliveInBackground = stored.getBoolean(KEEP_ALIVE, true),
+        )
+    }
+
+    @Synchronized
+    fun update(context: Context, patch: JsonObject): ControllerConfig {
+        val bindAddress = (patch[BIND_ADDRESS] as? JsonPrimitive)?.contentOrNull
+        require(bindAddress == null || isControllerBindAddress(bindAddress)) {
+            "不支持的监听地址：$bindAddress"
+        }
+        val port = (patch[PORT] as? JsonPrimitive)?.intOrNull
+        require(port == null || port in CONTROLLER_PORTS) {
+            "端口必须在 $MIN_CONTROLLER_PORT–$MAX_CONTROLLER_PORT 之间"
+        }
+        preferences(context).edit().apply {
+            (patch[ENABLED] as? JsonPrimitive)?.booleanOrNull?.let { putBoolean(ENABLED, it) }
+            bindAddress?.let { putString(BIND_ADDRESS, it) }
+            port?.let { putInt(PORT, it) }
+            (patch[KEEP_ALIVE] as? JsonPrimitive)?.booleanOrNull?.let { putBoolean(KEEP_ALIVE, it) }
+        }.commit()
+        return get(context)
+    }
+
+    @Synchronized
+    fun regenerateToken(context: Context): String = generateControllerToken().also { token ->
+        preferences(context).edit().putString(TOKEN, token).commit()
+    }
+}

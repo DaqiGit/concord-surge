@@ -1,0 +1,90 @@
+package io.concordsurge.core.controller
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+
+class ControllerLogicTest {
+
+    @Test
+    fun temporaryRulesAddRemoveSetPolicy() {
+        var list = emptyList<String>()
+        list = TemporaryRules.add(list, listOf("DOMAIN-SUFFIX,example.com,Proxy"), null)
+        assertEquals(listOf("DOMAIN-SUFFIX,example.com,Proxy"), list)
+
+        list = TemporaryRules.add(list, listOf("DOMAIN,a.com"), "DIRECT")
+        assertEquals(listOf("DOMAIN,a.com,DIRECT", "DOMAIN-SUFFIX,example.com,Proxy"), list)
+
+        list = TemporaryRules.setPolicy(list, "DOMAIN-SUFFIX,example.com", "REJECT")
+        assertEquals(listOf("DOMAIN,a.com,DIRECT", "DOMAIN-SUFFIX,example.com,REJECT"), list)
+
+        list = TemporaryRules.remove(list, listOf("DOMAIN,a.com"))
+        assertEquals(listOf("DOMAIN-SUFFIX,example.com,REJECT"), list)
+    }
+
+    @Test
+    fun profileSectionsListReadPaginateAndReplace() {
+        val yaml = """
+            port: 7890
+            mode: rule
+            proxies:
+              - name: node-a
+                type: snell
+            rules:
+              - DOMAIN-SUFFIX,google.com,Proxy
+              - MATCH,DIRECT
+        """.trimIndent() + "\n"
+
+        val (rev, sections) = ProfileSections.listSections(yaml)
+        assertEquals(listOf("port", "mode", "proxies", "rules"), sections.map { it.name })
+        assertEquals("list", sections.first { it.name == "rules" }.kind)
+        assertEquals(2, sections.first { it.name == "rules" }.itemCount)
+
+        val page1 = ProfileSections.getSection(yaml, "rules", offsetLine = 0, limitLines = 2)
+        assertTrue(page1.exists)
+        assertTrue(page1.truncated)
+        assertEquals(3, page1.totalLines)
+        assertEquals(rev, page1.revision)
+
+        val replaced = ProfileSections.replaceSection(
+            yaml,
+            "rules",
+            "rules:\n  - DOMAIN-SUFFIX,example.com,DIRECT\n  - MATCH,Proxy\n",
+            rev,
+        )
+        assertTrue(replaced.contains("DOMAIN-SUFFIX,example.com,DIRECT"))
+        assertFalse(replaced.contains("google.com"))
+
+        try {
+            ProfileSections.replaceSection(replaced, "rules", "rules:\n  - MATCH,DIRECT\n", rev)
+            fail("expected revision_mismatch")
+        } catch (e: ControllerException) {
+            assertEquals(409, e.status)
+            assertEquals("revision_mismatch", e.code)
+        }
+    }
+
+    @Test
+    fun authorizationAndHelpers() {
+        val tok = generateControllerToken()
+        assertEquals(32, tok.length)
+        assertTrue(isAuthorized("Bearer $tok", null, tok))
+        assertTrue(isAuthorized("bearer $tok", null, tok))
+        assertTrue(isAuthorized(null, tok, tok))
+        assertFalse(isAuthorized("Bearer wrong", null, tok))
+        assertFalse(isAuthorized(null, null, tok))
+        assertFalse(isAuthorized("Bearer ", null, ""))
+
+        assertEquals("includeNodes", snakeToCamel("include_nodes"))
+        assertEquals("flushFakeIp", snakeToCamel("flush_fake_ip"))
+
+        assertTrue(isTailscaleIp(java.net.InetAddress.getByName("100.64.0.1")))
+        assertTrue(isTailscaleIp(java.net.InetAddress.getByName("100.127.255.254")))
+        assertFalse(isTailscaleIp(java.net.InetAddress.getByName("100.128.0.1")))
+        assertFalse(isTailscaleIp(java.net.InetAddress.getByName("192.168.1.5")))
+        assertTrue(isTailscaleIp(java.net.InetAddress.getByName("fd7a:115c:a1e0::1")))
+        assertFalse(isTailscaleIp(java.net.InetAddress.getByName("fe80::1")))
+    }
+}

@@ -175,6 +175,15 @@ cp "$JNI_SO_SRC" "$NATIVE_OUT/libconcord_jni.so"
 cp "$CONCORD_SO" "$ANDROID_OUT/libconcord.so"
 cp "$JNI_SO_SRC" "$ANDROID_OUT/libconcord_jni.so"
 
+for tsnet_candidate in \
+  "$ROOT_DIR/native/jniLibs/$ABI/libconcord_tsnet.so" \
+  "$MAIN_CHECKOUT/native/jniLibs/$ABI/libconcord_tsnet.so"; do
+  if [[ -f "$tsnet_candidate" ]]; then
+    cp "$tsnet_candidate" "$ANDROID_OUT/libconcord_tsnet.so"
+    break
+  fi
+done
+
 echo ""
 echo "=== Verification (libconcord_jni.so) ==="
 ls -lh "$ANDROID_OUT/libconcord_jni.so" "$ANDROID_OUT/libconcord.so"

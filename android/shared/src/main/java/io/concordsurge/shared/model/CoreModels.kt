@@ -90,6 +90,8 @@ data class CoreStatus(
     val engine: EngineInfo = EngineInfo(),
     /** Whether IPv6 is on in the configuration in force, after the override in the settings. */
     val ipv6: Boolean = true,
+    /** Loopback HTTP proxy port active while the engine is running, for in-app downloads (0 when unavailable). */
+    val internalProxyPort: Int = 0,
 )
 
 @Serializable
@@ -114,6 +116,7 @@ data class MemorySnapshot(
     val mitmBodyPoolBytes: Long? = null,
     val mitmBodyPoolLimitBytes: Long? = null,
     val mitmCachedLeaves: Long? = null,
+    val tailscaleGoBytes: Long? = null,
     val timestampMs: Long = 0L,
 )
 

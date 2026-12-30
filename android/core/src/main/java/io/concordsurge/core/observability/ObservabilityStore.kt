@@ -7,6 +7,7 @@ import io.concordsurge.shared.model.CoreSettings
 import io.concordsurge.shared.model.DnsFilterMode
 import io.concordsurge.shared.model.DnsPage
 import io.concordsurge.shared.model.DnsRecord
+import io.concordsurge.shared.model.PolicyStatsSnapshot
 import io.concordsurge.shared.model.RequestFilterMode
 import io.concordsurge.shared.model.RequestPage
 import io.concordsurge.shared.model.RequestRecord
@@ -37,6 +38,9 @@ class ObservabilityStore(
     // DNS query entries ordered oldest -> newest, capped at maxDns.
     private val dnsHistory = ArrayDeque<DnsRecord>()
 
+    // Unbounded session counters + 60s rolling storm detector per policy / host / app.
+    private val policyStats = PolicyStatsTracker()
+
     data class Counts(
         val activeConnections: Int,
         val recentRequests: Int,
@@ -48,6 +52,19 @@ class ObservabilityStore(
     private var revision = 0L
 
     fun counts(): Counts = synchronized(lock) { countsLocked() }
+
+    fun activeRecords(): List<RequestRecord> = synchronized(lock) { active.values.toList() }
+
+    fun closedRecords(): List<RequestRecord> = synchronized(lock) { closedHistory.toList() }
+
+    fun policyStatsSnapshot(): PolicyStatsSnapshot = synchronized(lock) {
+        policyStats.snapshot(active.values)
+    }
+
+    fun resetPolicyStats(): Counts = synchronized(lock) {
+        policyStats.reset()
+        changedLocked()
+    }
 
     fun setLimits(maxRequests: Int, maxDns: Int): Counts = synchronized(lock) {
         this.maxRequests = maxRequests
@@ -66,15 +83,16 @@ class ObservabilityStore(
                 val obj = item as? JsonObject ?: continue
                 val record = parseConnectionInfo(obj, isActive = true) ?: continue
                 active[record.id] = record
+                policyStats.recordOpened(record)
             }
         }
         // Connections that ended while nobody was subscribed belong in the history.
         val now = System.currentTimeMillis()
         for ((id, record) in previous) {
             if (id in active) continue
-            closedHistory.addLast(
-                record.copy(active = false, end = record.end ?: ConnectionEndInfo(endedAt = now)),
-            )
+            val closedRecord = record.copy(active = false, end = record.end ?: ConnectionEndInfo(endedAt = now))
+            closedHistory.addLast(closedRecord)
+            policyStats.recordClosed(closedRecord)
         }
         evictClosedLocked()
         changedLocked()
@@ -94,6 +112,7 @@ class ObservabilityStore(
                 val obj = elem as? JsonObject ?: continue
                 val rec = parseConnectionInfo(obj, isActive = true) ?: continue
                 active[rec.id] = rec
+                policyStats.recordOpened(rec)
             }
         }
 
@@ -134,6 +153,7 @@ class ObservabilityStore(
                 )
                 val closedRecord = rec.copy(active = false, end = endInfo)
                 closedHistory.addLast(closedRecord)
+                policyStats.recordClosed(closedRecord)
             }
             evictClosedLocked()
         }
@@ -146,6 +166,7 @@ class ObservabilityStore(
             val obj = elem as? JsonObject ?: continue
             val rec = parseDnsEntry(obj) ?: continue
             dnsHistory.addLast(rec)
+            policyStats.recordDns(rec)
         }
         evictDnsLocked()
         changedLocked()

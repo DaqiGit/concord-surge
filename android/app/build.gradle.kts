@@ -8,6 +8,18 @@ plugins {
 // Release signing comes from the environment, so no key or password is ever stored in the repository.
 // Without it `assembleRelease` still works and leaves an unsigned APK.
 val releaseKeystore: String? = System.getenv("CONCORD_SURGE_KEYSTORE")
+val configuredVersionCode: Int = (
+    providers.gradleProperty("versionCode").orNull
+        ?: System.getenv("CONCORD_VERSION_CODE")
+    )?.toIntOrNull() ?: 11
+val configuredVersionName: String = (
+    providers.gradleProperty("versionName").orNull
+        ?: System.getenv("CONCORD_VERSION_NAME")
+    )?.trim()?.takeIf { it.isNotEmpty() } ?: "1.1.0"
+val configuredGithubRepo: String = (
+    providers.gradleProperty("githubRepo").orNull
+        ?: System.getenv("CONCORD_GITHUB_REPO")
+    )?.trim()?.takeIf { it.isNotEmpty() } ?: "DaqiGit/concord-surge"
 
 android {
     namespace = "io.concordsurge"
@@ -17,8 +29,9 @@ android {
         applicationId = "io.concordsurge"
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
-        versionCode = 11
-        versionName = "1.1.0"
+        versionCode = configuredVersionCode
+        versionName = configuredVersionName
+        buildConfigField("String", "GITHUB_REPO", "\"$configuredGithubRepo\"")
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -40,7 +53,9 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            val signWithDebug = providers.gradleProperty("signReleaseWithDebug").orNull.equals("true", ignoreCase = true)
             signingConfig = signingConfigs.findByName("release")
+                ?: if (signWithDebug) signingConfigs.getByName("debug") else null
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",

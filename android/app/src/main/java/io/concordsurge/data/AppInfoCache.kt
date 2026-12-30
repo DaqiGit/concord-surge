@@ -29,7 +29,15 @@ data class InstalledApp(val packageName: String, val label: String, val system: 
  * and prevent main-process memory bloat.
  */
 class AppInfoCache(private val context: Context) {
-    private val cache = object : LruCache<String, AppVisualInfo>(128) {}
+    private val cache = object : LruCache<String, AppVisualInfo>(64) {}
+
+    fun evictAll() {
+        cache.evictAll()
+    }
+
+    fun trimToSize(maxSize: Int) {
+        cache.trimToSize(maxSize.coerceAtLeast(0))
+    }
 
     fun getCached(packageName: String?): AppVisualInfo? {
         if (packageName.isNullOrBlank()) return null
@@ -94,6 +102,6 @@ class AppInfoCache(private val context: Context) {
     }
 
     companion object {
-        private const val ICON_PX = 64
+        private const val ICON_PX = 48
     }
 }

@@ -12,7 +12,7 @@ import kotlinx.serialization.json.jsonPrimitive
 internal enum class ProxyProtocol(val wireType: String, val label: String, val defaultPort: Int) {
     SNELL("snell", "Snell", 443),
     VLESS("vless", "VLESS", 443),
-    HYSTERIA2("hysteria2", "Hysteria2", 443),
+    HYSTERIA2("hysteria2", "Hysteria 2", 443),
     TROJAN("trojan", "Trojan", 443),
     SS("ss", "Shadowsocks", 8388),
     VMESS("vmess", "VMess", 443),
@@ -179,13 +179,14 @@ internal class NodeForm(
 
     private companion object {
         val INT_KEYS = setOf("port", "version", "alterId", "mtu")
-        val BOOL_KEYS = listOf("udp", "tls", "skip-cert-verify", "remote-dns-resolve")
+        val BOOL_KEYS = listOf("udp", "tls", "tfo", "skip-cert-verify", "remote-dns-resolve")
         val TEXT_KEYS = listOf(
             "name", "server", "port", "psk", "version", "mode", "userkey",
             "uuid", "servername", "flow", "network", "client-fingerprint",
             "password", "sni", "obfs", "obfs-password", "up", "down", "ports",
             "cipher", "plugin", "alterId", "congestion-controller", "udp-relay-mode",
             "ip", "ipv6", "private-key", "public-key", "mtu", "username",
+            "ip-version", "dialer-proxy",
         )
         val NESTED_KEYS = listOf(
             "obfs-opts.mode", "obfs-opts.host",

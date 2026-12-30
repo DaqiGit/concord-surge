@@ -2,6 +2,8 @@ package io.concordsurge.core.config
 
 import io.concordsurge.shared.model.NodeEditData
 import io.concordsurge.shared.model.NodeReferences
+import io.concordsurge.shared.model.ProxyGroupDraft
+import io.concordsurge.shared.model.ProxyGroupEditData
 import io.concordsurge.shared.model.RuleLine
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -139,6 +141,205 @@ object LosslessYamlNodeEditor {
             .mapNotNull { it["name"]?.toString()?.takeIf { n -> n.isNotBlank() } }
             .distinct()
     }
+
+    fun extractProxyProviderNames(yaml: String): List<String> {
+        val root = parseRootMapStrict(yaml)
+        return (root["proxy-providers"] as? Map<*, *>)
+            ?.keys
+            ?.mapNotNull { it?.toString()?.takeIf { n -> n.isNotBlank() } }
+            ?.distinct()
+            .orEmpty()
+    }
+
+    fun getProxyGroupEditData(yaml: String, groupName: String?): ProxyGroupEditData {
+        val root = parseRootMapStrict(yaml)
+        val proxies = sectionItems(root, "proxies")
+        val groups = sectionItems(root, "proxy-groups")
+        val availableNodes = proxies.mapNotNull { it["name"]?.toString()?.takeIf(String::isNotBlank) }.distinct()
+        val allGroups = groups.mapNotNull { it["name"]?.toString()?.takeIf(String::isNotBlank) }.distinct()
+        val availableProviders = (root["proxy-providers"] as? Map<*, *>)
+            ?.keys
+            ?.mapNotNull { it?.toString()?.takeIf(String::isNotBlank) }
+            ?.distinct()
+            .orEmpty()
+        val cleanName = groupName?.trim().orEmpty()
+        val target = if (cleanName.isNotEmpty()) groups.firstOrNull { it["name"]?.toString() == cleanName } else null
+        val otherGroups = allGroups.filterNot { it == cleanName }
+
+        if (target == null) {
+            return ProxyGroupEditData(
+                found = false,
+                availableNodes = availableNodes,
+                availableGroups = otherGroups,
+                availableProviders = availableProviders,
+            )
+        }
+        val normalizedType = normalizeGroupType(target["type"]?.toString())
+        return ProxyGroupEditData(
+            found = true,
+            name = cleanName,
+            type = normalizedType,
+            proxies = mutableStringList(target["proxies"]),
+            use = mutableStringList(target["use"]),
+            url = target["url"]?.toString().orEmpty(),
+            interval = parseIntFlexible(target["interval"]),
+            tolerance = parseIntFlexible(target["tolerance"]),
+            strategy = target["strategy"]?.toString().orEmpty(),
+            hidden = parseBoolFlexible(target["hidden"]) ?: false,
+            includeAll = (parseBoolFlexible(target["include-all"]) ?: false) ||
+                (parseBoolFlexible(target["include-all-proxies"]) ?: false),
+            filter = target["filter"]?.toString().orEmpty(),
+            availableNodes = availableNodes,
+            availableGroups = otherGroups,
+            availableProviders = availableProviders,
+        )
+    }
+
+    /**
+     * Losslessly creates or updates a Clash `proxy-groups:` entry, preserving unknown keys
+     * (`icon`, `exclude-filter`, `expected-status`, `lazy`, etc.) and propagating renames across
+     * other groups, `dialer-proxy`, and `rules:`.
+     */
+    fun upsertProxyGroup(
+        yaml: String,
+        originalName: String?,
+        draft: ProxyGroupDraft,
+    ): Pair<String, LinkedHashMap<String, Any?>> {
+        val root = parseRootMapStrict(yaml)
+        val proxies = sectionItems(root, "proxies")
+        val groups = sectionItems(root, "proxy-groups")
+
+        val newName = draft.name.trim()
+        require(newName.isNotEmpty()) { "策略组名称不能为空" }
+        require(newName.uppercase() !in BUILTIN_TARGETS) { "策略组名称不能与内置策略「$newName」重名" }
+
+        val existingIndex = if (!originalName.isNullOrBlank()) {
+            groups.indexOfFirst { it["name"]?.toString() == originalName }
+        } else {
+            -1
+        }
+        val conflictGroupIdx = groups.indexOfFirst { it["name"]?.toString() == newName }
+        if (conflictGroupIdx >= 0 && conflictGroupIdx != existingIndex) {
+            throw IllegalArgumentException("已存在同名策略组：$newName")
+        }
+        if (proxies.any { it["name"]?.toString() == newName }) {
+            throw IllegalArgumentException("名称「$newName」已被现有节点使用")
+        }
+
+        val normalizedType = normalizeGroupType(draft.type)
+        val cleanProxies = draft.proxies.map(String::trim).filter { it.isNotEmpty() && it != newName }.distinct()
+        val cleanUse = draft.use.map(String::trim).filter(String::isNotEmpty).distinct()
+
+        val baseMap = if (existingIndex >= 0) deepCopyMap(groups[existingIndex]) else LinkedHashMap()
+        val keepsImplicitMembers = draft.includeAll || cleanUse.isNotEmpty() ||
+            (parseBoolFlexible(baseMap["include-all-providers"]) == true)
+        require(cleanProxies.isNotEmpty() || keepsImplicitMembers) {
+            "请至少选择一个成员节点/策略、代理订阅集，或开启「引入全部节点」"
+        }
+
+        baseMap["name"] = newName
+        baseMap["type"] = normalizedType
+        if (cleanProxies.isNotEmpty()) {
+            baseMap["proxies"] = cleanProxies.toMutableList()
+        } else {
+            baseMap.remove("proxies")
+        }
+        if (cleanUse.isNotEmpty()) {
+            baseMap["use"] = cleanUse.toMutableList()
+        } else {
+            baseMap.remove("use")
+        }
+
+        val supportsHealthCheck = normalizedType in setOf("url-test", "fallback", "load-balance")
+        if (supportsHealthCheck) {
+            val cleanUrl = draft.url.trim().ifBlank { DEFAULT_TEST_URL }
+            baseMap["url"] = cleanUrl
+            baseMap["interval"] = (draft.interval ?: 300).coerceIn(10, 86400)
+        } else {
+            baseMap.remove("url")
+            baseMap.remove("interval")
+        }
+
+        if (normalizedType == "url-test") {
+            val tol = draft.tolerance
+            if (tol != null && tol >= 0) baseMap["tolerance"] = tol else baseMap.remove("tolerance")
+        } else {
+            baseMap.remove("tolerance")
+        }
+
+        if (normalizedType == "load-balance") {
+            val strat = draft.strategy.trim().ifBlank { "consistent-hashing" }
+            baseMap["strategy"] = strat
+        } else {
+            baseMap.remove("strategy")
+        }
+
+        if (draft.hidden) baseMap["hidden"] = true else baseMap.remove("hidden")
+        if (draft.includeAll) {
+            baseMap["include-all"] = true
+        } else {
+            baseMap.remove("include-all")
+            baseMap.remove("include-all-proxies")
+        }
+        val cleanFilter = draft.filter.trim()
+        if (cleanFilter.isNotEmpty()) baseMap["filter"] = cleanFilter else baseMap.remove("filter")
+
+        if (existingIndex >= 0) {
+            groups[existingIndex] = baseMap
+        } else {
+            val globalIdx = groups.indexOfFirst { it["name"]?.toString().equals("GLOBAL", ignoreCase = true) }
+            if (globalIdx >= 0) groups.add(globalIdx, baseMap) else groups.add(baseMap)
+        }
+
+        val oldName = originalName?.takeIf { existingIndex >= 0 }
+        if (oldName != null && oldName != newName) {
+            for (g in groups) {
+                val raw = g["proxies"] as? List<*> ?: continue
+                if (raw.none { it?.toString() == oldName }) continue
+                g["proxies"] = raw.mapNotNull { it?.toString() }
+                    .map { if (it == oldName) newName else it }
+                    .distinct()
+                    .toMutableList()
+            }
+        }
+
+        return writeNodeEdit(yaml, root, proxies, groups, renamed(oldName, newName)) to baseMap
+    }
+
+    /** Removes a policy group and cleans up any references in other groups or rules. */
+    fun deleteProxyGroup(yaml: String, groupName: String): String {
+        val root = parseRootMapStrict(yaml)
+        val proxies = sectionItems(root, "proxies")
+        val groups = sectionItems(root, "proxy-groups")
+
+        val removed = groups.removeAll { it["name"]?.toString() == groupName }
+        require(removed) { "未找到策略组：$groupName" }
+
+        for (group in groups) {
+            val rawMembers = group["proxies"] as? List<*> ?: continue
+            if (rawMembers.none { it?.toString() == groupName }) continue
+            val members = rawMembers.mapNotNull { it?.toString() }.filterNot { it == groupName }.toMutableList()
+            if (members.isEmpty() && !hasOtherMembers(group)) members.add("DIRECT")
+            group["proxies"] = members
+        }
+        val fallback = groups.firstOrNull {
+            it["type"]?.toString().equals("select", ignoreCase = true) &&
+                !it["name"]?.toString().equals("GLOBAL", ignoreCase = true)
+        }?.get("name")?.toString() ?: "DIRECT"
+        return writeNodeEdit(yaml, root, proxies, groups, Rename(groupName, dialer = null, target = fallback))
+    }
+
+    private fun normalizeGroupType(raw: String?): String = when (raw.orEmpty().trim().lowercase().replace("_", "-")) {
+        "select", "selector", "" -> "select"
+        "url-test", "urltest" -> "url-test"
+        "fallback" -> "fallback"
+        "load-balance", "loadbalance" -> "load-balance"
+        "relay" -> "relay"
+        else -> raw.orEmpty().trim().lowercase()
+    }
+
+    private val BUILTIN_TARGETS = setOf("DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE")
+    private const val DEFAULT_TEST_URL = "https://www.gstatic.com/generate_204"
 
     fun getNodeEditData(yaml: String, nodeName: String): NodeEditData {
         val allGroups = extractGroupNames(yaml)

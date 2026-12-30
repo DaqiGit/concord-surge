@@ -1,5 +1,6 @@
 package io.concordsurge.core.runtime
 
+import io.concordsurge.core.config.YamlInternalProxyInjector
 import io.concordsurge.shared.model.CoreWarning
 import io.concordsurge.shared.model.EngineFault
 import io.concordsurge.shared.model.EngineInfo
@@ -17,6 +18,8 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
+import java.net.InetSocketAddress
+import java.net.Proxy
 
 /** Parsers for `engine.state`, `config.general`, `config.apply` warnings and `provider.list`. */
 object EngineParser {
@@ -38,13 +41,50 @@ object EngineParser {
                 reason = it.text("reason").ifBlank { "other" },
                 message = it.text("message"),
             )
-        }
+        }.filterNot { it.name == YamlInternalProxyInjector.INTERNAL_HTTP_LISTENER_NAME }
         val inService = if (state != "running") {
             emptyList()
         } else {
             configured.filterNot { l -> faults.any { it.service == l.service && it.name == l.name } }
         }
         return EngineInfo(state = state, failure = status.text("kind"), listeners = inService, faults = faults)
+    }
+
+    /** Whether Concord reported a bind/runtime fault on the internal loopback HTTP listener. */
+    fun isInternalListenerFaulted(status: JsonObject): Boolean =
+        (status["faults"] as? JsonArray).orEmpty().any { item ->
+            (item as? JsonObject)?.text("name") == YamlInternalProxyInjector.INTERNAL_HTTP_LISTENER_NAME
+        }
+
+    /** Converts a live [EngineListener] (`mixed`, `http`, or `socks`) into a local [Proxy]. */
+    fun localProxyFromListener(listener: EngineListener): Proxy? {
+        val type = when (listener.service.lowercase()) {
+            "mixed", "http" -> Proxy.Type.HTTP
+            "socks" -> Proxy.Type.SOCKS
+            else -> return null
+        }
+        val (rawHost, port) = splitHostPort(listener.address) ?: return null
+        val connectHost = when (rawHost) {
+            "", "0.0.0.0", "::", "*" -> "127.0.0.1"
+            else -> rawHost
+        }
+        return Proxy(type, InetSocketAddress.createUnresolved(connectHost, port))
+    }
+
+    private fun splitHostPort(address: String): Pair<String, Int>? {
+        val trimmed = address.trim()
+        if (trimmed.isEmpty()) return null
+        val (host, portStr) = if (trimmed.startsWith("[")) {
+            val close = trimmed.indexOf(']')
+            if (close < 0 || close + 2 > trimmed.length || trimmed[close + 1] != ':') return null
+            trimmed.substring(1, close) to trimmed.substring(close + 2)
+        } else {
+            val colon = trimmed.lastIndexOf(':')
+            if (colon < 0) return null
+            trimmed.substring(0, colon) to trimmed.substring(colon + 1)
+        }
+        val port = portStr.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+        return host to port
     }
 
     /** What the configuration in force listens on. [root] is null when the profile text is unreadable. */

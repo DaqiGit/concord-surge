@@ -374,6 +374,39 @@
       }
     },
     {
+      "name": "rule.match",
+      "kind": "unary",
+      "exec": "concurrent",
+      "params": {
+        "$ref": "#/$defs/RuleMatchParams"
+      },
+      "result": {
+        "$ref": "#/$defs/RuleMatchResult"
+      }
+    },
+    {
+      "name": "rule.temporary",
+      "kind": "unary",
+      "exec": "concurrent",
+      "params": {
+        "$ref": "#/$defs/Empty"
+      },
+      "result": {
+        "$ref": "#/$defs/TemporaryRules"
+      }
+    },
+    {
+      "name": "rule.setTemporary",
+      "kind": "unary",
+      "exec": "serial",
+      "params": {
+        "$ref": "#/$defs/TemporaryRules"
+      },
+      "result": {
+        "$ref": "#/$defs/TemporaryRulesResult"
+      }
+    },
+    {
       "name": "ruleSet.dump",
       "kind": "unary",
       "exec": "concurrent",
@@ -415,6 +448,17 @@
       },
       "result": {
         "$ref": "#/$defs/Empty"
+      }
+    },
+    {
+      "name": "geo.lookup",
+      "kind": "unary",
+      "exec": "concurrent",
+      "params": {
+        "$ref": "#/$defs/GeoLookupParams"
+      },
+      "result": {
+        "$ref": "#/$defs/GeoLookupResult"
       }
     },
     {
@@ -559,6 +603,17 @@
       },
       "result": {
         "$ref": "#/$defs/DnsQueryResult"
+      }
+    },
+    {
+      "name": "dns.lookup",
+      "kind": "unary",
+      "exec": "concurrent",
+      "params": {
+        "$ref": "#/$defs/DnsLookupParams"
+      },
+      "result": {
+        "$ref": "#/$defs/DnsLookupResult"
       }
     },
     {
@@ -782,6 +837,17 @@
       },
       "result": {
         "$ref": "#/$defs/ServiceList"
+      }
+    },
+    {
+      "name": "probe.http",
+      "kind": "unary",
+      "exec": "concurrent",
+      "params": {
+        "$ref": "#/$defs/HttpProbeParams"
+      },
+      "result": {
+        "$ref": "#/$defs/HttpProbeResult"
       }
     },
     {
@@ -2865,12 +2931,23 @@
       "type": "object",
       "properties": {
         "profile": {
-          "$ref": "#/$defs/ProfileRef"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProfileRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "content": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
-      "required": [
-        "profile"
-      ]
+      "description": "Takes one of `profile` and `content`."
     },
     "ProfileRef": {
       "type": "object",
@@ -2887,20 +2964,27 @@
     "ConfigValidateResult": {
       "type": "object",
       "properties": {
+        "valid": {
+          "type": "boolean"
+        },
         "issues": {
           "type": "array",
           "items": {
-            "$ref": "#/$defs/Issue"
+            "$ref": "#/$defs/ConfigIssue"
           }
         }
       },
       "required": [
+        "valid",
         "issues"
       ]
     },
-    "Issue": {
+    "ConfigIssue": {
       "type": "object",
       "properties": {
+        "severity": {
+          "$ref": "#/$defs/IssueSeverity"
+        },
         "path": {
           "type": [
             "string",
@@ -2928,7 +3012,15 @@
         }
       },
       "required": [
+        "severity",
         "message"
+      ]
+    },
+    "IssueSeverity": {
+      "type": "string",
+      "enum": [
+        "error",
+        "warning"
       ]
     },
     "ConfigDecryptParams": {
@@ -3874,6 +3966,292 @@
       ],
       "description": "One rule of the main list in force, in match order."
     },
+    "RuleMatchParams": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "type": "string"
+        },
+        "port": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "protocol": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Network"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "process": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "uid": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "sourceIp": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sourcePort": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "sni": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "httpHost": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "userAgent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resolve": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Whether rules may look the name up and run scripts. Without it a rule that would\nneed to does not match, and `notes` says so. Default true."
+        },
+        "explain": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "target"
+      ]
+    },
+    "Network": {
+      "type": "string",
+      "enum": [
+        "tcp",
+        "udp"
+      ]
+    },
+    "RuleMatchResult": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "type": "string"
+        },
+        "port": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "protocol": {
+          "$ref": "#/$defs/Network"
+        },
+        "mode": {
+          "$ref": "#/$defs/TunnelMode"
+        },
+        "resolvedIps": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "fakeIp": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "matched": {
+          "type": "boolean"
+        },
+        "rule": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MatchedRule"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "finalOutbound": {
+          "type": "string"
+        },
+        "outboundKind": {
+          "type": "string"
+        },
+        "chains": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "hops": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RouteHop"
+          }
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "target",
+        "port",
+        "protocol",
+        "mode",
+        "resolvedIps",
+        "matched",
+        "finalOutbound",
+        "outboundKind",
+        "chains",
+        "hops",
+        "notes"
+      ]
+    },
+    "MatchedRule": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string"
+        },
+        "payload": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        },
+        "index": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Its position, from 0, in `rule.temporary` when `source` is `temporary`, else in\n`rule.list`. Null when matching started in a sub-rule list."
+        },
+        "source": {
+          "type": "string",
+          "description": "`temporary`, `module:<name>`, `provider:<name>` or `profile`."
+        }
+      },
+      "required": [
+        "type",
+        "payload",
+        "target",
+        "source"
+      ]
+    },
+    "RouteHop": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "picked": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "delayMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "kind",
+        "reason"
+      ]
+    },
+    "TemporaryRules": {
+      "type": "object",
+      "properties": {
+        "rules": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "rules"
+      ]
+    },
+    "TemporaryRulesResult": {
+      "type": "object",
+      "properties": {
+        "rules": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "count": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "rules",
+        "count",
+        "warnings"
+      ]
+    },
     "RuleSetDumpParams": {
       "type": "object",
       "properties": {
@@ -3938,6 +4316,49 @@
       },
       "required": [
         "type"
+      ]
+    },
+    "GeoLookupParams": {
+      "type": "object",
+      "properties": {
+        "ip": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ip"
+      ]
+    },
+    "GeoLookupResult": {
+      "type": "object",
+      "properties": {
+        "ip": {
+          "type": "string"
+        },
+        "countryCodes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "asn": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "asOrg": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "ip",
+        "countryCodes"
       ]
     },
     "TrafficWatchParams": {
@@ -4406,13 +4827,6 @@
         "download"
       ]
     },
-    "Network": {
-      "type": "string",
-      "enum": [
-        "tcp",
-        "udp"
-      ]
-    },
     "ConnectionFailure": {
       "type": "object",
       "properties": {
@@ -4808,6 +5222,87 @@
         "data"
       ],
       "description": "`data` is the record's data in presentation format."
+    },
+    "DnsLookupParams": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "qtype": {
+          "$ref": "#/$defs/AddressType",
+          "default": "A"
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "AddressType": {
+      "type": "string",
+      "enum": [
+        "A",
+        "AAAA",
+        "ALL"
+      ]
+    },
+    "DnsLookupResult": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string"
+        },
+        "qtype": {
+          "$ref": "#/$defs/AddressType"
+        },
+        "addresses": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "fakeIp": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reverseHost": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hostsHit": {
+          "type": "boolean"
+        },
+        "upstream": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cached": {
+          "type": "boolean"
+        },
+        "delayMs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "rcode": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "query",
+        "qtype",
+        "addresses",
+        "hostsHit",
+        "cached",
+        "delayMs",
+        "rcode"
+      ]
     },
     "LogWatchParams": {
       "type": "object",
@@ -5976,6 +6471,118 @@
         "checkedAt",
         "epoch",
         "version"
+      ]
+    },
+    "HttpProbeParams": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string"
+        },
+        "proxy": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "method": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "timeoutMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Default 5000, at most 30000."
+        },
+        "followRedirects": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "url"
+      ]
+    },
+    "HttpProbeResult": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string"
+        },
+        "finalUrl": {
+          "type": "string"
+        },
+        "proxy": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "chains": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "status": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "delayMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "bodyPreview": {
+          "type": "string",
+          "description": "The first 4 KiB of the body, with bytes that are not UTF-8 replaced."
+        },
+        "errorKind": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "url",
+        "finalUrl",
+        "chains",
+        "headers",
+        "bodyPreview"
       ]
     },
     "MitmCertificate": {
@@ -8835,6 +9442,39 @@
         }
       ],
       "description": "The stable part of an error. Clients branch on `kind`; `message` is for people."
+    },
+    "Issue": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "line": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "column": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "message"
+      ]
     }
   }
 }

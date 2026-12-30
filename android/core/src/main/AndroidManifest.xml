@@ -7,6 +7,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <!-- Naming the app behind a connection and choosing apps for the per-app proxy both need every
@@ -36,6 +37,27 @@
             android:name="io.concordsurge.core.ipc.CoreIpcService"
             android:exported="false"
             android:process=":core" />
+
+        <service
+            android:name="io.concordsurge.core.controller.ControllerService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:process=":core">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="remote_mcp_controller" />
+        </service>
+
+        <receiver
+            android:name="io.concordsurge.core.controller.ControllerBootReceiver"
+            android:enabled="false"
+            android:exported="true"
+            android:process=":core">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
 
         <service
             android:name="io.concordsurge.core.tile.ConcordTileService"

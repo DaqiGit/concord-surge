@@ -67,7 +67,17 @@ require_cmd() {
 require_cmd cargo
 require_cmd rustup
 require_cmd cmake
-require_cmd shasum
+
+sha256_file() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    echo "ERROR: Neither shasum nor sha256sum found on PATH." >&2
+    exit 1
+  fi
+}
 
 # --- 2. Auto-detect JDK 17 (useful for Gradle / sdkmanager / verification) ---
 detect_jdk17() {
@@ -162,6 +172,19 @@ if ! (cd "$CONCORD_DIR" && rustup target list --installed | grep -qx "$TARGET");
   (cd "$CONCORD_DIR" && rustup target add "$TARGET")
 fi
 
+# --- 4.5. Apply local concord patches (idempotent) ---
+if [[ -d "$ROOT_DIR/patches" ]]; then
+  for patch_file in "$ROOT_DIR"/patches/concord-*.patch; do
+    [[ -f "$patch_file" ]] || continue
+    if git -C "$CONCORD_DIR" apply --check --reverse "$patch_file" >/dev/null 2>&1; then
+      echo "Concord patch already applied: $(basename "$patch_file")"
+    else
+      echo "Applying concord patch: $(basename "$patch_file")"
+      git -C "$CONCORD_DIR" apply "$patch_file"
+    fi
+  done
+fi
+
 # --- 5. Prepare CA bundle (restored on exit to keep submodule clean) ---
 CA_RESTORE=0
 cleanup() {
@@ -181,7 +204,7 @@ if [[ "$SKIP_CA_BUNDLE" -eq 0 ]]; then
     echo "Downloading pinned Mozilla CA bundle ($CA_BUNDLE_NAME)..."
     curl -fsSL --retry 3 -o "$CACHED_CA" "$CA_BUNDLE_URL"
   fi
-  ACTUAL_SHA="$(shasum -a 256 "$CACHED_CA" | awk '{print $1}')"
+  ACTUAL_SHA="$(sha256_file "$CACHED_CA")"
   if [[ "$ACTUAL_SHA" != "$CA_BUNDLE_SHA256" ]]; then
     echo "ERROR: CA bundle SHA-256 mismatch!" >&2
     echo "  Expected: $CA_BUNDLE_SHA256" >&2

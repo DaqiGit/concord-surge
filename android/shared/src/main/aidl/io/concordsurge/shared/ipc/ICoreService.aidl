@@ -34,9 +34,13 @@ interface ICoreService {
     LargeText queryDnsFilteredJson(String query, String filterMode, int limit, int offset);
     String closeConnection(long id);
     void clearObservabilityHistory();
+    LargeText getPolicyStatsJson();
+    void resetPolicyStats();
 
     String syncMitmTrustJson();
     String prependRuleAndApply(String ruleLine);
+    String addTemporaryRuleJson(String ruleLine);
+    String bypassAppInPerAppJson(String packageName);
     String getMitmConfigJson();
     String updateMitmConfigAndApply(boolean enable, boolean decryptTls, String caFingerprint, in String[] hostnames);
 
@@ -78,6 +82,11 @@ interface ICoreService {
     String importDecodedNodesJson(in LargeText proxiesJsonArray, in String[] targetGroups);
     String encodeNodeLinkJson(String nodeName);
 
+    // Policy group CRUD
+    LargeText getProxyGroupEditDataJson(String groupName);
+    String upsertProxyGroupJson(String originalName, in LargeText draftJson);
+    String deleteProxyGroupJson(String groupName);
+
     // Stage 3: Rules overview & CRUD
     LargeText getRulesOverviewJson();
     /** `baseDigest` is the `rulesDigest` of the overview the edit started from. */
@@ -103,4 +112,20 @@ interface ICoreService {
     void setLogWatch(boolean enabled);
     LargeText queryLogsJson(long afterSeq);
     void clearLogs();
+
+    // Remote HTTP / MCP controller
+    String getControllerStateJson();
+    String updateControllerConfigJson(String patchJson);
+    String regenerateControllerTokenJson();
+
+    // DNS full config editor
+    LargeText getDnsConfigJson();
+    String updateDnsConfigJson(in LargeText configJson);
+
+    // Tailscale (Concord mesh.tailscale)
+    LargeText getTailscaleOverviewJson();
+    String updateTailscaleConfigJson(in LargeText configJson);
+    String tailscaleLoginJson();
+    String tailscaleLogoutJson();
+    String tailscalePingJson(String addr, int timeoutMs);
 }

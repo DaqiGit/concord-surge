@@ -10,7 +10,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 
 /** Bounded ring of core log lines, filled for as long as the core runs. */
-class LogBuffer(private val capacity: Int = 500) {
+class LogBuffer(private val capacity: Int = 2000) {
     private val lock = Any()
     private val ring = ArrayDeque<LogRecord>()
     private var lastSeq = 0L

@@ -6,13 +6,16 @@ import android.net.VpnService
 import android.os.IBinder
 import android.os.RemoteCallbackList
 import android.util.Log
+import io.concordsurge.core.controller.ControllerRuntime
 import io.concordsurge.core.runtime.CoreRuntime
 import io.concordsurge.core.service.ConcordVpnService
 import io.concordsurge.shared.ipc.ICoreCallback
 import io.concordsurge.shared.ipc.ICoreService
 import io.concordsurge.shared.ipc.LargeText
+import io.concordsurge.shared.model.ControllerState
 import io.concordsurge.shared.model.CoreStatus
 import io.concordsurge.shared.model.DecodeLinksResult
+import io.concordsurge.shared.model.DnsConfigState
 import io.concordsurge.shared.model.DnsFilterMode
 import io.concordsurge.shared.model.DnsMode
 import io.concordsurge.shared.model.Ipv6Mode
@@ -28,6 +31,7 @@ import io.concordsurge.shared.model.PerAppMode
 import io.concordsurge.shared.model.ProfileListResult
 import io.concordsurge.shared.model.ProfileMeta
 import io.concordsurge.shared.model.ProviderListResult
+import io.concordsurge.shared.model.ProxyGroupEditData
 import io.concordsurge.shared.model.ProxyMode
 import io.concordsurge.shared.model.ProxyOverview
 import io.concordsurge.shared.model.RequestFilterMode
@@ -35,6 +39,9 @@ import io.concordsurge.shared.model.RpcCallResult
 import io.concordsurge.shared.model.RulesOverview
 import io.concordsurge.shared.model.SettingsState
 import io.concordsurge.shared.model.SharedJson
+import io.concordsurge.shared.model.TailscaleConfig
+import io.concordsurge.shared.model.TailscaleOverview
+import io.concordsurge.shared.model.TailscalePingResult
 import io.concordsurge.shared.model.ThemeMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -189,6 +196,11 @@ class CoreIpcService : Service() {
 
         override fun clearObservabilityHistory() = CoreRuntime.clearHistory()
 
+        override fun getPolicyStatsJson() =
+            LargeText(codec.encodeToString(CoreRuntime.getPolicyStatsSnapshot()))
+
+        override fun resetPolicyStats() = CoreRuntime.resetPolicyStats()
+
         override fun syncMitmTrustJson(): String = runBlocking(Dispatchers.IO) {
             codec.encodeToString(
                 runCatching { CoreRuntime.syncMitmTrust() }.getOrElse { MitmTrustStatus(error = describe(it)) },
@@ -197,6 +209,12 @@ class CoreIpcService : Service() {
 
         override fun prependRuleAndApply(ruleLine: String?): String =
             statusCall { CoreRuntime.prependRuleAndApply(ruleLine.orEmpty()) }
+
+        override fun addTemporaryRuleJson(ruleLine: String?): String =
+            operation { CoreRuntime.addTemporaryRule(ruleLine.orEmpty()) }
+
+        override fun bypassAppInPerAppJson(packageName: String?): String =
+            operation { CoreRuntime.bypassAppInPerApp(packageName.orEmpty()) }
 
         override fun getMitmConfigJson(): String = query(MitmConfigState()) { CoreRuntime.getMitmConfig() }
 
@@ -345,6 +363,15 @@ class CoreIpcService : Service() {
         override fun encodeNodeLinkJson(nodeName: String?): String =
             operation { CoreRuntime.encodeNodeLink(nodeName.orEmpty()) }
 
+        override fun getProxyGroupEditDataJson(groupName: String?) =
+            LargeText(query(ProxyGroupEditData()) { CoreRuntime.getProxyGroupEditData(groupName) })
+
+        override fun upsertProxyGroupJson(originalName: String?, draftJson: LargeText): String =
+            operation { CoreRuntime.upsertProxyGroup(originalName, draftJson.value) }
+
+        override fun deleteProxyGroupJson(groupName: String?): String =
+            operation { CoreRuntime.deleteProxyGroup(groupName.orEmpty()) }
+
         // ---- Rules ----
 
         override fun getRulesOverviewJson() = LargeText(
@@ -422,6 +449,47 @@ class CoreIpcService : Service() {
             LargeText(codec.encodeToString(CoreRuntime.logs.since(afterSeq)))
 
         override fun clearLogs() = CoreRuntime.logs.clear()
+
+        override fun getControllerStateJson(): String = query(ControllerState()) {
+            ControllerRuntime.stateSnapshot(this@CoreIpcService)
+        }
+
+        override fun updateControllerConfigJson(patchJson: String?): String = query(ControllerState()) {
+            val obj = patchJson?.takeIf { it.isNotBlank() }?.let {
+                codec.parseToJsonElement(it) as? kotlinx.serialization.json.JsonObject
+            } ?: kotlinx.serialization.json.JsonObject(emptyMap())
+            ControllerRuntime.updateConfig(this@CoreIpcService, obj)
+        }
+
+        override fun regenerateControllerTokenJson(): String = query(ControllerState()) {
+            ControllerRuntime.regenerateToken(this@CoreIpcService)
+        }
+
+        override fun getDnsConfigJson() = LargeText(
+            query(DnsConfigState(yamlParseError = "DNS 配置读取失败")) { CoreRuntime.getDnsConfig() },
+        )
+
+        override fun updateDnsConfigJson(configJson: LargeText): String = operation {
+            CoreRuntime.updateDnsConfigAndApply(codec.decodeFromString<DnsConfigState>(configJson.value))
+        }
+
+        override fun getTailscaleOverviewJson() = LargeText(
+            query(TailscaleOverview()) { CoreRuntime.getTailscaleOverview() },
+        )
+
+        override fun updateTailscaleConfigJson(configJson: LargeText): String = operation {
+            CoreRuntime.updateTailscaleConfig(codec.decodeFromString<TailscaleConfig>(configJson.value))
+        }
+
+        override fun tailscaleLoginJson(): String = operation { CoreRuntime.tailscaleLogin() }
+
+        override fun tailscaleLogoutJson(): String = operation { CoreRuntime.tailscaleLogout() }
+
+        override fun tailscalePingJson(addr: String?, timeoutMs: Int): String = query(
+            TailscalePingResult(ok = false, addr = addr.orEmpty(), error = "Ping 失败"),
+        ) {
+            CoreRuntime.tailscalePing(addr.orEmpty(), timeoutMs)
+        }
     }
 
     override fun onCreate() {

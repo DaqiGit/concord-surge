@@ -31,6 +31,9 @@ enum class DnsMode(val wireValue: String, val label: String) {
 
     @SerialName("redir-host")
     REDIR_HOST("redir-host", "Redir-Host"),
+
+    @SerialName("normal")
+    NORMAL("normal", "Normal"),
     ;
 
     companion object {
@@ -71,9 +74,10 @@ data class CoreSettings(
     /** Kept so that capturing goes on after the system killed and restarted `:core`. */
     val mitmCapture: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val tailscale: TailscaleConfig = TailscaleConfig(),
 ) {
     companion object {
-        const val DEFAULT_HISTORY = 1000
+        const val DEFAULT_HISTORY = 500
         val HISTORY_CHOICES = listOf(200, 500, 1000, 2000)
     }
 }

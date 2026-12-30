@@ -113,6 +113,7 @@ import io.concordsurge.ui.YamlErrorBanner
 import io.concordsurge.ui.requests.MitmExchangeRowCard
 import io.concordsurge.ui.theme.ConcordShapes
 import io.concordsurge.ui.theme.LockSlash
+import io.concordsurge.ui.theme.SurgeMotion
 import io.concordsurge.ui.theme.SurgePalette
 import io.concordsurge.ui.theme.extraColors
 import java.security.cert.CertificateFactory
@@ -157,17 +158,7 @@ fun MitmManagerScreen(
 
     AnimatedContent(
         targetState = showSessions,
-        transitionSpec = {
-            val ease = CubicBezierEasing(0.28f, 0.85f, 0.22f, 1.0f)
-            val spec = tween<androidx.compose.ui.unit.IntOffset>(250, easing = ease)
-            if (targetState) {
-                (slideInHorizontally(spec) { it } + fadeIn(tween(150)))
-                    .togetherWith(slideOutHorizontally(spec) { -it / 4 } + fadeOut(tween(180)))
-            } else {
-                (slideInHorizontally(spec) { -it / 4 } + fadeIn(tween(180)))
-                    .togetherWith(slideOutHorizontally(spec) { it } + fadeOut(tween(180)))
-            }
-        },
+        transitionSpec = { SurgeMotion.pushPopTransition(push = targetState) },
         label = "mitmSubPage",
     ) { inSessions ->
         if (inSessions) {
@@ -309,8 +300,8 @@ private fun MitmConfigPage(
                     )
                     AnimatedVisibility(
                         visible = showGuideSteps,
-                        enter = expandVertically(tween(200)) + fadeIn(tween(160)),
-                        exit = shrinkVertically(tween(160)) + fadeOut(tween(120)),
+                        enter = SurgeMotion.disclosureEnter(),
+                        exit = SurgeMotion.disclosureExit(),
                     ) {
                         Column {
                             Text(
@@ -591,8 +582,8 @@ private fun MitmHero(trust: MitmTrustStatus) {
             }
             AnimatedVisibility(
                 visible = details && trust.caExists,
-                enter = expandVertically(tween(200)) + fadeIn(tween(160)),
-                exit = shrinkVertically(tween(160)) + fadeOut(tween(120)),
+                enter = SurgeMotion.disclosureEnter(),
+                exit = SurgeMotion.disclosureExit(),
             ) {
                 Column(
                     modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 16.dp),

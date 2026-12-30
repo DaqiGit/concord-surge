@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.AltRoute
+import androidx.compose.material.icons.automirrored.outlined.Rule
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Dns
@@ -62,6 +63,10 @@ import io.concordsurge.ui.SurgeKeyValueRow
 import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgeSecondaryPage
 import io.concordsurge.ui.SurgeTints
+import io.concordsurge.ui.rules.QuickAddRuleSheet
+import io.concordsurge.ui.rules.QuickRuleTargetContext
+import io.concordsurge.ui.rules.firstProfileProxyGroup
+import io.concordsurge.ui.rules.isIpLiteral
 import io.concordsurge.ui.theme.extraColors
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -72,14 +77,20 @@ fun RequestDetailScreen(
     exchanges: List<MitmExchangeSummary>,
     exchangesLoading: Boolean,
     appInfoCache: AppInfoCache,
+    availableTargets: List<String>,
+    mitmEnabled: Boolean,
     onBack: () -> Unit,
     onCloseConnection: (Long) -> Unit,
     onAddQuickRule: (String) -> Unit,
+    onAddTemporaryRule: (String) -> Unit,
+    onBypassApp: (String) -> Unit,
     onProbeDns: (String) -> Unit,
     onOpenExchange: (Long) -> Unit,
     onCopied: (String) -> Unit,
 ) {
     val clipboard = LocalClipboardManager.current
+    var quickRuleOpen by remember { mutableStateOf(false) }
+    val firstProxyGroup = remember(availableTargets) { firstProfileProxyGroup(availableTargets) }
     var appInfo by remember(record.process) { mutableStateOf<AppVisualInfo?>(appInfoCache.getCached(record.process)) }
     LaunchedEffect(record.process) {
         if (!record.process.isNullOrBlank()) {
@@ -256,13 +267,18 @@ fun RequestDetailScreen(
                     }
 
                     val targetHost = record.displayHost
-                    val isIp = targetHost.matches(Regex("""^[\d.:a-fA-F]+$"""))
-                    val ruleType = if (isIp) "IP-CIDR" else "DOMAIN"
+                    val isIp = isIpLiteral(targetHost)
+                    val ruleType = when {
+                        isIp && targetHost.contains(":") -> "IP-CIDR6"
+                        isIp -> "IP-CIDR"
+                        else -> "DOMAIN"
+                    }
                     val ruleTarget = if (isIp && !targetHost.contains("/")) {
                         if (targetHost.contains(":")) "$targetHost/128" else "$targetHost/32"
                     } else {
                         targetHost
                     }
+                    val ruleSuffix = if (isIp) ",no-resolve" else ""
 
                     FlowRow(
                         modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 14.dp),
@@ -270,18 +286,25 @@ fun RequestDetailScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         SurgePillButton(
-                            text = "一键直连",
+                            text = "直连",
                             tint = MaterialTheme.colorScheme.secondary,
-                            onClick = { onAddQuickRule("$ruleType,$ruleTarget,DIRECT") },
+                            onClick = { onAddQuickRule("$ruleType,$ruleTarget,DIRECT$ruleSuffix") },
                         )
                         SurgePillButton(
-                            text = "一键代理",
-                            onClick = { onAddQuickRule("$ruleType,$ruleTarget,PROXY") },
-                        )
-                        SurgePillButton(
-                            text = "一键拒绝",
+                            text = "静默拒绝",
                             tint = MaterialTheme.colorScheme.error,
-                            onClick = { onAddQuickRule("$ruleType,$ruleTarget,REJECT") },
+                            onClick = { onAddQuickRule("$ruleType,$ruleTarget,REJECT-DROP$ruleSuffix") },
+                        )
+                        if (firstProxyGroup != null) {
+                            SurgePillButton(
+                                text = firstProxyGroup,
+                                onClick = { onAddQuickRule("$ruleType,$ruleTarget,$firstProxyGroup$ruleSuffix") },
+                            )
+                        }
+                        SurgePillButton(
+                            text = "快捷添加规则…",
+                            icon = Icons.AutoMirrored.Outlined.Rule,
+                            onClick = { quickRuleOpen = true },
                         )
                     }
                 }
@@ -387,6 +410,28 @@ fun RequestDetailScreen(
                 }
             }
         }
+    }
+
+    if (quickRuleOpen) {
+        val suggested = when {
+            record.exitNode.equals("REJECT", ignoreCase = true) -> "REJECT-DROP"
+            record.isReject -> "DIRECT"
+            else -> "REJECT-DROP"
+        }
+        QuickAddRuleSheet(
+            target = QuickRuleTargetContext(
+                host = record.sniffHost?.takeIf { it.isNotBlank() } ?: record.host?.takeIf { it.isNotBlank() },
+                ip = record.destinationIp,
+                process = record.process,
+                suggestedPolicy = suggested,
+            ),
+            availableTargets = availableTargets,
+            mitmEnabled = mitmEnabled,
+            onDismiss = { quickRuleOpen = false },
+            onAddPermanentRule = onAddQuickRule,
+            onAddTemporaryRule = onAddTemporaryRule,
+            onBypassApp = onBypassApp,
+        )
     }
 }
 

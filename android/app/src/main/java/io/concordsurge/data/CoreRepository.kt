@@ -12,9 +12,11 @@ import io.concordsurge.core.ipc.CoreIpcService
 import io.concordsurge.shared.ipc.ICoreCallback
 import io.concordsurge.shared.ipc.ICoreService
 import io.concordsurge.shared.ipc.LargeText
+import io.concordsurge.shared.model.ControllerState
 import io.concordsurge.shared.model.CoreStatus
 import io.concordsurge.shared.model.CoreWarning
 import io.concordsurge.shared.model.DecodeLinksResult
+import io.concordsurge.shared.model.DnsConfigState
 import io.concordsurge.shared.model.DnsFilterMode
 import io.concordsurge.shared.model.DnsMode
 import io.concordsurge.shared.model.DnsPage
@@ -39,9 +41,12 @@ import io.concordsurge.shared.model.NodeEditData
 import io.concordsurge.shared.model.NodeReferences
 import io.concordsurge.shared.model.OperationResult
 import io.concordsurge.shared.model.PerAppConfig
+import io.concordsurge.shared.model.PolicyStatsSnapshot
 import io.concordsurge.shared.model.ProfileListResult
 import io.concordsurge.shared.model.ProfileMeta
 import io.concordsurge.shared.model.ProviderListResult
+import io.concordsurge.shared.model.ProxyGroupDraft
+import io.concordsurge.shared.model.ProxyGroupEditData
 import io.concordsurge.shared.model.ProxyMode
 import io.concordsurge.shared.model.ProxyOverview
 import io.concordsurge.shared.model.RequestFilterMode
@@ -51,6 +56,9 @@ import io.concordsurge.shared.model.RpcCallResult
 import io.concordsurge.shared.model.RulesOverview
 import io.concordsurge.shared.model.SettingsState
 import io.concordsurge.shared.model.SharedJson
+import io.concordsurge.shared.model.TailscaleConfig
+import io.concordsurge.shared.model.TailscaleOverview
+import io.concordsurge.shared.model.TailscalePingResult
 import io.concordsurge.shared.model.ThemeMode
 import io.concordsurge.shared.model.TrafficSnapshot
 import io.concordsurge.shared.model.VpnRunState
@@ -450,6 +458,25 @@ class CoreRepository(private val appContext: Context) {
         decodeOpResult(runCatching { service?.encodeNodeLinkJson(nodeName) }.getOrNull())
     }
 
+    suspend fun getProxyGroupEditData(groupName: String?): ProxyGroupEditData = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.getProxyGroupEditDataJson(groupName.orEmpty())?.value }.getOrNull()
+            ?: return@withContext ProxyGroupEditData(yamlParseError = NOT_CONNECTED)
+        runCatching { codec.decodeFromString<ProxyGroupEditData>(raw) }
+            .getOrElse { ProxyGroupEditData(yamlParseError = it.message ?: "解码失败") }
+    }
+
+    suspend fun upsertProxyGroup(originalName: String?, draft: ProxyGroupDraft): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(
+            runCatching {
+                service?.upsertProxyGroupJson(originalName.orEmpty(), LargeText(codec.encodeToString(draft)))
+            }.getOrNull(),
+        )
+    }
+
+    suspend fun deleteProxyGroup(groupName: String): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.deleteProxyGroupJson(groupName) }.getOrNull())
+    }
+
     // ---- Rules ----
 
     suspend fun fetchRulesOverview(): RulesOverview = withContext(Dispatchers.IO) {
@@ -495,6 +522,14 @@ class CoreRepository(private val appContext: Context) {
         runCatching { codec.decodeFromString<CoreStatus>(raw) }.getOrNull()?.also {
             _status.value = it
         }
+    }
+
+    suspend fun addTemporaryRule(ruleLine: String): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.addTemporaryRuleJson(ruleLine) }.getOrNull())
+    }
+
+    suspend fun bypassAppInPerApp(packageName: String): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.bypassAppInPerAppJson(packageName) }.getOrNull())
     }
 
     suspend fun getMitmConfig(): MitmConfigState = withContext(Dispatchers.IO) {
@@ -872,6 +907,89 @@ class CoreRepository(private val appContext: Context) {
     suspend fun clearLogs() = withContext(Dispatchers.IO) {
         runCatching { service?.clearLogs() }
         Unit
+    }
+
+    suspend fun fetchPolicyStats(): PolicyStatsSnapshot? = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.getPolicyStatsJson()?.value }.getOrNull() ?: return@withContext null
+        runCatching { codec.decodeFromString<PolicyStatsSnapshot>(raw) }.getOrNull()
+    }
+
+    suspend fun resetPolicyStats() = withContext(Dispatchers.IO) {
+        runCatching { service?.resetPolicyStats() }
+        Unit
+    }
+
+    // ---- Remote HTTP / MCP Controller ----
+
+    suspend fun fetchControllerState(): ControllerState? = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.getControllerStateJson() }.getOrNull() ?: return@withContext null
+        runCatching { codec.decodeFromString<ControllerState>(raw) }.getOrNull()
+    }
+
+    suspend fun updateControllerConfig(
+        enabled: Boolean? = null,
+        bindAddress: String? = null,
+        port: Int? = null,
+        keepAliveInBackground: Boolean? = null,
+    ): Result<ControllerState> = withContext(Dispatchers.IO) {
+        val patch = buildJsonObject {
+            enabled?.let { put("enabled", it) }
+            bindAddress?.let { put("bindAddress", it) }
+            port?.let { put("port", it) }
+            keepAliveInBackground?.let { put("keepAliveInBackground", it) }
+        }
+        val raw = runCatching { service?.updateControllerConfigJson(patch.toString()) }.getOrNull()
+            ?: return@withContext Result.failure(IllegalStateException(NOT_CONNECTED))
+        runCatching { codec.decodeFromString<ControllerState>(raw) }
+    }
+
+    suspend fun regenerateControllerToken(): Result<ControllerState> = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.regenerateControllerTokenJson() }.getOrNull()
+            ?: return@withContext Result.failure(IllegalStateException(NOT_CONNECTED))
+        runCatching { codec.decodeFromString<ControllerState>(raw) }
+    }
+
+    // ---- DNS Full Config Editor ----
+
+    suspend fun fetchDnsConfig(): DnsConfigState = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.getDnsConfigJson()?.value }.getOrNull()
+            ?: return@withContext DnsConfigState(yamlParseError = NOT_CONNECTED)
+        runCatching { codec.decodeFromString<DnsConfigState>(raw) }
+            .getOrElse { DnsConfigState(yamlParseError = it.message ?: "解码失败") }
+    }
+
+    suspend fun saveDnsConfig(config: DnsConfigState): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(
+            runCatching { service?.updateDnsConfigJson(LargeText(codec.encodeToString(config))) }.getOrNull(),
+        )
+    }
+
+    // ---- Tailscale ----
+
+    suspend fun fetchTailscaleOverview(): TailscaleOverview? = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.getTailscaleOverviewJson()?.value }.getOrNull() ?: return@withContext null
+        runCatching { codec.decodeFromString<TailscaleOverview>(raw) }.getOrNull()
+    }
+
+    suspend fun updateTailscaleConfig(config: TailscaleConfig): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(
+            runCatching { service?.updateTailscaleConfigJson(LargeText(codec.encodeToString(config))) }.getOrNull(),
+        )
+    }
+
+    suspend fun tailscaleLogin(): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.tailscaleLoginJson() }.getOrNull())
+    }
+
+    suspend fun tailscaleLogout(): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.tailscaleLogoutJson() }.getOrNull())
+    }
+
+    suspend fun tailscalePing(addr: String, timeoutMs: Int = 5_000): TailscalePingResult = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.tailscalePingJson(addr, timeoutMs) }.getOrNull()
+            ?: return@withContext TailscalePingResult(ok = false, addr = addr, error = NOT_CONNECTED)
+        runCatching { codec.decodeFromString<TailscalePingResult>(raw) }
+            .getOrElse { TailscalePingResult(ok = false, addr = addr, error = it.message ?: "解码失败") }
     }
 
     private companion object {

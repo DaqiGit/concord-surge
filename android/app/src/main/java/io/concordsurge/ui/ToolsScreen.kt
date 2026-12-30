@@ -11,25 +11,36 @@ import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.FolderCopy
+import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.MonitorHeart
 import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.QueryStats
 import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.TravelExplore
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.concordsurge.shared.model.PerAppConfig
 import io.concordsurge.shared.model.PerAppMode
+import io.concordsurge.shared.model.PolicyStatsSnapshot
+import io.concordsurge.shared.model.TailscaleState
+import io.concordsurge.ui.stats.formatCompactCount
 import io.concordsurge.ui.theme.LockSlash
 import io.concordsurge.ui.theme.SurgePalette
+import kotlinx.coroutines.flow.StateFlow
 
 @Composable
 fun ToolsScreen(
     state: MainUiState,
+    policyStats: StateFlow<PolicyStatsSnapshot>,
     onOpenRequests: () -> Unit,
+    onOpenPolicyStats: () -> Unit,
     onOpenDns: () -> Unit,
     onOpenDnsProbe: () -> Unit,
+    onOpenTailscale: () -> Unit,
     onOpenLogs: () -> Unit,
     onOpenMitmManager: () -> Unit,
     onOpenModulesManager: () -> Unit,
@@ -39,6 +50,7 @@ fun ToolsScreen(
     onOpenPerAppProxy: () -> Unit,
     onOpenEditor: () -> Unit,
 ) {
+    val stats by policyStats.collectAsStateWithLifecycle()
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = ListBottomPadding),
@@ -54,10 +66,29 @@ fun ToolsScreen(
                     onClick = onOpenRequests,
                 )
                 SurgeGroupedRow(
-                    title = "DNS 缓存与查询",
+                    title = "策略使用统计",
+                    icon = Icons.Rounded.QueryStats,
+                    iconColor = SurgePalette.coral,
+                    value = when {
+                        stats.hasActiveStorm -> "风暴 ${stats.rejectRecentMinute}/分"
+                        stats.rejectHits > 0L -> "拒绝 ${formatCompactCount(stats.rejectHits)}"
+                        stats.totalHits > 0L -> "${formatCompactCount(stats.totalHits)} 次"
+                        else -> ""
+                    },
+                    onClick = onOpenPolicyStats,
+                )
+                SurgeGroupedRow(
+                    title = "DNS 设置与查询",
                     icon = Icons.Rounded.TravelExplore,
                     iconColor = SurgePalette.blue,
                     onClick = onOpenDns,
+                )
+                SurgeGroupedRow(
+                    title = "Tailscale",
+                    icon = Icons.Rounded.Hub,
+                    iconColor = SurgePalette.sky,
+                    value = tailscaleBadge(state),
+                    onClick = onOpenTailscale,
                 )
                 SurgeGroupedRow(
                     title = "实时探测",
@@ -143,4 +174,13 @@ internal fun perAppLabel(config: PerAppConfig?): String = when (config?.mode) {
     null -> ""
     PerAppMode.ALL -> config.mode.label
     else -> "${config.mode.label} ${config.packages.size} 个"
+}
+
+internal fun tailscaleBadge(state: MainUiState): String {
+    val ov = state.tailscaleOverview ?: return ""
+    if (!ov.config.enable) return "未开启"
+    return when (ov.status.state) {
+        TailscaleState.RUNNING -> ov.status.ipv4 ?: "已连接"
+        else -> ov.status.state.label
+    }
 }

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -26,8 +27,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.QueryStats
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -54,9 +57,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.concordsurge.shared.model.PolicyStatsSnapshot
 import io.concordsurge.shared.model.ProxyMode
+import io.concordsurge.shared.model.TailscaleOverview
+import io.concordsurge.shared.model.TailscaleState
 import io.concordsurge.shared.model.TrafficSnapshot
 import io.concordsurge.shared.model.VpnRunState
+import io.concordsurge.ui.stats.formatCompactCount
 import io.concordsurge.ui.theme.SurgePalette
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.max
@@ -73,8 +80,11 @@ fun DashboardScreen(
     trafficHistory: StateFlow<List<TrafficSample>>,
     memory: StateFlow<MemoryUsage>,
     counts: StateFlow<ActivityCounts>,
+    policyStats: StateFlow<PolicyStatsSnapshot>,
     onToggleVpn: () -> Unit,
     onOpenProfilesManager: () -> Unit,
+    onOpenPolicyStats: () -> Unit,
+    onOpenTailscale: () -> Unit,
     onSelectMode: (ProxyMode) -> Unit,
     onReleaseMemory: () -> Unit,
     onClearDnsCache: () -> Unit,
@@ -158,6 +168,24 @@ fun DashboardScreen(
                         modifier = Modifier.weight(1f),
                     )
                 }
+            }
+
+            state.tailscaleOverview?.takeIf { it.config.enable }?.let { ts ->
+                item(key = "tailscale_summary") {
+                    SurgeTailscaleSummaryCard(
+                        overview = ts,
+                        dark = dark,
+                        onClick = onOpenTailscale,
+                    )
+                }
+            }
+
+            item(key = "policy_stats_summary") {
+                SurgePolicySummaryCard(
+                    policyStatsFlow = policyStats,
+                    dark = dark,
+                    onClick = onOpenPolicyStats,
+                )
             }
 
             val warnings = state.allWarnings ?: state.status.warnings
@@ -783,12 +811,82 @@ private fun CompactMemoryCard(
             )
             Spacer(Modifier.height(6.dp))
             Text(
-                text = "核心 · 界面 ${Formatters.formatKbAsMb(usage.appPssKb)}",
+                text = buildString {
+                    append("核心 · 界面 ${Formatters.formatKbAsMb(usage.appPssKb)}")
+                    usage.core.tailscaleGoBytes?.takeIf { it > 0L }?.let {
+                        append(" · TS ${Formatters.formatBytes(it)}")
+                    }
+                },
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+    }
+}
+
+@Composable
+private fun SurgeTailscaleSummaryCard(
+    overview: TailscaleOverview,
+    dark: Boolean,
+    onClick: () -> Unit,
+) {
+    val st = overview.status
+    val dotColor = when (st.state) {
+        TailscaleState.RUNNING -> SurgePalette.green
+        TailscaleState.NEEDS_LOGIN, TailscaleState.NEEDS_APPROVAL -> SurgePalette.amber
+        TailscaleState.FAILED -> MaterialTheme.colorScheme.error
+        TailscaleState.STARTING -> SurgePalette.blue
+        TailscaleState.STOPPED -> MaterialTheme.colorScheme.outline
+    }
+    SurgeHomeGlassCard(dark = dark, onClick = onClick) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                Icons.Rounded.Hub,
+                contentDescription = null,
+                tint = SurgePalette.sky,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Tailscale",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                val sub = when (st.state) {
+                    TailscaleState.RUNNING -> listOfNotNull(
+                        st.ipv4,
+                        st.tailnetName.takeIf { it.isNotBlank() },
+                        if (st.peers.isNotEmpty()) "${st.onlinePeersCount}/${st.peers.size} 在线" else null,
+                    ).joinToString(" · ").ifBlank { "已连接" }
+                    TailscaleState.NEEDS_LOGIN -> "需要浏览器登录授权"
+                    TailscaleState.NEEDS_APPROVAL -> "等待管理员批准"
+                    TailscaleState.FAILED -> st.error.ifBlank { "连接失败" }
+                    else -> st.state.label
+                }
+                Text(
+                    text = sub,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Box(Modifier.size(8.dp).background(dotColor, CircleShape))
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = st.state.label,
+                style = MaterialTheme.typography.labelMedium,
+                color = dotColor,
+                fontWeight = FontWeight.SemiBold,
+            )
+            SurgeChevron()
         }
     }
 }
@@ -846,6 +944,145 @@ private fun CompactDnsCard(
                 overflow = TextOverflow.Ellipsis,
             )
         }
+    }
+}
+
+@Composable
+private fun SurgePolicySummaryCard(
+    policyStatsFlow: StateFlow<PolicyStatsSnapshot>,
+    dark: Boolean,
+    onClick: () -> Unit,
+) {
+    val stats by policyStatsFlow.collectAsStateWithLifecycle()
+    val total = stats.totalHits.coerceAtLeast(1L)
+    val proxyRatio = stats.proxyHits.toFloat() / total.toFloat()
+    val directRatio = stats.directHits.toFloat() / total.toFloat()
+    val rejectRatio = stats.rejectHits.toFloat() / total.toFloat()
+    val activeStorm = stats.storms.firstOrNull { it.severity == "high" || it.severity == "medium" }
+
+    SurgeHomeGlassCard(dark = dark, onClick = onClick) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.QueryStats,
+                    contentDescription = null,
+                    tint = if (activeStorm != null) MaterialTheme.colorScheme.error else SurgePalette.coral,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "策略命中",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.width(2.dp))
+                SurgeChevron()
+                Spacer(Modifier.weight(1f))
+                if (activeStorm != null) {
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.error.copy(alpha = 0.16f))
+                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = "REJECT 风暴 ${activeStorm.recentMinuteHits}/分",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                } else if (stats.rejectPeakPerMinute >= 30) {
+                    Text(
+                        text = "REJECT 峰值 ${stats.rejectPeakPerMinute}/分",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                        color = SurgePalette.amber,
+                    )
+                } else if (stats.totalHits > 0L) {
+                    Text(
+                        text = "累计 ${formatCompactCount(stats.totalHits)} 次",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            if (stats.totalHits > 0L) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    if (proxyRatio > 0f) {
+                        Box(
+                            Modifier
+                                .weight(proxyRatio.coerceAtLeast(0.02f))
+                                .fillMaxHeight()
+                                .background(SurgePalette.purple),
+                        )
+                    }
+                    if (directRatio > 0f) {
+                        Box(
+                            Modifier
+                                .weight(directRatio.coerceAtLeast(0.02f))
+                                .fillMaxHeight()
+                                .background(SurgePalette.green),
+                        )
+                    }
+                    if (rejectRatio > 0f) {
+                        Box(
+                            Modifier
+                                .weight(rejectRatio.coerceAtLeast(0.02f))
+                                .fillMaxHeight()
+                                .background(MaterialTheme.colorScheme.error),
+                        )
+                    }
+                }
+            }
+
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                PolicySummaryStat("代理", stats.proxyHits, SurgePalette.purple, Modifier.weight(1f))
+                PolicySummaryStat("直连", stats.directHits, SurgePalette.green, Modifier.weight(1f))
+                PolicySummaryStat("拒绝", stats.rejectHits, MaterialTheme.colorScheme.error, Modifier.weight(1f))
+            }
+        }
+    }
+}
+
+@Composable
+private fun PolicySummaryStat(
+    label: String,
+    count: Long,
+    dotColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Box(Modifier.size(7.dp).background(dotColor, CircleShape))
+        Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(
+            text = formatCompactCount(count),
+            style = MaterialTheme.typography.titleSmall.copy(
+                fontWeight = FontWeight.Bold,
+                fontFeatureSettings = "tnum",
+            ),
+            maxLines = 1,
+        )
     }
 }
 

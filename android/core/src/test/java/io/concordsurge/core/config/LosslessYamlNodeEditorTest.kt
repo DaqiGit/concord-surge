@@ -1,5 +1,6 @@
 package io.concordsurge.core.config
 
+import io.concordsurge.shared.model.ProxyGroupDraft
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
@@ -194,5 +195,50 @@ class LosslessYamlNodeEditorTest {
         assertEquals(listOf("US-01", "US-01 #2"), nodes.map { it.name })
         assertTrue(nodes[0].memberGroups.containsAll(listOf("PROXY", "Auto")))
         assertTrue(YamlRuleEditor.listRules(yaml).any { it.startsWith("MATCH,") })
+    }
+
+    @Test
+    fun proxyGroupCreateRenameAndDeletePropagateCleanlyAndKeepComments() {
+        // 1. Add a new url-test group
+        val (afterAdd, addedMap) = LosslessYamlNodeEditor.upsertProxyGroup(
+            yaml = sampleYaml,
+            originalName = null,
+            draft = ProxyGroupDraft(
+                name = "JP-Auto",
+                type = "url-test",
+                proxies = listOf("JP-VLESS", "HK-Snell"),
+                url = "https://www.gstatic.com/generate_204",
+                interval = 180,
+                tolerance = 50,
+            ),
+        )
+        assertEquals("JP-Auto", addedMap["name"])
+        assertEquals("url-test", addedMap["type"])
+        assertEquals(180, addedMap["interval"])
+        assertTrue(afterAdd.contains("# Top-level user comment"))
+        assertTrue("JP-Auto" in LosslessYamlNodeEditor.extractGroupNames(afterAdd))
+
+        // 2. Rename PROXY -> MainProxy and verify rule target updates
+        val editData = LosslessYamlNodeEditor.getProxyGroupEditData(afterAdd, "PROXY")
+        assertTrue(editData.found)
+        assertEquals("select", editData.type)
+        val (afterRename, _) = LosslessYamlNodeEditor.upsertProxyGroup(
+            yaml = afterAdd,
+            originalName = "PROXY",
+            draft = ProxyGroupDraft(
+                name = "MainProxy",
+                type = "select",
+                proxies = listOf("JP-Auto", "Auto", "DIRECT"),
+            ),
+        )
+        assertTrue("MainProxy" in LosslessYamlNodeEditor.extractGroupNames(afterRename))
+        assertFalse("PROXY" in LosslessYamlNodeEditor.extractGroupNames(afterRename))
+        assertTrue(YamlRuleEditor.listRules(afterRename).any { it == "MATCH,MainProxy" })
+
+        // 3. Delete Auto and verify references inside MainProxy are cleaned up
+        val afterDelete = LosslessYamlNodeEditor.deleteProxyGroup(afterRename, "Auto")
+        assertFalse("Auto" in LosslessYamlNodeEditor.extractGroupNames(afterDelete))
+        val mainAfter = LosslessYamlNodeEditor.getProxyGroupEditData(afterDelete, "MainProxy")
+        assertEquals(listOf("JP-Auto", "DIRECT"), mainAfter.proxies)
     }
 }

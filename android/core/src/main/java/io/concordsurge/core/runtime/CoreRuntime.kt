@@ -11,11 +11,18 @@ import io.concordsurge.core.config.LosslessYamlNodeEditor
 import io.concordsurge.core.config.ProfileStore
 import io.concordsurge.core.config.SubscriptionFetcher
 import io.concordsurge.core.config.YamlConfigEditor
+import io.concordsurge.core.config.YamlDnsEditor
+import io.concordsurge.core.config.YamlInternalProxyInjector
 import io.concordsurge.core.config.YamlMemoryGuard
 import io.concordsurge.core.config.YamlParseException
 import io.concordsurge.core.config.YamlRuleEditor
+import io.concordsurge.core.config.YamlTailscaleInjector
 import io.concordsurge.core.config.writeAtomically
+import io.concordsurge.core.controller.ControllerRuntime
+import io.concordsurge.core.controller.ControllerSettings
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonElement
+import io.concordsurge.core.controller.TemporaryRules
 import io.concordsurge.core.jni.ConcordNative
 import io.concordsurge.core.jni.ConcordPlatformHost
 import io.concordsurge.core.logs.LogBuffer
@@ -25,11 +32,13 @@ import io.concordsurge.core.observability.ObservabilityStore
 import io.concordsurge.core.rpc.JsonRpcClient
 import io.concordsurge.core.rpc.RpcException
 import io.concordsurge.core.rpc.StreamHandle
+import io.concordsurge.core.service.ConcordVpnService
 import io.concordsurge.core.settings.SettingsStore
 import io.concordsurge.shared.model.CoreSettings
 import io.concordsurge.shared.model.CoreStatus
 import io.concordsurge.shared.model.CoreWarning
 import io.concordsurge.shared.model.DecodeLinksResult
+import io.concordsurge.shared.model.DnsConfigState
 import io.concordsurge.shared.model.DnsMode
 import io.concordsurge.shared.model.EngineInfo
 import io.concordsurge.shared.model.EngineListener
@@ -45,17 +54,25 @@ import io.concordsurge.shared.model.NodeEditData
 import io.concordsurge.shared.model.NodeReferences
 import io.concordsurge.shared.model.OperationResult
 import io.concordsurge.shared.model.PerAppConfig
+import io.concordsurge.shared.model.PerAppMode
+import io.concordsurge.shared.model.PolicyStatsSnapshot
 import io.concordsurge.shared.model.ProfileItem
 import io.concordsurge.shared.model.ProfileListResult
 import io.concordsurge.shared.model.ProfileMeta
 import io.concordsurge.shared.model.ProviderListResult
 import io.concordsurge.shared.model.ProviderType
+import io.concordsurge.shared.model.ProxyGroupDraft
+import io.concordsurge.shared.model.ProxyGroupEditData
 import io.concordsurge.shared.model.ProxyMode
 import io.concordsurge.shared.model.ProxyOverview
 import io.concordsurge.shared.model.RpcCallResult
 import io.concordsurge.shared.model.RulesOverview
 import io.concordsurge.shared.model.SettingsState
 import io.concordsurge.shared.model.SubscriptionUsage
+import io.concordsurge.shared.model.TailscaleConfig
+import io.concordsurge.shared.model.TailscaleOverview
+import io.concordsurge.shared.model.TailscalePingResult
+import io.concordsurge.shared.model.TailscaleStatus
 import io.concordsurge.shared.model.ThemeMode
 import io.concordsurge.shared.model.TrafficSnapshot
 import io.concordsurge.shared.model.VpnRunState
@@ -87,6 +104,9 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import java.io.File
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -119,6 +139,12 @@ object CoreRuntime {
 
     @Volatile
     private var configRunning = false
+
+    @Volatile
+    private var internalHttpPort: Int = 0
+
+    @Volatile
+    private var internalHttpFaulted: Boolean = false
 
     private var baselineRssBytes = 0L
     private val uiVisible = AtomicBoolean(false)
@@ -153,6 +179,9 @@ object CoreRuntime {
     @Volatile
     private var engineStream: StreamHandle? = null
 
+    @Volatile
+    private var meshStream: StreamHandle? = null
+
     /** What the configuration in force asks to listen on. */
     @Volatile
     private var configuredListeners: List<EngineListener> = emptyList()
@@ -182,6 +211,9 @@ object CoreRuntime {
     private val _counts = MutableStateFlow(ObservabilityStore.Counts(0, 0, 0))
     val counts: StateFlow<ObservabilityStore.Counts> = _counts.asStateFlow()
 
+    private val _tailscaleStatus = MutableStateFlow(TailscaleStatus())
+    val tailscaleStatus: StateFlow<TailscaleStatus> = _tailscaleStatus.asStateFlow()
+
     fun attachContext(context: Context) {
         if (appContext == null) {
             val app = context.applicationContext
@@ -191,6 +223,7 @@ object CoreRuntime {
             observability.setLimits(settings.maxRequests, settings.maxDns)
             _status.update { it.copy(profileName = getProfileMeta().name, mitmCapture = settings.mitmCapture) }
             MemoryPressureMonitor.start(app, scope)
+            io.concordsurge.core.controller.ControllerRuntime.attach(app)
         }
     }
 
@@ -311,7 +344,7 @@ object CoreRuntime {
         require(cleanUrl.isNotEmpty()) { "订阅地址不能为空" }
         // Downloads can take a minute. Holding the lifecycle lock would block starting and
         // stopping the VPN for as long.
-        val downloaded = SubscriptionFetcher.download(cleanUrl, userAgent())
+        val downloaded = downloadThroughActiveProxy(cleanUrl, userAgent())
         return lifecycleMutex.withLock {
             val finalYaml = resolveSubscriptionYamlLocked(ensureReadyLocked(), downloaded.body)
             val derivedName = name.trim().ifEmpty {
@@ -326,7 +359,7 @@ object CoreRuntime {
         val url = requireNotNull(findProfile(profileId).sourceUrl?.takeIf { it.isNotBlank() }) {
             "该配置没有绑定远程订阅地址"
         }
-        val downloaded = SubscriptionFetcher.download(url, userAgent())
+        val downloaded = downloadThroughActiveProxy(url, userAgent())
         return lifecycleMutex.withLock {
             val finalYaml = resolveSubscriptionYamlLocked(ensureReadyLocked(), downloaded.body)
             // Look it up again: it may have been switched, renamed or deleted during the download.
@@ -576,6 +609,45 @@ object CoreRuntime {
         validateAndApplyConfigLocked(active, updatedYaml, "已删除节点「$nodeName」")
     }
 
+    fun getProxyGroupEditData(groupName: String?): ProxyGroupEditData = try {
+        LosslessYamlNodeEditor.getProxyGroupEditData(readActiveProfileYaml(), groupName)
+    } catch (e: YamlParseException) {
+        ProxyGroupEditData(yamlParseError = e.message)
+    }
+
+    suspend fun upsertProxyGroup(originalName: String?, draftJson: String): OperationResult = lifecycleMutex.withLock {
+        val store = requireProfileStore()
+        val active = store.activeProfile()
+        val currentYaml = store.readYaml(active.id)
+        val draft = try {
+            json.decodeFromString<ProxyGroupDraft>(draftJson)
+        } catch (t: Throwable) {
+            return@withLock OperationResult(ok = false, message = "策略组数据格式无效：${t.message}")
+        }
+        val (updatedYaml, updatedGroup) = try {
+            LosslessYamlNodeEditor.upsertProxyGroup(
+                yaml = currentYaml,
+                originalName = originalName?.takeIf { it.isNotBlank() },
+                draft = draft,
+            )
+        } catch (t: Throwable) {
+            return@withLock OperationResult(ok = false, message = t.message ?: "策略组保存失败")
+        }
+        validateAndApplyConfigLocked(active, updatedYaml, "策略组「${updatedGroup["name"]}」已保存并生效")
+    }
+
+    suspend fun deleteProxyGroup(groupName: String): OperationResult = lifecycleMutex.withLock {
+        val store = requireProfileStore()
+        val active = store.activeProfile()
+        val currentYaml = store.readYaml(active.id)
+        val updatedYaml = try {
+            LosslessYamlNodeEditor.deleteProxyGroup(currentYaml, groupName)
+        } catch (t: Throwable) {
+            return@withLock OperationResult(ok = false, message = t.message ?: "删除策略组失败")
+        }
+        validateAndApplyConfigLocked(active, updatedYaml, "已删除策略组「$groupName」")
+    }
+
     suspend fun decodeShareLinks(lines: List<String>): DecodeLinksResult {
         val clean = lines.map { it.trim() }.filter { it.isNotEmpty() }
         if (clean.isEmpty()) {
@@ -657,7 +729,12 @@ object CoreRuntime {
     suspend fun getRulesOverview(): RulesOverview {
         val client = readyClient()
         val ruleListObj = runCatching { client.call("rule.list", JsonObject(emptyMap())).jsonObject }.getOrNull()
-        return ProxyRpcParser.parseRulesOverview(ruleListObj, readActiveProfileYaml())
+        val parsed = ProxyRpcParser.parseRulesOverview(ruleListObj, readActiveProfileYaml())
+        return if (settings().tailscale.enable && YamlTailscaleInjector.BUILTIN_POLICY_NAME !in parsed.availableTargets) {
+            parsed.copy(availableTargets = parsed.availableTargets + YamlTailscaleInjector.BUILTIN_POLICY_NAME)
+        } else {
+            parsed
+        }
     }
 
     /** [baseDigest] is the `rulesDigest` of the overview the edit started from. */
@@ -717,6 +794,63 @@ object CoreRuntime {
 
     suspend fun prependRuleAndApply(ruleLine: String): CoreStatus =
         editActiveProfile { YamlConfigEditor.prependRuleToYaml(it, ruleLine) }
+
+    suspend fun addTemporaryRule(ruleLine: String): OperationResult {
+        val normalized = TemporaryRules.normalize(ruleLine)
+        val currentObj = callCoreRpc("rule.temporary", requireConfig = true) as? JsonObject
+        val current = (currentObj?.get("rules") as? JsonArray)
+            ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+            .orEmpty()
+        val edited = TemporaryRules.add(current, listOf(normalized), null)
+        callCoreRpc(
+            "rule.setTemporary",
+            buildJsonObject {
+                put("rules", buildJsonArray { edited.forEach { add(JsonPrimitive(it)) } })
+            },
+            requireConfig = true,
+        )
+        return OperationResult(ok = true, message = "已添加临时规则（立即生效）：$normalized")
+    }
+
+    fun bypassAppInPerApp(packageName: String): OperationResult {
+        val pkg = packageName.trim()
+        if (pkg.isEmpty()) {
+            return OperationResult(ok = false, message = "应用包名不能为空")
+        }
+        val current = settings().perApp
+        val updated = when (current.mode) {
+            PerAppMode.ALL -> PerAppConfig(
+                mode = PerAppMode.BYPASS_SELECTED,
+                packages = listOf(pkg),
+            )
+
+            PerAppMode.BYPASS_SELECTED -> {
+                if (pkg in current.packages) {
+                    return OperationResult(ok = true, message = "$pkg 已在分应用绕过列表中")
+                }
+                current.copy(packages = (current.packages + pkg).distinct())
+            }
+
+            PerAppMode.ONLY_SELECTED -> {
+                if (pkg !in current.packages) {
+                    return OperationResult(ok = true, message = "$pkg 当前未在代理白名单中")
+                }
+                val remaining = current.packages.filterNot { it == pkg }
+                if (remaining.isEmpty()) {
+                    return OperationResult(
+                        ok = false,
+                        message = "当前为「仅代理所选」且仅剩此应用，无法移除，请先在分应用代理中调整",
+                    )
+                }
+                current.copy(packages = remaining)
+            }
+        }
+        savePerAppConfig(updated)
+        val service = ConcordVpnService.current?.takeIf { it.wantsVpn }
+        service?.reloadTunnel()
+        val suffix = if (service != null) "，正在重建 VPN" else "，下次启动 VPN 时生效"
+        return OperationResult(ok = true, message = "已将 $pkg 加入分应用绕过$suffix")
+    }
 
     suspend fun updateMitmConfigAndApply(
         enable: Boolean,
@@ -785,7 +919,7 @@ object CoreRuntime {
         require(trimmedUrl.startsWith("http://", true) || trimmedUrl.startsWith("https://", true)) {
             "请输入有效的 http/https 模块链接"
         }
-        val download = SubscriptionFetcher.download(trimmedUrl, "Surge/5")
+        val download = downloadThroughActiveProxy(trimmedUrl, "Surge/5", isModule = true)
         val fallbackName = trimmedUrl.substringBefore('?').substringBefore('#')
             .substringAfterLast('/')
             .removeSuffix(".sgmodule")
@@ -859,7 +993,7 @@ object CoreRuntime {
         val item = overview.modules.firstOrNull { it.name == name }
             ?: return@withContext OperationResult(ok = false, message = "未找到模块「$name」")
         if (item.sourceUrl.isNotBlank()) {
-            val download = SubscriptionFetcher.download(item.sourceUrl, "Surge/5")
+            val download = downloadThroughActiveProxy(item.sourceUrl, "Surge/5", isModule = true)
             if (item.path.isNotBlank()) {
                 val targetFile = File(mitmDir(), item.path)
                 targetFile.parentFile?.mkdirs()
@@ -1243,6 +1377,188 @@ object CoreRuntime {
         OperationResult(ok = true, message = "DNS 模式已切换为 ${mode.label}", warnings = warnings)
     }
 
+    fun getDnsConfig(): DnsConfigState = YamlDnsEditor.readDnsConfig(readActiveProfileYaml())
+
+    suspend fun updateDnsConfigAndApply(config: DnsConfigState): OperationResult = lifecycleMutex.withLock {
+        val active = requireProfileStore().activeProfile()
+        val currentYaml = requireProfileStore().readYaml(active.id)
+        val updated = YamlDnsEditor.updateDnsConfigInYaml(currentYaml, config)
+        val warnings = commitProfileLocked(active, updated)
+        OperationResult(ok = true, message = "DNS 配置已保存并生效", warnings = warnings)
+    }
+
+    // ---- Tailscale (Concord mesh.tailscale) ----
+
+    suspend fun getTailscaleOverview(): TailscaleOverview {
+        val cfg = settings().tailscale
+        val ctrlCfg = ControllerSettings.get(requireContext())
+        val effective = YamlTailscaleInjector.effectiveInboundPorts(cfg, ctrlCfg)
+        val client = runCatching { readyClient() }.getOrNull()
+        val goBytes = client?.let { c ->
+            runCatching {
+                (c.call("core.stats", JsonObject(emptyMap())).jsonObject["tailscale"] as? JsonObject)
+                    ?.get("goBytes")?.jsonPrimitive?.longOrNull
+            }.getOrNull()
+        }
+        val status = if (client != null) {
+            runCatching {
+                val obj = client.call(
+                    "mesh.status",
+                    buildJsonObject { put("network", "tailscale") },
+                ).jsonObject
+                MeshStatusParser.parseStatus(
+                    obj = obj,
+                    enabled = cfg.enable,
+                    effectiveInboundTcpPorts = effective.tcp,
+                    effectiveInboundUdpPorts = effective.udp,
+                    controllerExposed = effective.controllerExposed,
+                    goMemoryBytes = goBytes,
+                ).also(::publishTailscaleStatus)
+            }.getOrElse { _tailscaleStatus.value }
+        } else {
+            _tailscaleStatus.value.copy(
+                enabled = cfg.enable,
+                effectiveInboundTcpPorts = effective.tcp,
+                effectiveInboundUdpPorts = effective.udp,
+                controllerExposed = effective.controllerExposed,
+                goMemoryBytes = goBytes,
+            )
+        }
+
+        val dialerTargets = runCatching {
+            val root = LosslessYamlNodeEditor.parseRootMapStrict(readActiveProfileYaml())
+            val groups = (root["proxy-groups"] as? List<*>)
+                ?.mapNotNull { (it as? Map<*, *>)?.get("name")?.toString()?.trim()?.takeIf(String::isNotEmpty) }
+                .orEmpty()
+            val nodes = (root["proxies"] as? List<*>)
+                ?.mapNotNull { (it as? Map<*, *>)?.get("name")?.toString()?.trim()?.takeIf(String::isNotEmpty) }
+                .orEmpty()
+            (groups + nodes).distinct().filterNot { it.equals(YamlTailscaleInjector.BUILTIN_POLICY_NAME, ignoreCase = true) }
+        }.getOrDefault(emptyList())
+
+        return TailscaleOverview(
+            config = cfg,
+            status = status,
+            availableDialerProxies = dialerTargets,
+            controllerPort = ctrlCfg.port,
+            controllerLanEnabled = ctrlCfg.enabled && ctrlCfg.isLan,
+        )
+    }
+
+    suspend fun updateTailscaleConfig(config: TailscaleConfig): OperationResult = lifecycleMutex.withLock {
+        YamlTailscaleInjector.validate(config)
+        val previous = settings().tailscale
+        requireSettingsStore().update { it.copy(tailscale = config) }
+        val warnings = try {
+            val client = ensureReadyLocked(requireConfig = false)
+            val w = reapplyActiveLocked(client)
+            runCatching { ensureMeshWatchLocked(client) }
+            runCatching { refreshTailscaleStatusLocked(client) }
+            w
+        } catch (t: Throwable) {
+            requireSettingsStore().update { it.copy(tailscale = previous) }
+            throw t
+        }
+        val msg = when {
+            !previous.enable && config.enable ->
+                if (_status.value.state == VpnRunState.RUNNING || _status.value.localProxy == VpnRunState.RUNNING) {
+                    "Tailscale 已启用，正在连接"
+                } else {
+                    "Tailscale 已启用，启动 VPN 或本地代理后将自动连接"
+                }
+            previous.enable && !config.enable -> "Tailscale 已关闭"
+            else -> "Tailscale 配置已更新并生效"
+        }
+        OperationResult(ok = true, message = msg, warnings = warnings)
+    }
+
+    suspend fun tailscaleLogin(): OperationResult {
+        val client = readyClient()
+        client.call("mesh.login", buildJsonObject { put("network", "tailscale") })
+        // Give Concord a brief moment to fetch the interactive auth URL.
+        var loginUrl = ""
+        repeat(15) {
+            val st = lifecycleMutex.withLock { refreshTailscaleStatusLocked(client) }
+            if (st.loginUrl.isNotBlank()) {
+                loginUrl = st.loginUrl
+                return@repeat
+            }
+            if (st.loginError.isNotBlank()) {
+                return OperationResult(ok = false, message = "获取 Tailscale 登录链接失败：${st.loginError}")
+            }
+            delay(200L)
+        }
+        return OperationResult(
+            ok = true,
+            message = if (loginUrl.isNotBlank()) "已获取 Tailscale 登录链接" else "正在获取 Tailscale 登录链接…",
+            data = loginUrl.takeIf { it.isNotBlank() },
+        )
+    }
+
+    suspend fun tailscaleLogout(): OperationResult {
+        val client = readyClient()
+        client.call("mesh.logout", buildJsonObject { put("network", "tailscale") })
+        lifecycleMutex.withLock { runCatching { refreshTailscaleStatusLocked(client) } }
+        return OperationResult(ok = true, message = "已退出 Tailscale 登录")
+    }
+
+    suspend fun tailscalePing(addr: String, timeoutMs: Int = 5_000): TailscalePingResult {
+        val cleanAddr = addr.trim()
+        if (cleanAddr.isEmpty()) return TailscalePingResult(ok = false, error = "目标地址不能为空")
+        val clamped = timeoutMs.coerceIn(500, 30_000)
+        return try {
+            val client = readyClient()
+            val reply = client.call(
+                "mesh.ping",
+                buildJsonObject {
+                    put("network", "tailscale")
+                    put("addr", cleanAddr)
+                    put("timeoutMs", clamped)
+                },
+                timeoutMs = clamped + 5_000L,
+            ).jsonObject
+            MeshStatusParser.parsePing(cleanAddr, reply)
+        } catch (t: Throwable) {
+            TailscalePingResult(ok = false, addr = cleanAddr, error = t.message ?: "Ping 失败")
+        }
+    }
+
+    /** Re-applies `tailscaleInbound` when controller bind/port/enabled changes while Tailscale is enabled. */
+    internal fun onControllerConfigChangedAsync() {
+        val ts = settings().tailscale
+        if (!ts.enable || !ts.exposeControllerPort) return
+        scope.launch {
+            lifecycleMutex.withLock {
+                val client = rpc?.takeIf { it.isOpen() && initialized.get() && configRunning } ?: return@withLock
+                runCatching { reapplyActiveLocked(client) }
+                    .onFailure { Log.w(TAG, "Re-applying tailscaleInbound after controller change failed: ${it.message}") }
+                runCatching { refreshTailscaleStatusLocked(client) }
+            }
+        }
+    }
+
+    private suspend fun refreshTailscaleStatusLocked(client: JsonRpcClient): TailscaleStatus {
+        val cfg = settings().tailscale
+        val effective = YamlTailscaleInjector.effectiveInboundPorts(cfg, ControllerSettings.get(requireContext()))
+        val obj = client.call("mesh.status", buildJsonObject { put("network", "tailscale") }).jsonObject
+        return MeshStatusParser.parseStatus(
+            obj = obj,
+            enabled = cfg.enable,
+            effectiveInboundTcpPorts = effective.tcp,
+            effectiveInboundUdpPorts = effective.udp,
+            controllerExposed = effective.controllerExposed,
+            goMemoryBytes = _tailscaleStatus.value.goMemoryBytes,
+        ).also(::publishTailscaleStatus)
+    }
+
+    private fun publishTailscaleStatus(next: TailscaleStatus) {
+        val prev = _tailscaleStatus.value
+        _tailscaleStatus.value = next
+        if (prev.tailscaleIps != next.tailscaleIps || prev.controllerExposed != next.controllerExposed || prev.state != next.state) {
+            ControllerRuntime.refreshAddresses()
+        }
+    }
+
     suspend fun resetTraffic(): OperationResult {
         readyClient().call("traffic.reset")
         _traffic.value = TrafficSnapshot(timestampMs = System.currentTimeMillis())
@@ -1250,6 +1566,10 @@ object CoreRuntime {
     }
 
     fun clearHistory() = updateCounts(observability.clearHistory())
+
+    fun getPolicyStatsSnapshot(): PolicyStatsSnapshot = observability.policyStatsSnapshot()
+
+    fun resetPolicyStats() = updateCounts(observability.resetPolicyStats())
 
     /** The log is always recorded; the open log page also gets the debug lines. */
     fun setLogWatch(enabled: Boolean) {
@@ -1295,6 +1615,94 @@ object CoreRuntime {
         val changed = uiVisible.getAndSet(visible) != visible
         if (!changed) return
         syncWatchesAsync(releaseMemory = !visible)
+        io.concordsurge.core.controller.ControllerRuntime.onUiVisibilityChanged(visible)
+    }
+
+    internal fun isUiVisibleNow(): Boolean = uiVisible.get()
+
+    internal fun coreStateLabel(): String = when {
+        configRunning -> "configured"
+        initialized.get() -> "initialized"
+        startedCore.get() -> "started"
+        else -> "stopped"
+    }
+
+    /** Direct typed RPC call for the in-process HTTP/MCP controller. */
+    internal suspend fun callCoreRpc(
+        method: String,
+        params: JsonElement? = null,
+        timeoutMs: Long = 15_000L,
+        requireConfig: Boolean = true,
+    ): JsonElement {
+        val client = lifecycleMutex.withLock { ensureReadyLocked(requireConfig = requireConfig) }
+        return client.call(method, params, timeoutMs)
+    }
+
+    internal fun persistActiveSelection(groupName: String, proxyName: String) {
+        val activeId = requireProfileStore().activeProfile().id
+        requireProfileStore().saveSelection(activeId, groupName, proxyName)
+    }
+
+    /** Validates arbitrary YAML text via `config.validate` without saving or applying it. */
+    internal suspend fun validateConfigText(content: String): JsonObject {
+        val client = lifecycleMutex.withLock { ensureReadyLocked(requireConfig = false) }
+        val tmpFile = File.createTempFile("validate-ctrl-", ".yaml", tmpDir())
+        return try {
+            tmpFile.writeText(content)
+            client.call(
+                "config.validate",
+                buildJsonObject { put("profile", buildJsonObject { put("path", tmpFile.absolutePath) }) },
+            ).jsonObject
+        } finally {
+            runCatching { tmpFile.delete() }
+        }
+    }
+
+    /** Re-applies the active profile without re-downloading it. */
+    internal suspend fun reloadActiveProfile(): List<CoreWarning> = lifecycleMutex.withLock {
+        val client = ensureReadyLocked(requireConfig = false)
+        reapplyActiveLocked(client)
+    }
+
+    /** Adds a profile from URL or YAML content, optionally activating it right away. */
+    internal suspend fun addProfile(
+        label: String?,
+        url: String?,
+        content: String?,
+        activate: Boolean,
+    ): Pair<ProfileItem, List<CoreWarning>> {
+        val cleanUrl = url?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanContent = content?.takeIf { it.isNotBlank() }
+        require((cleanUrl != null) != (cleanContent != null)) { "必须且只能提供 url 或 content 其中之一" }
+        val downloaded = if (cleanUrl != null) downloadThroughActiveProxy(cleanUrl, userAgent()) else null
+        return lifecycleMutex.withLock {
+            val client = ensureReadyLocked(requireConfig = false)
+            val yaml = if (downloaded != null) {
+                resolveSubscriptionYamlLocked(client, downloaded.body)
+            } else {
+                cleanContent!!
+            }
+            requireValidLocked(client, yaml)
+            val derivedName = label?.trim()?.takeIf { it.isNotEmpty() } ?: if (cleanUrl != null) {
+                runCatching { java.net.URL(cleanUrl).host.ifBlank { "订阅配置" } }.getOrDefault("订阅配置")
+            } else {
+                "导入配置.yaml"
+            }
+            val warnings = if (activate) {
+                applyProfileLocked(client, profileId = null, rawYaml = yaml, profileName = derivedName)
+            } else {
+                emptyList()
+            }
+            val created = requireProfileStore().createProfile(
+                name = derivedName,
+                yamlContent = yaml,
+                sourceUrl = cleanUrl,
+                activate = activate,
+                subscription = downloaded?.usage,
+            )
+            inspectProfileLocked(client, created.id, yaml)
+            created to warnings
+        }
     }
 
     private fun syncWatchesAsync(releaseMemory: Boolean = false) {
@@ -1318,7 +1726,37 @@ object CoreRuntime {
         ensureConnectionWatchLocked(client, counters = uiVisible.get())
         ensureTrafficWatchLocked(client)
         ensureLogWatchLocked(client)
+        ensureMeshWatchLocked(client)
         if (engineStream == null && configRunning) refreshEngineLocked(client)
+    }
+
+    private suspend fun ensureMeshWatchLocked(client: JsonRpcClient) {
+        if (meshStream != null) return
+        fun publish(elem: JsonElement?) {
+            val obj = elem as? JsonObject ?: return
+            val cfg = settings().tailscale
+            val effective = YamlTailscaleInjector.effectiveInboundPorts(cfg, ControllerSettings.get(requireContext()))
+            publishTailscaleStatus(
+                MeshStatusParser.parseStatus(
+                    obj = obj,
+                    enabled = cfg.enable,
+                    effectiveInboundTcpPorts = effective.tcp,
+                    effectiveInboundUdpPorts = effective.udp,
+                    controllerExposed = effective.controllerExposed,
+                    goMemoryBytes = _tailscaleStatus.value.goMemoryBytes,
+                ),
+            )
+        }
+        meshStream = client.subscribe(
+            method = "mesh.watch",
+            params = buildJsonObject { put("network", "tailscale") },
+            onSnapshot = { publish(it) },
+            onEvents = { events, _ -> publish(events.lastOrNull()) },
+            onResync = {
+                meshStream = null
+                syncWatchesAsync()
+            },
+        )
     }
 
     suspend fun getMemorySnapshot(): MemorySnapshot {
@@ -1512,9 +1950,74 @@ object CoreRuntime {
         }.onFailure { Log.w(TAG, "profile.inspect warning: ${it.message}") }
     }
 
+    /**
+     * Downloads a remote subscription or MITM module URL, routing through Concord's local loopback
+     * proxy whenever the VPN or local proxy engine is running (because Android excludes this app
+     * from its own VPN TUN). Automatically falls back to a direct connection on transport error.
+     */
+    private fun downloadThroughActiveProxy(
+        url: String,
+        userAgent: String,
+        isModule: Boolean = false,
+    ): SubscriptionFetcher.Download {
+        val proxies = activeDownloadProxies()
+        return try {
+            SubscriptionFetcher.download(url, userAgent, proxies)
+        } catch (err: IOException) {
+            if (isModule && proxies.isEmpty()) {
+                val detail = err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName
+                throw IOException("模块下载失败（$detail），若链接位于 GitHub 或海外服务器请先开启 VPN 后重试", err)
+            }
+            throw err
+        }
+    }
+
+    private fun activeDownloadProxies(): List<Proxy> {
+        val st = _status.value
+        val running = st.engine.state == "running" ||
+            st.state == VpnRunState.RUNNING ||
+            st.localProxy == VpnRunState.RUNNING
+        if (!running) return emptyList()
+        val out = mutableListOf<Proxy>()
+        val internalPort = internalHttpPort
+        if (internalPort in 1..65535 && !internalHttpFaulted) {
+            out += Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", internalPort))
+        }
+        st.engine.listeners
+            .sortedBy {
+                when (it.service.lowercase()) {
+                    "mixed" -> 0
+                    "http" -> 1
+                    "socks" -> 2
+                    else -> 3
+                }
+            }
+            .mapNotNull(EngineParser::localProxyFromListener)
+            .forEach { proxy -> if (proxy !in out) out += proxy }
+        return out
+    }
+
+    private fun ensureInternalHttpPort(): Int {
+        if (internalHttpPort !in 1..65535 || internalHttpFaulted) {
+            internalHttpPort = YamlInternalProxyInjector.pickFreeLoopbackPort()
+            internalHttpFaulted = false
+        }
+        return internalHttpPort
+    }
+
     /** A text this app cannot read goes to the core as it is: whether it loads is for the core to say. */
-    private fun guardedYaml(yaml: String): String = try {
-        YamlMemoryGuard.applyConservativeMitmLimits(yaml, YamlMemoryGuard.limitsFor(settings().memoryBudget))
+    private fun guardedYaml(
+        yaml: String,
+        includeTailscale: Boolean = false,
+        includeInternalProxy: Boolean = false,
+    ): String = try {
+        val memGuarded = YamlMemoryGuard.applyConservativeMitmLimits(yaml, YamlMemoryGuard.limitsFor(settings().memoryBudget))
+        val withTs = if (includeTailscale) YamlTailscaleInjector.applyOverlay(memGuarded, settings().tailscale) else memGuarded
+        if (includeInternalProxy) {
+            YamlInternalProxyInjector.applyOverlay(withTs, ensureInternalHttpPort())
+        } else {
+            withTs
+        }
     } catch (_: YamlParseException) {
         yaml
     }
@@ -1625,7 +2128,19 @@ object CoreRuntime {
         fun publish(event: Any?) {
             val status = event as? JsonObject ?: return
             val engine: EngineInfo = EngineParser.parseEngine(status, configuredListeners)
-            _status.update { it.copy(engine = engine) }
+            val faulted = EngineParser.isInternalListenerFaulted(status)
+            internalHttpFaulted = faulted
+            val liveHttpPort = if (engine.state == "running") {
+                internalHttpPort.takeIf { it in 1..65535 && !faulted }
+                    ?: engine.listeners
+                        .firstOrNull { it.service.equals("mixed", true) || it.service.equals("http", true) }
+                        ?.let(EngineParser::localProxyFromListener)
+                        ?.let { (it.address() as? InetSocketAddress)?.port }
+                    ?: 0
+            } else {
+                0
+            }
+            _status.update { it.copy(engine = engine, internalProxyPort = liveHttpPort) }
         }
         engineStream = client.subscribe(
             method = "engine.state",
@@ -1662,6 +2177,7 @@ object CoreRuntime {
         trafficStream = null
         logStream = null
         engineStream = null
+        meshStream = null
         rpc?.close()
         rpc = null
         try {
@@ -1684,7 +2200,7 @@ object CoreRuntime {
         profileName: String,
     ): List<CoreWarning> {
         val effectiveFile = effectiveProfileFile()
-        val bytes = guardedYaml(rawYaml).toByteArray(Charsets.UTF_8)
+        val bytes = guardedYaml(rawYaml, includeTailscale = true, includeInternalProxy = true).toByteArray(Charsets.UTF_8)
         effectiveFile.writeBytes(bytes)
         val sha256 = sha256Hex(bytes)
 
@@ -1692,6 +2208,10 @@ object CoreRuntime {
         trustedCa = if (trust.trusted) trust.fingerprint.orEmpty() else ""
         val savedSelections = profileId?.let(requireProfileStore()::getSelections).orEmpty()
         val settings = settings()
+        val effectiveInbound = YamlTailscaleInjector.effectiveInboundPorts(
+            tailscale = settings.tailscale,
+            controller = ControllerSettings.get(requireContext()),
+        )
 
         val currentStatus = _status.value
         val applyParams = buildJsonObject {
@@ -1702,6 +2222,12 @@ object CoreRuntime {
                     if (savedSelections.isNotEmpty()) {
                         put("selection", buildJsonObject {
                             savedSelections.forEach { (group, proxy) -> put(group, proxy) }
+                        })
+                    }
+                    if (effectiveInbound.tcp.isNotEmpty() || effectiveInbound.udp.isNotEmpty()) {
+                        put("tailscaleInbound", buildJsonObject {
+                            put("tcp", buildJsonArray { effectiveInbound.tcp.forEach { add(JsonPrimitive(it)) } })
+                            put("udp", buildJsonArray { effectiveInbound.udp.forEach { add(JsonPrimitive(it)) } })
                         })
                     }
                     put("options", buildJsonObject {

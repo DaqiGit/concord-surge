@@ -20,6 +20,7 @@ object CoreStatsParser {
         val mitmBodyPoolBytes: Long? = null,
         val mitmBodyPoolLimitBytes: Long? = null,
         val mitmCachedLeaves: Long? = null,
+        val tailscaleGoBytes: Long? = null,
     )
 
     fun parse(stats: JsonObject): ParsedStats {
@@ -35,6 +36,9 @@ object CoreStatsParser {
         val captureBudget = mitmObj?.get("captureBytes") as? JsonObject
         val bodyBudget = mitmObj?.get("bodyBytes") as? JsonObject
 
+        val tailscaleObj = stats["tailscale"] as? JsonObject
+        val tailscaleGoBytes = tailscaleObj?.get("goBytes")?.jsonPrimitive?.longOrNull
+
         return ParsedStats(
             rssBytes = rss,
             sharedIdleBytes = sharedIdle,
@@ -44,6 +48,7 @@ object CoreStatsParser {
             mitmBodyPoolBytes = bodyBudget?.get("used")?.jsonPrimitive?.longOrNull,
             mitmBodyPoolLimitBytes = bodyBudget?.get("limit")?.jsonPrimitive?.longOrNull,
             mitmCachedLeaves = mitmObj?.get("cachedLeafCount")?.jsonPrimitive?.longOrNull,
+            tailscaleGoBytes = tailscaleGoBytes,
         )
     }
 
@@ -67,6 +72,7 @@ object CoreStatsParser {
             mitmBodyPoolBytes = parsed.mitmBodyPoolBytes,
             mitmBodyPoolLimitBytes = parsed.mitmBodyPoolLimitBytes,
             mitmCachedLeaves = parsed.mitmCachedLeaves,
+            tailscaleGoBytes = parsed.tailscaleGoBytes,
             timestampMs = timestampMs,
         )
     }

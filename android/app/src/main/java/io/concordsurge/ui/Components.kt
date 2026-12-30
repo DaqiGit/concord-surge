@@ -134,8 +134,13 @@ import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
 import io.concordsurge.shared.model.SubscriptionUsage
 import io.concordsurge.ui.theme.ConcordShapes
+import io.concordsurge.ui.theme.SurgeHaptics.tick
+import io.concordsurge.ui.theme.SurgeInteraction
+import io.concordsurge.ui.theme.SurgeMotion
 import io.concordsurge.ui.theme.SurgePalette
+import io.concordsurge.ui.theme.SurgeRadius
 import io.concordsurge.ui.theme.extraColors
+import io.concordsurge.ui.theme.surgePressScale
 
 /** Room the floating tab bar needs below the last item of a tab, without the system's own bar. */
 val SurgeBottomBarPadding = 100.dp
@@ -147,23 +152,12 @@ val LocalListBottomPadding = staticCompositionLocalOf { 28.dp }
 val ListBottomPadding: Dp
     @Composable @ReadOnlyComposable get() = LocalListBottomPadding.current
 
-/** Tactile Apple-style scale feedback on pointer-down (GPU transform only, zero relayout). */
+/** Tactile Apple-style scale feedback on pointer-down (delegates to [surgePressScale]). */
 @Composable
 fun Modifier.pressScale(
     interactionSource: MutableInteractionSource,
-    pressedScale: Float = 0.965f,
-): Modifier {
-    val pressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (pressed) pressedScale else 1f,
-        animationSpec = tween(durationMillis = if (pressed) 90 else 160, easing = FastOutSlowInEasing),
-        label = "pressScale",
-    )
-    return graphicsLayer {
-        scaleX = scale
-        scaleY = scale
-    }
-}
+    pressedScale: Float = SurgeInteraction.ScaleCard,
+): Modifier = surgePressScale(interactionSource, pressedScale)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -657,6 +651,7 @@ fun SurgeTextField(
     maxLines: Int = if (singleLine) 1 else Int.MAX_VALUE,
     monospace: Boolean = false,
     keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+    visualTransformation: androidx.compose.ui.text.input.VisualTransformation = androidx.compose.ui.text.input.VisualTransformation.None,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
@@ -690,6 +685,7 @@ fun SurgeTextField(
             textStyle = textStyle,
             cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
             keyboardOptions = keyboardOptions,
+            visualTransformation = visualTransformation,
             interactionSource = interaction,
             modifier = Modifier.fillMaxWidth(),
             decorationBox = { field ->
@@ -1153,12 +1149,12 @@ fun SurgeSwitch(
     val track by animateColorAsState(if (checked) colors.switchOn else colors.switchOff, label = "track")
     val thumbWidth by animateDpAsState(
         targetValue = if (pressed && enabled) 31.dp else 27.dp,
-        animationSpec = spring(dampingRatio = 0.80f, stiffness = Spring.StiffnessMedium),
+        animationSpec = SurgeMotion.tactileSpring(),
         label = "thumbWidth",
     )
     val thumbX by animateDpAsState(
         targetValue = if (checked) (49.dp - thumbWidth) else 2.dp,
-        animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMedium),
+        animationSpec = SurgeMotion.tactileSpring(),
         label = "thumbX",
     )
     Box(
@@ -1172,7 +1168,7 @@ fun SurgeSwitch(
                         enabled = enabled,
                         role = Role.Switch,
                         onValueChange = { next ->
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            haptics.tick()
                             onCheckedChange(next)
                         },
                     )
@@ -1263,7 +1259,7 @@ fun SurgeFloatingGlassTabBar(
         val tabWidth = maxWidth / tabs.size
         val position by animateDpAsState(
             targetValue = tabWidth * selectedIndex.coerceAtLeast(0),
-            animationSpec = spring(dampingRatio = 0.84f, stiffness = Spring.StiffnessMedium),
+            animationSpec = SurgeMotion.tactileSpring(),
             label = "tab",
         )
         if (selectedIndex >= 0) {

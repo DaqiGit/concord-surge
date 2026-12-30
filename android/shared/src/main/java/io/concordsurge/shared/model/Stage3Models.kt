@@ -107,6 +107,41 @@ data class NodeEditData(
     val yamlParseError: String? = null,
 )
 
+@Serializable
+data class ProxyGroupEditData(
+    val found: Boolean = false,
+    val name: String = "",
+    val type: String = "select",
+    val proxies: List<String> = emptyList(),
+    val use: List<String> = emptyList(),
+    val url: String = "",
+    val interval: Int? = null,
+    val tolerance: Int? = null,
+    val strategy: String = "",
+    val hidden: Boolean = false,
+    val includeAll: Boolean = false,
+    val filter: String = "",
+    val availableNodes: List<String> = emptyList(),
+    val availableGroups: List<String> = emptyList(),
+    val availableProviders: List<String> = emptyList(),
+    val yamlParseError: String? = null,
+)
+
+@Serializable
+data class ProxyGroupDraft(
+    val name: String,
+    val type: String = "select",
+    val proxies: List<String> = emptyList(),
+    val use: List<String> = emptyList(),
+    val url: String = "",
+    val interval: Int? = null,
+    val tolerance: Int? = null,
+    val strategy: String = "",
+    val hidden: Boolean = false,
+    val includeAll: Boolean = false,
+    val filter: String = "",
+)
+
 /** Everything in a profile that names a node and is touched when the node goes away. */
 @Serializable
 data class NodeReferences(

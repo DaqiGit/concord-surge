@@ -1,13 +1,15 @@
 package io.concordsurge.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,6 +21,8 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -28,18 +32,26 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Cancel
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronLeft
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.UnfoldMore
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -49,20 +61,37 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -72,13 +101,26 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.constrainHeight
+import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.sp
 import io.concordsurge.ui.theme.ConcordShapes
+import io.concordsurge.ui.theme.SurgeCardBounds
+import io.concordsurge.ui.theme.SurgeHaptics.tick
+import io.concordsurge.ui.theme.SurgeInteraction
+import io.concordsurge.ui.theme.SurgeMotion
 import io.concordsurge.ui.theme.SurgePalette
+import io.concordsurge.ui.theme.SurgeRadius
 import io.concordsurge.ui.theme.extraColors
+import io.concordsurge.ui.theme.lerpFloat
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 /*
  * Unified Surge iOS surface primitives: borderless 16 dp inset cards on OLED black (or iOS
@@ -522,7 +564,7 @@ fun <T> SurgePillSegments(
         if (selectedIndex >= 0) {
             val offset by animateDpAsState(
                 targetValue = segWidth * selectedIndex,
-                animationSpec = spring(dampingRatio = 0.88f, stiffness = Spring.StiffnessMedium),
+                animationSpec = SurgeMotion.snappySpring(),
                 label = "segmentThumb",
             )
             Box(
@@ -566,7 +608,7 @@ fun <T> SurgePillSegments(
                             role = Role.RadioButton,
                         ) {
                             if (!chosen) {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                haptics.tick()
                                 onSelect(option)
                             }
                         }
@@ -698,4 +740,771 @@ fun SurgeSearchBar(query: String, placeholder: String, modifier: Modifier = Modi
             }
         },
     )
+}
+
+/**
+ * Surge iOS in-place Spatial Container-Morph Card Overlay (see `DESIGN.md` §2.1):
+ * - Expands directly in-place at the tapped card's vertical row (clamped smoothly to viewport
+ *   insets only when content exceeds the space below) and spans the grid's full horizontal width.
+ * - Uses a single unified surface background across both collapsed & expanded states.
+ * - Reads animation state strictly in layout/draw phases (zero per-frame recomposition!) and
+ *   cross-fades a pixel-identical [collapsedContent] layer with a fixed-size [expandedContent]
+ *   layer inside the animated clip bounds so collapse hands off seamlessly with zero flicker.
+ */
+@Composable
+fun SurgeExpandableCardOverlay(
+    originBounds: SurgeCardBounds?,
+    expanded: Boolean,
+    desiredExpandedHeight: Dp,
+    onDismissRequest: () -> Unit,
+    onCollapsed: () -> Unit,
+    cardBackground: Modifier,
+    borderBrush: Brush = Brush.verticalGradient(
+        listOf(MaterialTheme.extraColors.cardBorder, MaterialTheme.extraColors.cardBorder),
+    ),
+    collapsedCorner: Dp = SurgeRadius.policyCard,
+    expandedCorner: Dp = SurgeRadius.card,
+    horizontalMargin: Dp = 16.dp,
+    collapsedContent: @Composable () -> Unit,
+    expandedContent: @Composable (dragModifier: Modifier, onDismiss: () -> Unit) -> Unit,
+) {
+    val dark = isDark
+    val progress = remember { Animatable(0f) }
+    val dragOffsetY = remember { Animatable(0f) }
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+
+    BackHandler(enabled = expanded) {
+        onDismissRequest()
+    }
+
+    LaunchedEffect(expanded) {
+        if (expanded) {
+            coroutineScope {
+                launch { dragOffsetY.animateTo(0f, SurgeMotion.tactileSpring()) }
+                launch { progress.animateTo(1f, SurgeMotion.ContainerMorphSpring) }
+            }
+        } else {
+            // Wait for BOTH progress and dragOffsetY to finish settling at 0 before unmounting,
+            // using critically-damped spring with tight threshold so handoff to the grid card is exact.
+            coroutineScope {
+                launch { dragOffsetY.animateTo(0f, SurgeMotion.ContainerCollapseSpring) }
+                launch { progress.animateTo(0f, SurgeMotion.ContainerCollapseSpring) }
+            }
+            onCollapsed()
+        }
+    }
+
+    val bottomClearanceDp = ListBottomPadding + 8.dp
+    val maxScrimAlpha = if (dark) 0.50f else 0.34f
+    val borderStrokePx = with(density) { 0.55.dp.toPx() }
+    val maxShadowPx = with(density) { 20.dp.toPx() }
+    val dismissThresholdPx = with(density) { 96.dp.toPx() }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val viewportW = with(density) { maxWidth.toPx() }
+        val viewportH = with(density) { maxHeight.toPx() }
+        val marginX = with(density) { horizontalMargin.toPx() }
+        val topClearance = with(density) { 12.dp.toPx() }
+        val bottomClearance = with(density) { bottomClearanceDp.toPx() }
+        val usableH = (viewportH - topClearance - bottomClearance).coerceAtLeast(with(density) { 200.dp.toPx() })
+
+        val targetW = (viewportW - marginX * 2f).coerceAtLeast(200f)
+        val desiredH = with(density) { desiredExpandedHeight.toPx() }
+        val fallbackOriginH = with(density) { 104.dp.toPx() }
+        val origin = originBounds ?: SurgeCardBounds(
+            left = marginX,
+            top = topClearance + (usableH * 0.14f),
+            width = ((targetW - with(density) { 14.dp.toPx() }) / 2f).coerceAtLeast(120f),
+            height = fallbackOriginH,
+        )
+
+        val targetH = desiredH.coerceIn(
+            origin.height.coerceAtMost(usableH),
+            usableH,
+        )
+        val targetLeft = marginX
+        // Anchor directly at the tapped card's row; slide upward smoothly only if needed to clear bottom bar.
+        val maxTop = (viewportH - bottomClearance - targetH).coerceAtLeast(topClearance)
+        val targetTop = origin.top.coerceIn(topClearance, maxTop)
+
+        // Dimming scrim (draw-phase alpha -> zero recomposition per frame)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .drawBehind {
+                    val p = progress.value.coerceIn(0f, 1f)
+                    val dragProgress = (dragOffsetY.value / (targetH * 0.55f)).coerceIn(0f, 1f)
+                    val scrimAlpha = (maxScrimAlpha * p * (1f - dragProgress * 0.65f)).coerceIn(0f, maxScrimAlpha)
+                    if (scrimAlpha > 0.001f) {
+                        drawRect(Color.Black.copy(alpha = scrimAlpha))
+                    }
+                }
+                .pointerInput(expanded) {
+                    if (expanded) {
+                        detectTapGestures { onDismissRequest() }
+                    }
+                },
+        )
+
+        val velocityTracker = remember { VelocityTracker() }
+        var currentDrag by remember { mutableFloatStateOf(0f) }
+        val headerDragModifier = Modifier.pointerInput(expanded) {
+            if (!expanded) return@pointerInput
+            detectVerticalDragGestures(
+                onDragStart = {
+                    velocityTracker.resetTracking()
+                    currentDrag = dragOffsetY.value
+                },
+                onVerticalDrag = { change, dragAmount ->
+                    change.consume()
+                    velocityTracker.addPosition(change.uptimeMillis, change.position)
+                    val next = currentDrag + dragAmount
+                    // Rubber-band upward drag; track downward drag 1:1
+                    currentDrag = if (next < 0f) next * 0.22f else next
+                    scope.launch { dragOffsetY.snapTo(currentDrag) }
+                },
+                onDragEnd = {
+                    val velY = velocityTracker.calculateVelocity().y
+                    val projected = dragOffsetY.value + SurgeMotion.projectDrag(velY)
+                    if (projected > dismissThresholdPx || velY > 900f) {
+                        onDismissRequest()
+                    } else {
+                        scope.launch {
+                            dragOffsetY.animateTo(0f, SurgeMotion.tactileSpring())
+                        }
+                    }
+                },
+                onDragCancel = {
+                    scope.launch { dragOffsetY.animateTo(0f, SurgeMotion.tactileSpring()) }
+                },
+            )
+        }
+
+        val originWInt = origin.width.roundToInt().coerceAtLeast(1)
+        val originHInt = origin.height.roundToInt().coerceAtLeast(1)
+        val targetWInt = targetW.roundToInt().coerceAtLeast(1)
+        val targetHInt = targetH.roundToInt().coerceAtLeast(1)
+
+        // Single unified morphing card surface: offset + fixed integer-pixel bounds + GPU clip/shadow.
+        Box(
+            modifier = Modifier
+                .offset {
+                    val p = progress.value.coerceIn(0f, 1f)
+                    IntOffset(
+                        lerpFloat(origin.left, targetLeft, p).roundToInt(),
+                        (lerpFloat(origin.top, targetTop, p) + dragOffsetY.value).roundToInt(),
+                    )
+                }
+                .layout { measurable, _ ->
+                    val p = progress.value.coerceIn(0f, 1f)
+                    val curW = lerpFloat(origin.width, targetW, p).roundToInt().coerceAtLeast(1)
+                    val curH = lerpFloat(origin.height, targetH, p).roundToInt().coerceAtLeast(1)
+                    val placeable = measurable.measure(Constraints.fixed(curW, curH))
+                    layout(curW, curH) { placeable.place(0, 0) }
+                }
+                .graphicsLayer {
+                    val p = progress.value.coerceIn(0f, 1f)
+                    val corner = lerp(collapsedCorner, expandedCorner, p)
+                    shape = RoundedCornerShape(corner)
+                    clip = true
+                    // Fade shadow cleanly to 0 before reaching p = 0 so unmount never pops shadow.
+                    val shadowFraction = ((p - 0.10f) / 0.90f).coerceIn(0f, 1f)
+                    shadowElevation = maxShadowPx * shadowFraction
+                    ambientShadowColor = Color.Black.copy(alpha = 0.36f)
+                    spotShadowColor = Color.Black.copy(alpha = 0.48f)
+                }
+                .then(cardBackground)
+                .drawWithContent {
+                    drawContent()
+                    val p = progress.value.coerceIn(0f, 1f)
+                    val cornerPx = lerp(collapsedCorner, expandedCorner, p).toPx()
+                    val inset = borderStrokePx / 2f
+                    val strokeRadius = (cornerPx - inset).coerceAtLeast(0f)
+                    drawRoundRect(
+                        brush = borderBrush,
+                        topLeft = Offset(inset, inset),
+                        size = Size(
+                            (size.width - borderStrokePx).coerceAtLeast(0f),
+                            (size.height - borderStrokePx).coerceAtLeast(0f),
+                        ),
+                        cornerRadius = CornerRadius(strokeRadius, strokeRadius),
+                        style = Stroke(width = borderStrokePx),
+                    )
+                }
+                // Consume unconsumed taps on dead space inside the card so they don't hit the scrim
+                .pointerInput(Unit) { detectTapGestures { } },
+        ) {
+            // Layer 1: Pixel-identical collapsed card content pinned at origin size (fades out on expand, back in on collapse)
+            Box(
+                modifier = Modifier
+                    .layout { measurable, constraints ->
+                        val placeable = measurable.measure(Constraints.fixed(originWInt, originHInt))
+                        layout(
+                            constraints.constrainWidth(originWInt),
+                            constraints.constrainHeight(originHInt),
+                        ) {
+                            placeable.place(0, 0)
+                        }
+                    }
+                    .graphicsLayer {
+                        val p = progress.value.coerceIn(0f, 1f)
+                        // Reaches full 1.0f slightly before p = 0 so final settle has zero alpha delta.
+                        alpha = (1f - ((p - 0.04f) / 0.32f)).coerceIn(0f, 1f)
+                    },
+            ) {
+                collapsedContent()
+            }
+
+            // Layer 2: Expanded card content measured ONCE at full target size (never reflows mid-morph!)
+            Box(
+                modifier = Modifier
+                    .layout { measurable, constraints ->
+                        val placeable = measurable.measure(Constraints.fixed(targetWInt, targetHInt))
+                        layout(
+                            constraints.constrainWidth(targetWInt),
+                            constraints.constrainHeight(targetHInt),
+                        ) {
+                            placeable.place(0, 0)
+                        }
+                    }
+                    .graphicsLayer {
+                        val p = progress.value.coerceIn(0f, 1f)
+                        alpha = ((p - 0.14f) / 0.56f).coerceIn(0f, 1f)
+                    },
+            ) {
+                expandedContent(headerDragModifier, onDismissRequest)
+            }
+        }
+    }
+}
+
+// ---- Surge 6 iOS Modal Form Primitives ----
+
+/**
+ * Surge 6 iOS floating-header modal form scaffold (matches Add Proxy, Protocol Picker,
+ * Policy Group Editor, and Add Rule screens):
+ * - Left: circular glass `×` (or `<` when [isSubPage])
+ * - Center: clean centered title
+ * - Right: optional secondary actions + glossy blue `✓` confirm button (or balanced spacer on pickers)
+ */
+@Composable
+fun SurgeModalFormPage(
+    title: String,
+    onDismiss: () -> Unit,
+    isSubPage: Boolean = false,
+    onConfirm: (() -> Unit)? = null,
+    confirmEnabled: Boolean = true,
+    confirmBusy: Boolean = false,
+    extraActions: @Composable RowScope.() -> Unit = {},
+    content: @Composable (PaddingValues) -> Unit,
+) {
+    val canvas = MaterialTheme.colorScheme.background
+    val bars = WindowInsets.systemBars.asPaddingValues()
+    val contentPadding = PaddingValues(
+        start = 16.dp,
+        end = 16.dp,
+        top = bars.calculateTopPadding() + 68.dp,
+        bottom = bars.calculateBottomPadding() + 36.dp,
+    )
+
+    Box(modifier = Modifier.fillMaxSize().background(canvas)) {
+        content(contentPadding)
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Brush.verticalGradient(
+                        0f to canvas,
+                        0.76f to canvas.copy(alpha = 0.94f),
+                        1f to canvas.copy(alpha = 0f),
+                    ),
+                )
+                .statusBarsPadding()
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+        ) {
+            SurgeCircleButton(
+                icon = if (isSubPage) Icons.Rounded.ChevronLeft else Icons.Rounded.Close,
+                contentDescription = if (isSubPage) "返回" else "关闭",
+                iconSize = if (isSubPage) 24.dp else 19.dp,
+                onClick = onDismiss,
+                modifier = Modifier.align(Alignment.CenterStart),
+            )
+
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium.copy(fontSize = 17.sp),
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(horizontal = 76.dp)
+                    .semantics { heading() },
+            )
+
+            Row(
+                modifier = Modifier.align(Alignment.CenterEnd),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                extraActions()
+                if (onConfirm != null) {
+                    if (confirmBusy) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary),
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                color = Color.White,
+                                strokeWidth = 2.dp,
+                            )
+                        }
+                    } else {
+                        SurgeCircleButton(
+                            icon = Icons.Rounded.Check,
+                            contentDescription = "完成",
+                            isPrimary = true,
+                            enabled = confirmEnabled,
+                            onClick = onConfirm,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Borderless iOS inline key-value input row inside an inset-grouped card:
+ * label on the left, right-aligned borderless text input on the right, tapping anywhere focuses input.
+ */
+@Composable
+fun SurgeFormTextRow(
+    label: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    placeholder: String = "可选",
+    subtitle: String? = null,
+    monospace: Boolean = false,
+    enabled: Boolean = true,
+    keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+) {
+    val focusRequester = remember { FocusRequester() }
+    val baseStyle = MaterialTheme.typography.bodyLarge.copy(
+        color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+        fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
+        textAlign = TextAlign.End,
+    )
+    val placeholderColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.52f)
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                enabled = enabled,
+            ) { focusRequester.requestFocus() }
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.padding(end = 14.dp)) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            enabled = enabled,
+            singleLine = true,
+            textStyle = baseStyle,
+            keyboardOptions = keyboardOptions,
+            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+            modifier = Modifier
+                .weight(1f)
+                .focusRequester(focusRequester),
+            decorationBox = { inner ->
+                Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+                    if (value.isEmpty()) {
+                        Text(
+                            text = placeholder,
+                            style = baseStyle.copy(color = placeholderColor),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    inner()
+                }
+            },
+        )
+    }
+}
+
+/** Borderless multi-line monospace input tucked directly inside an inset-grouped card (YAML / composite rules). */
+@Composable
+fun SurgeFormMultilineRow(
+    value: String,
+    onValueChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    placeholder: String = "",
+    minLines: Int = 4,
+    maxLines: Int = 20,
+    enabled: Boolean = true,
+) {
+    val style = MaterialTheme.typography.bodyMedium.copy(
+        color = MaterialTheme.colorScheme.onSurface,
+        fontFamily = FontFamily.Monospace,
+        lineHeight = 20.sp,
+    )
+    BasicTextField(
+        value = value,
+        onValueChange = onValueChange,
+        enabled = enabled,
+        singleLine = false,
+        minLines = minLines,
+        maxLines = maxLines,
+        textStyle = style,
+        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        decorationBox = { inner ->
+            Box(Modifier.fillMaxWidth()) {
+                if (value.isEmpty() && placeholder.isNotEmpty()) {
+                    Text(
+                        text = placeholder,
+                        style = style.copy(color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.52f)),
+                    )
+                }
+                inner()
+            }
+        },
+    )
+}
+
+/** Drill-down navigation row inside a Surge 6 iOS form (`代理类型  HTTP >`, `规则类型  DOMAIN-SUFFIX >`, `高级 >`). */
+@Composable
+fun SurgeFormNavRow(
+    title: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null,
+    value: String = "",
+    valueColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+    valueDotColor: Color? = null,
+    enabled: Boolean = true,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .clickable(enabled = enabled, onClick = onClick)
+            .alpha(if (enabled) 1f else 0.45f)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        if (value.isNotEmpty()) {
+            Spacer(Modifier.width(12.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (valueDotColor != null) {
+                    Box(Modifier.size(7.dp).background(valueDotColor, CircleShape))
+                }
+                Text(
+                    text = value,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = valueColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        Spacer(Modifier.width(6.dp))
+        SurgeChevron()
+    }
+}
+
+/** Inline menu picker row with iOS up-down selector glyph (`混合网络  自动 ↕`, `组类型  手动选择 ↕`). */
+@Composable
+fun <T> SurgeFormPickerRow(
+    title: String,
+    selected: T,
+    options: List<T>,
+    optionLabel: (T) -> String,
+    onSelect: (T) -> Unit,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null,
+    enabled: Boolean = true,
+) {
+    var open by remember { mutableStateOf(false) }
+    val haptics = LocalHapticFeedback.current
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .clickable(enabled = enabled) { open = true }
+            .alpha(if (enabled) 1f else 0.45f)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        Spacer(Modifier.width(12.dp))
+        Box {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Text(
+                    text = optionLabel(selected),
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Icon(
+                    imageVector = Icons.Rounded.UnfoldMore,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                    modifier = Modifier.size(17.dp),
+                )
+            }
+            ConcordMenu(expanded = open, onDismissRequest = { open = false }) {
+                options.forEach { opt ->
+                    val chosen = opt == selected
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = optionLabel(opt),
+                                fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (chosen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                            )
+                        },
+                        trailingIcon = if (chosen) {
+                            {
+                                Icon(
+                                    Icons.Rounded.Check,
+                                    contentDescription = "已选中",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        } else {
+                            null
+                        },
+                        onClick = {
+                            open = false
+                            if (!chosen) {
+                                haptics.tick()
+                                onSelect(opt)
+                            }
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** iOS toggle row inside a Surge 6 form card (`不提示错误`, `UDP 转发`, `包含所有代理策略`). */
+@Composable
+fun SurgeFormSwitchRow(
+    title: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null,
+    enabled: Boolean = true,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onCheckedChange)
+            .alpha(if (enabled) 1f else 0.45f)
+            .padding(horizontal = 16.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        Spacer(Modifier.width(12.dp))
+        SurgeSwitch(checked = checked, onCheckedChange = null, enabled = enabled)
+    }
+}
+
+/** Action row inside a Surge 6 form card (`从分享链接导入`, `+ 添加策略…`). */
+@Composable
+fun SurgeFormActionRow(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    color: Color = MaterialTheme.colorScheme.primary,
+    plusBadgeColor: Color? = null,
+    enabled: Boolean = true,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 50.dp)
+            .clickable(enabled = enabled, onClick = onClick)
+            .alpha(if (enabled) 1f else 0.45f)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (plusBadgeColor != null) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(22.dp)
+                    .background(plusBadgeColor, CircleShape),
+            ) {
+                Icon(
+                    Icons.Rounded.Add,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(15.dp),
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+        }
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyLarge,
+            color = color,
+            fontWeight = FontWeight.Normal,
+        )
+    }
+}
+
+/** Selection row inside drill-down pickers (`代理类型`, `规则类型`, `目标策略`). */
+@Composable
+fun SurgeFormCheckRow(
+    title: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null,
+    leadingDotColor: Color? = null,
+    trailingBadge: String? = null,
+) {
+    val haptics = LocalHapticFeedback.current
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .selectable(selected = selected, role = Role.RadioButton) {
+                haptics.tick()
+                onClick()
+            }
+            .padding(horizontal = 16.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (leadingDotColor != null) {
+            Box(Modifier.size(8.dp).background(leadingDotColor, CircleShape))
+            Spacer(Modifier.width(12.dp))
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (!trailingBadge.isNullOrBlank()) {
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = trailingBadge,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        Box(modifier = Modifier.size(22.dp), contentAlignment = Alignment.Center) {
+            if (selected) {
+                Icon(
+                    imageVector = Icons.Rounded.Check,
+                    contentDescription = "已选中",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+    }
 }

@@ -14,12 +14,15 @@ import androidx.compose.material.icons.rounded.BatterySaver
 import androidx.compose.material.icons.rounded.Contrast
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Numbers
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.SwapVert
+import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.VpnKey
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.runtime.Composable
@@ -51,6 +54,7 @@ import io.concordsurge.ui.SurgePillSegments
 import io.concordsurge.ui.SurgeSecondaryPage
 import io.concordsurge.ui.SurgeSectionLabel
 import io.concordsurge.ui.SurgeTints
+import io.concordsurge.ui.tailscaleBadge
 
 @Composable
 fun SettingsScreen(
@@ -67,6 +71,9 @@ fun SettingsScreen(
     onSelectTheme: (ThemeMode) -> Unit,
     onToggleLocalProxy: (Boolean) -> Unit,
     onSetLocalPort: (Int) -> Unit,
+    onOpenTailscale: () -> Unit,
+    onOpenControllerSettings: () -> Unit,
+    onOpenAppUpdate: () -> Unit,
     onDisableBatteryOptimization: () -> Unit,
     onOpenAppDetails: () -> Unit,
 ) {
@@ -139,6 +146,28 @@ fun SettingsScreen(
                             summary = "写入当前配置的 mixed-port",
                             enabled = enabled,
                             onClick = { portDialogOpen = true },
+                        )
+                        SurgeIndentedDivider()
+                        SurgeListRow(
+                            title = "Tailscale",
+                            icon = Icons.Rounded.Hub,
+                            tint = SurgeTints.Blue,
+                            summary = "内置 Tailscale 组网、出口节点与入站端口转发",
+                            value = tailscaleBadge(state).ifBlank { "未开启" },
+                            onClick = onOpenTailscale,
+                        )
+                        SurgeIndentedDivider()
+                        SurgeListRow(
+                            title = "远程控制 (MCP / CLI)",
+                            icon = Icons.Rounded.Terminal,
+                            tint = SurgeTints.Indigo,
+                            summary = "HTTP REST API 与 Streamable HTTP /mcp 控制器",
+                            value = if (state.controllerState?.status?.running == true) {
+                                "运行中 :${state.controllerState.config.port}"
+                            } else {
+                                "未开启"
+                            },
+                            onClick = onOpenControllerSettings,
                         )
                     }
                 }
@@ -235,9 +264,20 @@ fun SettingsScreen(
                 }
                 item {
                     Section("关于") {
+                        val avail = state.appUpdate.availableRelease
+                        SurgeListRow(
+                            title = "检查应用更新",
+                            icon = Icons.Rounded.SystemUpdate,
+                            tint = if (avail != null) SurgeTints.Green else SurgeTints.Blue,
+                            summary = avail?.let { "发现新版本 v${it.versionName}，支持软件内下载与覆盖安装" }
+                                ?: "支持 GitHub Releases 与自定义更新源",
+                            value = avail?.let { "v${it.versionName}" } ?: versionLabel(BuildConfig.VERSION_NAME),
+                            onClick = onOpenAppUpdate,
+                        )
+                        SurgeIndentedDivider()
                         SelectionContainer {
                             Column {
-                                SurgeKeyValueRow("应用版本", BuildConfig.VERSION_NAME)
+                                SurgeKeyValueRow("应用版本", "${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})")
                                 SurgeKeyValueRow("Concord Rust 核心", versionLabel(loaded.coreVersion))
                                 SurgeKeyValueRow("许可证", "GPL-3.0-or-later", last = true)
                             }

@@ -38,6 +38,15 @@ class SettingsStore(private val file: File) {
         perApp = raw.perApp.copy(
             packages = raw.perApp.packages.map(String::trim).filter(String::isNotEmpty).distinct().sorted(),
         ),
+        tailscale = raw.tailscale.copy(
+            hostname = raw.tailscale.hostname.trim(),
+            authKey = raw.tailscale.authKey.trim(),
+            controlUrl = raw.tailscale.controlUrl.trim(),
+            exitNode = raw.tailscale.exitNode.trim(),
+            dialerProxy = raw.tailscale.dialerProxy.trim(),
+            inboundTcpPorts = raw.tailscale.inboundTcpPorts.filter { it in 2..65535 }.distinct().sorted(),
+            inboundUdpPorts = raw.tailscale.inboundUdpPorts.filter { it in 1..65535 }.distinct().sorted(),
+        ),
     )
 
     companion object {

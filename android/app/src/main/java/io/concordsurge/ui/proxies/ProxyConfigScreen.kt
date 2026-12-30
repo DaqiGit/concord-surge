@@ -23,9 +23,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Code
-import androidx.compose.material.icons.outlined.Link
-import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
@@ -50,11 +47,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.concordsurge.shared.model.ProxyGroupItem
 import io.concordsurge.shared.model.ProxyNodeItem
-import io.concordsurge.ui.ConcordSheet
 import io.concordsurge.ui.ListBottomPadding
 import io.concordsurge.ui.MainUiState
 import io.concordsurge.ui.MiniTag
-import io.concordsurge.ui.SheetRow
 import io.concordsurge.ui.SurgeCardSurface
 import io.concordsurge.ui.SurgeChevron
 import io.concordsurge.ui.SurgeCircleButton
@@ -78,13 +73,12 @@ fun ProxyConfigScreen(
     state: MainUiState,
     onBack: () -> Unit,
     onAddNodeManual: () -> Unit,
-    onAddNodeYaml: () -> Unit,
-    onImportLinks: () -> Unit,
     onEditNode: (String) -> Unit,
+    onAddGroup: () -> Unit,
+    onEditGroup: (String) -> Unit,
     onOpenProviders: () -> Unit,
     onOpenEditor: () -> Unit,
 ) {
-    var addSheetOpen by remember { mutableStateOf(false) }
     var search by rememberSaveable { mutableStateOf("") }
     val overview = state.proxyOverview
     val editable = overview.yamlParseError == null
@@ -155,12 +149,21 @@ fun ProxyConfigScreen(
                     SurgeIndentedDivider(start = 18.dp, end = 18.dp)
                     HeroActionRow(
                         label = "添加代理…",
+                        badgeColor = SurgePalette.green,
                         enabled = editable,
-                        onClick = { addSheetOpen = true },
+                        onClick = onAddNodeManual,
+                    )
+                    SurgeIndentedDivider(start = 52.dp, end = 18.dp)
+                    HeroActionRow(
+                        label = "新的策略组…",
+                        badgeColor = SurgePalette.green,
+                        enabled = editable,
+                        onClick = onAddGroup,
                     )
                     SurgeIndentedDivider(start = 52.dp, end = 18.dp)
                     HeroActionRow(
                         label = "Providers 订阅集…",
+                        badgeColor = SurgePalette.blue,
                         enabled = true,
                         onClick = onOpenProviders,
                     )
@@ -208,7 +211,7 @@ fun ProxyConfigScreen(
                         SurgePolicyGroupListRow(
                             group = group,
                             typeColor = protocolBlue,
-                            onClick = onOpenEditor,
+                            onClick = if (editable) ({ onEditGroup(group.name) }) else onOpenEditor,
                         )
                         if (index < visibleGroups.lastIndex) {
                             SurgeIndentedDivider(start = 16.dp, end = 16.dp)
@@ -244,42 +247,10 @@ fun ProxyConfigScreen(
             SurgeCircleButton(Icons.Rounded.Check, "完成", onBack, isPrimary = true)
         }
     }
-
-    if (addSheetOpen) {
-        ConcordSheet(title = "添加代理", onDismiss = { addSheetOpen = false }) {
-            SheetRow(
-                icon = Icons.Outlined.Tune,
-                title = "手动填写",
-                summary = "Snell、VLESS、Hysteria2、Trojan、SS、VMess、TUIC、WireGuard、HTTP、SOCKS5",
-                iconColor = SurgePalette.blue,
-            ) {
-                addSheetOpen = false
-                onAddNodeManual()
-            }
-            SheetRow(
-                icon = Icons.Outlined.Link,
-                title = "从分享链接导入",
-                summary = "粘贴一条或多条代理分享链接自动解析",
-                iconColor = SurgePalette.purple,
-            ) {
-                addSheetOpen = false
-                onImportLinks()
-            }
-            SheetRow(
-                icon = Icons.Outlined.Code,
-                title = "粘贴节点 YAML",
-                summary = "直接粘贴完整节点配置字段",
-                iconColor = SurgePalette.indigo,
-            ) {
-                addSheetOpen = false
-                onAddNodeYaml()
-            }
-        }
-    }
 }
 
 @Composable
-private fun HeroActionRow(label: String, enabled: Boolean, onClick: () -> Unit) {
+private fun HeroActionRow(label: String, badgeColor: Color = SurgePalette.green, enabled: Boolean, onClick: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -291,9 +262,9 @@ private fun HeroActionRow(label: String, enabled: Boolean, onClick: () -> Unit) 
             contentAlignment = Alignment.Center,
             modifier = Modifier
                 .size(22.dp)
-                .background(SurgePalette.green, CircleShape),
+                .background(badgeColor, CircleShape),
         ) {
-            Icon(Icons.Rounded.Add, contentDescription = null, tint = Color.Black, modifier = Modifier.size(16.dp))
+            Icon(Icons.Rounded.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
         }
         Spacer(Modifier.width(12.dp))
         Text(
@@ -328,17 +299,11 @@ private fun SurgeProxyNodeRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Spacer(Modifier.height(2.dp))
+            Spacer(Modifier.height(4.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = node.protocolBadge,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = protocolColor,
-                    maxLines = 1,
-                )
+                MiniTag(node.protocolBadge, protocolColor)
                 if (node.server.isNotBlank()) {
-                    Spacer(Modifier.width(6.dp))
+                    Spacer(Modifier.width(7.dp))
                     Text(
                         text = node.server,
                         style = MaterialTheme.typography.labelMedium,
@@ -377,16 +342,10 @@ private fun SurgePolicyGroupListRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Spacer(Modifier.height(2.dp))
+            Spacer(Modifier.height(4.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "${groupTypeLabel(group.type)}策略组",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = typeColor,
-                    maxLines = 1,
-                )
-                Spacer(Modifier.width(6.dp))
+                MiniTag("${groupTypeLabel(group.type)}策略组", typeColor)
+                Spacer(Modifier.width(7.dp))
                 Text(
                     text = "${group.all.size} 个策略",
                     style = MaterialTheme.typography.labelMedium,

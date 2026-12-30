@@ -1,5 +1,6 @@
 package io.concordsurge.ui.dns
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -21,7 +22,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Rule
 import androidx.compose.material.icons.outlined.CleaningServices
+import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.Dns
@@ -37,9 +40,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,6 +54,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.concordsurge.shared.model.DnsConfigState
 import io.concordsurge.shared.model.DnsFilterMode
 import io.concordsurge.shared.model.DnsProbeRecord
 import io.concordsurge.shared.model.DnsProbeResult
@@ -57,6 +63,7 @@ import io.concordsurge.ui.ChipRow
 import io.concordsurge.ui.ConcordDialog
 import io.concordsurge.ui.ConcordMenu
 import io.concordsurge.ui.ConcordSheet
+import io.concordsurge.ui.DiscardChangesDialog
 import io.concordsurge.ui.EmptyState
 import io.concordsurge.ui.Formatters
 import io.concordsurge.ui.ListBottomPadding
@@ -71,19 +78,30 @@ import io.concordsurge.ui.SurgeInsetShape
 import io.concordsurge.ui.SurgeKeyValueRow
 import io.concordsurge.ui.SurgePageHeader
 import io.concordsurge.ui.SurgePillButton
+import io.concordsurge.ui.SurgePillSegments
 import io.concordsurge.ui.SurgeRowBadgeIcon
 import io.concordsurge.ui.SurgeSearchBar
 import io.concordsurge.ui.SurgeTabPage
 import io.concordsurge.ui.SurgeTextField
 import io.concordsurge.ui.SurgeTints
 import io.concordsurge.ui.rememberNewestFirstListState
+import io.concordsurge.ui.rules.QuickAddRuleSheet
+import io.concordsurge.ui.rules.QuickRuleTargetContext
+import io.concordsurge.ui.rules.firstProfileProxyGroup
 import io.concordsurge.ui.surgeGroupedRow
 import io.concordsurge.ui.theme.extraColors
+
+private enum class DnsSection(val label: String) {
+    CONFIG("DNS 设置"),
+    QUERIES("查询记录"),
+}
 
 /** Without [onBack] this is a tab, with it a page of its own that keeps clear of the system bars. */
 @Composable
 fun DnsScreen(
     state: MainUiState,
+    availableTargets: List<String>,
+    mitmEnabled: Boolean,
     onQueryChange: (String) -> Unit,
     onFilterModeChange: (DnsFilterMode) -> Unit,
     onOpenProbeDialog: (String) -> Unit,
@@ -91,19 +109,44 @@ fun DnsScreen(
     onFlushFakeIp: () -> Unit,
     onClearHistory: () -> Unit,
     onDismissHint: () -> Unit,
+    onSaveDnsConfig: (DnsConfigState) -> Unit,
+    onOpenYamlEditor: () -> Unit,
     onAddQuickRule: (String) -> Unit,
+    onAddTemporaryRule: (String) -> Unit,
     onCopied: (String) -> Unit,
     onBack: () -> Unit,
 ) {
+    var activeSection by rememberSaveable { mutableStateOf(DnsSection.CONFIG) }
+    var draft by remember { mutableStateOf(state.dnsConfig) }
+    var discardConfirmOpen by remember { mutableStateOf(false) }
     var selectedRecord by remember { mutableStateOf<DnsRecord?>(null) }
+    var quickRuleTarget by remember { mutableStateOf<QuickRuleTargetContext?>(null) }
     var menuOpen by remember { mutableStateOf(false) }
+
+    LaunchedEffect(state.dnsConfig) {
+        draft = state.dnsConfig
+    }
+
+    val isDirty = draft != state.dnsConfig
+    fun requestBack() {
+        if (isDirty) discardConfirmOpen = true else onBack()
+    }
+    BackHandler(enabled = isDirty) { discardConfirmOpen = true }
 
     SurgeTabPage(Modifier.systemBarsPadding()) {
         Column(modifier = Modifier.fillMaxSize()) {
             SurgePageHeader(
                 title = "DNS",
-                subtitle = if (state.dnsPage.items.isNotEmpty()) "${state.dnsPage.items.size} 条查询记录" else null,
-                onBack = onBack,
+                subtitle = when (activeSection) {
+                    DnsSection.CONFIG -> buildString {
+                        append(if (state.dnsConfig.enable) state.dnsConfig.enhancedMode else "未启用")
+                        if (state.dnsConfig.nameserver.isNotEmpty()) {
+                            append(" · ${state.dnsConfig.nameserver.size} 个上游")
+                        }
+                    }
+                    DnsSection.QUERIES -> if (state.dnsPage.items.isNotEmpty()) "${state.dnsPage.items.size} 条查询记录" else null
+                },
+                onBack = ::requestBack,
             ) {
                 SurgeCircleButton(
                     icon = Icons.Outlined.TravelExplore,
@@ -131,6 +174,14 @@ fun DnsScreen(
                             },
                         )
                         DropdownMenuItem(
+                            text = { Text("编辑原始 YAML") },
+                            leadingIcon = { Icon(Icons.Outlined.Code, contentDescription = null) },
+                            onClick = {
+                                menuOpen = false
+                                onOpenYamlEditor()
+                            },
+                        )
+                        DropdownMenuItem(
                             text = { Text("清空查询历史", color = MaterialTheme.colorScheme.error) },
                             leadingIcon = { Icon(Icons.Outlined.DeleteSweep, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
                             onClick = {
@@ -141,84 +192,125 @@ fun DnsScreen(
                     }
                 }
             }
-            SurgeSearchBar(
-                query = state.dnsQuery,
-                placeholder = "搜索域名或应答",
-                modifier = Modifier.padding(horizontal = 16.dp),
-                onChange = onQueryChange,
-            )
-            ChipRow(Modifier.padding(vertical = 2.dp)) {
-                DnsFilterMode.entries.forEach { mode ->
-                    SurgeFilterPill(mode.label, state.dnsFilterMode == mode) { onFilterModeChange(mode) }
-                }
-            }
 
-            // Collapsible Fake-IP explanation banner
-            if (!state.dnsHintDismissed) {
-                SurgeCardSurface(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+            SurgePillSegments(
+                options = DnsSection.entries,
+                selected = activeSection,
+                label = { sec ->
+                    if (sec == DnsSection.QUERIES && state.dnsPage.items.isNotEmpty()) {
+                        "${sec.label} (${state.dnsPage.items.size})"
+                    } else {
+                        sec.label
+                    }
+                },
+                modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
+                onSelect = { activeSection = it },
+            )
+
+            if (activeSection == DnsSection.CONFIG) {
+                DnsConfigEditorPane(
+                    saved = state.dnsConfig,
+                    draft = draft,
+                    loading = state.dnsConfigLoading,
+                    saving = state.dnsConfigSaving,
+                    error = state.dnsConfigError,
+                    onDraftChange = { draft = it },
+                    onSave = onSaveDnsConfig,
+                    onReset = { draft = state.dnsConfig },
+                    onOpenYamlEditor = onOpenYamlEditor,
+                )
+            } else {
+                SurgeSearchBar(
+                    query = state.dnsQuery,
+                    placeholder = "搜索域名或应答",
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                    onChange = onQueryChange,
+                )
+                ChipRow(Modifier.padding(vertical = 2.dp)) {
+                    DnsFilterMode.entries.forEach { mode ->
+                        SurgeFilterPill(mode.label, state.dnsFilterMode == mode) { onFilterModeChange(mode) }
+                    }
+                }
+
+                // Collapsible Fake-IP explanation banner
+                if (!state.dnsHintDismissed) {
+                    SurgeCardSurface(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                     ) {
-                        SurgeRowBadgeIcon(Icons.Outlined.Info, SurgeTints.Blue)
-                        Spacer(Modifier.width(12.dp))
-                        Text(
-                            text = "Fake-IP 和本地 hosts 直接返回地址，不会出现在这里。用「实时探测」可以查看真实解析结果。",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.weight(1f),
-                        )
-                        TextButton(
-                            onClick = onDismissHint,
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text("知道了", style = MaterialTheme.typography.labelSmall)
+                            SurgeRowBadgeIcon(Icons.Outlined.Info, SurgeTints.Blue)
+                            Spacer(Modifier.width(12.dp))
+                            Text(
+                                text = "Fake-IP 和本地 hosts 直接返回地址，不会出现在这里。用「实时探测」可以查看真实解析结果。",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(
+                                onClick = onDismissHint,
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            ) {
+                                Text("知道了", style = MaterialTheme.typography.labelSmall)
+                            }
                         }
                     }
                 }
-            }
 
-            val filtered = state.dnsQuery.isNotBlank() || state.dnsFilterMode != DnsFilterMode.ALL
-            if (state.dnsPage.items.isEmpty()) {
-                if (filtered) EmptyState(
-                    title = "暂无匹配的 DNS 记录",
-                    summary = "换一个搜索词或筛选条件",
-                    icon = Icons.Outlined.SearchOff,
-                    action = {
-                        SurgePillButton("清除筛选", onClick = {
-                            onQueryChange("")
-                            onFilterModeChange(DnsFilterMode.ALL)
-                        })
-                    },
-                ) else EmptyState(
-                    title = "暂无 DNS 查询记录",
-                    summary = "启动代理或打开本地代理端口后显示",
-                    icon = Icons.Outlined.Dns,
-                )
-            } else {
-                LazyColumn(
-                    state = rememberNewestFirstListState(state.dnsPage.items.first().id),
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = ListBottomPadding),
-                ) {
-                    itemsIndexed(
-                        items = state.dnsPage.items,
-                        key = { _, it -> "${it.id}-${it.timeMs}-${it.domain}-${it.qtype}" },
-                    ) { index, rec ->
-                        Column(Modifier.surgeGroupedRow(index, state.dnsPage.items.size)) {
-                            CompactDnsRow(rec = rec, onClick = { selectedRecord = rec })
-                            if (index < state.dnsPage.items.lastIndex) SurgeIndentedDivider(start = 16.dp)
+                val filtered = state.dnsQuery.isNotBlank() || state.dnsFilterMode != DnsFilterMode.ALL
+                if (state.dnsPage.items.isEmpty()) {
+                    if (filtered) EmptyState(
+                        title = "暂无匹配的 DNS 记录",
+                        summary = "换一个搜索词或筛选条件",
+                        icon = Icons.Outlined.SearchOff,
+                        action = {
+                            SurgePillButton("清除筛选", onClick = {
+                                onQueryChange("")
+                                onFilterModeChange(DnsFilterMode.ALL)
+                            })
+                        },
+                    ) else EmptyState(
+                        title = "暂无 DNS 查询记录",
+                        summary = "启动代理或打开本地代理端口后显示",
+                        icon = Icons.Outlined.Dns,
+                    )
+                } else {
+                    LazyColumn(
+                        state = rememberNewestFirstListState(state.dnsPage.items.first().id),
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = ListBottomPadding),
+                    ) {
+                        itemsIndexed(
+                            items = state.dnsPage.items,
+                            key = { _, it -> "${it.id}-${it.timeMs}-${it.domain}-${it.qtype}" },
+                        ) { index, rec ->
+                            Column(Modifier.surgeGroupedRow(index, state.dnsPage.items.size)) {
+                                CompactDnsRow(rec = rec, onClick = { selectedRecord = rec })
+                                if (index < state.dnsPage.items.lastIndex) SurgeIndentedDivider(start = 16.dp)
+                            }
                         }
                     }
                 }
             }
         }
 
+        if (discardConfirmOpen) {
+            DiscardChangesDialog(
+                onDismiss = { discardConfirmOpen = false },
+                onDiscard = {
+                    discardConfirmOpen = false
+                    draft = state.dnsConfig
+                    onBack()
+                },
+            )
+        }
+
         selectedRecord?.let { rec ->
             DnsRecordDetailDialog(
                 rec = rec,
+                firstProxyGroup = firstProfileProxyGroup(availableTargets),
                 onDismiss = { selectedRecord = null },
                 onProbe = {
                     selectedRecord = null
@@ -228,7 +320,25 @@ fun DnsScreen(
                     selectedRecord = null
                     onAddQuickRule(rule)
                 },
+                onMoreRuleOptions = {
+                    selectedRecord = null
+                    quickRuleTarget = QuickRuleTargetContext(
+                        host = rec.domain,
+                        suggestedPolicy = "REJECT-DROP",
+                    )
+                },
                 onCopied = onCopied,
+            )
+        }
+
+        quickRuleTarget?.let { target ->
+            QuickAddRuleSheet(
+                target = target,
+                availableTargets = availableTargets,
+                mitmEnabled = mitmEnabled,
+                onDismiss = { quickRuleTarget = null },
+                onAddPermanentRule = onAddQuickRule,
+                onAddTemporaryRule = onAddTemporaryRule,
             )
         }
     }
@@ -324,9 +434,11 @@ private fun CompactDnsRow(
 @Composable
 private fun DnsRecordDetailDialog(
     rec: DnsRecord,
+    firstProxyGroup: String?,
     onDismiss: () -> Unit,
     onProbe: () -> Unit,
     onAddQuickRule: (String) -> Unit,
+    onMoreRuleOptions: () -> Unit,
     onCopied: (String) -> Unit,
 ) {
     val clipboard = LocalClipboardManager.current
@@ -363,15 +475,27 @@ private fun DnsRecordDetailDialog(
                 )
                 SurgePillButton("探测 TTL", onProbe, icon = Icons.Outlined.TravelExplore)
                 SurgePillButton(
-                    text = "一键直连",
+                    text = "直连",
                     tint = MaterialTheme.colorScheme.secondary,
                     onClick = { onAddQuickRule("DOMAIN,${rec.domain},DIRECT") },
                 )
-                SurgePillButton("一键代理", { onAddQuickRule("DOMAIN,${rec.domain},PROXY") })
+                if (firstProxyGroup != null) {
+                    SurgePillButton(firstProxyGroup, { onAddQuickRule("DOMAIN,${rec.domain},$firstProxyGroup") })
+                }
                 SurgePillButton(
-                    text = "一键拒绝",
+                    text = "静默拒绝",
+                    tint = MaterialTheme.colorScheme.error,
+                    onClick = { onAddQuickRule("DOMAIN,${rec.domain},REJECT-DROP") },
+                )
+                SurgePillButton(
+                    text = "拒绝",
                     tint = MaterialTheme.colorScheme.error,
                     onClick = { onAddQuickRule("DOMAIN,${rec.domain},REJECT") },
+                )
+                SurgePillButton(
+                    text = "更多规则选项…",
+                    icon = Icons.AutoMirrored.Outlined.Rule,
+                    onClick = onMoreRuleOptions,
                 )
             }
         }
