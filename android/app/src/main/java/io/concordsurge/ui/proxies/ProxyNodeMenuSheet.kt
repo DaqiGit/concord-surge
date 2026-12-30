@@ -699,7 +699,7 @@ fun ProxyDiagnosticsSheet(
     val cardBg = if (dark) Color(0xFF23242B) else Color(0xFFF2F2F7)
     val cardBorder = if (dark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.06f)
 
-    ConcordSheet(title = "诊断工具", onDismiss = onDismiss) {
+    ConcordSheet(title = "诊断工具", skipPartiallyExpanded = true, onDismiss = onDismiss) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()

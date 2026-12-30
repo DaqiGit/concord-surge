@@ -117,14 +117,26 @@ fun DnsScreen(
     onBack: () -> Unit,
 ) {
     var activeSection by rememberSaveable { mutableStateOf(DnsSection.CONFIG) }
+    var lastSyncedConfig by remember { mutableStateOf(state.dnsConfig) }
     var draft by remember { mutableStateOf(state.dnsConfig) }
+    var wasSaving by remember { mutableStateOf(false) }
     var discardConfirmOpen by remember { mutableStateOf(false) }
     var selectedRecord by remember { mutableStateOf<DnsRecord?>(null) }
     var quickRuleTarget by remember { mutableStateOf<QuickRuleTargetContext?>(null) }
     var menuOpen by remember { mutableStateOf(false) }
 
-    LaunchedEffect(state.dnsConfig) {
-        draft = state.dnsConfig
+    LaunchedEffect(state.dnsConfig, state.dnsConfigSaving, state.dnsConfigError) {
+        val justSaved = wasSaving && !state.dnsConfigSaving && state.dnsConfigError == null
+        wasSaving = state.dnsConfigSaving
+        if (justSaved) {
+            draft = state.dnsConfig
+            lastSyncedConfig = state.dnsConfig
+        } else if (!state.dnsConfigSaving && state.dnsConfig != lastSyncedConfig) {
+            if (draft == lastSyncedConfig) {
+                draft = state.dnsConfig
+            }
+            lastSyncedConfig = state.dnsConfig
+        }
     }
 
     val isDirty = draft != state.dnsConfig

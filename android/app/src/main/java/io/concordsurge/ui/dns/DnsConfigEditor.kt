@@ -1,6 +1,11 @@
 package io.concordsurge.ui.dns
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -17,6 +22,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -24,6 +30,8 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -37,6 +45,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -50,7 +60,6 @@ import io.concordsurge.ui.EmptyState
 import io.concordsurge.ui.ListBottomPadding
 import io.concordsurge.ui.NoticeCard
 import io.concordsurge.ui.SurgeBottomBar
-import io.concordsurge.ui.SurgeFilterPill
 import io.concordsurge.ui.SurgeFormActionRow
 import io.concordsurge.ui.SurgeFormNavRow
 import io.concordsurge.ui.SurgeFormPickerRow
@@ -60,7 +69,10 @@ import io.concordsurge.ui.SurgeInsetGroup
 import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgeTextField
 import io.concordsurge.ui.YamlErrorBanner
+import io.concordsurge.ui.pressScale
+import io.concordsurge.ui.theme.SurgeHaptics.tick
 import io.concordsurge.ui.theme.SurgePalette
+import io.concordsurge.ui.theme.extraColors
 
 private val ENHANCED_MODE_OPTIONS = listOf(
     "fake-ip" to "Fake-IP",
@@ -90,6 +102,7 @@ private val PURE_IP_DNS_PRESETS = listOf(
 
 private val GENERAL_DNS_PRESETS = listOf(
     "https://dns.alidns.com/dns-query",
+    "quic://223.5.5.5",
     "https://doh.pub/dns-query",
     "https://1.1.1.1/dns-query",
     "https://dns.google/dns-query",
@@ -652,8 +665,10 @@ private fun DnsListEditorSheet(
     onDismiss: () -> Unit,
     onSave: (List<String>) -> Unit,
 ) {
-    var items by remember(field, initialItems) { mutableStateOf(initialItems) }
-    var input by remember { mutableStateOf("") }
+    // Key strictly by field so background refreshes never wipe in-progress edits.
+    var items by remember(field) { mutableStateOf(initialItems) }
+    var input by remember(field) { mutableStateOf("") }
+    val haptics = LocalHapticFeedback.current
 
     fun addInput() {
         val added = input.split('\n', ',').map(String::trim).filter(String::isNotEmpty)
@@ -663,109 +678,133 @@ private fun DnsListEditorSheet(
         }
     }
 
-    ConcordSheet(title = field.title, onDismiss = onDismiss) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Text(
-                text = field.hint,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ConcordSheet(title = field.title, skipPartiallyExpanded = true, onDismiss = onDismiss) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .heightIn(max = 480.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                SurgeTextField(
-                    value = input,
-                    onValueChange = { input = it },
-                    placeholder = field.placeholder,
-                    monospace = true,
-                    modifier = Modifier.weight(1f),
-                )
-                SurgePillButton(
-                    text = "添加",
-                    icon = Icons.Outlined.Add,
-                    filled = true,
-                    enabled = input.isNotBlank(),
-                    onClick = ::addInput,
-                )
-            }
-
-            if (field.presets.isNotEmpty()) {
                 Text(
-                    text = "常用快捷添加",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    field.presets.forEach { preset ->
-                        val active = preset in items
-                        SurgeFilterPill(
-                            text = preset,
-                            selected = active,
-                            onClick = {
-                                items = if (active) items - preset else (items + preset).distinct()
-                            },
-                        )
-                    }
-                }
-            }
-
-            if (items.isEmpty()) {
-                Text(
-                    text = "当前列表为空",
+                    text = field.hint,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(vertical = 6.dp),
                 )
-            } else {
-                SurgeInsetGroup(title = "已配置 (${items.size})") {
-                    items.forEachIndexed { idx, value ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 46.dp)
-                                .padding(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = value,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontFamily = FontFamily.Monospace,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                            IconButton(onClick = { items = items.filterIndexed { i, _ -> i != idx } }) {
-                                Icon(
-                                    Icons.Outlined.DeleteOutline,
-                                    contentDescription = "删除",
-                                    tint = MaterialTheme.colorScheme.error,
-                                    modifier = Modifier.size(19.dp),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    SurgeTextField(
+                        value = input,
+                        onValueChange = { input = it },
+                        placeholder = field.placeholder,
+                        monospace = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    SurgePillButton(
+                        text = "添加",
+                        icon = Icons.Outlined.Add,
+                        filled = true,
+                        enabled = input.isNotBlank(),
+                        onClick = {
+                            haptics.tick()
+                            addInput()
+                        },
+                    )
+                }
+
+                // Show configured items right above presets so quick-adding gives immediate visual confirmation.
+                if (items.isEmpty()) {
+                    Text(
+                        text = "当前已配置列表为空，可手动输入或点下方快捷添加",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 2.dp),
+                    )
+                } else {
+                    SurgeInsetGroup(title = "已配置 (${items.size})") {
+                        items.forEachIndexed { idx, value ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 44.dp)
+                                    .padding(start = 14.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = value,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
                                 )
+                                IconButton(
+                                    onClick = {
+                                        haptics.tick()
+                                        items = items.filterIndexed { i, _ -> i != idx }
+                                    },
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.DeleteOutline,
+                                        contentDescription = "删除",
+                                        tint = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.size(19.dp),
+                                    )
+                                }
                             }
+                            if (idx < items.lastIndex) SurgeIndentedDivider(start = 14.dp, end = 14.dp)
                         }
-                        if (idx < items.lastIndex) SurgeIndentedDivider(start = 16.dp, end = 16.dp)
                     }
                 }
+
+                if (field.presets.isNotEmpty()) {
+                    Text(
+                        text = "常用快捷添加（点击即可加入或移除）",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        field.presets.forEach { preset ->
+                            val active = preset in items
+                            DnsPresetChip(
+                                text = preset,
+                                selected = active,
+                                onClick = {
+                                    haptics.tick()
+                                    items = if (active) items - preset else (items + preset).distinct()
+                                },
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
             }
 
+            // Pinned action bar so "完成" is always visible without scrolling past long lists.
+            HorizontalDivider(
+                modifier = Modifier.padding(top = 8.dp),
+                thickness = 0.6.dp,
+                color = MaterialTheme.colorScheme.outlineVariant,
+            )
             Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 TextButton(onClick = onDismiss) { Text("取消") }
                 SurgePillButton(
-                    text = "完成",
+                    text = "完成 (${items.size})",
                     filled = true,
                     onClick = {
                         val pending = input.split('\n', ',').map(String::trim).filter(String::isNotEmpty)
@@ -778,80 +817,155 @@ private fun DnsListEditorSheet(
 }
 
 @Composable
+private fun DnsPresetChip(
+    text: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val shape = RoundedCornerShape(11.dp)
+    val bg by animateColorAsState(
+        if (selected) {
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHigh
+        },
+        label = "dnsPresetBg",
+    )
+    val borderColor by animateColorAsState(
+        if (selected) {
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.48f)
+        } else {
+            MaterialTheme.extraColors.cardBorder
+        },
+        label = "dnsPresetBorder",
+    )
+    val fg by animateColorAsState(
+        if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+        label = "dnsPresetFg",
+    )
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        modifier = Modifier
+            .pressScale(interaction, pressedScale = 0.96f)
+            .clip(shape)
+            .background(bg)
+            .border(BorderStroke(0.75.dp, borderColor), shape)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClickLabel = if (selected) "移除 $text" else "添加 $text",
+                onClick = onClick,
+            )
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+    ) {
+        Icon(
+            imageVector = if (selected) Icons.Rounded.Check else Icons.Rounded.Add,
+            contentDescription = null,
+            tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(15.dp),
+        )
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelMedium,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            color = fg,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
 private fun DnsPolicyEditorSheet(
     field: DnsPolicyField,
     initialEntries: List<DnsPolicyEntry>,
     onDismiss: () -> Unit,
     onSave: (List<DnsPolicyEntry>) -> Unit,
 ) {
-    var entries by remember(field, initialEntries) { mutableStateOf(initialEntries) }
+    var entries by remember(field) { mutableStateOf(initialEntries) }
     var editingIndex by remember { mutableStateOf<Int?>(null) }
     var addDialogOpen by remember { mutableStateOf(false) }
 
-    ConcordSheet(title = field.title, onDismiss = onDismiss) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Text(
-                text = field.hint,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-
-            SurgeInsetGroup {
-                if (entries.isNotEmpty()) {
-                    entries.forEachIndexed { idx, entry ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { editingIndex = idx }
-                                .padding(start = 16.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = entry.match,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Medium,
-                                    fontFamily = FontFamily.Monospace,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Spacer(Modifier.height(2.dp))
-                                Text(
-                                    text = entry.servers.joinToString(", "),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            IconButton(onClick = { entries = entries.filterIndexed { i, _ -> i != idx } }) {
-                                Icon(
-                                    Icons.Outlined.DeleteOutline,
-                                    contentDescription = "删除",
-                                    tint = MaterialTheme.colorScheme.error,
-                                    modifier = Modifier.size(19.dp),
-                                )
-                            }
-                        }
-                        SurgeIndentedDivider(start = 16.dp, end = 16.dp)
-                    }
-                }
-                SurgeFormActionRow(
-                    label = "添加分流策略…",
-                    plusBadgeColor = SurgePalette.green,
-                    onClick = { addDialogOpen = true },
+    ConcordSheet(title = field.title, skipPartiallyExpanded = true, onDismiss = onDismiss) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .heightIn(max = 460.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = field.hint,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+
+                SurgeInsetGroup {
+                    if (entries.isNotEmpty()) {
+                        entries.forEachIndexed { idx, entry ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { editingIndex = idx }
+                                    .padding(start = 16.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = entry.match,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        fontFamily = FontFamily.Monospace,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(
+                                        text = entry.servers.joinToString(", "),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                IconButton(onClick = { entries = entries.filterIndexed { i, _ -> i != idx } }) {
+                                    Icon(
+                                        Icons.Outlined.DeleteOutline,
+                                        contentDescription = "删除",
+                                        tint = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.size(19.dp),
+                                    )
+                                }
+                            }
+                            SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                        }
+                    }
+                    SurgeFormActionRow(
+                        label = "添加分流策略…",
+                        plusBadgeColor = SurgePalette.green,
+                        onClick = { addDialogOpen = true },
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
             }
 
+            HorizontalDivider(
+                modifier = Modifier.padding(top = 8.dp),
+                thickness = 0.6.dp,
+                color = MaterialTheme.colorScheme.outlineVariant,
+            )
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
             ) {
                 TextButton(onClick = onDismiss) { Text("取消") }
