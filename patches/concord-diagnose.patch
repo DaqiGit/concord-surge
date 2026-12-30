@@ -1,18 +1,3 @@
-diff --git a/bins/android/src/core.rs b/bins/android/src/core.rs
-index a2494e11..8d3e3c23 100644
---- a/bins/android/src/core.rs
-+++ b/bins/android/src/core.rs
-@@ -20,7 +20,9 @@ impl<C: PlatformHost> Core<C> {
-         let options = EmbedOptions {
-             host: HostProfile::android(),
-             capabilities: CAPABILITIES,
--            workers: None,
-+            // 3 workers saturate mobile throughput (including Snapdragon 8 Elite all-big-core
-+            // and Snapdragon 865 big.LITTLE) while avoiding 8-core thread stack bloat & wakeups.
-+            workers: std::num::NonZeroUsize::new(3),
-         };
-         let (embedded, platform) = concord_embed::Core::new(
-             options,
 diff --git a/bins/desktop/src/main.rs b/bins/desktop/src/main.rs
 index 4f9df49a..93e3d663 100644
 --- a/bins/desktop/src/main.rs
@@ -2815,30 +2800,6 @@ index 023520e3..842309ff 100644
      #[test]
      fn sticky_sessions_evict_the_least_recently_used_entry() {
          let mut cache = Sticky::default();
-diff --git a/crates/mitm/src/ca.rs b/crates/mitm/src/ca.rs
-index cff25cbb..80f2707a 100644
---- a/crates/mitm/src/ca.rs
-+++ b/crates/mitm/src/ca.rs
-@@ -436,8 +436,8 @@ fn parse_ca(cert_pem: &str, key_pem: &str) -> Result<Ca, CaError> {
-             cert.public_key().subject_public_key.data.to_vec(),
-         )
-     };
--    let key = KeyPair::from_pkcs8_pem_and_sign_algo(key_pem, &PKCS_RSA_SHA256)
--        .or_else(|_| KeyPair::from_pem(key_pem))
-+    let key = KeyPair::from_pem(key_pem)
-+        .or_else(|_| KeyPair::from_pkcs8_pem_and_sign_algo(key_pem, &PKCS_RSA_SHA256))
-         .map_err(|err| CaError::invalid(format!("the CA key: {err}")))?;
-     if rcgen::PublicKeyData::der_bytes(&key) != spki_key.as_slice() {
-         return Err(CaError::invalid(
-@@ -491,7 +491,7 @@ pub fn load_ca(home: &HomeDir) -> Result<Ca, CaError> {
- /// Replaces any CA in the directory, so clients that trusted the old one have
- /// to install the new one.
- pub fn generate_ca(home: &HomeDir) -> Result<Ca, CaError> {
--    let key = KeyPair::generate_rsa_for(&PKCS_RSA_SHA256, RsaKeySize::_2048)
-+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
-         .map_err(|err| CaError::invalid(err.to_string()))?;
-     let serial = random_serial();
-     let tail = serial.to_bytes();
 diff --git a/crates/mitm/src/reload_tests.rs b/crates/mitm/src/reload_tests.rs
 index 8b061e4a..67ea12ac 100644
 --- a/crates/mitm/src/reload_tests.rs
