@@ -734,7 +734,12 @@ object CoreRuntime {
     suspend fun getRulesOverview(): RulesOverview {
         val client = readyClient()
         val ruleListObj = runCatching { client.call("rule.list", JsonObject(emptyMap())).jsonObject }.getOrNull()
+        val tempObj = runCatching { client.call("rule.temporary", JsonObject(emptyMap())).jsonObject }.getOrNull()
+        val tempRules = (tempObj?.get("rules") as? JsonArray)
+            ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+            .orEmpty()
         val parsed = ProxyRpcParser.parseRulesOverview(ruleListObj, readActiveProfileYaml())
+            .copy(temporaryRules = tempRules)
         return if (settings().tailscale.enable && YamlTailscaleInjector.BUILTIN_POLICY_NAME !in parsed.availableTargets) {
             parsed.copy(availableTargets = parsed.availableTargets + YamlTailscaleInjector.BUILTIN_POLICY_NAME)
         } else {

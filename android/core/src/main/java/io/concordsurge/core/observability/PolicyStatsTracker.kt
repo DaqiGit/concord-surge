@@ -283,14 +283,14 @@ internal class PolicyStatsTracker(
                         compareBy<HitTargetItem> { it.recentMinuteHits }.thenBy { it.hits },
                     )
                 } else {
-                    null
+                    exitBuckets[item.name]?.topHostSummary(nowSec)
                 }
                 val topApp = if (includeDetails) {
                     item.topApps.maxWithOrNull(
                         compareBy<HitTargetItem> { it.recentMinuteHits }.thenBy { it.hits },
                     )
                 } else {
-                    null
+                    exitBuckets[item.name]?.topAppSummary(nowSec)
                 }
                 add(
                     StormAlert(
@@ -419,6 +419,28 @@ internal class PolicyStatsTracker(
         fun addClosedBytes(up: Long, down: Long) {
             closedUp += up
             closedDown += down
+        }
+
+        fun topHostSummary(nowSec: Long): HitTargetItem? =
+            maxTargetSummary(hosts.values, nowSec)
+
+        fun topAppSummary(nowSec: Long): HitTargetItem? =
+            maxTargetSummary(apps.values, nowSec)
+
+        private fun maxTargetSummary(targets: Collection<TargetBucket>, nowSec: Long): HitTargetItem? {
+            var best: HitTargetItem? = null
+            for (tb in targets) {
+                val candidate = tb.toModel(nowSec)
+                val cur = best
+                if (
+                    cur == null ||
+                    candidate.recentMinuteHits > cur.recentMinuteHits ||
+                    (candidate.recentMinuteHits == cur.recentMinuteHits && candidate.hits > cur.hits)
+                ) {
+                    best = candidate
+                }
+            }
+            return best
         }
 
         fun toModel(

@@ -185,6 +185,7 @@ data class ActiveRuleItem(
 data class RulesOverview(
     val activeRules: List<ActiveRuleItem> = emptyList(),
     val yamlRules: List<String> = emptyList(),
+    val temporaryRules: List<String> = emptyList(),
     val availableTargets: List<String> = emptyList(),
     /** Set when the profile text could not be read. Empty [yamlRules] then means unknown, not none. */
     val yamlParseError: String? = null,

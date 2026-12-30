@@ -62,10 +62,12 @@ import io.concordsurge.data.AppInfoCache
 import io.concordsurge.data.AppVisualInfo
 import io.concordsurge.shared.model.DnsStormTarget
 import io.concordsurge.shared.model.HitTargetItem
+import io.concordsurge.shared.model.PerAppConfig
 import io.concordsurge.shared.model.PolicyCategory
 import io.concordsurge.shared.model.PolicyHitItem
 import io.concordsurge.shared.model.PolicyStatsSnapshot
 import io.concordsurge.shared.model.RequestFilterMode
+import io.concordsurge.shared.model.RulesOverview
 import io.concordsurge.shared.model.StormAlert
 import io.concordsurge.ui.ConcordSheet
 import io.concordsurge.ui.ConfirmDialog
@@ -109,6 +111,8 @@ fun PolicyStatsScreen(
     statsFlow: StateFlow<PolicyStatsSnapshot>,
     appInfoCache: AppInfoCache,
     availableTargets: List<String>,
+    rulesOverview: RulesOverview = RulesOverview(),
+    perAppConfig: PerAppConfig = PerAppConfig(),
     mitmEnabled: Boolean,
     onBack: () -> Unit,
     onResetStats: () -> Unit,
@@ -126,16 +130,29 @@ fun PolicyStatsScreen(
     var guideSheet by remember { mutableStateOf(false) }
     val haptics = LocalHapticFeedback.current
 
-    val stormHosts = remember(stats, stormScope) {
+    val stormMatcher = remember(rulesOverview.yamlRules, rulesOverview.temporaryRules, perAppConfig) {
+        StormRuleMatcher.from(rulesOverview, perAppConfig)
+    }
+    val visibleStorms = remember(stats.storms, stormMatcher) {
+        stormMatcher.visibleRejectStorms(stats)
+    }
+    val visibleDnsDomains = remember(stats.hotDnsDomains, stormMatcher) {
+        stormMatcher.visibleHotDnsDomains(stats)
+    }
+    val showDnsStormBanner = remember(stats, stormMatcher) {
+        stormMatcher.hasVisibleDnsStorm(stats)
+    }
+
+    val stormHosts = remember(stats, stormScope, stormMatcher) {
         if (stormScope == StormScope.REJECT_ONLY) {
-            stats.hotRejectTargets
+            stormMatcher.visibleHotRejectTargets(stats)
         } else {
             aggregateTargets(stats.exitPolicies.flatMap { p -> p.topHosts.map { it.copy(policy = p.name) } })
         }
     }
-    val stormApps = remember(stats, stormScope) {
+    val stormApps = remember(stats, stormScope, stormMatcher) {
         if (stormScope == StormScope.REJECT_ONLY) {
-            stats.hotRejectApps
+            stormMatcher.visibleHotRejectApps(stats)
         } else {
             aggregateTargets(stats.exitPolicies.flatMap { p -> p.topApps.map { it.copy(policy = p.name) } })
         }
@@ -179,9 +196,9 @@ fun PolicyStatsScreen(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = ListBottomPadding),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            if (stats.storms.isNotEmpty()) {
+            if (visibleStorms.isNotEmpty()) {
                 item(key = "storm_banner") {
-                    val alert = stats.storms.first()
+                    val alert = visibleStorms.first()
                     StormAlertCard(
                         alert = alert,
                         appInfoCache = appInfoCache,
@@ -198,11 +215,12 @@ fun PolicyStatsScreen(
                 }
             }
 
-            if (stats.hasDnsStorm) {
+            if (showDnsStormBanner) {
                 item(key = "dns_storm_banner") {
-                    val topDns = stats.hotDnsDomains.firstOrNull()
+                    val topDns = visibleDnsDomains.firstOrNull()
                     DnsStormAlertCard(
                         stats = stats,
+                        topDomain = topDns,
                         onViewDnsTab = {
                             tab = StatsTab.STORMS
                             stormScope = StormScope.DNS_STORM
@@ -320,7 +338,7 @@ fun PolicyStatsScreen(
                     }
 
                     if (stormScope == StormScope.DNS_STORM) {
-                        val dnsDomains = stats.hotDnsDomains
+                        val dnsDomains = visibleDnsDomains
                         if (dnsDomains.isEmpty()) {
                             item(key = "empty_dns_storms") {
                                 EmptyState(
@@ -597,10 +615,11 @@ private fun StormAlertCard(
 @Composable
 private fun DnsStormAlertCard(
     stats: PolicyStatsSnapshot,
+    topDomain: DnsStormTarget?,
     onViewDnsTab: () -> Unit,
     onQuickRule: (() -> Unit)?,
 ) {
-    val top = stats.hotDnsDomains.firstOrNull()
+    val top = topDomain
     val accent = if (stats.dnsRecentMinute >= 120 || (top?.recentMinuteHits ?: 0) >= 60) {
         MaterialTheme.colorScheme.error
     } else {

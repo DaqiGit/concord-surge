@@ -203,6 +203,9 @@ data class SurgeCardBounds(
     val width: Float,
     val height: Float,
 ) {
+    val right: Float get() = left + width
+    val bottom: Float get() = top + height
+
     companion object {
         fun fromRect(rect: Rect) = SurgeCardBounds(rect.left, rect.top, rect.width, rect.height)
     }

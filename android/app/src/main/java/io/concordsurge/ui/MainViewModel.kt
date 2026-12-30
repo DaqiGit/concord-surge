@@ -1205,8 +1205,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val returnTo = _uiState.value.overlay
         _uiState.update { it.copy(overlay = OverlayScreen.PolicyStats(returnTo = returnTo)) }
         viewModelScope.launch {
-            refreshPolicyStats(detailed = true)
-            if (_uiState.value.rulesOverview.availableTargets.isEmpty()) refreshRules()
+            inParallel({ refreshPolicyStats(detailed = true) }, ::refreshRules)
         }
     }
 
@@ -2044,6 +2043,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun addTemporaryRule(ruleLine: String) {
         viewModelScope.launch {
             val res = repository.addTemporaryRule(ruleLine)
+            if (res.ok) refreshRules()
             val msg = if (res.ok) res.message else "添加临时规则失败：${res.message}"
             _uiState.update { it.copy(snackbarMessage = msg) }
         }
@@ -2335,10 +2335,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         add(::refreshPolicyStatsSummary)
                     }
                     OverlayScreen.Providers -> add(::refreshProviders)
-                    is OverlayScreen.PolicyStats -> add { refreshPolicyStats(detailed = true) }
+                    is OverlayScreen.PolicyStats -> {
+                        add { refreshPolicyStats(detailed = true) }
+                        add(::refreshRules)
+                    }
                     OverlayScreen.None -> when (cur.selectedTab) {
                         AppTab.DASHBOARD -> {
                             add(::refreshProfiles)
+                            add(::refreshRules)
                             add(::refreshPolicyStatsSummary)
                         }
                         AppTab.CONFIGURE -> {

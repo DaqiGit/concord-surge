@@ -27,6 +27,8 @@ import io.concordsurge.shared.model.PerAppConfig
 import io.concordsurge.shared.model.PerAppMode
 import io.concordsurge.shared.model.PolicyStatsSnapshot
 import io.concordsurge.shared.model.TailscaleState
+import androidx.compose.runtime.remember
+import io.concordsurge.ui.stats.StormRuleMatcher
 import io.concordsurge.ui.stats.formatCompactCount
 import io.concordsurge.ui.theme.LockSlash
 import kotlinx.coroutines.flow.StateFlow
@@ -50,6 +52,13 @@ fun ToolsScreen(
     onOpenEditor: () -> Unit,
 ) {
     val stats by policyStats.collectAsStateWithLifecycle()
+    val perApp = state.settings?.settings?.perApp ?: io.concordsurge.shared.model.PerAppConfig()
+    val stormMatcher = remember(state.rulesOverview.yamlRules, state.rulesOverview.temporaryRules, perApp) {
+        StormRuleMatcher.from(state.rulesOverview, perApp)
+    }
+    val hasActiveStorm = remember(stats.storms, stormMatcher) {
+        stormMatcher.hasVisibleActiveRejectStorm(stats)
+    }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = ListBottomPadding),
@@ -67,7 +76,7 @@ fun ToolsScreen(
                     title = "策略使用统计",
                     icon = Icons.Rounded.QueryStats,
                     value = when {
-                        stats.hasActiveStorm -> "风暴 ${stats.rejectRecentMinute}/分"
+                        hasActiveStorm -> "风暴 ${stats.rejectRecentMinute}/分"
                         stats.rejectHits > 0L -> "拒绝 ${formatCompactCount(stats.rejectHits)}"
                         stats.totalHits > 0L -> "${formatCompactCount(stats.totalHits)} 次"
                         else -> ""

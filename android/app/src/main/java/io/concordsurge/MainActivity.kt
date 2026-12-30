@@ -603,6 +603,8 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                         statsFlow = viewModel.policyStats,
                         appInfoCache = viewModel.appInfoCache,
                         availableTargets = state.rulesOverview.availableTargets,
+                        rulesOverview = state.rulesOverview,
+                        perAppConfig = state.settings?.settings?.perApp ?: io.concordsurge.shared.model.PerAppConfig(),
                         mitmEnabled = state.mitmConfig.enable || state.status.mitmCapture,
                         onBack = viewModel::navigateBack,
                         onResetStats = viewModel::resetPolicyStats,

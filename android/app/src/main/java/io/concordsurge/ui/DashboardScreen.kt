@@ -68,6 +68,7 @@ import io.concordsurge.shared.model.TailscaleOverview
 import io.concordsurge.shared.model.TailscaleState
 import io.concordsurge.shared.model.TrafficSnapshot
 import io.concordsurge.shared.model.VpnRunState
+import io.concordsurge.ui.stats.StormRuleMatcher
 import io.concordsurge.ui.stats.formatCompactCount
 import io.concordsurge.ui.theme.ConcordShapes
 import io.concordsurge.ui.theme.SurgeAlpha
@@ -178,6 +179,8 @@ fun DashboardScreen(
             item(key = "policy_stats_summary") {
                 SurgePolicySummaryCard(
                     policyStatsFlow = policyStats,
+                    rulesOverview = state.rulesOverview,
+                    perAppConfig = state.settings?.settings?.perApp ?: io.concordsurge.shared.model.PerAppConfig(),
                     onClick = onOpenPolicyStats,
                 )
             }
@@ -985,14 +988,22 @@ private fun CompactDnsCard(
 @Composable
 private fun SurgePolicySummaryCard(
     policyStatsFlow: StateFlow<PolicyStatsSnapshot>,
+    rulesOverview: io.concordsurge.shared.model.RulesOverview,
+    perAppConfig: io.concordsurge.shared.model.PerAppConfig,
     onClick: () -> Unit,
 ) {
     val stats by policyStatsFlow.collectAsStateWithLifecycle()
+    val stormMatcher = remember(rulesOverview.yamlRules, rulesOverview.temporaryRules, perAppConfig) {
+        StormRuleMatcher.from(rulesOverview, perAppConfig)
+    }
+    val visibleStorms = remember(stats.storms, stormMatcher) {
+        stormMatcher.visibleRejectStorms(stats)
+    }
     val total = stats.totalHits.coerceAtLeast(1L)
     val proxyRatio = stats.proxyHits.toFloat() / total.toFloat()
     val directRatio = stats.directHits.toFloat() / total.toFloat()
     val rejectRatio = stats.rejectHits.toFloat() / total.toFloat()
-    val activeStorm = stats.storms.firstOrNull { it.severity == "high" || it.severity == "medium" }
+    val activeStorm = visibleStorms.firstOrNull { it.severity == "high" || it.severity == "medium" }
 
     SurgeHomeCard(onClick = onClick) {
         Column(
@@ -1035,7 +1046,7 @@ private fun SurgePolicySummaryCard(
                             color = MaterialTheme.colorScheme.error,
                         )
                     }
-                } else if (stats.rejectPeakPerMinute >= 30) {
+                } else if (visibleStorms.isNotEmpty() && stats.rejectPeakPerMinute >= 30) {
                     Text(
                         text = "REJECT 峰值 ${stats.rejectPeakPerMinute}/分",
                         style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),

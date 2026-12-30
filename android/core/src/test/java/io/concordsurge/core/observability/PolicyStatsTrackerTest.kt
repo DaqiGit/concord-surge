@@ -304,13 +304,14 @@ class PolicyStatsTrackerTest {
             assertTrue(l.topApps.isEmpty())
         }
 
-        // Storms keep policy/severity/rates, while heavy detail lists are empty in lightweight mode.
+        // Storms keep policy/severity/rates and topHost/topApp for rule matching, while heavy detail lists are empty in lightweight mode.
         assertEquals(full.storms.size, light.storms.size)
         assertEquals(full.storms.first().policy, light.storms.first().policy)
         assertEquals(full.storms.first().severity, light.storms.first().severity)
         assertEquals(full.storms.first().recentMinuteHits, light.storms.first().recentMinuteHits)
         assertEquals("ads.noisy.test", full.storms.first().topHost)
-        assertEquals(null, light.storms.first().topHost)
+        assertEquals("ads.noisy.test", light.storms.first().topHost)
+        assertEquals("com.noisy.app", light.storms.first().topApp)
         assertTrue(full.hotRejectTargets.isNotEmpty())
         assertTrue(light.hotRejectTargets.isEmpty())
         assertTrue(full.hotRejectApps.isNotEmpty())

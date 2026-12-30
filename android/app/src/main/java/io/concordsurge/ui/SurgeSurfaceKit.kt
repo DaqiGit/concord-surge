@@ -86,6 +86,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
@@ -1045,6 +1046,40 @@ fun SurgeSearchBar(query: String, placeholder: String, modifier: Modifier = Modi
  *   cross-fades a pixel-identical [collapsedContent] layer with a fixed-size [expandedContent]
  *   layer inside the animated clip bounds so collapse hands off seamlessly with zero flicker.
  */
+/**
+ * Computes the vertical clip range `[top, bottom]` (in overlay viewport pixels) for the morphing
+ * card so that a partially scrolled-off origin card remains clipped to its scroll container at
+ * `progress == 0` (never bleeding over headers or segmented controls) and smoothly opens to the
+ * full overlay viewport as it expands.
+ */
+internal fun computeExpandableOverlayVerticalClip(
+    originClipBounds: SurgeCardBounds?,
+    viewportHeight: Float,
+    progress: Float,
+): Pair<Float, Float>? {
+    val clip = originClipBounds ?: return null
+    val safeHeight = viewportHeight.coerceAtLeast(0f)
+    val p = progress.coerceIn(0f, 1f)
+    val openFraction = (p / 0.35f).coerceIn(0f, 1f)
+    val clipTop = lerpFloat(clip.top.coerceIn(0f, safeHeight), 0f, openFraction)
+    val clipBottom = lerpFloat(clip.bottom.coerceIn(clipTop, safeHeight), safeHeight, openFraction)
+    return clipTop to clipBottom
+}
+
+/**
+ * Returns `null` when [originBounds] has no vertical overlap with [originClipBounds] (e.g. a stale
+ * off-screen card), so the overlay falls back to safe viewport-anchored bounds.
+ */
+internal fun sanitizeOriginBounds(
+    originBounds: SurgeCardBounds?,
+    originClipBounds: SurgeCardBounds?,
+): SurgeCardBounds? {
+    val origin = originBounds ?: return null
+    if (origin.width <= 0f || origin.height <= 0f) return null
+    val clip = originClipBounds ?: return origin
+    return if (origin.bottom <= clip.top || origin.top >= clip.bottom) null else origin
+}
+
 @Composable
 fun SurgeExpandableCardOverlay(
     originBounds: SurgeCardBounds?,
@@ -1053,6 +1088,7 @@ fun SurgeExpandableCardOverlay(
     onDismissRequest: () -> Unit,
     onCollapsed: () -> Unit,
     cardBackground: Modifier,
+    originClipBounds: SurgeCardBounds? = null,
     borderBrush: Brush = Brush.verticalGradient(
         listOf(MaterialTheme.extraColors.cardBorderTop, MaterialTheme.extraColors.cardBorderBottom),
     ),
@@ -1106,7 +1142,7 @@ fun SurgeExpandableCardOverlay(
         val targetW = (viewportW - marginX * 2f).coerceAtLeast(200f)
         val desiredH = with(density) { desiredExpandedHeight.toPx() }
         val fallbackOriginH = with(density) { 104.dp.toPx() }
-        val origin = originBounds ?: SurgeCardBounds(
+        val origin = sanitizeOriginBounds(originBounds, originClipBounds) ?: SurgeCardBounds(
             left = marginX,
             top = topClearance + (usableH * 0.14f),
             width = ((targetW - with(density) { 14.dp.toPx() }) / 2f).coerceAtLeast(120f),
@@ -1170,6 +1206,7 @@ fun SurgeExpandableCardOverlay(
                     }
                 },
                 onDragCancel = {
+                    currentDrag = 0f
                     scope.launch { dragOffsetY.animateTo(0f, SurgeMotion.tactileSpring()) }
                 },
             )
@@ -1180,16 +1217,41 @@ fun SurgeExpandableCardOverlay(
         val targetWInt = targetW.roundToInt().coerceAtLeast(1)
         val targetHInt = targetH.roundToInt().coerceAtLeast(1)
 
-        // Single unified morphing card surface: offset + fixed integer-pixel bounds + GPU clip/shadow.
+        // Clip the morphing card to the scroll container's viewport near p = 0 so a partially
+        // scrolled-off card never bleeds above the grid over headers or segmented controls.
         Box(
             modifier = Modifier
-                .offset {
-                    val p = progress.value.coerceIn(0f, 1f)
-                    IntOffset(
-                        lerpFloat(origin.left, targetLeft, p).roundToInt(),
-                        (lerpFloat(origin.top, targetTop, p) + dragOffsetY.value).roundToInt(),
+                .fillMaxSize()
+                .drawWithContent {
+                    val clipRange = computeExpandableOverlayVerticalClip(
+                        originClipBounds = originClipBounds,
+                        viewportHeight = viewportH,
+                        progress = progress.value,
                     )
-                }
+                    if (clipRange != null) {
+                        clipRect(
+                            left = 0f,
+                            top = clipRange.first,
+                            right = size.width,
+                            bottom = clipRange.second,
+                        ) {
+                            this@drawWithContent.drawContent()
+                        }
+                    } else {
+                        drawContent()
+                    }
+                },
+        ) {
+            // Single unified morphing card surface: offset + fixed integer-pixel bounds + GPU clip/shadow.
+            Box(
+                modifier = Modifier
+                    .offset {
+                        val p = progress.value.coerceIn(0f, 1f)
+                        IntOffset(
+                            lerpFloat(origin.left, targetLeft, p).roundToInt(),
+                            (lerpFloat(origin.top, targetTop, p) + dragOffsetY.value).roundToInt(),
+                        )
+                    }
                 .layout { measurable, _ ->
                     val p = progress.value.coerceIn(0f, 1f)
                     val curW = lerpFloat(origin.width, targetW, p).roundToInt().coerceAtLeast(1)
@@ -1269,6 +1331,7 @@ fun SurgeExpandableCardOverlay(
             ) {
                 expandedContent(headerDragModifier, onDismissRequest)
             }
+        }
         }
     }
 }

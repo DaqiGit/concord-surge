@@ -85,6 +85,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -184,6 +185,7 @@ fun ProxiesScreen(
     var openGroupName by rememberSaveable { mutableStateOf<String?>(null) }
     var cardExpanded by remember { mutableStateOf(openGroupName != null) }
     var containerPosInRoot by remember { mutableStateOf(Offset.Zero) }
+    var gridBoundsInRoot by remember { mutableStateOf<Rect?>(null) }
     val cardRootBounds = remember { mutableStateMapOf<String, Rect>() }
     // Groups that share their members would all show the spinner, so the one that was tapped is kept.
     var testedGroup by remember { mutableStateOf<String?>(null) }
@@ -221,7 +223,14 @@ fun ProxiesScreen(
                 selected = page,
                 label = ProxyPage::label,
                 modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
-                onSelect = { page = it },
+                onSelect = { next ->
+                    if (next != ProxyPage.GROUPS) {
+                        cardExpanded = false
+                        openGroupName = null
+                        cardRootBounds.clear()
+                    }
+                    page = next
+                },
             )
 
             overview.yamlParseError?.let { error ->
@@ -236,6 +245,7 @@ fun ProxiesScreen(
                     policyStats = policyStats,
                     testedGroup = testedGroup,
                     openGroupName = openGroupName,
+                    onReportGridBounds = { rect -> gridBoundsInRoot = rect },
                     onReportBounds = { name, rect -> cardRootBounds[name] = rect },
                     onOpenGroup = { name ->
                         openGroupName = name
@@ -254,7 +264,7 @@ fun ProxiesScreen(
         }
 
         // In-place Surge iOS expanding card overlay (unified gradient, 2-column member grid, flicker-free handoff)
-        overview.groups.firstOrNull { it.name == openGroupName }?.let { group ->
+        if (page == ProxyPage.GROUPS) overview.groups.firstOrNull { it.name == openGroupName }?.let { group ->
             key(group.name) {
                 val statsSnap by policyStats.collectAsStateWithLifecycle()
                 val groupHitCount = remember(statsSnap, group.name) {
@@ -264,6 +274,9 @@ fun ProxiesScreen(
                 val originBounds = cardRootBounds[group.name]?.let { rect ->
                     SurgeCardBounds.fromRect(rect.translate(-containerPosInRoot.x, -containerPosInRoot.y))
                 }
+                val originClipBounds = gridBoundsInRoot?.let { rect ->
+                    SurgeCardBounds.fromRect(rect.translate(-containerPosInRoot.x, -containerPosInRoot.y))
+                }
                 PolicyGroupExpandedOverlay(
                     group = group,
                     groupsByName = groupsByName,
@@ -271,6 +284,7 @@ fun ProxiesScreen(
                     delayMs = state.liveDelays[group.now] ?: state.liveDelays[target],
                     hitCount = groupHitCount,
                     originBounds = originBounds,
+                    originClipBounds = originClipBounds,
                     expanded = cardExpanded,
                     state = state,
                     testing = testedGroup == group.name && state.activeDelayRunId != null,
@@ -523,6 +537,7 @@ private fun PolicyGroupGrid(
     policyStats: StateFlow<PolicyStatsSnapshot>,
     testedGroup: String?,
     openGroupName: String?,
+    onReportGridBounds: (Rect) -> Unit,
     onReportBounds: (String, Rect) -> Unit,
     onOpenGroup: (String) -> Unit,
 ) {
@@ -545,7 +560,12 @@ private fun PolicyGroupGrid(
     }
     LazyVerticalGrid(
         columns = GridCells.Fixed(2),
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .clipToBounds()
+            .onGloballyPositioned { coords ->
+                onReportGridBounds(Rect(coords.positionInRoot(), coords.size.toSize()))
+            },
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = ListBottomPadding),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -739,6 +759,7 @@ private fun PolicyGroupExpandedOverlay(
     delayMs: Int?,
     hitCount: Long,
     originBounds: SurgeCardBounds?,
+    originClipBounds: SurgeCardBounds?,
     expanded: Boolean,
     state: MainUiState,
     testing: Boolean,
@@ -776,6 +797,7 @@ private fun PolicyGroupExpandedOverlay(
 
     SurgeExpandableCardOverlay(
         originBounds = originBounds,
+        originClipBounds = originClipBounds,
         expanded = expanded,
         desiredExpandedHeight = desiredExpandedHeight,
         onDismissRequest = onDismissRequest,
