@@ -222,7 +222,7 @@ private fun AppRow(app: InstalledApp, checked: Boolean, cache: AppInfoCache, onT
         value = cache.load(app.packageName)
     }
     val checkTint by animateColorAsState(
-        if (checked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.65f),
+        if (checked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.72f),
         label = "appCheck",
     )
     Row(

@@ -85,7 +85,7 @@ private val SS_CIPHERS = listOf(
 
 /**
  * Surge 6 iOS style lossless proxy editor supporting 11 protocols + `表单 ↔ YAML` escape hatch:
- * - Floating `×` / centered `代理` / `</>` + glossy blue `✓` top bar
+ * - Floating `×` / centered `代理` / `</>` + solid `primaryFill` `✓` top bar
  * - Borderless iOS inset-grouped inline form rows (zero nested boxes)
  * - Categorized `代理类型` drill-down picker (`标准代理协议` / `社区代理协议` / `VPN 协议`)
  * - Direct `从分享链接导入` entry inside the card & dedicated `高级` / `所属策略组` sub-pages

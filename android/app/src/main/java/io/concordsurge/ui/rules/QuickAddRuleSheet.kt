@@ -72,7 +72,6 @@ import io.concordsurge.ui.pressScale
 import io.concordsurge.ui.surgeSeparatorThickness
 import io.concordsurge.ui.theme.SurgeHaptics.tick
 import io.concordsurge.ui.theme.SurgeMotion
-import io.concordsurge.ui.theme.SurgePalette
 import io.concordsurge.ui.theme.extraColors
 import kotlinx.coroutines.delay
 
@@ -620,7 +619,7 @@ fun QuickAddRuleSheet(
                                         text = if (mitmEnabled) "全局 MITM 已开启" else "全局 MITM 未开启",
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = if (mitmEnabled) SurgePalette.green else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        color = if (mitmEnabled) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
                                 FlowRow(
@@ -715,7 +714,7 @@ fun QuickAddRuleSheet(
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    border = BorderStroke(0.6.dp, MaterialTheme.extraColors.cardBorder),
+                    border = BorderStroke(0.5.dp, MaterialTheme.extraColors.cardBorder),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
@@ -846,7 +845,7 @@ private fun CorePolicyOptionCard(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val bg by animateColorAsState(
-        if (selected) accent.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceContainerHigh,
+        if (selected) accent.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surfaceContainerHigh,
         label = "corePolicyBg",
     )
     val fg by animateColorAsState(
@@ -854,7 +853,7 @@ private fun CorePolicyOptionCard(
         label = "corePolicyFg",
     )
     val border by animateColorAsState(
-        if (selected) accent.copy(alpha = 0.55f) else MaterialTheme.extraColors.cardBorder,
+        if (selected) accent.copy(alpha = 0.48f) else MaterialTheme.extraColors.cardBorder,
         label = "corePolicyBorder",
     )
     Row(
@@ -865,7 +864,7 @@ private fun CorePolicyOptionCard(
             .pressScale(interaction, pressedScale = 0.96f)
             .clip(RoundedCornerShape(14.dp))
             .background(bg)
-            .border(BorderStroke(if (selected) 1.dp else 0.6.dp, border), RoundedCornerShape(14.dp))
+            .border(BorderStroke(if (selected) 1.5.dp else 0.5.dp, border), RoundedCornerShape(14.dp))
             .selectable(
                 selected = selected,
                 interactionSource = interaction,

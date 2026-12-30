@@ -62,9 +62,9 @@ import io.concordsurge.ui.SurgeModalFormPage
 import io.concordsurge.ui.SurgeSearchBar
 import io.concordsurge.ui.YamlErrorBanner
 import io.concordsurge.ui.theme.ConcordShapes
+import io.concordsurge.ui.theme.extraColors
 import io.concordsurge.ui.theme.SurgeHaptics.tick
 import io.concordsurge.ui.theme.SurgeMotion
-import io.concordsurge.ui.theme.SurgePalette
 
 private enum class GroupTypeOption(
     val wire: String,
@@ -92,7 +92,7 @@ private val LB_STRATEGIES = listOf("consistent-hashing" to "一致性哈希", "r
 
 /**
  * Surge 6 iOS style Policy Group creator & lossless editor (`proxy-groups:`):
- * - Floating `×` / centered `策略组` / glossy blue `✓` top bar
+ * - Floating `×` / centered `策略组` / solid `primaryFill` `✓` top bar
  * - Borderless `组名称` + `组类型 ↕` card
  * - `策略` member list with red `-` remove buttons, reorder arrows, and green `+ 添加策略…` drill-down
  * - `同时包含` toggles (`包含所有代理策略`, `在策略组页隐藏`, `使用外部代理列表`)
@@ -311,7 +311,7 @@ fun ProxyGroupEditorScreen(
                                 }
                                 SurgeFormActionRow(
                                     label = "添加策略…",
-                                    plusBadgeColor = SurgePalette.green,
+                                    plusBadgeColor = MaterialTheme.colorScheme.secondary,
                                     onClick = { subPage = GroupEditorSubPage.ADD_MEMBERS },
                                 )
                             }
@@ -485,7 +485,7 @@ private fun GroupSelectedMemberRow(
                 Icon(
                     imageVector = Icons.Rounded.ArrowUpward,
                     contentDescription = "上移",
-                    tint = if (canMoveUp) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.25f),
+                    tint = if (canMoveUp) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.24f),
                     modifier = Modifier.size(16.dp),
                 )
             }
@@ -493,7 +493,7 @@ private fun GroupSelectedMemberRow(
                 Icon(
                     imageVector = Icons.Rounded.ArrowDownward,
                     contentDescription = "下移",
-                    tint = if (canMoveDown) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.25f),
+                    tint = if (canMoveDown) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.24f),
                     modifier = Modifier.size(16.dp),
                 )
             }
@@ -563,7 +563,7 @@ private fun GroupMembersPickerSubPage(
                         filteredGroups.forEachIndexed { idx, g ->
                             SurgeFormCheckRow(
                                 title = g,
-                                leadingDotColor = SurgePalette.indigo,
+                                leadingDotColor = MaterialTheme.extraColors.indigo,
                                 selected = g in selectedMembers,
                                 onClick = { onToggle(g) },
                             )
@@ -586,7 +586,7 @@ private fun GroupMembersPickerSubPage(
                         filteredNodes.forEachIndexed { idx, n ->
                             SurgeFormCheckRow(
                                 title = n,
-                                leadingDotColor = SurgePalette.blue,
+                                leadingDotColor = MaterialTheme.colorScheme.primary,
                                 selected = n in selectedMembers,
                                 onClick = { onToggle(n) },
                             )
@@ -621,7 +621,7 @@ private fun GroupProvidersPickerSubPage(
                     availableProviders.forEachIndexed { idx, provider ->
                         SurgeFormCheckRow(
                             title = provider,
-                            leadingDotColor = SurgePalette.green,
+                            leadingDotColor = MaterialTheme.colorScheme.secondary,
                             selected = provider in selectedProviders,
                             onClick = { onToggle(provider) },
                         )

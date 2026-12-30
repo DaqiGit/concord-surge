@@ -81,7 +81,6 @@ import io.concordsurge.ui.SurgeSecondaryPage
 import io.concordsurge.ui.SurgeTextField
 import io.concordsurge.ui.SurgeTints
 import io.concordsurge.ui.theme.SurgeHaptics.tick
-import io.concordsurge.ui.theme.SurgePalette
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -321,9 +320,9 @@ fun ControllerSettingsScreen(
                     ) {
                         Text("运行状态", style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
                         val dotColor = when {
-                            status.running -> SurgePalette.green
+                            status.running -> MaterialTheme.colorScheme.secondary
                             problem != null -> MaterialTheme.colorScheme.error
-                            else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.48f)
                         }
                         Box(Modifier.size(8.dp).background(dotColor, CircleShape))
                         Spacer(Modifier.width(7.dp))
@@ -335,7 +334,7 @@ fun ControllerSettingsScreen(
                             },
                             style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
                             color = when {
-                                status.running -> SurgePalette.green
+                                status.running -> MaterialTheme.colorScheme.secondary
                                 problem != null -> MaterialTheme.colorScheme.error
                                 else -> MaterialTheme.colorScheme.onSurfaceVariant
                             },
@@ -442,13 +441,13 @@ fun ControllerSettingsScreen(
                                 copyDescription = "复制 ${candidate.label} 地址",
                             )
                             if (index < resolved.candidates.lastIndex) {
-                                SurgeIndentedDivider(start = 62.dp)
+                                SurgeIndentedDivider(start = 54.dp)
                             }
                         }
                     }
 
                     if (config.isLan && status.tailscaleIps.isEmpty()) {
-                        if (resolved.candidates.isNotEmpty()) SurgeIndentedDivider(start = 62.dp)
+                        if (resolved.candidates.isNotEmpty()) SurgeIndentedDivider(start = 54.dp)
                         SurgeListRow(
                             title = "配置 Tailscale 远程接入",
                             summary = "开启内置 Tailscale 后可跨网远程访问 MCP / CLI",

@@ -77,7 +77,6 @@ import io.concordsurge.ui.SurgeSectionLabel
 import io.concordsurge.ui.YamlErrorBanner
 import io.concordsurge.ui.surgeGroupedRow
 import io.concordsurge.ui.theme.SurgeHaptics.longPress
-import io.concordsurge.ui.theme.SurgePalette
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -395,7 +394,7 @@ fun ProxyConfigScreen(
 }
 
 @Composable
-private fun HeroActionRow(label: String, badgeColor: Color = SurgePalette.green, enabled: Boolean, onClick: () -> Unit) {
+private fun HeroActionRow(label: String, badgeColor: Color = MaterialTheme.colorScheme.secondary, enabled: Boolean, onClick: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()

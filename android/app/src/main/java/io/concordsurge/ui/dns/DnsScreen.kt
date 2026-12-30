@@ -60,6 +60,8 @@ import io.concordsurge.shared.model.DnsProbeRecord
 import io.concordsurge.shared.model.DnsProbeResult
 import io.concordsurge.shared.model.DnsRecord
 import io.concordsurge.ui.ChipRow
+import io.concordsurge.ui.theme.SurgeIcon
+import io.concordsurge.ui.SurgeRowGlyph
 import io.concordsurge.ui.ConcordDialog
 import io.concordsurge.ui.ConcordMenu
 import io.concordsurge.ui.ConcordSheet
@@ -79,7 +81,6 @@ import io.concordsurge.ui.SurgeKeyValueRow
 import io.concordsurge.ui.SurgePageHeader
 import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgePillSegments
-import io.concordsurge.ui.SurgeRowBadgeIcon
 import io.concordsurge.ui.SurgeSearchBar
 import io.concordsurge.ui.SurgeTabPage
 import io.concordsurge.ui.SurgeTextField
@@ -253,7 +254,7 @@ fun DnsScreen(
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            SurgeRowBadgeIcon(Icons.Outlined.Info)
+                            SurgeRowGlyph(Icons.Outlined.Info, size = SurgeIcon.headerGlyph)
                             Spacer(Modifier.width(12.dp))
                             Text(
                                 text = "Fake-IP 和本地 hosts 直接返回地址，不会出现在这里。用「实时探测」可以查看真实解析结果。",
@@ -363,7 +364,7 @@ private fun CompactDnsRow(
 ) {
     val qtypeColor = when (rec.qtype.uppercase()) {
         "A" -> MaterialTheme.colorScheme.primary
-        "AAAA" -> MaterialTheme.extraColors.violet
+        "AAAA" -> MaterialTheme.extraColors.indigo
         "HTTPS", "SVCB" -> MaterialTheme.colorScheme.secondary
         else -> MaterialTheme.colorScheme.tertiary
     }

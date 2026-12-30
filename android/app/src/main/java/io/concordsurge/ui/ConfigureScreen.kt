@@ -66,6 +66,7 @@ import io.concordsurge.shared.model.ProxyMode
 import io.concordsurge.shared.model.TailscaleState
 import io.concordsurge.shared.model.VpnRunState
 import io.concordsurge.ui.theme.LockSlash
+import io.concordsurge.ui.theme.SurgeIcon
 import io.concordsurge.ui.theme.SurgeMotion
 import io.concordsurge.ui.theme.extraColors
 
@@ -136,7 +137,7 @@ fun ConfigureScreen(
                     }
                     Text(
                         text = state.status.profileName,
-                        fontSize = 26.sp,
+                        fontSize = 28.sp,
                         lineHeight = 32.sp,
                         fontWeight = FontWeight.Bold,
                         letterSpacing = (-0.4).sp,
@@ -150,7 +151,7 @@ fun ConfigureScreen(
                         .clip(CircleShape)
                         .background(MaterialTheme.colorScheme.surfaceContainer)
                         .border(
-                            BorderStroke(0.75.dp, MaterialTheme.extraColors.cardBorder),
+                            BorderStroke(0.5.dp, MaterialTheme.extraColors.cardBorder),
                             CircleShape,
                         )
                         .padding(horizontal = 4.dp, vertical = 2.dp),
@@ -191,7 +192,7 @@ fun ConfigureScreen(
                             .background(bg)
                             .then(
                                 if (selected) {
-                                    Modifier.border(BorderStroke(0.6.dp, MaterialTheme.extraColors.cardBorder), CircleShape)
+                                    Modifier.border(BorderStroke(0.5.dp, MaterialTheme.extraColors.cardBorder), CircleShape)
                                 } else {
                                     Modifier
                                 },
@@ -461,14 +462,14 @@ private fun OutboundModeCard(
     onOpenRules: () -> Unit,
 ) {
     val accent = MaterialTheme.colorScheme.primary
-    val selectedBg = accent.copy(alpha = 0.10f)
+    val selectedBg = accent.copy(alpha = 0.12f)
     val ordered = listOf(ProxyMode.DIRECT, ProxyMode.GLOBAL, ProxyMode.RULE)
     val haptics = LocalHapticFeedback.current
 
     SurgeCardSurface {
         Column(modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                SurgeIconTile(icon = Icons.AutoMirrored.Rounded.AltRoute, size = 32.dp)
+                SurgeRowGlyph(Icons.AutoMirrored.Rounded.AltRoute, size = SurgeIcon.headerGlyph)
                 Spacer(Modifier.width(12.dp))
                 Text(
                     text = "出站模式",
@@ -516,7 +517,7 @@ private fun OutboundModeCard(
                             text = mode.label,
                             style = MaterialTheme.typography.bodyLarge,
                             fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                            color = if (isSelected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f),
+                            color = if (isSelected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f),
                         )
                         AnimatedVisibility(
                             visible = isSelected,
@@ -565,7 +566,7 @@ private fun ConfigureFeatureCard(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                SurgeIconTile(icon = icon, size = 32.dp)
+                SurgeRowGlyph(icon, size = SurgeIcon.headerGlyph)
                 Spacer(Modifier.width(12.dp))
                 Text(
                     text = title,

@@ -71,7 +71,6 @@ import io.concordsurge.ui.SurgeTextField
 import io.concordsurge.ui.YamlErrorBanner
 import io.concordsurge.ui.pressScale
 import io.concordsurge.ui.theme.SurgeHaptics.tick
-import io.concordsurge.ui.theme.SurgePalette
 import io.concordsurge.ui.theme.extraColors
 
 private val ENHANCED_MODE_OPTIONS = listOf(
@@ -823,10 +822,10 @@ private fun DnsPresetChip(
     onClick: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
-    val shape = RoundedCornerShape(11.dp)
+    val shape = RoundedCornerShape(10.dp)
     val bg by animateColorAsState(
         if (selected) {
-            MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
         } else {
             MaterialTheme.colorScheme.surfaceContainerHigh
         },
@@ -852,7 +851,7 @@ private fun DnsPresetChip(
             .pressScale(interaction, pressedScale = 0.96f)
             .clip(shape)
             .background(bg)
-            .border(BorderStroke(0.75.dp, borderColor), shape)
+            .border(BorderStroke(0.5.dp, borderColor), shape)
             .clickable(
                 interactionSource = interaction,
                 indication = null,
@@ -950,7 +949,7 @@ private fun DnsPolicyEditorSheet(
                     }
                     SurgeFormActionRow(
                         label = "添加分流策略…",
-                        plusBadgeColor = SurgePalette.green,
+                        plusBadgeColor = MaterialTheme.colorScheme.secondary,
                         onClick = { addDialogOpen = true },
                     )
                 }

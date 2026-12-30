@@ -46,6 +46,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.concordsurge.shared.model.CoreStatus
 import io.concordsurge.shared.model.CoreWarning
+import io.concordsurge.ui.theme.SurgeIcon
 import io.concordsurge.shared.model.SUGGESTED_LOCAL_PORT
 import io.concordsurge.shared.model.VpnRunState
 import io.concordsurge.shared.model.WarningLevel
@@ -74,13 +75,13 @@ fun NoticeCard(
     ) {
         Column(
             modifier = Modifier
-                .then(if (color != null) Modifier.background(color.copy(alpha = 0.07f)) else Modifier)
+                .then(if (color != null) Modifier.background(color.copy(alpha = 0.08f)) else Modifier)
                 .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                SurgeRowBadgeIcon(icon, color ?: Color.Unspecified)
+                SurgeRowGlyph(icon, color ?: Color.Unspecified, size = SurgeIcon.headerGlyph)
                 Spacer(Modifier.width(12.dp))
                 Text(
                     text = title,
@@ -200,8 +201,8 @@ fun LocalProxySection(status: CoreStatus, connected: Boolean, onToggle: (Boolean
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            SurgeRowBadgeIcon(Icons.Outlined.SettingsEthernet)
-            Spacer(Modifier.width(12.dp))
+            SurgeRowGlyph(Icons.Outlined.SettingsEthernet)
+            Spacer(Modifier.width(16.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text("本地代理端口", style = MaterialTheme.typography.bodyLarge)
                 Text(

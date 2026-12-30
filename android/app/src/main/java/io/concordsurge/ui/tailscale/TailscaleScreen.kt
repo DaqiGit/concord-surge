@@ -72,6 +72,7 @@ import io.concordsurge.ui.SurgeFormNavRow
 import io.concordsurge.ui.SurgeFormPickerRow
 import io.concordsurge.ui.SurgeFormSwitchRow
 import io.concordsurge.ui.SurgeIndentedDivider
+import io.concordsurge.ui.theme.SurgeIcon
 import io.concordsurge.ui.SurgeInsetGroup
 import io.concordsurge.ui.SurgeKeyValueRow
 import io.concordsurge.ui.SurgeListRow
@@ -80,7 +81,6 @@ import io.concordsurge.ui.SurgePillSegments
 import io.concordsurge.ui.SurgeSecondaryPage
 import io.concordsurge.ui.SurgeTextField
 import io.concordsurge.ui.SurgeTints
-import io.concordsurge.ui.theme.SurgePalette
 import java.net.URI
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -279,12 +279,12 @@ private fun TailscaleStatusTab(
     val status = overview.status
 
     val dotColor = when {
-        !config.enable -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
-        status.state == TailscaleState.RUNNING -> SurgePalette.green
-        status.state == TailscaleState.NEEDS_LOGIN || status.state == TailscaleState.NEEDS_APPROVAL -> SurgePalette.amber
+        !config.enable -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.48f)
+        status.state == TailscaleState.RUNNING -> MaterialTheme.colorScheme.secondary
+        status.state == TailscaleState.NEEDS_LOGIN || status.state == TailscaleState.NEEDS_APPROVAL -> MaterialTheme.colorScheme.tertiary
         status.state == TailscaleState.FAILED -> MaterialTheme.colorScheme.error
-        status.state == TailscaleState.STARTING -> SurgePalette.blue
-        else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+        status.state == TailscaleState.STARTING -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.48f)
     }
 
     LazyColumn(
@@ -343,7 +343,7 @@ private fun TailscaleStatusTab(
                 NoticeCard(
                     icon = Icons.Rounded.Hub,
                     title = "等待代理服务启动",
-                    color = SurgePalette.blue,
+                    color = MaterialTheme.colorScheme.primary,
                 ) {
                     Text(
                         text = "Concord Surge 的 VPN 或本地代理启动后，内置 Tailscale 会自动连接。",
@@ -379,7 +379,7 @@ private fun TailscaleStatusTab(
                 NoticeCard(
                     icon = Icons.Outlined.OpenInBrowser,
                     title = "需要登录 Tailscale",
-                    color = SurgePalette.amber,
+                    color = MaterialTheme.colorScheme.tertiary,
                 ) {
                     if (status.loginError.isNotBlank()) {
                         Text(
@@ -440,7 +440,7 @@ private fun TailscaleStatusTab(
                 NoticeCard(
                     icon = Icons.Rounded.Hub,
                     title = "等待管理员批准",
-                    color = SurgePalette.amber,
+                    color = MaterialTheme.colorScheme.tertiary,
                 ) {
                     Text(
                         text = "设备已完成登录，请前往 Tailscale 管理控制台批准此设备加入网络。",
@@ -563,7 +563,7 @@ private fun TailscaleStatusTab(
                                     isExit = status.exitNode.isNotBlank() && status.exitNode == peer.id,
                                     onClick = { onSelectPeer(peer) },
                                 )
-                                if (idx < online.lastIndex) SurgeIndentedDivider()
+                                if (idx < online.lastIndex) SurgeIndentedDivider(start = SurgeIcon.containerIndent)
                             }
                         }
                     }
@@ -578,7 +578,7 @@ private fun TailscaleStatusTab(
                                     isExit = status.exitNode.isNotBlank() && status.exitNode == peer.id,
                                     onClick = { onSelectPeer(peer) },
                                 )
-                                if (idx < offline.lastIndex) SurgeIndentedDivider()
+                                if (idx < offline.lastIndex) SurgeIndentedDivider(start = SurgeIcon.containerIndent)
                             }
                         }
                     }
@@ -611,6 +611,7 @@ private fun TailscalePeerRow(
             .ifBlank { null },
         icon = Icons.Rounded.Computer,
         tint = if (peer.online) SurgeTints.Green else SurgeTints.Neutral,
+        iconInContainer = true,
         value = badge,
         onClick = onClick,
     )
@@ -876,7 +877,7 @@ private fun TailscalePeerDetailSheet(
                                 fontFamily = FontFamily.Monospace,
                                 color = when {
                                     pingResult != null && !pingResult.ok -> MaterialTheme.colorScheme.error
-                                    pingResult != null && pingResult.ok -> SurgePalette.green
+                                    pingResult != null && pingResult.ok -> MaterialTheme.colorScheme.secondary
                                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                                 },
                             )

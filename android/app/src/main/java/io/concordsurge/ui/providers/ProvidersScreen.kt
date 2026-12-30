@@ -41,6 +41,7 @@ import io.concordsurge.ui.MiniTag
 import io.concordsurge.ui.SubscriptionUsageView
 import io.concordsurge.ui.SurgeCircleActionButton
 import io.concordsurge.ui.SurgeIndentedDivider
+import io.concordsurge.ui.theme.SurgeIcon
 import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgeRowBadgeIcon
 import io.concordsurge.ui.SurgeSecondaryPage
@@ -102,7 +103,7 @@ fun ProvidersScreen(
                         itemsIndexed(ofType, key = { _, it -> "${it.type}:${it.name}" }) { index, provider ->
                             Column(Modifier.surgeGroupedRow(index, ofType.size)) {
                                 ProviderRow(provider, busyWith, onUpdate, onHealthCheck)
-                                if (index < ofType.lastIndex) SurgeIndentedDivider()
+                                if (index < ofType.lastIndex) SurgeIndentedDivider(start = SurgeIcon.containerIndent)
                             }
                         }
                     }

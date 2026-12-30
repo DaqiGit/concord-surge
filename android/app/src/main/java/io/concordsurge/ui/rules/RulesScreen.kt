@@ -83,7 +83,6 @@ import io.concordsurge.ui.SurgeSecondaryPage
 import io.concordsurge.ui.YamlErrorBanner
 import io.concordsurge.ui.surgeGroupedRow
 import io.concordsurge.ui.theme.SurgeMotion
-import io.concordsurge.ui.theme.SurgePalette
 import io.concordsurge.ui.theme.extraColors
 
 private enum class RulesPage { EDIT, ACTIVE }
@@ -470,9 +469,9 @@ private fun RuleRow(
 
 @Composable
 private fun targetColor(target: String): Color = when {
-    target.equals("DIRECT", ignoreCase = true) -> SurgePalette.green
+    target.equals("DIRECT", ignoreCase = true) -> MaterialTheme.colorScheme.secondary
     target.startsWith("REJECT", ignoreCase = true) -> MaterialTheme.colorScheme.error
-    else -> MaterialTheme.extraColors.violet
+    else -> MaterialTheme.extraColors.indigo
 }
 
 @Composable
@@ -517,7 +516,7 @@ private fun RuleMenu(
 
 /**
  * Full-screen Surge 6 iOS style Add / Edit Rule modal form page:
- * - Floating `×` / centered title / glossy blue `✓` top bar
+ * - Floating `×` / centered title / solid `primaryFill` `✓` top bar
  * - Borderless iOS inset-grouped rows with categorized `规则类型` & `目标策略` drill-down pickers
  * - Live generated rule line preview card
  */
@@ -721,7 +720,7 @@ private fun RuleEditorPage(
                                         color = if (valid) {
                                             MaterialTheme.colorScheme.onSurface
                                         } else {
-                                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
+                                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
                                         },
                                     )
                                 }
@@ -848,7 +847,7 @@ private fun RuleTargetPickerSubPage(
                         customTargets.forEachIndexed { idx, tgt ->
                             SurgeFormCheckRow(
                                 title = tgt,
-                                leadingDotColor = MaterialTheme.extraColors.violet,
+                                leadingDotColor = MaterialTheme.extraColors.indigo,
                                 selected = selected == tgt,
                                 onClick = { onSelect(tgt) },
                             )

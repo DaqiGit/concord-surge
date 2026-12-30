@@ -20,7 +20,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Download
-import androidx.compose.material.icons.outlined.OpenInNew
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.SystemUpdate
@@ -68,7 +68,6 @@ import io.concordsurge.ui.SurgePillSegments
 import io.concordsurge.ui.SurgeSecondaryPage
 import io.concordsurge.ui.SurgeTextField
 import io.concordsurge.ui.theme.SurgeHaptics.tick
-import io.concordsurge.ui.theme.SurgePalette
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -136,7 +135,7 @@ fun AppUpdateScreen(
                                 Icon(
                                     Icons.Outlined.Security,
                                     contentDescription = null,
-                                    tint = SurgePalette.amber,
+                                    tint = MaterialTheme.colorScheme.tertiary,
                                     modifier = Modifier.size(20.dp),
                                 )
                                 Text(
@@ -374,7 +373,7 @@ private fun UpdateStatusCard(
 
                 is UpdateCheckState.UpToDate -> {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = SurgePalette.green)
+                        Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
                         Column(modifier = Modifier.weight(1f)) {
                             Text("已是最新版本", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                             Text(
@@ -405,7 +404,7 @@ private fun UpdateStatusCard(
                             modifier = Modifier
                                 .size(34.dp)
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)),
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)),
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(Icons.Outlined.SystemUpdate, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
@@ -418,7 +417,7 @@ private fun UpdateStatusCard(
                                     fontWeight = FontWeight.Bold,
                                 )
                                 if (rel.isPrerelease) {
-                                    MiniTag("预发布", SurgePalette.amber)
+                                    MiniTag("预发布", MaterialTheme.colorScheme.tertiary)
                                 }
                             }
                             val meta = buildString {
@@ -501,7 +500,7 @@ private fun DownloadActionSection(
                 release.htmlUrl?.takeIf { it.isNotBlank() }?.let { url ->
                     SurgePillButton(
                         text = "查看发布页",
-                        icon = Icons.Outlined.OpenInNew,
+                        icon = Icons.AutoMirrored.Outlined.OpenInNew,
                         filled = false,
                         onClick = { onOpenUrl(url) },
                     )
@@ -554,7 +553,7 @@ private fun DownloadActionSection(
 
         is UpdateDownloadState.ReadyToInstall -> {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Icon(Icons.Rounded.VerifiedUser, contentDescription = null, tint = SurgePalette.green, modifier = Modifier.size(18.dp))
+                Icon(Icons.Rounded.VerifiedUser, contentDescription = null, tint = MaterialTheme.colorScheme.secondary, modifier = Modifier.size(18.dp))
                 Text(
                     text = if (downloadState.sha256Verified) {
                         "安装包已通过 SHA-256 与包名校验"
@@ -562,20 +561,20 @@ private fun DownloadActionSection(
                         "安装包已下载并校验包名（SHA-256: ${downloadState.sha256Computed.take(12)}…）"
                     },
                     style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
-                    color = SurgePalette.green,
+                    color = MaterialTheme.colorScheme.secondary,
                 )
             }
             if (downloadState.signatureMatches == false) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(SurgePalette.amber.copy(alpha = 0.14f))
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(MaterialTheme.colorScheme.tertiary.copy(alpha = 0.12f))
                         .padding(10.dp),
                     verticalAlignment = Alignment.Top,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = SurgePalette.amber, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = MaterialTheme.colorScheme.tertiary, modifier = Modifier.size(18.dp))
                     Text(
                         text = "新包签名与当前已安装版本不同（例如从本地 Debug 切换到正式 Release 签名）。如果系统提示「无法安装」，请先导出配置后卸载旧版再安装。",
                         style = MaterialTheme.typography.bodySmall,

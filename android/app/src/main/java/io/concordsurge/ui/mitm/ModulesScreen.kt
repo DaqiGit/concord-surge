@@ -79,7 +79,6 @@ import io.concordsurge.ui.SurgeSwitch
 import io.concordsurge.ui.SurgeTextField
 import io.concordsurge.ui.YamlErrorBanner
 import io.concordsurge.ui.theme.ConcordShapes
-import io.concordsurge.ui.theme.SurgePalette
 import io.concordsurge.ui.theme.extraColors
 
 @Composable
@@ -477,7 +476,7 @@ private fun ModuleIconBadge(
                         .fillMaxSize()
                         .clip(shape)
                         .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                        .border(BorderStroke(0.6.dp, MaterialTheme.extraColors.cardBorder), shape),
+                        .border(BorderStroke(0.5.dp, MaterialTheme.extraColors.cardBorder), shape),
                 ) {
                     Image(
                         bitmap = img,
@@ -507,7 +506,7 @@ private fun ModuleIconBadge(
                     .background(MaterialTheme.colorScheme.surfaceContainer)
                     .padding(1.5.dp)
                     .clip(CircleShape)
-                    .background(Color(0xFFFF453A)),
+                    .background(MaterialTheme.colorScheme.error),
             )
         }
     }

@@ -50,21 +50,58 @@ import io.concordsurge.shared.model.TimingWaterfall
 import io.concordsurge.shared.model.TimingWaterfallData
 import io.concordsurge.ui.SurgeCardSurface
 import io.concordsurge.ui.SurgeIndentedDivider
-import io.concordsurge.ui.SurgeRowBadgeIcon
+import io.concordsurge.ui.MiniTag
+import io.concordsurge.ui.SurgeRowGlyph
 import io.concordsurge.ui.SurgeTints
+import io.concordsurge.ui.theme.SurgeAlpha
+import io.concordsurge.ui.theme.SurgeIcon
 import io.concordsurge.ui.theme.SurgeMotion
 import io.concordsurge.ui.theme.extraColors
 
+/** Severity of the slowest phase, on the same 150 / 400 ms scale as proxy latency (DESIGN.md §1). */
+internal enum class WaterfallSeverity { NORMAL, SLOW, CRITICAL }
+
+internal fun waterfallSeverity(durationUs: Long): WaterfallSeverity = when {
+    durationUs >= 400_000L -> WaterfallSeverity.CRITICAL
+    durationUs >= 150_000L -> WaterfallSeverity.SLOW
+    else -> WaterfallSeverity.NORMAL
+}
+
+/** Index of the longest phase (the bottleneck), or -1 when there are no segments. */
+internal fun waterfallBottleneckIndex(durationsUs: List<Long>): Int {
+    if (durationsUs.isEmpty()) return -1
+    var best = 0
+    durationsUs.forEachIndexed { i, d -> if (d > durationsUs[best]) best = i }
+    return best
+}
+
+/**
+ * Achromatic waterfall: every phase is neutral at 48%, the bottleneck at full onSurface, and only a
+ * bottleneck past 150 ms / 400 ms turns amber / red. Phases are never colour-coded by category.
+ */
 @Composable
-private fun phaseColor(phase: TimingPhaseKey): Color {
-    val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
-    return when (phase) {
-        TimingPhaseKey.DNS -> MaterialTheme.colorScheme.primary
-        // Cool bright neutral gray so routing bars stay legible on dark/light tracks while remaining distinct.
-        TimingPhaseKey.ROUTE -> if (dark) Color(0xFF9898A2) else Color(0xFF6E6E76)
-        TimingPhaseKey.TCP -> MaterialTheme.colorScheme.secondary
-        TimingPhaseKey.TLS_HANDSHAKE -> MaterialTheme.colorScheme.tertiary
-        TimingPhaseKey.MITM_DECRYPT -> MaterialTheme.extraColors.violet
+private fun phaseColor(isBottleneck: Boolean, severity: WaterfallSeverity): Color = when {
+    !isBottleneck -> MaterialTheme.colorScheme.onSurface.copy(alpha = SurgeAlpha.Disabled)
+    severity == WaterfallSeverity.CRITICAL -> MaterialTheme.colorScheme.error
+    severity == WaterfallSeverity.SLOW -> MaterialTheme.colorScheme.tertiary
+    else -> MaterialTheme.colorScheme.onSurface
+}
+
+/** Phase label; MITM keeps the indigo semantic tag instead of a coloured bar. */
+@Composable
+private fun PhaseLabel(phase: TimingPhaseKey, modifier: Modifier = Modifier) {
+    Row(modifier = modifier, verticalAlignment = Alignment.CenterVertically) {
+        if (phase == TimingPhaseKey.MITM_DECRYPT) {
+            MiniTag("MITM", MaterialTheme.extraColors.indigo)
+            Spacer(Modifier.width(4.dp))
+        }
+        Text(
+            text = if (phase == TimingPhaseKey.MITM_DECRYPT) "解密" else phase.label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -103,7 +140,7 @@ fun TimingWaterfallCard(
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            SurgeRowBadgeIcon(Icons.Outlined.Timer)
+            SurgeRowGlyph(Icons.Outlined.Timer, size = SurgeIcon.headerGlyph)
             Spacer(Modifier.width(12.dp))
             Text(
                 text = "建连耗时",
@@ -213,6 +250,7 @@ private fun TimingWaterfallBody(
     val formattedDurations = remember(waterfall) {
         waterfall.segments.map { TimingWaterfall.formatDurationUs(it.durationUs) }
     }
+    val bottleneck = remember(waterfall) { waterfallBottleneckIndex(waterfall.segments.map { it.durationUs }) }
     val maxDurationChars = remember(formattedDurations) {
         formattedDurations.maxOfOrNull { it.length } ?: 6
     }
@@ -222,8 +260,10 @@ private fun TimingWaterfallBody(
 
     Column(verticalArrangement = Arrangement.spacedBy(if (largeFont) 10.dp else 8.dp)) {
         waterfall.segments.forEachIndexed { index, seg ->
-            val color = phaseColor(seg.phase)
+            val isBottleneck = index == bottleneck
+            val color = phaseColor(isBottleneck, waterfallSeverity(seg.durationUs))
             val durationText = formattedDurations[index]
+            val durationWeight = if (isBottleneck) FontWeight.SemiBold else FontWeight.Normal
 
             if (largeFont) {
                 Column(
@@ -234,20 +274,7 @@ private fun TimingWaterfallBody(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Surface(
-                            shape = CircleShape,
-                            color = color,
-                            modifier = Modifier.size(7.dp),
-                        ) {}
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = seg.phase.label,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
+                        PhaseLabel(seg.phase, Modifier.weight(1f))
                         Spacer(Modifier.width(8.dp))
                         Text(
                             text = durationText,
@@ -255,6 +282,7 @@ private fun TimingWaterfallBody(
                                 fontFamily = FontFamily.Monospace,
                                 fontFeatureSettings = "tnum",
                             ),
+                            fontWeight = durationWeight,
                             color = MaterialTheme.colorScheme.onSurface,
                             textAlign = TextAlign.End,
                         )
@@ -277,19 +305,7 @@ private fun TimingWaterfallBody(
                         modifier = Modifier.width(86.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Surface(
-                            shape = CircleShape,
-                            color = color,
-                            modifier = Modifier.size(7.dp),
-                        ) {}
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = seg.phase.label,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        PhaseLabel(seg.phase)
                     }
                     TimelineBarCanvas(
                         startUs = seg.startUs,
@@ -306,6 +322,7 @@ private fun TimingWaterfallBody(
                             fontFamily = FontFamily.Monospace,
                             fontFeatureSettings = "tnum",
                         ),
+                        fontWeight = durationWeight,
                         color = MaterialTheme.colorScheme.onSurface,
                         textAlign = TextAlign.End,
                         maxLines = 1,

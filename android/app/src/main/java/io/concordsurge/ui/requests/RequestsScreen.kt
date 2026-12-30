@@ -82,7 +82,6 @@ import io.concordsurge.ui.rules.QuickRuleTargetContext
 import io.concordsurge.ui.theme.ConcordShapes
 import io.concordsurge.ui.theme.SurgeHaptics.longPress
 import io.concordsurge.ui.theme.SurgeHaptics.tick
-import io.concordsurge.ui.theme.SurgePalette
 import io.concordsurge.ui.theme.extraColors
 
 /**
@@ -199,7 +198,7 @@ fun RequestsScreen(
             ) {
                 Surface(
                     onClick = onTogglePause,
-                    color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.16f),
+                    color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.12f),
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 4.dp),
@@ -308,11 +307,11 @@ fun AppIconBadge(
             contentDescription = visual?.label,
             modifier = Modifier
                 .size(sizeDp.dp)
-                .clip(RoundedCornerShape(8.dp)),
+                .clip(RoundedCornerShape(10.dp)),
         )
     } else {
         Surface(
-            shape = RoundedCornerShape(8.dp),
+            shape = RoundedCornerShape(10.dp),
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
             modifier = Modifier.size(sizeDp.dp),
         ) {
@@ -340,8 +339,8 @@ private fun SurgeFlatRequestRow(
     val haptics = LocalHapticFeedback.current
     val statusDotColor = when {
         record.isFailed || record.isReject -> MaterialTheme.colorScheme.error
-        record.active -> SurgePalette.amber
-        else -> SurgePalette.green
+        record.active -> MaterialTheme.colorScheme.tertiary
+        else -> MaterialTheme.colorScheme.secondary
     }
     val statusText = when {
         record.isFailed -> "失败"
@@ -408,7 +407,7 @@ private fun SurgeFlatRequestRow(
             // Line 2: Bold host:port
             Text(
                 text = record.displayHost,
-                fontSize = 15.5.sp,
+                fontSize = 15.sp,
                 lineHeight = 20.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onSurface,
@@ -436,7 +435,7 @@ private fun SurgeFlatRequestRow(
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (record.mitm) {
-                    MiniTag(text = "MITM", color = MaterialTheme.extraColors.violet)
+                    MiniTag(text = "MITM", color = MaterialTheme.extraColors.indigo)
                 }
                 if (record.isFakeIp) {
                     MiniTag(text = "Fake-IP", color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -466,29 +465,21 @@ private fun SurgeFlatRequestRow(
     }
 }
 
+/** Neutral protocol tag: protocol is a category, so it never gets a colour (DESIGN.md §1). */
 @Composable
 private fun ProtocolSolidPill(protocol: String) {
     val upper = protocol.uppercase()
-    val (bg, fg) = when {
-        "HTTPS" in upper -> Color(0xFFEAB308) to Color(0xFF1A1400)
-        "QUIC" in upper -> Color(0xFFC084FC) to Color(0xFF19062A)
-        "HTTP" in upper -> Color(0xFF60A5FA) to Color(0xFF031730)
-        "TCP" in upper -> Color(0xFF2DD4BF) to Color(0xFF04221F)
-        "UDP" in upper -> Color(0xFF818CF8) to Color(0xFF0B0E2E)
-        else -> MaterialTheme.colorScheme.surfaceContainerHighest to MaterialTheme.colorScheme.onSurface
-    }
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(4.dp))
-            .background(bg)
+            .clip(RoundedCornerShape(6.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
             .padding(horizontal = 5.dp, vertical = 1.dp),
     ) {
         Text(
             text = upper,
-            fontSize = 10.sp,
-            lineHeight = 13.sp,
-            fontWeight = FontWeight.Bold,
-            color = fg,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
         )
     }

@@ -39,6 +39,23 @@ object Formatters {
         return String.format(Locale.US, "%.2f MB/s", mb)
     }
 
+    /** [formatRate] split into its number and unit, for a large value with a small unit beside it. */
+    fun formatRateParts(bps: Long): Pair<String, String> = splitValueUnit(formatRate(bps))
+
+    /** [formatBytes] split into its number and unit. */
+    fun formatBytesParts(bytes: Long): Pair<String, String> = splitValueUnit(formatBytes(bytes))
+
+    /**
+     * `"1.2 KB/s"` -> `"1.2" to "KB/s"`: splits at the last space. Text without a space is all value
+     * with an empty unit.
+     */
+    fun splitValueUnit(text: String): Pair<String, String> {
+        val trimmed = text.trim()
+        val idx = trimmed.lastIndexOf(' ')
+        if (idx <= 0 || idx == trimmed.lastIndex) return trimmed to ""
+        return trimmed.substring(0, idx).trimEnd() to trimmed.substring(idx + 1)
+    }
+
     fun formatBytes(bytes: Long): String {
         if (bytes < 1024L) return "$bytes B"
         val kb = bytes / 1024.0

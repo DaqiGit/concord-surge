@@ -48,15 +48,42 @@ object SurgeSpacing {
     val cardPadding: Dp = 16.dp
 }
 
+/** 7 radii (DESIGN.md §1). Nested corners are concentric: inner = outer − inset padding. */
 object SurgeRadius {
     val tag: Dp = 6.dp
     val icon: Dp = 10.dp
     val inset: Dp = 14.dp
-    val menu: Dp = 18.dp
-    val policyCard: Dp = 20.dp
-    val card: Dp = 24.dp
-    val hero: Dp = 26.dp
+    /** Compact grid cards (policy groups), menus and popovers. */
+    val compact: Dp = 20.dp
+    val menu: Dp = compact
+    val policyCard: Dp = compact
+    val card: Dp = 26.dp
+    val hero: Dp = card
     val sheet: Dp = 28.dp
+}
+
+/** 3 stroke weights (DESIGN.md §1). Hairlines are physical-pixel-rounded via `surgeSeparatorThickness()`. */
+object SurgeStroke {
+    /** Separators and card rims. */
+    val hairline: Dp = 0.5.dp
+    /** Chart strokes, progress, accent outlines. */
+    val data: Dp = 1.5.dp
+    /** Focus and strong selection. */
+    val focus: Dp = 2.dp
+}
+
+/** Leading-glyph geometry: bare glyph rows vs. entity-container rows (DESIGN.md §1). */
+object SurgeIcon {
+    /** Bare glyph in list rows and single-line sheet rows. */
+    val rowGlyph: Dp = 22.dp
+    /** Bare glyph in card headers. */
+    val headerGlyph: Dp = 20.dp
+    /** Neutral container reserved for entities and two-line creation choices. */
+    val container: Dp = 34.dp
+    /** Text start / separator indent after a bare glyph: 16 + 22 + 16. */
+    val bareIndent: Dp = 54.dp
+    /** Text start / separator indent after a container: 16 + 34 + 16. */
+    val containerIndent: Dp = 66.dp
 }
 
 /**
@@ -134,7 +161,7 @@ object SurgeMotion {
 
 /** Standardized tactile feedback & press-scale tokens. */
 object SurgeInteraction {
-    const val ScaleCard = 0.968f
+    const val ScaleCard = 0.97f
     const val ScaleGlassCard = 0.985f
     const val ScalePill = 0.945f
     const val ScaleTab = 0.93f

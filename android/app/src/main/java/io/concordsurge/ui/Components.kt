@@ -138,7 +138,8 @@ import io.concordsurge.ui.theme.ConcordShapes
 import io.concordsurge.ui.theme.SurgeHaptics.tick
 import io.concordsurge.ui.theme.SurgeInteraction
 import io.concordsurge.ui.theme.SurgeMotion
-import io.concordsurge.ui.theme.SurgePalette
+import io.concordsurge.ui.theme.SurgeAlpha
+import io.concordsurge.ui.theme.SurgeIcon
 import io.concordsurge.ui.theme.SurgeRadius
 import io.concordsurge.ui.theme.extraColors
 import io.concordsurge.ui.theme.surgePressScale
@@ -212,8 +213,7 @@ fun ConcordCard(
             containerColor = MaterialTheme.colorScheme.surfaceContainer,
             contentColor = MaterialTheme.colorScheme.onSurface,
         ),
-        border = accent?.let { BorderStroke(1.5.dp, it) }
-            ?: BorderStroke(0.6.dp, MaterialTheme.extraColors.cardBorder),
+        border = accent?.let { BorderStroke(1.5.dp, it) } ?: surgeCardRim(),
         // Clipped first, so that the ripple keeps to the corners.
         modifier = modifier.fillMaxWidth().clip(ConcordShapes.card)
             .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
@@ -260,7 +260,7 @@ fun ThinDivider(modifier: Modifier = Modifier) = HorizontalDivider(
 
 @Composable
 fun MiniTag(text: String, color: Color, modifier: Modifier = Modifier) {
-    Surface(shape = ConcordShapes.tag, color = color.copy(alpha = 0.14f), modifier = modifier) {
+    Surface(shape = ConcordShapes.tag, color = color.copy(alpha = 0.12f), modifier = modifier) {
         Text(
             text = text,
             style = MaterialTheme.typography.labelSmall,
@@ -348,7 +348,7 @@ fun <T> SegmentedControl(
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Medium,
                     color = when {
-                        !enabled -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f)
+                        !enabled -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.48f)
                         chosen -> MaterialTheme.colorScheme.onSurface
                         else -> MaterialTheme.colorScheme.onSurfaceVariant
                     },
@@ -392,7 +392,7 @@ fun ConcordChip(text: String, selected: Boolean, modifier: Modifier = Modifier, 
             color = bg,
             contentColor = fg,
             border = if (selected) {
-                BorderStroke(0.75.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
+                BorderStroke(0.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.48f))
             } else {
                 null
             },
@@ -728,7 +728,7 @@ fun SurgeTextField(
                             Icon(
                                 Icons.Outlined.Cancel,
                                 contentDescription = "清除",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
                                 modifier = Modifier.size(16.dp),
                             )
                         }
@@ -840,7 +840,7 @@ fun ConcordSheet(
                     .padding(top = 10.dp, bottom = 6.dp)
                     .size(width = 38.dp, height = 4.5.dp)
                     .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.36f)),
+                    .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.48f)),
             )
         },
     ) {
@@ -873,10 +873,10 @@ fun ConcordSheet(
 fun ConcordMenu(expanded: Boolean, onDismissRequest: () -> Unit, content: @Composable ColumnScope.() -> Unit) = DropdownMenu(
     expanded = expanded,
     onDismissRequest = onDismissRequest,
-    shape = RoundedCornerShape(18.dp),
+    shape = RoundedCornerShape(20.dp),
     containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
     shadowElevation = 12.dp,
-    border = BorderStroke(0.75.dp, MaterialTheme.extraColors.cardBorder),
+    border = BorderStroke(0.5.dp, MaterialTheme.extraColors.cardBorder),
     content = content,
 )
 
@@ -898,6 +898,10 @@ private fun SheetSystemBars() {
     }
 }
 
+/**
+ * One choice of an action sheet. Two-line creation choices (with a [summary]) keep the neutral 34 dp
+ * container; single-line quick actions use a bare 22 dp glyph. Override with [useContainer].
+ */
 @Composable
 fun SheetRow(
     icon: ImageVector,
@@ -906,6 +910,7 @@ fun SheetRow(
     iconColor: Color = Color.Unspecified,
     destructive: Boolean = false,
     showChevron: Boolean = true,
+    useContainer: Boolean = summary.isNotBlank(),
     onClick: () -> Unit,
 ) {
     val tint = if (destructive) MaterialTheme.colorScheme.error else iconColor
@@ -913,14 +918,15 @@ fun SheetRow(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 14.dp, vertical = 3.dp)
-            .clip(RoundedCornerShape(16.dp))
+            .clip(ConcordShapes.compact)
             .background(MaterialTheme.colorScheme.surfaceContainer)
-            .border(BorderStroke(0.6.dp, MaterialTheme.extraColors.cardBorder), RoundedCornerShape(16.dp))
+            .border(surgeCardRim(), ConcordShapes.compact)
             .clickable(onClick = onClick)
+            .heightIn(min = if (useContainer) 64.dp else 52.dp)
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        SurgeIconTile(icon = icon, color = tint, size = 34.dp)
+        if (useContainer) SurgeIconTile(icon = icon, color = tint) else SurgeRowGlyph(icon = icon, tint = tint)
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
             Text(
@@ -943,7 +949,7 @@ fun SheetRow(
             Icon(
                 Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.outline.copy(alpha = 0.48f),
+                tint = MaterialTheme.colorScheme.outline.copy(alpha = SurgeAlpha.Disabled),
                 modifier = Modifier.size(16.dp),
             )
         }
@@ -979,7 +985,7 @@ private fun glassFill(): Brush = MaterialTheme.extraColors.run { Brush.verticalG
 
 @Composable
 private fun glassEdge(): BorderStroke =
-    MaterialTheme.extraColors.run { BorderStroke(0.85.dp, Brush.verticalGradient(listOf(glassEdgeTop, glassEdgeBottom))) }
+    MaterialTheme.extraColors.run { BorderStroke(0.5.dp, Brush.verticalGradient(listOf(glassEdgeTop, glassEdgeBottom))) }
 
 /** A crisp iOS nav-bar circular button (36 dp visual circle inside a 44 dp touch target). */
 @Composable
@@ -991,7 +997,7 @@ fun SurgeCircleButton(
     isPrimary: Boolean = false,
     enabled: Boolean = true,
     iconSize: Dp = 19.dp,
-    tint: Color = if (isPrimary) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+    tint: Color = if (isPrimary) Color.White else MaterialTheme.colorScheme.onSurface,
 ) {
     val interaction = remember { MutableInteractionSource() }
     Box(
@@ -1000,23 +1006,12 @@ fun SurgeCircleButton(
             .minimumInteractiveComponentSize()
             .pressScale(interaction, pressedScale = 0.90f)
             .size(36.dp)
-            .alpha(if (enabled) 1f else 0.4f)
+            .alpha(if (enabled) 1f else SurgeAlpha.Disabled)
             .clip(CircleShape)
             .then(
                 if (isPrimary) {
-                    Modifier
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(
-                                    lerp(MaterialTheme.colorScheme.primary, Color.White, 0.14f),
-                                    MaterialTheme.colorScheme.primary,
-                                ),
-                            ),
-                        )
-                        .border(
-                            BorderStroke(0.6.dp, Color.White.copy(alpha = 0.30f)),
-                            CircleShape,
-                        )
+                    // Solid primaryFill, no sheen or bright rim: white glyph stays ≥ 4.5:1.
+                    Modifier.background(MaterialTheme.extraColors.primaryFill)
                 } else {
                     Modifier.background(glassFill()).border(glassEdge(), CircleShape)
                 },
@@ -1052,8 +1047,7 @@ fun SurgeInsetGroup(
         if (footer != null) {
             Text(
                 text = footer,
-                fontSize = 12.sp,
-                lineHeight = 17.sp,
+                style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp),
             )
@@ -1062,37 +1056,38 @@ fun SurgeInsetGroup(
 }
 
 /**
- * Calm neutral squircle icon container by default (`surfaceContainerHigh` + crisp neutral glyph).
- * When an explicit semantic status [color] is passed (e.g. error/warning notice), renders a
- * restrained 10% tinted container instead of a solid high-saturation block.
+ * Neutral 34 dp / 10 dp container for **entity** icons (modules, profiles, devices) and two-line
+ * creation choices only (`surfaceContainerHigh` + onSurface 72% glyph). Plain rows and card headers
+ * use a bare [SurgeRowGlyph]. An explicit semantic status [color] renders a 12% tinted container.
  */
 @Composable
 fun SurgeIconTile(
     icon: ImageVector,
     color: Color = Color.Unspecified,
     modifier: Modifier = Modifier,
-    size: Dp = 34.dp,
+    size: Dp = SurgeIcon.container,
     shape: Shape = ConcordShapes.icon,
 ) {
     val hasSemanticTint = color != Color.Unspecified
-    val bg = if (hasSemanticTint) color.copy(alpha = 0.10f) else MaterialTheme.colorScheme.surfaceContainerHigh
-    val rim = if (hasSemanticTint) color.copy(alpha = 0.22f) else MaterialTheme.extraColors.cardBorder
-    val glyphTint = if (hasSemanticTint) color else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.78f)
+    val bg = if (hasSemanticTint) color.copy(alpha = SurgeAlpha.Tint) else MaterialTheme.colorScheme.surfaceContainerHigh
+    val rim = if (hasSemanticTint) color.copy(alpha = SurgeAlpha.Track) else MaterialTheme.extraColors.cardBorder
+    val glyphTint = if (hasSemanticTint) color else MaterialTheme.colorScheme.onSurface.copy(alpha = SurgeAlpha.Secondary)
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
             .size(size)
             .clip(shape)
             .background(bg)
-            .border(BorderStroke(0.6.dp, rim), shape),
+            .border(BorderStroke(0.5.dp, rim), shape),
     ) {
         Icon(icon, contentDescription = null, tint = glyphTint, modifier = Modifier.size(size * 0.56f))
     }
 }
 
 /**
- * One row of a [SurgeInsetGroup]. The [divider] below it starts where the text does; the last row
- * goes without. [trailing] takes the place of the arrow.
+ * One row of a [SurgeInsetGroup]. [icon] renders as a bare 22 dp glyph (divider indent 54 dp); set
+ * [iconInContainer] or pass [leading] for entity rows (indent 66 dp). The [divider] below it starts
+ * where the text does; the last row goes without. [trailing] takes the place of the arrow.
  */
 @Composable
 fun SurgeGroupedRow(
@@ -1101,6 +1096,7 @@ fun SurgeGroupedRow(
     modifier: Modifier = Modifier,
     icon: ImageVector? = null,
     iconColor: Color = Color.Unspecified,
+    iconInContainer: Boolean = false,
     leading: (@Composable () -> Unit)? = null,
     subtitle: String? = null,
     subtitleMaxLines: Int = Int.MAX_VALUE,
@@ -1109,14 +1105,18 @@ fun SurgeGroupedRow(
     divider: Boolean = true,
     trailing: (@Composable () -> Unit)? = null,
 ) {
-    val hasLeading = leading != null || icon != null
+    val indent = when {
+        leading != null || (icon != null && iconInContainer) -> SurgeIcon.containerIndent
+        icon != null -> SurgeIcon.bareIndent
+        else -> 16.dp
+    }
     Column(modifier) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .then(if (onClick != null) Modifier.clickable(enabled = enabled, onClick = onClick) else Modifier)
-                .alpha(if (enabled) 1f else 0.4f)
-                .heightIn(min = 57.dp)
+                .alpha(if (enabled) 1f else SurgeAlpha.Disabled)
+                .heightIn(min = 52.dp)
                 .padding(horizontal = 16.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -1124,7 +1124,7 @@ fun SurgeGroupedRow(
                 leading()
                 Spacer(Modifier.width(16.dp))
             } else if (icon != null) {
-                SurgeIconTile(icon, iconColor)
+                if (iconInContainer) SurgeIconTile(icon, iconColor) else SurgeRowGlyph(icon, iconColor)
                 Spacer(Modifier.width(16.dp))
             }
             Column(Modifier.weight(1f)) {
@@ -1162,7 +1162,7 @@ fun SurgeGroupedRow(
                 )
             }
         }
-        if (divider) ThinDivider(Modifier.padding(start = if (hasLeading) 66.dp else 16.dp, end = 16.dp))
+        if (divider) ThinDivider(Modifier.padding(start = indent, end = 16.dp))
     }
 }
 
@@ -1209,7 +1209,7 @@ fun SurgeSwitch(
                 },
             )
             .size(width = 51.dp, height = 31.dp)
-            .alpha(if (enabled) 1f else 0.4f)
+            .alpha(if (enabled) 1f else 0.48f)
             .background(track, CircleShape),
     ) {
         Box(
@@ -1279,7 +1279,7 @@ fun SurgeFloatingGlassTabBar(
             .widthIn(max = 460.dp)
             .fillMaxWidth()
             .height(64.dp)
-            .shadow(18.dp, CircleShape, ambientColor = Color.Black.copy(alpha = 0.36f), spotColor = Color.Black.copy(alpha = 0.45f))
+            .shadow(18.dp, CircleShape, ambientColor = Color.Black.copy(alpha = 0.48f), spotColor = Color.Black.copy(alpha = 0.48f))
             .clip(CircleShape)
             .then(if (backdrop != null) Modifier.blurredBackdrop(backdrop) else Modifier)
             .background(glassFill(), alpha = if (CanBlur && backdrop != null) 0.72f else 0.96f)
@@ -1306,7 +1306,7 @@ fun SurgeFloatingGlassTabBar(
                         BorderStroke(
                             0.5.dp,
                             Brush.verticalGradient(
-                                listOf(Color.White.copy(alpha = 0.22f), Color.Transparent),
+                                listOf(Color.White.copy(alpha = 0.24f), Color.Transparent),
                             ),
                         ),
                         CircleShape,
@@ -1326,7 +1326,7 @@ fun SurgeFloatingGlassTabBar(
                     if (selected) {
                         MaterialTheme.colorScheme.primary
                     } else {
-                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.82f)
+                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f)
                     },
                     label = "tabText",
                 )

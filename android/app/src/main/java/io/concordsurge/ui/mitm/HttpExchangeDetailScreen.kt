@@ -164,7 +164,7 @@ private fun OverviewTab(
                             text = if (s.status > 0) "${s.status} ${detail.reason}".trim() else s.statusClass.uppercase(),
                             color = statusColor,
                         )
-                        if (s.rewritten) MiniTag("REWRITE", MaterialTheme.extraColors.violet)
+                        if (s.rewritten) MiniTag("REWRITE", MaterialTheme.extraColors.indigo)
                         Spacer(Modifier.weight(1f))
                         Text(detail.proto, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
@@ -293,7 +293,7 @@ private fun HeadersAndBodyTab(
                         if (decodedPreview.note.isNotBlank()) {
                             Surface(
                                 shape = SurgeInsetShape,
-                                color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.14f),
+                                color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.12f),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(bottom = 8.dp),

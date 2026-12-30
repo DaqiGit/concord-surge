@@ -68,7 +68,6 @@ import io.concordsurge.ui.SurgeSecondaryPage
 import io.concordsurge.ui.SurgeSectionLabel
 import io.concordsurge.ui.SurgeTextField
 import io.concordsurge.ui.SurgeTints
-import io.concordsurge.ui.theme.SurgePalette
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

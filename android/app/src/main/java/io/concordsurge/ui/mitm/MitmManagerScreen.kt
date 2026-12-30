@@ -114,7 +114,6 @@ import io.concordsurge.ui.requests.MitmExchangeRowCard
 import io.concordsurge.ui.theme.ConcordShapes
 import io.concordsurge.ui.theme.LockSlash
 import io.concordsurge.ui.theme.SurgeMotion
-import io.concordsurge.ui.theme.SurgePalette
 import io.concordsurge.ui.theme.extraColors
 import java.security.cert.CertificateFactory
 import java.security.interfaces.ECPublicKey

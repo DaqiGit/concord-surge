@@ -86,7 +86,6 @@ import io.concordsurge.ui.pressScale
 import io.concordsurge.ui.rules.QuickAddRuleSheet
 import io.concordsurge.ui.rules.QuickRuleTargetContext
 import io.concordsurge.ui.theme.SurgeHaptics.tick
-import io.concordsurge.ui.theme.SurgePalette
 import io.concordsurge.ui.theme.extraColors
 import kotlinx.coroutines.flow.StateFlow
 import java.text.SimpleDateFormat
@@ -520,17 +519,17 @@ private fun StormAlertCard(
     onOpenGuide: () -> Unit,
 ) {
     val active = alert.severity == "high" || alert.severity == "medium"
-    val accent = if (alert.severity == "high") MaterialTheme.colorScheme.error else SurgePalette.amber
+    val accent = if (alert.severity == "high") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary
     val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
     val appInfo = rememberAppVisual(alert.topApp, appInfoCache)
-    val shape = RoundedCornerShape(22.dp)
+    val shape = RoundedCornerShape(20.dp)
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(shape)
             .background(accent.copy(alpha = if (dark) 0.08f else 0.07f))
-            .border(BorderStroke(0.75.dp, accent.copy(alpha = 0.26f)), shape)
+            .border(BorderStroke(0.5.dp, accent.copy(alpha = 0.24f)), shape)
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -580,7 +579,7 @@ private fun StormAlertCard(
             Text(
                 text = summary,
                 style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f),
+                color = MaterialTheme.colorScheme.onSurface,
             )
         }
 
@@ -605,17 +604,17 @@ private fun DnsStormAlertCard(
     val accent = if (stats.dnsRecentMinute >= 120 || (top?.recentMinuteHits ?: 0) >= 60) {
         MaterialTheme.colorScheme.error
     } else {
-        SurgePalette.amber
+        MaterialTheme.colorScheme.tertiary
     }
     val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
-    val shape = RoundedCornerShape(22.dp)
+    val shape = RoundedCornerShape(20.dp)
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(shape)
             .background(accent.copy(alpha = if (dark) 0.08f else 0.07f))
-            .border(BorderStroke(0.75.dp, accent.copy(alpha = 0.26f)), shape)
+            .border(BorderStroke(0.5.dp, accent.copy(alpha = 0.24f)), shape)
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -656,7 +655,7 @@ private fun DnsStormAlertCard(
             Text(
                 text = summary,
                 style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f),
+                color = MaterialTheme.colorScheme.onSurface,
             )
         }
 
@@ -713,7 +712,7 @@ private fun OverviewDistributionCard(
                 val rejectHot = stats.rejectRecentMinute >= 20
                 val pillColor = when {
                     stats.rejectRecentMinute >= 60 -> MaterialTheme.colorScheme.error
-                    rejectHot -> SurgePalette.amber
+                    rejectHot -> MaterialTheme.colorScheme.tertiary
                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                 }
                 Surface(
@@ -756,7 +755,7 @@ private fun OverviewDistributionCard(
                             Modifier
                                 .weight(proxyRatio.coerceAtLeast(0.015f))
                                 .fillMaxHeight()
-                                .background(MaterialTheme.extraColors.violet),
+                                .background(MaterialTheme.extraColors.indigo),
                         )
                     }
                     if (directRatio > 0f) {
@@ -783,7 +782,7 @@ private fun OverviewDistributionCard(
                     label = "代理",
                     count = stats.proxyHits,
                     pct = if (stats.totalHits > 0L) proxyRatio * 100f else 0f,
-                    color = MaterialTheme.extraColors.violet,
+                    color = MaterialTheme.extraColors.indigo,
                     modifier = Modifier.weight(1f),
                 )
                 CategoryStatTile(
@@ -865,8 +864,8 @@ private fun PolicyHitRow(
             Box(
                 modifier = Modifier
                     .size(30.dp)
-                    .clip(RoundedCornerShape(9.dp))
-                    .background(accent.copy(alpha = 0.16f)),
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(accent.copy(alpha = 0.12f)),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(17.dp))
@@ -886,7 +885,7 @@ private fun PolicyHitRow(
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
-                                .background(MaterialTheme.colorScheme.error.copy(alpha = 0.18f))
+                                .background(MaterialTheme.colorScheme.error.copy(alpha = 0.24f))
                                 .padding(horizontal = 6.dp, vertical = 1.dp),
                         ) {
                             Text(
@@ -932,7 +931,7 @@ private fun PolicyHitRow(
                     Text(
                         text = "${item.activeCount} 活跃",
                         style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                        color = SurgePalette.green,
+                        color = MaterialTheme.colorScheme.secondary,
                     )
                 }
             }
@@ -973,7 +972,7 @@ private fun TargetHitRow(
     val hot = target.recentMinuteHits >= 15
     val rateColor = when {
         target.recentMinuteHits >= 30 -> MaterialTheme.colorScheme.error
-        hot -> SurgePalette.amber
+        hot -> MaterialTheme.colorScheme.tertiary
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 
@@ -991,13 +990,13 @@ private fun TargetHitRow(
                     contentDescription = visual.label,
                     modifier = Modifier
                         .size(28.dp)
-                        .clip(RoundedCornerShape(7.dp)),
+                        .clip(RoundedCornerShape(6.dp)),
                 )
             } else {
                 Box(
                     modifier = Modifier
                         .size(28.dp)
-                        .clip(RoundedCornerShape(7.dp))
+                        .clip(RoundedCornerShape(6.dp))
                         .background(MaterialTheme.colorScheme.surfaceContainerHigh),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -1095,7 +1094,7 @@ private fun DnsStormRow(
     val hot = target.recentMinuteHits >= 20
     val rateColor = when {
         target.recentMinuteHits >= 60 -> MaterialTheme.colorScheme.error
-        hot -> SurgePalette.amber
+        hot -> MaterialTheme.colorScheme.tertiary
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 
@@ -1343,7 +1342,7 @@ private fun rememberAppVisual(key: String?, appInfoCache: AppInfoCache): AppVisu
 private fun categoryColor(category: PolicyCategory): Color = when (category) {
     PolicyCategory.REJECT -> MaterialTheme.colorScheme.error
     PolicyCategory.DIRECT -> MaterialTheme.colorScheme.secondary
-    PolicyCategory.PROXY -> MaterialTheme.extraColors.violet
+    PolicyCategory.PROXY -> MaterialTheme.extraColors.indigo
 }
 
 private fun aggregateTargets(items: List<HitTargetItem>): List<HitTargetItem> {

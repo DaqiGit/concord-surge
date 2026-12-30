@@ -75,8 +75,9 @@ import io.concordsurge.ui.MiniTag
 import io.concordsurge.ui.SurgeFilterPill
 import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgeTextField
+import io.concordsurge.ui.theme.SurgeAlpha
 import io.concordsurge.ui.theme.SurgeHaptics.tick
-import io.concordsurge.ui.theme.SurgePalette
+import io.concordsurge.ui.theme.SurgeRadius
 import io.concordsurge.ui.theme.extraColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -139,18 +140,17 @@ fun ProxyNodeActionDialog(
         )
     }
 
-    val outerBg = if (dark) Color(0xFF1D1E24).copy(alpha = 0.96f) else Color(0xFFFCFCFE).copy(alpha = 0.98f)
-    val outerBorder = if (dark) {
-        Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.16f), Color.White.copy(alpha = 0.06f)))
-    } else {
-        Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.08f), Color.Black.copy(alpha = 0.05f)))
-    }
-    val innerBg = if (dark) Color(0xFF282A32) else Color(0xFFF2F2F7)
-    val innerBorder = if (dark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.05f)
-    val dividerColor = if (dark) Color.White.copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.08f)
+    // Material recipe: card surface at 96% over the scrim, top-lit hairline rim, inset telemetry well.
+    val outerBg = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.96f)
+    val outerBorder = Brush.verticalGradient(
+        listOf(MaterialTheme.extraColors.cardBorderTop, MaterialTheme.extraColors.cardBorderBottom),
+    )
+    val innerBg = MaterialTheme.colorScheme.surfaceContainerHigh
+    val innerBorder = MaterialTheme.extraColors.cardBorder
+    val dividerColor = MaterialTheme.extraColors.separator
 
-    val outerShape = RoundedCornerShape(20.dp)
-    val innerShape = RoundedCornerShape(14.dp)
+    val outerShape = RoundedCornerShape(SurgeRadius.compact)
+    val innerShape = RoundedCornerShape(SurgeRadius.inset)
 
     val protocolText = remember(node, group, name) { surgeProtocolLabel(node, group, name) }
     val providerTag = node?.provider?.takeIf { it.isNotBlank() }
@@ -197,7 +197,7 @@ fun ProxyNodeActionDialog(
                     .shadow(elevation = if (dark) 24.dp else 18.dp, shape = outerShape, clip = false)
                     .clip(outerShape)
                     .background(outerBg)
-                    .border(BorderStroke(0.7.dp, outerBorder), outerShape)
+                    .border(BorderStroke(0.5.dp, outerBorder), outerShape)
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -213,7 +213,7 @@ fun ProxyNodeActionDialog(
                         .padding(start = 10.dp, end = 10.dp, top = 10.dp, bottom = 6.dp)
                         .clip(innerShape)
                         .background(innerBg)
-                        .border(BorderStroke(0.55.dp, innerBorder), innerShape)
+                        .border(BorderStroke(0.5.dp, innerBorder), innerShape)
                         .padding(horizontal = 14.dp, vertical = 12.dp),
                 ) {
                     Row(
@@ -224,7 +224,6 @@ fun ProxyNodeActionDialog(
                         Text(
                             text = name,
                             style = MaterialTheme.typography.titleMedium.copy(
-                                fontSize = 17.sp,
                                 letterSpacing = (-0.2).sp,
                             ),
                             fontWeight = FontWeight.Bold,
@@ -236,7 +235,6 @@ fun ProxyNodeActionDialog(
                         RttCapsuleBadge(
                             delayMs = delayMs,
                             testing = testing,
-                            dark = dark,
                             onClick = {
                                 haptics.tick()
                                 onTestDelay()
@@ -251,7 +249,7 @@ fun ProxyNodeActionDialog(
                     ) {
                         Text(
                             text = protocolText,
-                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
+                            style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -301,7 +299,7 @@ fun ProxyNodeActionDialog(
                     ) {
                         Text(
                             text = "最高速度",
-                            style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp),
+                            style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             modifier = Modifier.weight(1f),
@@ -309,7 +307,6 @@ fun ProxyNodeActionDialog(
                         Text(
                             text = "↑ ${formatPeakSpeed(peakUp)}",
                             style = MaterialTheme.typography.bodySmall.copy(
-                                fontSize = 12.5.sp,
                                 fontFeatureSettings = "tnum",
                             ),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -320,7 +317,6 @@ fun ProxyNodeActionDialog(
                         Text(
                             text = "↓ ${formatPeakSpeed(peakDown)}",
                             style = MaterialTheme.typography.bodySmall.copy(
-                                fontSize = 12.5.sp,
                                 fontFeatureSettings = "tnum",
                             ),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -341,7 +337,6 @@ fun ProxyNodeActionDialog(
                     if (canEditNode) {
                         SurgeContextActionRow(
                             label = "编辑代理...",
-                            dark = dark,
                             onClick = {
                                 onDismiss()
                                 onEditNode?.invoke()
@@ -351,7 +346,6 @@ fun ProxyNodeActionDialog(
                     if (canEditGroup) {
                         SurgeContextActionRow(
                             label = "编辑策略组...",
-                            dark = dark,
                             onClick = {
                                 onDismiss()
                                 onEditGroup?.invoke()
@@ -361,7 +355,6 @@ fun ProxyNodeActionDialog(
                     if (canDuplicate) {
                         SurgeContextActionRow(
                             label = "创建副本",
-                            dark = dark,
                             onClick = {
                                 onDismiss()
                                 onDuplicateNode?.invoke()
@@ -371,7 +364,6 @@ fun ProxyNodeActionDialog(
                     if (canCopyConfig) {
                         SurgeContextActionRow(
                             label = "复制代理配置行",
-                            dark = dark,
                             onClick = {
                                 onDismiss()
                                 onCopyConfigLine?.invoke()
@@ -381,7 +373,6 @@ fun ProxyNodeActionDialog(
                     if (canCopyLink) {
                         SurgeContextActionRow(
                             label = "复制分享链接",
-                            dark = dark,
                             onClick = {
                                 onDismiss()
                                 onCopyShareLink?.invoke()
@@ -392,7 +383,6 @@ fun ProxyNodeActionDialog(
                         SurgeContextActionRow(
                             label = "删除代理...",
                             destructive = true,
-                            dark = dark,
                             onClick = {
                                 onDismiss()
                                 onDeleteNode?.invoke()
@@ -409,7 +399,6 @@ fun ProxyNodeActionDialog(
                 )
                 SurgeContextActionRow(
                     label = if (testing) "正在测试代理延迟..." else "测试代理延迟",
-                    dark = dark,
                     enabled = !testing,
                     trailing = if (testing) {
                         {
@@ -429,7 +418,6 @@ fun ProxyNodeActionDialog(
                 )
                 SurgeContextActionRow(
                     label = "诊断工具",
-                    dark = dark,
                     onClick = {
                         haptics.tick()
                         onDismiss()
@@ -450,14 +438,13 @@ private fun TrafficMetricColumn(
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(3.dp)) {
         Text(
             text = label,
-            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp),
+            style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
         )
         Text(
             text = value,
             style = MaterialTheme.typography.titleMedium.copy(
-                fontSize = 16.5.sp,
                 fontFeatureSettings = "tnum",
                 letterSpacing = (-0.2).sp,
             ),
@@ -473,43 +460,43 @@ private fun TrafficMetricColumn(
 private fun RttCapsuleBadge(
     delayMs: Int?,
     testing: Boolean,
-    dark: Boolean,
     onClick: () -> Unit,
 ) {
     val (bgColor, textColor, label) = when {
         testing -> Triple(
-            MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+            MaterialTheme.colorScheme.primary.copy(alpha = SurgeAlpha.Tint),
             MaterialTheme.colorScheme.primary,
             "测速中",
         )
         delayMs == null -> Triple(
-            MaterialTheme.colorScheme.onSurface.copy(alpha = if (dark) 0.10f else 0.08f),
+            MaterialTheme.colorScheme.surfaceContainerHighest,
             MaterialTheme.colorScheme.onSurfaceVariant,
             "未测速",
         )
         delayMs == -1 -> Triple(
-            MaterialTheme.colorScheme.error.copy(alpha = 0.12f),
+            MaterialTheme.colorScheme.error.copy(alpha = SurgeAlpha.Tint),
             MaterialTheme.colorScheme.error,
             "超时",
         )
         delayMs <= 0 -> Triple(
-            MaterialTheme.colorScheme.error.copy(alpha = 0.12f),
+            MaterialTheme.colorScheme.error.copy(alpha = SurgeAlpha.Tint),
             MaterialTheme.colorScheme.error,
             "失败",
         )
+        // Healthy latency is the normal state: neutral highlight well (sits on surfaceContainerHigh cards).
         delayMs < 150 -> Triple(
-            MaterialTheme.colorScheme.secondary.copy(alpha = 0.12f),
-            MaterialTheme.colorScheme.secondary,
+            MaterialTheme.colorScheme.surfaceContainerHighest,
+            MaterialTheme.colorScheme.onSurfaceVariant,
             "RTT $delayMs ms",
         )
         delayMs <= 400 -> Triple(
-            MaterialTheme.colorScheme.tertiary.copy(alpha = 0.12f),
+            MaterialTheme.colorScheme.tertiary.copy(alpha = SurgeAlpha.Tint),
             MaterialTheme.colorScheme.tertiary,
             "RTT $delayMs ms",
         )
         else -> Triple(
-            MaterialTheme.extraColors.slow.copy(alpha = 0.12f),
-            MaterialTheme.extraColors.slow,
+            MaterialTheme.colorScheme.error.copy(alpha = SurgeAlpha.Tint),
+            MaterialTheme.colorScheme.error,
             "RTT $delayMs ms",
         )
     }
@@ -533,7 +520,6 @@ private fun RttCapsuleBadge(
         Text(
             text = label,
             style = MaterialTheme.typography.labelMedium.copy(
-                fontSize = 12.5.sp,
                 fontFeatureSettings = "tnum",
             ),
             fontWeight = FontWeight.SemiBold,
@@ -547,7 +533,6 @@ private fun RttCapsuleBadge(
 @Composable
 private fun SurgeContextActionRow(
     label: String,
-    dark: Boolean,
     destructive: Boolean = false,
     enabled: Boolean = true,
     trailing: (@Composable () -> Unit)? = null,
@@ -557,11 +542,10 @@ private fun SurgeContextActionRow(
     val pressed by interaction.collectIsPressedAsState()
     val pressBg = when {
         !pressed -> Color.Transparent
-        dark -> Color.White.copy(alpha = 0.09f)
-        else -> Color.Black.copy(alpha = 0.06f)
+        else -> MaterialTheme.colorScheme.onSurface.copy(alpha = SurgeAlpha.Subtle)
     }
     val textColor = when {
-        !enabled -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f)
+        !enabled -> MaterialTheme.colorScheme.onSurface.copy(alpha = SurgeAlpha.Disabled)
         destructive -> MaterialTheme.colorScheme.error
         else -> MaterialTheme.colorScheme.onSurface
     }
@@ -570,7 +554,7 @@ private fun SurgeContextActionRow(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 6.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(SurgeRadius.icon))
             .background(pressBg)
             .clickable(
                 interactionSource = interaction,
@@ -584,7 +568,7 @@ private fun SurgeContextActionRow(
     ) {
         Text(
             text = label,
-            style = MaterialTheme.typography.bodyLarge.copy(fontSize = 16.sp),
+            style = MaterialTheme.typography.bodyLarge,
             fontWeight = FontWeight.Normal,
             color = textColor,
             maxLines = 1,
@@ -628,8 +612,6 @@ fun ProxyDiagnosticsSheet(
 ) {
     val scope = rememberCoroutineScope()
     val haptics = LocalHapticFeedback.current
-    val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
-
     var runEpoch by remember(name) { mutableIntStateOf(0) }
     var probeUrl by remember(name) {
         mutableStateOf(defaultTestUrl.ifBlank { PRESET_PROBE_URLS.first().second })
@@ -697,8 +679,8 @@ fun ProxyDiagnosticsSheet(
         }
     }
 
-    val cardBg = if (dark) Color(0xFF23242B) else Color(0xFFF2F2F7)
-    val cardBorder = if (dark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.06f)
+    val cardBg = MaterialTheme.colorScheme.surfaceContainerHigh
+    val cardBorder = MaterialTheme.extraColors.cardBorder
 
     ConcordSheet(title = "诊断工具", skipPartiallyExpanded = true, onDismiss = onDismiss) {
         Column(
@@ -742,7 +724,6 @@ fun ProxyDiagnosticsSheet(
                 RttCapsuleBadge(
                     delayMs = delayMs,
                     testing = testingDelay,
-                    dark = dark,
                     onClick = {
                         haptics.tick()
                         onTestDelay()
@@ -902,7 +883,7 @@ fun ProxyDiagnosticsSheet(
                                 Icon(
                                     imageVector = if (okStatus) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
                                     contentDescription = null,
-                                    tint = if (okStatus) SurgePalette.green else SurgePalette.amber,
+                                    tint = if (okStatus) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.tertiary,
                                     modifier = Modifier.size(16.dp),
                                 )
                                 Text(
@@ -912,7 +893,7 @@ fun ProxyDiagnosticsSheet(
                                     },
                                     style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"),
                                     fontWeight = FontWeight.SemiBold,
-                                    color = if (okStatus) SurgePalette.green else MaterialTheme.colorScheme.onSurface,
+                                    color = if (okStatus) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurface,
                                 )
                             }
                             if (h.chains.isNotEmpty()) {
@@ -963,13 +944,13 @@ private fun DiagCard(
     loading: Boolean,
     content: @Composable () -> Unit,
 ) {
-    val shape = RoundedCornerShape(14.dp)
+    val shape = RoundedCornerShape(SurgeRadius.inset)
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(shape)
             .background(bg)
-            .border(BorderStroke(0.55.dp, border), shape)
+            .border(BorderStroke(0.5.dp, border), shape)
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {

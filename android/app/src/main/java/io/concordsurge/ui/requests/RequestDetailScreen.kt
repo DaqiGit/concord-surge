@@ -176,7 +176,7 @@ fun RequestDetailScreen(
                         Spacer(Modifier.width(8.dp))
                         Surface(
                             shape = CircleShape,
-                            color = statusColor.copy(alpha = 0.16f),
+                            color = statusColor.copy(alpha = 0.12f),
                         ) {
                             Text(
                                 text = record.statusLabel,
@@ -816,7 +816,7 @@ fun MitmExchangeRowCard(
                 )
                 if (exchange.rewritten) {
                     Spacer(Modifier.width(6.dp))
-                    MiniTag(text = "REWRITE", color = MaterialTheme.extraColors.violet)
+                    MiniTag(text = "REWRITE", color = MaterialTheme.extraColors.indigo)
                 }
                 Spacer(Modifier.weight(1f))
                 Text(
