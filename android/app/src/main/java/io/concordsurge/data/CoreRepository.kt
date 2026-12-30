@@ -458,6 +458,160 @@ class CoreRepository(private val appContext: Context) {
         decodeOpResult(runCatching { service?.encodeNodeLinkJson(nodeName) }.getOrNull())
     }
 
+    /**
+     * Fetches the proxy's full definition (from local profile YAML or Concord's `proxy.definition`
+     * RPC for provider nodes) and formats it as a compact single-line YAML config entry.
+     */
+    suspend fun fetchProxyConfigLine(nodeName: String): Result<String> = withContext(Dispatchers.IO) {
+        val editData = getNodeEditData(nodeName)
+        val proxyObj = if (editData.found && editData.jsonObject.isNotBlank() && editData.jsonObject != "{}") {
+            runCatching { json.parseToJsonElement(editData.jsonObject).jsonObject }.getOrNull()
+        } else {
+            null
+        } ?: run {
+            val params = buildJsonObject { put("name", nodeName) }.toString()
+            val rpc = invokeRpc("proxy.definition", params)
+            if (rpc.ok && !rpc.resultJson.isNullOrBlank()) {
+                runCatching {
+                    json.parseToJsonElement(rpc.resultJson!!).jsonObject["proxy"] as? JsonObject
+                }.getOrNull()
+            } else {
+                null
+            }
+        }
+        if (proxyObj == null) {
+            Result.failure(IllegalStateException("未找到「$nodeName」的代理配置定义"))
+        } else {
+            Result.success(ProxyConfigLineFormatter.format(proxyObj))
+        }
+    }
+
+    suspend fun lookupDns(name: String, qtype: String = "A"): Result<ProxyDnsLookupResult> {
+        val clean = name.trim()
+        if (clean.isEmpty()) return Result.failure(IllegalArgumentException("域名为空"))
+        val params = buildJsonObject {
+            put("name", clean)
+            put("qtype", qtype)
+        }.toString()
+        val res = invokeRpc("dns.lookup", params)
+        if (!res.ok || res.resultJson.isNullOrBlank()) {
+            return Result.failure(IllegalStateException(res.errorMessage ?: "DNS 解析失败"))
+        }
+        return runCatching {
+            val obj = json.parseToJsonElement(res.resultJson!!).jsonObject
+            val addresses = (obj["addresses"] as? JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.content?.takeIf(String::isNotBlank) }
+                ?: emptyList()
+            ProxyDnsLookupResult(
+                query = obj["query"]?.jsonPrimitive?.content ?: clean,
+                addresses = addresses,
+                upstream = (obj["upstream"] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.content,
+                cached = obj["cached"]?.jsonPrimitive?.booleanOrNull ?: false,
+                hostsHit = obj["hostsHit"]?.jsonPrimitive?.booleanOrNull ?: false,
+                delayMs = obj["delayMs"]?.jsonPrimitive?.longOrNull ?: 0L,
+                rcode = obj["rcode"]?.jsonPrimitive?.content.orEmpty(),
+            )
+        }
+    }
+
+    suspend fun probeOutboundIp(proxyName: String, timeoutMs: Int = 8000): Result<ProxyOutboundIpResult> {
+        val params = buildJsonObject {
+            put("proxy", proxyName)
+            put("urls", buildJsonArray {
+                add(JsonPrimitive("https://api.ipify.org"))
+                add(JsonPrimitive("https://1.1.1.1/cdn-cgi/trace"))
+                add(JsonPrimitive("https://ifconfig.me/ip"))
+            })
+            put("timeout", timeoutMs)
+        }.toString()
+        val res = invokeRpc("probe.outboundIp", params)
+        if (!res.ok || res.resultJson.isNullOrBlank()) {
+            return Result.failure(IllegalStateException(res.errorMessage ?: "出口 IP 探测失败"))
+        }
+        return runCatching {
+            val obj = json.parseToJsonElement(res.resultJson!!).jsonObject
+            val body = obj["body"]?.jsonPrimitive?.content.orEmpty()
+            val error = (obj["error"] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.content?.takeIf(String::isNotBlank)
+            val delay = obj["delay"]?.jsonPrimitive?.longOrNull ?: 0L
+            val url = obj["url"]?.jsonPrimitive?.content.orEmpty()
+            val chains = (obj["chains"] as? JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.content?.takeIf(String::isNotBlank) }
+                ?: emptyList()
+            val (ip, traceLoc) = ProxyConfigLineFormatter.parseOutboundIpBody(body)
+
+            var countries = listOfNotNull(traceLoc)
+            var asn: Long? = null
+            var asOrg: String? = null
+            if (ip.isNotBlank() && ProxyConfigLineFormatter.isIpLiteral(ip)) {
+                val geoParams = buildJsonObject { put("ip", ip) }.toString()
+                val geoRes = invokeRpc("geo.lookup", geoParams)
+                if (geoRes.ok && !geoRes.resultJson.isNullOrBlank()) {
+                    runCatching {
+                        val geoObj = json.parseToJsonElement(geoRes.resultJson!!).jsonObject
+                        val codes = (geoObj["countryCodes"] as? JsonArray)
+                            ?.mapNotNull { (it as? JsonPrimitive)?.content?.takeIf(String::isNotBlank) }
+                            ?: emptyList()
+                        if (codes.isNotEmpty()) countries = codes
+                        asn = (geoObj["asn"] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.longOrNull
+                        asOrg = (geoObj["asOrg"] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.content?.takeIf(String::isNotBlank)
+                    }
+                }
+            }
+
+            ProxyOutboundIpResult(
+                ip = ip,
+                url = url,
+                delayMs = delay,
+                chains = chains,
+                countryCodes = countries,
+                asn = asn,
+                asOrg = asOrg,
+                error = error,
+            )
+        }
+    }
+
+    suspend fun probeHttpThroughProxy(
+        proxyName: String,
+        url: String,
+        timeoutMs: Int = 8000,
+    ): Result<ProxyHttpProbeResult> {
+        val cleanUrl = url.trim()
+        if (cleanUrl.isEmpty()) return Result.failure(IllegalArgumentException("探测 URL 不能为空"))
+        val params = buildJsonObject {
+            put("url", cleanUrl)
+            put("proxy", proxyName)
+            put("method", "GET")
+            put("timeoutMs", timeoutMs)
+            put("followRedirects", false)
+        }.toString()
+        val res = invokeRpc("probe.http", params)
+        if (!res.ok || res.resultJson.isNullOrBlank()) {
+            return Result.failure(IllegalStateException(res.errorMessage ?: "HTTP 探测失败"))
+        }
+        return runCatching {
+            val obj = json.parseToJsonElement(res.resultJson!!).jsonObject
+            val chains = (obj["chains"] as? JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.content?.takeIf(String::isNotBlank) }
+                ?: emptyList()
+            val headers = buildMap {
+                (obj["headers"] as? JsonObject)?.forEach { (k, v) ->
+                    (v as? JsonPrimitive)?.content?.let { put(k, it) }
+                }
+            }
+            ProxyHttpProbeResult(
+                url = obj["url"]?.jsonPrimitive?.content ?: cleanUrl,
+                finalUrl = obj["finalUrl"]?.jsonPrimitive?.content ?: cleanUrl,
+                status = (obj["status"] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.intOrNull,
+                delayMs = (obj["delayMs"] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.longOrNull,
+                chains = chains,
+                headers = headers,
+                errorKind = (obj["errorKind"] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.content?.takeIf(String::isNotBlank),
+                error = (obj["error"] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.content?.takeIf(String::isNotBlank),
+            )
+        }
+    }
+
     suspend fun getProxyGroupEditData(groupName: String?): ProxyGroupEditData = withContext(Dispatchers.IO) {
         val raw = runCatching { service?.getProxyGroupEditDataJson(groupName.orEmpty())?.value }.getOrNull()
             ?: return@withContext ProxyGroupEditData(yamlParseError = NOT_CONNECTED)

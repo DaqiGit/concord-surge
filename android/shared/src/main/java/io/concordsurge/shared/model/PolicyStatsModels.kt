@@ -30,6 +30,8 @@ data class PolicyHitItem(
     val activeCount: Int = 0,
     val uploadBytes: Long = 0L,
     val downloadBytes: Long = 0L,
+    val peakUploadBps: Long = 0L,
+    val peakDownloadBps: Long = 0L,
     val lastHitMs: Long = 0L,
     val topHosts: List<HitTargetItem> = emptyList(),
     val topApps: List<HitTargetItem> = emptyList(),

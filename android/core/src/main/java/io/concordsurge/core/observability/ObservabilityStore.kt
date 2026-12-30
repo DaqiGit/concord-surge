@@ -32,6 +32,9 @@ class ObservabilityStore(
     // Active connections keyed by Concord's monotonic connection id.
     private val active = LinkedHashMap<Long, RequestRecord>()
 
+    // Last timestamp (ms) we observed a traffic counter sample for each active connection.
+    private val lastCounterSampleMs = HashMap<Long, Long>()
+
     // Closed historical requests ordered oldest -> newest, capped at maxRequests.
     private val closedHistory = ArrayDeque<RequestRecord>()
 
@@ -77,19 +80,33 @@ class ObservabilityStore(
     fun applyConnectionSnapshot(snapshot: JsonElement?): Counts = synchronized(lock) {
         val previous = LinkedHashMap(active)
         active.clear()
+        val now = System.currentTimeMillis()
         val connections = (snapshot as? JsonObject)?.get("connections") as? JsonArray
         if (connections != null) {
             for (item in connections) {
                 val obj = item as? JsonObject ?: continue
                 val record = parseConnectionInfo(obj, isActive = true) ?: continue
+                val prev = previous[record.id]
                 active[record.id] = record
                 policyStats.recordOpened(record)
+                if (prev != null) {
+                    val deltaUp = (record.upload - prev.upload).coerceAtLeast(0L)
+                    val deltaDown = (record.download - prev.download).coerceAtLeast(0L)
+                    val prevAt = lastCounterSampleMs[record.id] ?: prev.beganMs.takeIf { it > 0L } ?: now
+                    if (deltaUp > 0L || deltaDown > 0L) {
+                        policyStats.recordTrafficDelta(record, deltaUp, deltaDown, (now - prevAt).coerceAtLeast(1_000L), prevAt)
+                    }
+                } else if (record.upload > 0L || record.download > 0L) {
+                    val began = record.beganMs.takeIf { it > 0L } ?: now
+                    policyStats.recordTrafficDelta(record, record.upload, record.download, (now - began).coerceAtLeast(1_000L), began)
+                }
+                lastCounterSampleMs[record.id] = now
             }
         }
         // Connections that ended while nobody was subscribed belong in the history.
-        val now = System.currentTimeMillis()
         for ((id, record) in previous) {
             if (id in active) continue
+            lastCounterSampleMs.remove(id)
             val closedRecord = record.copy(active = false, end = record.end ?: ConnectionEndInfo(endedAt = now))
             closedHistory.addLast(closedRecord)
             policyStats.recordClosed(closedRecord)
@@ -106,13 +123,21 @@ class ObservabilityStore(
      * 4. `closed` (moves entry from active table into bounded history ring buffer)
      */
     fun applyConnectionDelta(deltaObj: JsonObject): Counts = synchronized(lock) {
+        val now = System.currentTimeMillis()
         val opened = deltaObj["opened"] as? JsonArray
         if (opened != null) {
             for (elem in opened) {
                 val obj = elem as? JsonObject ?: continue
                 val rec = parseConnectionInfo(obj, isActive = true) ?: continue
                 active[rec.id] = rec
+                lastCounterSampleMs[rec.id] = rec.beganMs.takeIf { it > 0L } ?: now
                 policyStats.recordOpened(rec)
+                if (rec.upload > 0L || rec.download > 0L) {
+                    val began = rec.beganMs.takeIf { it > 0L } ?: now
+                    val elapsed = (now - began).coerceAtLeast(1_000L)
+                    policyStats.recordTrafficDelta(rec, rec.upload, rec.download, elapsed, began)
+                    lastCounterSampleMs[rec.id] = now
+                }
             }
         }
 
@@ -124,7 +149,16 @@ class ObservabilityStore(
                 val up = obj.long("upload") ?: 0L
                 val down = obj.long("download") ?: 0L
                 val existing = active[id] ?: continue
-                active[id] = existing.copy(upload = up, download = down)
+                val deltaUp = (up - existing.upload).coerceAtLeast(0L)
+                val deltaDown = (down - existing.download).coerceAtLeast(0L)
+                val prevAt = lastCounterSampleMs[id] ?: existing.beganMs.takeIf { it > 0L } ?: now
+                val elapsedMs = (now - prevAt).coerceAtLeast(1_000L)
+                val updated = existing.copy(upload = up, download = down)
+                active[id] = updated
+                if (deltaUp > 0L || deltaDown > 0L) {
+                    policyStats.recordTrafficDelta(updated, deltaUp, deltaDown, elapsedMs, prevAt)
+                    lastCounterSampleMs[id] = now
+                }
             }
         }
 
@@ -147,9 +181,10 @@ class ObservabilityStore(
             for (elem in closed) {
                 val id = elem.jsonPrimitive.longOrNull ?: continue
                 val rec = active.remove(id) ?: continue
+                lastCounterSampleMs.remove(id)
                 val endInfo = endedById[id] ?: rec.end ?: ConnectionEndInfo(
                     reason = if (rec.failure != null) "failed" else "finished",
-                    endedAt = System.currentTimeMillis(),
+                    endedAt = now,
                 )
                 val closedRecord = rec.copy(active = false, end = endInfo)
                 closedHistory.addLast(closedRecord)

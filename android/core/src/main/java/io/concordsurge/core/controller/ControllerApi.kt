@@ -393,6 +393,8 @@ internal class ControllerApi(private val context: Context) {
             put("activeCount", p.activeCount)
             put("uploadBytes", p.uploadBytes)
             put("downloadBytes", p.downloadBytes)
+            put("peakUploadBps", p.peakUploadBps)
+            put("peakDownloadBps", p.peakDownloadBps)
             put("lastHit", formatIso(p.lastHitMs))
             if (includeDetails) {
                 put("topHosts", p.topHosts.map(::targetJson))

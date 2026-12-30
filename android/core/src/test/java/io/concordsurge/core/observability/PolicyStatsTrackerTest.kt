@@ -197,4 +197,40 @@ class PolicyStatsTrackerTest {
         assertTrue(afterReset.hotDnsDomains.isEmpty())
         assertFalse(afterReset.hasDnsStorm)
     }
+
+    @Test
+    fun tracksPeakUploadAndDownloadSpeedPerPolicyAndAmortizesLongGaps() {
+        var now = 5_000_000L
+        val tracker = PolicyStatsTracker { now }
+
+        val c1 = record(100, listOf("HK-01", "Proxy"), startMs = now)
+        val c2 = record(101, listOf("HK-01", "Proxy"), startMs = now)
+        tracker.recordOpened(c1)
+        tracker.recordOpened(c2)
+
+        // Two concurrent connections in the same 1-second bucket sum to 2.5 MB/s up, 25 MB/s down.
+        tracker.recordTrafficDelta(c1, deltaUp = 1_000_000L, deltaDown = 15_000_000L, elapsedMs = 1_000L)
+        tracker.recordTrafficDelta(c2, deltaUp = 1_500_000L, deltaDown = 10_000_000L, elapsedMs = 1_000L)
+
+        // Next second has lower throughput: peak must retain the higher 1s values.
+        now += 1_000L
+        tracker.recordTrafficDelta(c1, deltaUp = 200_000L, deltaDown = 2_000_000L, elapsedMs = 1_000L)
+
+        // A long 10-second gap with 50 MB must amortize to 5 MB/s (below 25 MB/s peak, not 50 MB/s).
+        now += 10_000L
+        tracker.recordTrafficDelta(c1, deltaUp = 500_000L, deltaDown = 50_000_000L, elapsedMs = 10_000L)
+
+        val snap = tracker.snapshot(listOf(c1, c2))
+        val hk = snap.exitPolicies.first { it.name == "HK-01" }
+        assertEquals(2_500_000L, hk.peakUploadBps)
+        assertEquals(25_000_000L, hk.peakDownloadBps)
+
+        val group = snap.groupPolicies.first { it.name == "Proxy" }
+        assertEquals(2_500_000L, group.peakUploadBps)
+        assertEquals(25_000_000L, group.peakDownloadBps)
+
+        // Reset clears peaks too.
+        tracker.reset()
+        assertTrue(tracker.snapshot(emptyList()).exitPolicies.isEmpty())
+    }
 }

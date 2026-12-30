@@ -40,9 +40,7 @@ import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.Code
-import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ContentPaste
-import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.Link
@@ -109,6 +107,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.toSize
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.concordsurge.data.ProxyDnsLookupResult
+import io.concordsurge.data.ProxyHttpProbeResult
+import io.concordsurge.data.ProxyOutboundIpResult
 import io.concordsurge.shared.model.DecodeLinksResult
 import io.concordsurge.shared.model.NodeReferences
 import io.concordsurge.shared.model.PolicyStatsSnapshot
@@ -168,12 +169,19 @@ fun ProxiesScreen(
     onDeleteNode: (nodeName: String) -> Unit,
     onLoadNodeReferences: (nodeName: String, onLoaded: (NodeReferences?) -> Unit) -> Unit,
     onOpenEditor: () -> Unit,
+    onCopyNodeConfigLine: (nodeName: String, onLoaded: (String) -> Unit) -> Unit,
     onEncodeNodeLink: (nodeName: String, onEncoded: (String) -> Unit) -> Unit,
+    onRefreshPolicyStats: () -> Unit,
+    onLookupDns: suspend (host: String) -> Result<ProxyDnsLookupResult>,
+    onProbeOutboundIp: suspend (proxyName: String) -> Result<ProxyOutboundIpResult>,
+    onProbeHttp: suspend (proxyName: String, url: String) -> Result<ProxyHttpProbeResult>,
     onOpenLinkImport: () -> Unit,
     onToast: (String) -> Unit,
 ) {
     var page by rememberSaveable { mutableStateOf(ProxyPage.GROUPS) }
     var deleteConfirmNode by remember { mutableStateOf<String?>(null) }
+    var inspectTarget by remember { mutableStateOf<ProxyInspectTarget?>(null) }
+    var diagnosticsTarget by remember { mutableStateOf<ProxyInspectTarget?>(null) }
     var openGroupName by rememberSaveable { mutableStateOf<String?>(null) }
     var cardExpanded by remember { mutableStateOf(openGroupName != null) }
     var containerPosInRoot by remember { mutableStateOf(Offset.Zero) }
@@ -184,6 +192,7 @@ fun ProxiesScreen(
     val context = LocalContext.current
     val overview = state.proxyOverview
     val groupsByName = remember(overview.groups) { overview.groups.associateBy { it.name } }
+    val nodesByName = remember(overview.nodes) { overview.nodes.associateBy { it.name } }
 
     Box(
         modifier = Modifier
@@ -237,18 +246,10 @@ fun ProxiesScreen(
 
                 else -> AllNodesView(
                     state = state,
-                    onEditNode = { onOpenNodeEditor(it, false) },
+                    onInspectNode = { inspectTarget = ProxyInspectTarget(name = it) },
                     onTestSingleProxy = { onTestSingleProxy(it, "") },
                     onRunBatchDelayTest = { names -> onRunBatchDelayTest(names, "") },
                     onCancelDelayTest = onCancelDelayTest,
-                    onCopyLink = { name ->
-                        onEncodeNodeLink(name) { link ->
-                            copyText(context, "Proxy Link", link)
-                            onToast("已复制「$name」分享链接")
-                        }
-                    },
-                    onDuplicateNode = onDuplicateNode,
-                    onRequestDelete = { deleteConfirmNode = it },
                 )
             }
         }
@@ -278,7 +279,9 @@ fun ProxiesScreen(
                     onDismissRequest = { cardExpanded = false },
                     onCollapsed = { openGroupName = null },
                     onSelect = { onSelectProxy(group.name, it) },
-                    onTestSingle = { onTestSingleProxy(it, group.testUrl) },
+                    onInspectMember = { memberName ->
+                        inspectTarget = ProxyInspectTarget(name = memberName, testUrl = group.testUrl)
+                    },
                     onTestAll = {
                         testedGroup = group.name
                         onRunBatchDelayTest(group.all, group.testUrl)
@@ -326,6 +329,97 @@ fun ProxiesScreen(
                 iconColor = SurgePalette.sky,
             ) { choose { onOpenNodeEditor(null, true) } }
         }
+    }
+
+    inspectTarget?.let { target ->
+        val statsSnap by policyStats.collectAsStateWithLifecycle()
+        val node = nodesByName[target.name]
+        val group = groupsByName[target.name]
+        val policyStat = remember(statsSnap, target.name, group) {
+            if (group != null && node == null) {
+                statsSnap.groupPolicies.firstOrNull { it.name == target.name }
+                    ?: statsSnap.exitPolicies.firstOrNull { it.name == target.name }
+            } else {
+                statsSnap.exitPolicies.firstOrNull { it.name == target.name }
+                    ?: statsSnap.groupPolicies.firstOrNull { it.name == target.name }
+            }
+        }
+        val memberDelay = state.liveDelays[target.name]
+            ?: group?.let { state.liveDelays[it.now] ?: state.liveDelays[finalTarget(it, groupsByName)] }
+            ?: node?.delayMs
+        ProxyNodeActionDialog(
+            name = target.name,
+            node = node,
+            group = group,
+            stats = policyStat,
+            delayMs = memberDelay,
+            testing = target.name in state.testingProxies,
+            yamlEditable = overview.yamlParseError == null,
+            onRefreshStats = onRefreshPolicyStats,
+            onDismiss = { inspectTarget = null },
+            onEditNode = {
+                cardExpanded = false
+                openGroupName = null
+                onOpenNodeEditor(target.name, false)
+            },
+            onEditGroup = {
+                cardExpanded = false
+                openGroupName = null
+                onOpenGroupEditor(target.name)
+            },
+            onDuplicateNode = { onDuplicateNode(target.name) },
+            onCopyConfigLine = {
+                onCopyNodeConfigLine(target.name) { line ->
+                    copyText(context, "Proxy Config", line)
+                    onToast("已复制「${target.name}」配置行")
+                }
+            },
+            onCopyShareLink = {
+                onEncodeNodeLink(target.name) { link ->
+                    copyText(context, "Proxy Link", link)
+                    onToast("已复制「${target.name}」分享链接")
+                }
+            },
+            onDeleteNode = { deleteConfirmNode = target.name },
+            onTestDelay = { onTestSingleProxy(target.name, target.testUrl) },
+            onOpenDiagnostics = { diagnosticsTarget = target },
+        )
+    }
+
+    diagnosticsTarget?.let { target ->
+        val statsSnap by policyStats.collectAsStateWithLifecycle()
+        val node = nodesByName[target.name]
+        val group = groupsByName[target.name]
+        val policyStat = remember(statsSnap, target.name, group) {
+            if (group != null && node == null) {
+                statsSnap.groupPolicies.firstOrNull { it.name == target.name }
+                    ?: statsSnap.exitPolicies.firstOrNull { it.name == target.name }
+            } else {
+                statsSnap.exitPolicies.firstOrNull { it.name == target.name }
+                    ?: statsSnap.groupPolicies.firstOrNull { it.name == target.name }
+            }
+        }
+        val memberDelay = state.liveDelays[target.name]
+            ?: group?.let { state.liveDelays[it.now] ?: state.liveDelays[finalTarget(it, groupsByName)] }
+            ?: node?.delayMs
+        ProxyDiagnosticsSheet(
+            name = target.name,
+            node = node,
+            group = group,
+            stats = policyStat,
+            delayMs = memberDelay,
+            testingDelay = target.name in state.testingProxies,
+            defaultTestUrl = target.testUrl,
+            onTestDelay = { onTestSingleProxy(target.name, target.testUrl) },
+            onLookupDns = onLookupDns,
+            onProbeOutboundIp = onProbeOutboundIp,
+            onProbeHttp = onProbeHttp,
+            onCopyReport = { report ->
+                copyText(context, "Proxy Diagnostics", report)
+                onToast("已复制诊断报告")
+            },
+            onDismiss = { diagnosticsTarget = null },
+        )
     }
 
     deleteConfirmNode?.let { targetName ->
@@ -639,7 +733,7 @@ private fun PolicyGroupExpandedOverlay(
     onDismissRequest: () -> Unit,
     onCollapsed: () -> Unit,
     onSelect: (String) -> Unit,
-    onTestSingle: (String) -> Unit,
+    onInspectMember: (String) -> Unit,
     onTestAll: () -> Unit,
     onCancelTest: () -> Unit,
     onToggleSortByDelay: () -> Unit,
@@ -873,7 +967,7 @@ private fun PolicyGroupExpandedOverlay(
                                 },
                                 onLongClick = {
                                     haptics.longPress()
-                                    onTestSingle(name)
+                                    onInspectMember(name)
                                 },
                             )
                         }
@@ -984,7 +1078,7 @@ private fun PolicyMemberTile(
                 indication = null,
                 enabled = enabled,
                 onClickLabel = "切换节点",
-                onLongClickLabel = "单独测速",
+                onLongClickLabel = "节点详情与操作",
                 onLongClick = onLongClick,
                 onClick = onClick,
             )
@@ -1064,13 +1158,10 @@ private fun PolicyLatencyPill(delayMs: Int) {
 @Composable
 private fun AllNodesView(
     state: MainUiState,
-    onEditNode: (String) -> Unit,
+    onInspectNode: (String) -> Unit,
     onTestSingleProxy: (String) -> Unit,
     onRunBatchDelayTest: (List<String>) -> Unit,
     onCancelDelayTest: () -> Unit,
-    onCopyLink: (String) -> Unit,
-    onDuplicateNode: (String) -> Unit,
-    onRequestDelete: (String) -> Unit,
 ) {
     var search by rememberSaveable { mutableStateOf("") }
     var protocol by rememberSaveable { mutableStateOf<String?>(null) }
@@ -1144,11 +1235,8 @@ private fun AllNodesView(
                         node = node,
                         delayMs = state.liveDelays[node.name] ?: node.delayMs,
                         testing = node.name in state.testingProxies,
-                        onEdit = { onEditNode(node.name) },
+                        onInspect = { onInspectNode(node.name) },
                         onTest = { onTestSingleProxy(node.name) },
-                        onCopyLink = { onCopyLink(node.name) },
-                        onDuplicate = { onDuplicateNode(node.name) },
-                        onDelete = { onRequestDelete(node.name) },
                     )
                 }
             }
@@ -1156,22 +1244,30 @@ private fun AllNodesView(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 private fun NodeCard(
     node: ProxyNodeItem,
     delayMs: Int?,
     testing: Boolean,
-    onEdit: () -> Unit,
+    onInspect: () -> Unit,
     onTest: () -> Unit,
-    onCopyLink: () -> Unit,
-    onDuplicate: () -> Unit,
-    onDelete: () -> Unit,
 ) {
-    var menuOpen by remember { mutableStateOf(false) }
-    ConcordCard(onClick = if (node.editable) onEdit else null) {
+    val haptics = LocalHapticFeedback.current
+    ConcordCard {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .combinedClickable(
+                    onClickLabel = "查看节点详情与操作",
+                    onLongClickLabel = "查看节点详情与操作",
+                    onClick = onInspect,
+                    onLongClick = {
+                        haptics.longPress()
+                        onInspect()
+                    },
+                )
+                .padding(start = 16.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(modifier = Modifier.weight(1f)) {
@@ -1224,33 +1320,12 @@ private fun NodeCard(
                     LatencyBadge(delayMs, testing)
                 }
             }
-            Box {
-                IconButton(onClick = { menuOpen = true }) {
-                    Icon(
-                        Icons.Outlined.MoreVert,
-                        contentDescription = "节点操作",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                ConcordMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                    @Composable
-                    fun entry(text: String, icon: ImageVector, color: Color = MaterialTheme.colorScheme.onSurface, action: () -> Unit) =
-                        DropdownMenuItem(
-                            text = { Text(text, color = color) },
-                            leadingIcon = { Icon(icon, contentDescription = null, tint = color) },
-                            onClick = {
-                                menuOpen = false
-                                action()
-                            },
-                        )
-                    if (node.editable) entry("编辑节点", Icons.Outlined.Edit, action = onEdit)
-                    entry("立即测速", Icons.Outlined.Speed, action = onTest)
-                    entry("复制分享链接", Icons.Outlined.Link, action = onCopyLink)
-                    if (node.editable) {
-                        entry("复制节点", Icons.Outlined.ContentCopy, action = onDuplicate)
-                        entry("删除节点", Icons.Outlined.Delete, MaterialTheme.colorScheme.error, onDelete)
-                    }
-                }
+            IconButton(onClick = onInspect) {
+                Icon(
+                    Icons.Outlined.MoreVert,
+                    contentDescription = "节点详情与操作",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }

@@ -1723,7 +1723,10 @@ object CoreRuntime {
     /** Brings every subscription in line with the current state, whatever order changes came in. */
     private suspend fun syncWatchesLocked(client: JsonRpcClient) {
         ensureDnsWatchLocked(client)
-        ensureConnectionWatchLocked(client, counters = uiVisible.get())
+        val wantCounters = uiVisible.get() ||
+            _status.value.state == VpnRunState.RUNNING ||
+            _status.value.localProxy == VpnRunState.RUNNING
+        ensureConnectionWatchLocked(client, counters = wantCounters)
         ensureTrafficWatchLocked(client)
         ensureLogWatchLocked(client)
         ensureMeshWatchLocked(client)
@@ -2301,7 +2304,10 @@ object CoreRuntime {
                         if (rpc !== client || !client.isOpen()) return@withLock
                         connectionStream?.cancel()
                         connectionStream = null
-                        runCatching { ensureConnectionWatchLocked(client, uiVisible.get()) }
+                        val wantCounters = uiVisible.get() ||
+                            _status.value.state == VpnRunState.RUNNING ||
+                            _status.value.localProxy == VpnRunState.RUNNING
+                        runCatching { ensureConnectionWatchLocked(client, wantCounters) }
                             .onFailure { Log.w(TAG, "Resubscribing failed: ${it.message}") }
                     }
                 }

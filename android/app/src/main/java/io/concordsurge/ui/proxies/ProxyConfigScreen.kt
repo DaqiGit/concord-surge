@@ -1,7 +1,12 @@
 package io.concordsurge.ui.proxies
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,10 +32,13 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Power
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -40,13 +48,22 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.concordsurge.data.ProxyDnsLookupResult
+import io.concordsurge.data.ProxyHttpProbeResult
+import io.concordsurge.data.ProxyOutboundIpResult
+import io.concordsurge.shared.model.NodeReferences
+import io.concordsurge.shared.model.PolicyStatsSnapshot
 import io.concordsurge.shared.model.ProxyGroupItem
 import io.concordsurge.shared.model.ProxyNodeItem
+import io.concordsurge.ui.ConcordDialog
 import io.concordsurge.ui.ListBottomPadding
 import io.concordsurge.ui.MainUiState
 import io.concordsurge.ui.MiniTag
@@ -59,7 +76,9 @@ import io.concordsurge.ui.SurgeSearchBar
 import io.concordsurge.ui.SurgeSectionLabel
 import io.concordsurge.ui.YamlErrorBanner
 import io.concordsurge.ui.surgeGroupedRow
+import io.concordsurge.ui.theme.SurgeHaptics.longPress
 import io.concordsurge.ui.theme.SurgePalette
+import kotlinx.coroutines.flow.StateFlow
 
 /**
  * Surge 6 for iOS "代理" configuration sheet/page (opened from Configure -> Outbound Mode -> 代理):
@@ -71,17 +90,36 @@ import io.concordsurge.ui.theme.SurgePalette
 @Composable
 fun ProxyConfigScreen(
     state: MainUiState,
+    policyStats: StateFlow<PolicyStatsSnapshot>,
     onBack: () -> Unit,
     onAddNodeManual: () -> Unit,
     onEditNode: (String) -> Unit,
     onAddGroup: () -> Unit,
     onEditGroup: (String) -> Unit,
+    onDuplicateNode: (String) -> Unit,
+    onDeleteNode: (String) -> Unit,
+    onLoadNodeReferences: (String, (NodeReferences?) -> Unit) -> Unit,
+    onCopyNodeConfigLine: (String, (String) -> Unit) -> Unit,
+    onEncodeNodeLink: (String, (String) -> Unit) -> Unit,
+    onTestSingleProxy: (String, String) -> Unit,
+    onRefreshPolicyStats: () -> Unit,
+    onLookupDns: suspend (String) -> Result<ProxyDnsLookupResult>,
+    onProbeOutboundIp: suspend (String) -> Result<ProxyOutboundIpResult>,
+    onProbeHttp: suspend (String, String) -> Result<ProxyHttpProbeResult>,
     onOpenProviders: () -> Unit,
     onOpenEditor: () -> Unit,
+    onToast: (String) -> Unit,
 ) {
     var search by rememberSaveable { mutableStateOf("") }
+    var inspectTarget by remember { mutableStateOf<ProxyInspectTarget?>(null) }
+    var diagnosticsTarget by remember { mutableStateOf<ProxyInspectTarget?>(null) }
+    var deleteConfirmNode by remember { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
     val overview = state.proxyOverview
     val editable = overview.yamlParseError == null
+    val nodesByName = remember(overview.nodes) { overview.nodes.associateBy { it.name } }
+    val groupsByName = remember(overview.groups) { overview.groups.associateBy { it.name } }
     val protocolBlue = Color(0xFF2B7BFF)
     val visibleGroups = remember(overview.groups, search) {
         val needle = search.trim()
@@ -191,7 +229,11 @@ fun ProxyConfigScreen(
                         SurgeProxyNodeRow(
                             node = node,
                             protocolColor = protocolBlue,
-                            onClick = if (node.editable) ({ onEditNode(node.name) }) else null,
+                            onClick = if (node.editable) ({ onEditNode(node.name) }) else ({ inspectTarget = ProxyInspectTarget(node.name) }),
+                            onLongClick = {
+                                haptics.longPress()
+                                inspectTarget = ProxyInspectTarget(node.name)
+                            },
                         )
                         if (index < visibleNodes.lastIndex) {
                             SurgeIndentedDivider(start = 16.dp, end = 16.dp)
@@ -247,6 +289,111 @@ fun ProxyConfigScreen(
             SurgeCircleButton(Icons.Rounded.Check, "完成", onBack, isPrimary = true)
         }
     }
+
+    inspectTarget?.let { target ->
+        val statsSnap by policyStats.collectAsStateWithLifecycle()
+        val node = nodesByName[target.name]
+        val group = groupsByName[target.name]
+        val policyStat = remember(statsSnap, target.name) {
+            statsSnap.exitPolicies.firstOrNull { it.name == target.name }
+                ?: statsSnap.groupPolicies.firstOrNull { it.name == target.name }
+        }
+        val memberDelay = state.liveDelays[target.name] ?: node?.delayMs
+        ProxyNodeActionDialog(
+            name = target.name,
+            node = node,
+            group = group,
+            stats = policyStat,
+            delayMs = memberDelay,
+            testing = target.name in state.testingProxies,
+            yamlEditable = editable,
+            onRefreshStats = onRefreshPolicyStats,
+            onDismiss = { inspectTarget = null },
+            onEditNode = { onEditNode(target.name) },
+            onEditGroup = { onEditGroup(target.name) },
+            onDuplicateNode = { onDuplicateNode(target.name) },
+            onCopyConfigLine = {
+                onCopyNodeConfigLine(target.name) { line ->
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("Proxy Config", line))
+                    onToast("已复制「${target.name}」配置行")
+                }
+            },
+            onCopyShareLink = {
+                onEncodeNodeLink(target.name) { link ->
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("Proxy Link", link))
+                    onToast("已复制「${target.name}」分享链接")
+                }
+            },
+            onDeleteNode = { deleteConfirmNode = target.name },
+            onTestDelay = { onTestSingleProxy(target.name, target.testUrl) },
+            onOpenDiagnostics = { diagnosticsTarget = target },
+        )
+    }
+
+    diagnosticsTarget?.let { target ->
+        val statsSnap by policyStats.collectAsStateWithLifecycle()
+        val node = nodesByName[target.name]
+        val group = groupsByName[target.name]
+        val policyStat = remember(statsSnap, target.name) {
+            statsSnap.exitPolicies.firstOrNull { it.name == target.name }
+                ?: statsSnap.groupPolicies.firstOrNull { it.name == target.name }
+        }
+        val memberDelay = state.liveDelays[target.name] ?: node?.delayMs
+        ProxyDiagnosticsSheet(
+            name = target.name,
+            node = node,
+            group = group,
+            stats = policyStat,
+            delayMs = memberDelay,
+            testingDelay = target.name in state.testingProxies,
+            defaultTestUrl = target.testUrl,
+            onTestDelay = { onTestSingleProxy(target.name, target.testUrl) },
+            onLookupDns = onLookupDns,
+            onProbeOutboundIp = onProbeOutboundIp,
+            onProbeHttp = onProbeHttp,
+            onCopyReport = { report ->
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("Proxy Diagnostics", report))
+                onToast("已复制诊断报告")
+            },
+            onDismiss = { diagnosticsTarget = null },
+        )
+    }
+
+    deleteConfirmNode?.let { targetName ->
+        var loaded by remember(targetName) { mutableStateOf(false) }
+        var references by remember(targetName) { mutableStateOf<NodeReferences?>(null) }
+        LaunchedEffect(targetName) {
+            onLoadNodeReferences(targetName) {
+                references = it
+                loaded = true
+            }
+        }
+        ConcordDialog(
+            title = "删除节点",
+            onDismiss = { deleteConfirmNode = null },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        deleteConfirmNode = null
+                        onDeleteNode(targetName)
+                    },
+                    enabled = references != null,
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                ) { Text("删除") }
+            },
+            dismissButton = { TextButton(onClick = { deleteConfirmNode = null }) { Text("取消") } },
+        ) {
+            Text(
+                when {
+                    !loaded -> "正在检查引用…"
+                    else -> references?.let { describeDeletion(targetName, it) } ?: "无法读取配置，不能删除"
+                },
+            )
+        }
+    }
 }
 
 @Composable
@@ -278,16 +425,23 @@ private fun HeroActionRow(label: String, badgeColor: Color = SurgePalette.green,
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SurgeProxyNodeRow(
     node: ProxyNodeItem,
     protocolColor: Color,
-    onClick: (() -> Unit)?,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .combinedClickable(
+                onClickLabel = if (node.editable) "编辑节点" else "查看节点详情",
+                onLongClickLabel = "节点详情与操作",
+                onClick = onClick,
+                onLongClick = onLongClick,
+            )
             .padding(horizontal = 16.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -314,7 +468,7 @@ private fun SurgeProxyNodeRow(
                 }
             }
         }
-        if (onClick != null) {
+        if (node.editable) {
             Spacer(Modifier.width(8.dp))
             SurgeChevron()
         }

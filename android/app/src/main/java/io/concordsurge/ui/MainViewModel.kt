@@ -1583,6 +1583,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun copyNodeConfigLine(nodeName: String, onLoaded: (String) -> Unit) {
+        viewModelScope.launch {
+            repository.fetchProxyConfigLine(nodeName)
+                .onSuccess(onLoaded)
+                .onFailure { err ->
+                    _uiState.update { it.copy(snackbarMessage = err.message ?: "无法读取节点配置行") }
+                }
+        }
+    }
+
+    fun refreshPolicyStatsNow() {
+        viewModelScope.launch { refreshPolicyStats() }
+    }
+
+    suspend fun lookupDnsForDiagnostics(host: String) = repository.lookupDns(host)
+
+    suspend fun probeOutboundIpForDiagnostics(proxyName: String) = repository.probeOutboundIp(proxyName)
+
+    suspend fun probeHttpForDiagnostics(proxyName: String, url: String) =
+        repository.probeHttpThroughProxy(proxyName, url)
+
     fun openLinkImportDialog() {
         _uiState.update {
             it.copy(

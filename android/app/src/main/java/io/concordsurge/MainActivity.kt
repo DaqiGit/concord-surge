@@ -362,13 +362,25 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                 OverlayScreen.ProxyConfig -> {
                     ProxyConfigScreen(
                         state = state,
+                        policyStats = viewModel.policyStats,
                         onBack = viewModel::navigateBack,
                         onAddNodeManual = { viewModel.openNodeEditor(null, false) },
                         onEditNode = { viewModel.openNodeEditor(it, false) },
                         onAddGroup = { viewModel.openGroupEditor(null) },
                         onEditGroup = { viewModel.openGroupEditor(it) },
+                        onDuplicateNode = viewModel::duplicateNode,
+                        onDeleteNode = viewModel::deleteNode,
+                        onLoadNodeReferences = viewModel::loadNodeReferences,
+                        onCopyNodeConfigLine = viewModel::copyNodeConfigLine,
+                        onEncodeNodeLink = viewModel::encodeNodeShareLink,
+                        onTestSingleProxy = viewModel::testSingleProxy,
+                        onRefreshPolicyStats = viewModel::refreshPolicyStatsNow,
+                        onLookupDns = viewModel::lookupDnsForDiagnostics,
+                        onProbeOutboundIp = viewModel::probeOutboundIpForDiagnostics,
+                        onProbeHttp = viewModel::probeHttpForDiagnostics,
                         onOpenProviders = viewModel::openProviders,
                         onOpenEditor = viewModel::openYamlEditor,
+                        onToast = viewModel::showToast,
                     )
                 }
 
@@ -677,7 +689,12 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                                         onDeleteNode = viewModel::deleteNode,
                                         onLoadNodeReferences = viewModel::loadNodeReferences,
                                         onOpenEditor = viewModel::openYamlEditor,
+                                        onCopyNodeConfigLine = viewModel::copyNodeConfigLine,
                                         onEncodeNodeLink = viewModel::encodeNodeShareLink,
+                                        onRefreshPolicyStats = viewModel::refreshPolicyStatsNow,
+                                        onLookupDns = viewModel::lookupDnsForDiagnostics,
+                                        onProbeOutboundIp = viewModel::probeOutboundIpForDiagnostics,
+                                        onProbeHttp = viewModel::probeHttpForDiagnostics,
                                         onOpenLinkImport = viewModel::openLinkImportDialog,
                                         onToast = viewModel::showToast,
                                     )

@@ -108,6 +108,39 @@ internal class PolicyStatsTracker(
         }
     }
 
+    fun recordTrafficDelta(
+        rec: RequestRecord,
+        deltaUp: Long,
+        deltaDown: Long,
+        elapsedMs: Long,
+        prevSampleMs: Long = 0L,
+    ) {
+        val up = deltaUp.coerceAtLeast(0L)
+        val down = deltaDown.coerceAtLeast(0L)
+        if (up == 0L && down == 0L) return
+
+        val nowMs = clockMs()
+        val rawSec = nowMs / 1000L
+        val prevSec = if (prevSampleMs > 0L) prevSampleMs / 1000L else Long.MIN_VALUE
+        // Avoid double-bucketing when a 1s periodic tick jitters slightly under 1000 ms within the same wall-clock second.
+        val bucketSec = if (elapsedMs >= 500L && rawSec == prevSec) rawSec + 1L else rawSec
+        val exitName = rec.exitNode.ifBlank { "UNKNOWN" }
+        val exitCategory = classifyPolicy(exitName)
+        val exitBucket = exitBuckets.getOrPut(exitName) { PolicyBucket(exitName, exitCategory, isGroup = false) }
+        exitBucket.recordTrafficDelta(bucketSec, up, down, elapsedMs)
+
+        val seenGroups = HashSet<String>(4)
+        for (i in 1 until rec.chains.size) {
+            val groupName = rec.chains[i].trim()
+            if (groupName.isEmpty() || !seenGroups.add(groupName)) continue
+            val groupCategory = classifyPolicy(groupName)
+            val bucket = groupBuckets.getOrPut(groupName) {
+                PolicyBucket(groupName, groupCategory, isGroup = true)
+            }
+            bucket.recordTrafficDelta(bucketSec, up, down, elapsedMs)
+        }
+    }
+
     fun recordClosed(rec: RequestRecord) {
         // Ensure a connection that appeared only on close (shouldn't happen normally) is still counted.
         if (rec.id !in seenIds && rec.id > maxSeenId) {
@@ -305,10 +338,39 @@ internal class PolicyStatsTracker(
         var peakPerMinute: Int = 0
         var closedUp: Long = 0L
         var closedDown: Long = 0L
+        var peakUploadBps: Long = 0L
+        var peakDownloadBps: Long = 0L
+        private var rateSec: Long = Long.MIN_VALUE
+        private var rateSecUp: Long = 0L
+        private var rateSecDown: Long = 0L
         var lastHitMs: Long = 0L
         val rate = SlidingMinuteCounter()
         val hosts = LinkedHashMap<String, TargetBucket>()
         val apps = LinkedHashMap<String, TargetBucket>()
+
+        fun recordTrafficDelta(nowSec: Long, deltaUp: Long, deltaDown: Long, elapsedMs: Long) {
+            // Normal 1-second Concord traffic ticks accumulate in the current 1s bucket so concurrent
+            // connections on the same node sum cleanly. If a delta spans multiple seconds (e.g. first
+            // counter update after a quiet gap or a late close), amortize it to bytes/sec so it cannot
+            // produce a synthetic 1-second spike.
+            if (elapsedMs > 1_500L) {
+                val upBps = (deltaUp * 1_000L) / elapsedMs
+                val downBps = (deltaDown * 1_000L) / elapsedMs
+                if (upBps > peakUploadBps) peakUploadBps = upBps
+                if (downBps > peakDownloadBps) peakDownloadBps = downBps
+                return
+            }
+            if (rateSec != nowSec) {
+                rateSec = nowSec
+                rateSecUp = deltaUp
+                rateSecDown = deltaDown
+            } else {
+                rateSecUp += deltaUp
+                rateSecDown += deltaDown
+            }
+            if (rateSecUp > peakUploadBps) peakUploadBps = rateSecUp
+            if (rateSecDown > peakDownloadBps) peakDownloadBps = rateSecDown
+        }
 
         fun recordHit(nowMs: Long, nowSec: Long, hostKey: String?, appKey: String?, uid: Int?) {
             hits++
@@ -355,6 +417,8 @@ internal class PolicyStatsTracker(
                 activeCount = activeCount,
                 uploadBytes = closedUp + activeUp,
                 downloadBytes = closedDown + activeDown,
+                peakUploadBps = peakUploadBps,
+                peakDownloadBps = peakDownloadBps,
                 lastHitMs = lastHitMs,
                 topHosts = topHosts,
                 topApps = topApps,
