@@ -77,6 +77,7 @@ import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgeTextField
 import io.concordsurge.ui.theme.SurgeHaptics.tick
 import io.concordsurge.ui.theme.SurgePalette
+import io.concordsurge.ui.theme.extraColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -477,7 +478,7 @@ private fun RttCapsuleBadge(
 ) {
     val (bgColor, textColor, label) = when {
         testing -> Triple(
-            MaterialTheme.colorScheme.primary.copy(alpha = if (dark) 0.22f else 0.14f),
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
             MaterialTheme.colorScheme.primary,
             "测速中",
         )
@@ -487,28 +488,28 @@ private fun RttCapsuleBadge(
             "未测速",
         )
         delayMs == -1 -> Triple(
-            MaterialTheme.colorScheme.error.copy(alpha = if (dark) 0.24f else 0.14f),
-            if (dark) Color(0xFFFF6961) else Color(0xFFD70015),
+            MaterialTheme.colorScheme.error.copy(alpha = 0.12f),
+            MaterialTheme.colorScheme.error,
             "超时",
         )
         delayMs <= 0 -> Triple(
-            MaterialTheme.colorScheme.error.copy(alpha = if (dark) 0.24f else 0.14f),
-            if (dark) Color(0xFFFF6961) else Color(0xFFD70015),
+            MaterialTheme.colorScheme.error.copy(alpha = 0.12f),
+            MaterialTheme.colorScheme.error,
             "失败",
         )
         delayMs < 150 -> Triple(
-            Color(0xFF28A745).copy(alpha = if (dark) 0.28f else 0.16f),
-            if (dark) Color(0xFF6BE884) else Color(0xFF1B8038),
+            MaterialTheme.colorScheme.secondary.copy(alpha = 0.12f),
+            MaterialTheme.colorScheme.secondary,
             "RTT $delayMs ms",
         )
         delayMs <= 400 -> Triple(
-            SurgePalette.amber.copy(alpha = if (dark) 0.24f else 0.18f),
-            if (dark) Color(0xFFFFC966) else Color(0xFF946200),
+            MaterialTheme.colorScheme.tertiary.copy(alpha = 0.12f),
+            MaterialTheme.colorScheme.tertiary,
             "RTT $delayMs ms",
         )
         else -> Triple(
-            SurgePalette.coral.copy(alpha = if (dark) 0.24f else 0.16f),
-            if (dark) Color(0xFFFF8A65) else Color(0xFFC43E00),
+            MaterialTheme.extraColors.slow.copy(alpha = 0.12f),
+            MaterialTheme.extraColors.slow,
             "RTT $delayMs ms",
         )
     }

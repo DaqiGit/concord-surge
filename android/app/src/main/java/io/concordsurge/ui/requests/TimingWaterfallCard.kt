@@ -3,10 +3,6 @@ package io.concordsurge.ui.requests
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -15,12 +11,15 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -32,29 +31,126 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.concordsurge.shared.model.ConnectionTiming
 import io.concordsurge.shared.model.TimingPhaseKey
 import io.concordsurge.shared.model.TimingWaterfall
+import io.concordsurge.shared.model.TimingWaterfallData
+import io.concordsurge.ui.SurgeCardSurface
 import io.concordsurge.ui.SurgeIndentedDivider
-import io.concordsurge.ui.SurgeInsetShape
+import io.concordsurge.ui.SurgeRowBadgeIcon
+import io.concordsurge.ui.SurgeTints
+import io.concordsurge.ui.theme.SurgeMotion
 import io.concordsurge.ui.theme.extraColors
 
 @Composable
-private fun phaseColor(phase: TimingPhaseKey): Color = when (phase) {
-    TimingPhaseKey.DNS -> MaterialTheme.colorScheme.primary
-    TimingPhaseKey.ROUTE -> MaterialTheme.colorScheme.outline
-    TimingPhaseKey.TCP -> MaterialTheme.colorScheme.secondary
-    TimingPhaseKey.TLS_HANDSHAKE -> MaterialTheme.colorScheme.tertiary
-    TimingPhaseKey.MITM_DECRYPT -> MaterialTheme.extraColors.violet
+private fun phaseColor(phase: TimingPhaseKey): Color {
+    val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    return when (phase) {
+        TimingPhaseKey.DNS -> MaterialTheme.colorScheme.primary
+        // Cool bright neutral gray so routing bars stay legible on dark/light tracks while remaining distinct.
+        TimingPhaseKey.ROUTE -> if (dark) Color(0xFF9898A2) else Color(0xFF6E6E76)
+        TimingPhaseKey.TCP -> MaterialTheme.colorScheme.secondary
+        TimingPhaseKey.TLS_HANDSHAKE -> MaterialTheme.colorScheme.tertiary
+        TimingPhaseKey.MITM_DECRYPT -> MaterialTheme.extraColors.violet
+    }
+}
+
+/**
+ * Self-contained timing card: puts total setup duration directly in the tappable card header
+ * alongside the disclosure chevron, keeps durations right-aligned in tabular monospace, and
+ * adapts automatically to two-line rows at large system font scales (>= 1.3x).
+ */
+@Composable
+fun TimingWaterfallCard(
+    timing: ConnectionTiming?,
+    modifier: Modifier = Modifier,
+) {
+    val waterfall = remember(timing) { TimingWaterfall.build(timing) }
+    var expanded by remember(timing) { mutableStateOf(false) }
+    val hasData = waterfall != null && (waterfall.segments.isNotEmpty() || waterfall.milestones.isNotEmpty())
+    val expandable = waterfall != null && waterfall.milestones.isNotEmpty()
+    val chevronRot by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(200),
+        label = "wfHeaderChevron",
+    )
+
+    SurgeCardSurface(modifier = modifier) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 54.dp)
+                .then(
+                    if (expandable) {
+                        Modifier.clickable(role = Role.Button) { expanded = !expanded }
+                    } else {
+                        Modifier
+                    },
+                )
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SurgeRowBadgeIcon(Icons.Outlined.Timer)
+            Spacer(Modifier.width(12.dp))
+            Text(
+                text = "建连耗时",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+            )
+            if (hasData) {
+                Text(
+                    text = TimingWaterfall.formatDurationUs(waterfall.totalSetupUs),
+                    style = MaterialTheme.typography.titleSmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontFeatureSettings = "tnum",
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                )
+                if (expandable) {
+                    Spacer(Modifier.width(4.dp))
+                    Icon(
+                        imageVector = Icons.Outlined.ExpandMore,
+                        contentDescription = if (expanded) "收起建连明细" else "展开建连明细",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(19.dp).rotate(chevronRot),
+                    )
+                }
+            }
+        }
+
+        SurgeIndentedDivider(start = 16.dp)
+
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+            if (!hasData) {
+                Text(
+                    text = "没有建连耗时数据",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                TimingWaterfallBody(
+                    waterfall = waterfall,
+                    expanded = expanded,
+                )
+            }
+        }
+    }
 }
 
 @Composable
@@ -63,7 +159,7 @@ fun TimingWaterfallSection(
     modifier: Modifier = Modifier,
 ) {
     val waterfall = remember(timing) { TimingWaterfall.build(timing) }
-    var expanded by remember { mutableStateOf(false) }
+    var expanded by remember(timing) { mutableStateOf(false) }
 
     if (waterfall == null || (waterfall.segments.isEmpty() && waterfall.milestones.isEmpty())) {
         Text(
@@ -74,46 +170,105 @@ fun TimingWaterfallSection(
         return
     }
 
-    val trackBg = MaterialTheme.colorScheme.surfaceContainerHigh
-    val totalUs = waterfall.totalSetupUs.coerceAtLeast(1L)
-
     Column(modifier = modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(SurgeInsetShape)
-                .clickable { expanded = !expanded }
-                .padding(vertical = 8.dp),
+                .clickable(enabled = waterfall.milestones.isNotEmpty()) { expanded = !expanded }
+                .padding(bottom = 10.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 text = "合计 ${TimingWaterfall.formatDurationUs(waterfall.totalSetupUs)}",
-                style = MaterialTheme.typography.titleSmall,
+                style = MaterialTheme.typography.titleSmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontFeatureSettings = "tnum",
+                ),
                 fontWeight = FontWeight.SemiBold,
             )
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            if (waterfall.milestones.isNotEmpty()) {
                 val rotation by animateFloatAsState(if (expanded) 180f else 0f, tween(200), label = "wfChevron")
-                Text(
-                    text = if (expanded) "收起明细" else "查看明细",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                )
                 Icon(
                     imageVector = Icons.Outlined.ExpandMore,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
+                    contentDescription = if (expanded) "收起明细" else "查看明细",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(18.dp).rotate(rotation),
                 )
             }
         }
+        TimingWaterfallBody(waterfall = waterfall, expanded = expanded)
+    }
+}
 
-        Spacer(Modifier.height(10.dp))
+@Composable
+private fun TimingWaterfallBody(
+    waterfall: TimingWaterfallData,
+    expanded: Boolean,
+) {
+    val trackBg = MaterialTheme.colorScheme.surfaceContainerHigh
+    val totalUs = waterfall.totalSetupUs.coerceAtLeast(1L)
+    val largeFont = LocalDensity.current.fontScale >= 1.3f
 
-        // Compact 5-segment waterfall bars
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            waterfall.segments.forEach { seg ->
-                val color = phaseColor(seg.phase)
+    val formattedDurations = remember(waterfall) {
+        waterfall.segments.map { TimingWaterfall.formatDurationUs(it.durationUs) }
+    }
+    val maxDurationChars = remember(formattedDurations) {
+        formattedDurations.maxOfOrNull { it.length } ?: 6
+    }
+    val durationColumnWidth = remember(maxDurationChars) {
+        (maxDurationChars * 7.5f + 8f).coerceIn(58f, 92f).dp
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(if (largeFont) 10.dp else 8.dp)) {
+        waterfall.segments.forEachIndexed { index, seg ->
+            val color = phaseColor(seg.phase)
+            val durationText = formattedDurations[index]
+
+            if (largeFont) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = color,
+                            modifier = Modifier.size(7.dp),
+                        ) {}
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = seg.phase.label,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = durationText,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                fontFeatureSettings = "tnum",
+                            ),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            textAlign = TextAlign.End,
+                        )
+                    }
+                    TimelineBarCanvas(
+                        startUs = seg.startUs,
+                        endUs = seg.endUs,
+                        totalUs = totalUs,
+                        trackColor = trackBg,
+                        barColor = color,
+                        modifier = Modifier.fillMaxWidth().height(9.dp),
+                    )
+                }
+            } else {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -132,78 +287,117 @@ fun TimingWaterfallSection(
                             text = seg.phase.label,
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    Canvas(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(10.dp),
-                    ) {
-                        val radius = CornerRadius(5.dp.toPx(), 5.dp.toPx())
-                        drawRoundRect(
-                            color = trackBg,
-                            topLeft = Offset.Zero,
-                            size = size,
-                            cornerRadius = radius,
-                        )
-                        val startFrac = (seg.startUs.toFloat() / totalUs.toFloat()).coerceIn(0f, 1f)
-                        val endFrac = (seg.endUs.toFloat() / totalUs.toFloat()).coerceIn(startFrac, 1f)
-                        val barX = size.width * startFrac
-                        val barW = ((endFrac - startFrac) * size.width).coerceAtLeast(3.dp.toPx())
-                            .coerceAtMost(size.width - barX)
-                        drawRoundRect(
-                            color = color,
-                            topLeft = Offset(barX, 0f),
-                            size = Size(barW, size.height),
-                            cornerRadius = radius,
-                        )
-                    }
+                    TimelineBarCanvas(
+                        startUs = seg.startUs,
+                        endUs = seg.endUs,
+                        totalUs = totalUs,
+                        trackColor = trackBg,
+                        barColor = color,
+                        modifier = Modifier.weight(1f).height(9.dp),
+                    )
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = TimingWaterfall.formatDurationUs(seg.durationUs),
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier.width(66.dp),
+                        text = durationText,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontFeatureSettings = "tnum",
+                        ),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        textAlign = TextAlign.End,
+                        maxLines = 1,
+                        modifier = Modifier.widthIn(min = durationColumnWidth),
                     )
                 }
             }
         }
+    }
 
-        AnimatedVisibility(
-            visible = expanded && waterfall.milestones.isNotEmpty(),
-            enter = expandVertically(tween(200)) + fadeIn(tween(160)),
-            exit = shrinkVertically(tween(160)) + fadeOut(tween(120)),
-        ) {
-            Column {
-                Spacer(Modifier.height(10.dp))
-                SurgeIndentedDivider(start = 0.dp, end = 0.dp)
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = "各阶段相对连接建立的时间",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.height(6.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    waterfall.milestones.forEach { m ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = "${m.label} (${m.key})",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Text(
-                                text = "+${TimingWaterfall.formatDurationUs(m.offsetUs)}",
-                                style = MaterialTheme.typography.bodySmall,
+    AnimatedVisibility(
+        visible = expanded && waterfall.milestones.isNotEmpty(),
+        enter = SurgeMotion.disclosureEnter(),
+        exit = SurgeMotion.disclosureExit(),
+    ) {
+        Column {
+            Spacer(Modifier.height(12.dp))
+            SurgeIndentedDivider(start = 0.dp, end = 0.dp)
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = "各阶段相对连接建立的时间",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(6.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                waterfall.milestones.forEach { m ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "${m.label} (${m.key})",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Text(
+                            text = "+${TimingWaterfall.formatDurationUs(m.offsetUs)}",
+                            style = MaterialTheme.typography.bodySmall.copy(
                                 fontFamily = FontFamily.Monospace,
-                            )
-                        }
+                                fontFeatureSettings = "tnum",
+                            ),
+                            textAlign = TextAlign.End,
+                        )
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun TimelineBarCanvas(
+    startUs: Long,
+    endUs: Long,
+    totalUs: Long,
+    trackColor: Color,
+    barColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val radius = CornerRadius(size.height / 2f, size.height / 2f)
+        drawRoundRect(
+            color = trackColor,
+            topLeft = Offset.Zero,
+            size = size,
+            cornerRadius = radius,
+        )
+        val startFrac = (startUs.toFloat() / totalUs.toFloat()).coerceIn(0f, 1f)
+        val endFrac = (endUs.toFloat() / totalUs.toFloat()).coerceIn(startFrac, 1f)
+        val rawWidth = (endFrac - startFrac) * size.width
+        val minTickPx = 2.dp.toPx()
+        val barX = (size.width * startFrac).coerceIn(0f, (size.width - minTickPx).coerceAtLeast(0f))
+        if (rawWidth < minTickPx) {
+            // Keep sub-millisecond spikes crisp & truthful as a thin marker rather than inflating duration.
+            drawRoundRect(
+                color = barColor,
+                topLeft = Offset(barX, 0f),
+                size = Size(minTickPx, size.height),
+                cornerRadius = CornerRadius(minTickPx / 2f, minTickPx / 2f),
+            )
+        } else {
+            val barW = rawWidth.coerceAtMost(size.width - barX)
+            drawRoundRect(
+                color = barColor,
+                topLeft = Offset(barX, 0f),
+                size = Size(barW, size.height),
+                cornerRadius = radius,
+            )
         }
     }
 }

@@ -120,7 +120,7 @@ fun ProxyConfigScreen(
     val editable = overview.yamlParseError == null
     val nodesByName = remember(overview.nodes) { overview.nodes.associateBy { it.name } }
     val groupsByName = remember(overview.groups) { overview.groups.associateBy { it.name } }
-    val protocolBlue = Color(0xFF2B7BFF)
+    val protocolBlue = MaterialTheme.colorScheme.primary
     val visibleGroups = remember(overview.groups, search) {
         val needle = search.trim()
         overview.groups.filterNot { it.hidden }.filter {
@@ -154,22 +154,20 @@ fun ProxyConfigScreen(
                 }
             }
 
-            // Hero card matching Surge 6 iOS
+            // Calm neutral Hero card
             item(key = "hero") {
-                SurgeCardSurface(glow = SurgePalette.blue, modifier = Modifier.padding(bottom = 18.dp)) {
+                SurgeCardSurface(modifier = Modifier.padding(bottom = 18.dp)) {
                     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 18.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             SurgeIconTile(
                                 icon = Icons.Rounded.Power,
-                                color = Color(0xFF4C7EFF),
-                                endColor = Color(0xFF334CC2),
-                                size = 50.dp,
+                                size = 48.dp,
                                 shape = RoundedCornerShape(14.dp),
                             )
                             Spacer(Modifier.weight(1f))
-                            MiniTag("${overview.nodes.size} 节点", SurgePalette.blue)
+                            MiniTag("${overview.nodes.size} 节点", MaterialTheme.colorScheme.onSurfaceVariant)
                             Spacer(Modifier.width(6.dp))
-                            MiniTag("${overview.groups.count { !it.hidden }} 策略组", SurgePalette.purple)
+                            MiniTag("${overview.groups.count { !it.hidden }} 策略组", MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         Spacer(Modifier.height(14.dp))
                         Text(
@@ -187,21 +185,21 @@ fun ProxyConfigScreen(
                     SurgeIndentedDivider(start = 18.dp, end = 18.dp)
                     HeroActionRow(
                         label = "添加代理…",
-                        badgeColor = SurgePalette.green,
+                        badgeColor = MaterialTheme.colorScheme.primary,
                         enabled = editable,
                         onClick = onAddNodeManual,
                     )
                     SurgeIndentedDivider(start = 52.dp, end = 18.dp)
                     HeroActionRow(
                         label = "新的策略组…",
-                        badgeColor = SurgePalette.green,
+                        badgeColor = MaterialTheme.colorScheme.primary,
                         enabled = editable,
                         onClick = onAddGroup,
                     )
                     SurgeIndentedDivider(start = 52.dp, end = 18.dp)
                     HeroActionRow(
                         label = "Providers 订阅集…",
-                        badgeColor = SurgePalette.blue,
+                        badgeColor = MaterialTheme.colorScheme.primary,
                         enabled = true,
                         onClick = onOpenProviders,
                     )

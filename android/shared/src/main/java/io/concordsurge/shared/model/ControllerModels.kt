@@ -8,6 +8,18 @@ const val DEFAULT_CONTROLLER_PORT = 19091
 const val MIN_CONTROLLER_PORT = 1024
 const val MAX_CONTROLLER_PORT = 65535
 
+fun formatControllerHostForUrl(host: String): String {
+    val clean = host.trim()
+    return if (':' in clean && !clean.startsWith("[")) "[$clean]" else clean
+}
+
+@Serializable
+data class ControllerNetworkAddress(
+    val address: String,
+    val interfaceName: String = "",
+    val kind: String = "other",
+)
+
 @Serializable
 data class ControllerConfig(
     val enabled: Boolean = false,
@@ -22,14 +34,11 @@ data class ControllerConfig(
     fun baseUrl(localIps: List<String>, preferredHost: String? = null): String {
         val host = when {
             !isLan -> CONTROLLER_LOOPBACK_ADDRESS
-            !preferredHost.isNullOrBlank() -> formatHostForUrl(preferredHost)
-            else -> localIps.firstOrNull()?.let(::formatHostForUrl) ?: CONTROLLER_LOOPBACK_ADDRESS
+            !preferredHost.isNullOrBlank() -> formatControllerHostForUrl(preferredHost)
+            else -> localIps.firstOrNull()?.let(::formatControllerHostForUrl) ?: CONTROLLER_LOOPBACK_ADDRESS
         }
         return "http://$host:$port"
     }
-
-    private fun formatHostForUrl(host: String): String =
-        if (':' in host && !host.startsWith("[")) "[$host]" else host
 }
 
 @Serializable
@@ -40,6 +49,7 @@ data class ControllerStatus(
     val error: String? = null,
     val errorCode: String? = null,
     val localIps: List<String> = emptyList(),
+    val localInterfaces: List<ControllerNetworkAddress> = emptyList(),
     val tailscaleIps: List<String> = emptyList(),
     val tailscaleState: String = "stopped",
     val tailscaleControllerExposed: Boolean = false,

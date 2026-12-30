@@ -491,7 +491,6 @@ private fun TailscaleStatusTab(
                             title = "MCP 控制器入口",
                             summary = "已自动放行入站 TCP ${overview.controllerPort}",
                             icon = Icons.Rounded.Terminal,
-                            tint = SurgeTints.Indigo,
                             value = mcpAddr,
                             onClick = onOpenControllerSettings,
                         )
@@ -611,7 +610,7 @@ private fun TailscalePeerRow(
             .joinToString(" · ")
             .ifBlank { null },
         icon = Icons.Rounded.Computer,
-        tint = if (peer.online) SurgeTints.Green else SurgeTints.Gray,
+        tint = if (peer.online) SurgeTints.Green else SurgeTints.Neutral,
         value = badge,
         onClick = onClick,
     )

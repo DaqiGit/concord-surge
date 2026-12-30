@@ -8,6 +8,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.CloudSync
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.FolderCopy
@@ -17,7 +18,6 @@ import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.QueryStats
 import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material.icons.rounded.TravelExplore
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
@@ -29,7 +29,6 @@ import io.concordsurge.shared.model.PolicyStatsSnapshot
 import io.concordsurge.shared.model.TailscaleState
 import io.concordsurge.ui.stats.formatCompactCount
 import io.concordsurge.ui.theme.LockSlash
-import io.concordsurge.ui.theme.SurgePalette
 import kotlinx.coroutines.flow.StateFlow
 
 @Composable
@@ -62,13 +61,11 @@ fun ToolsScreen(
                 SurgeGroupedRow(
                     title = "最近请求",
                     icon = Icons.Rounded.SwapVert,
-                    iconColor = SurgePalette.amber,
                     onClick = onOpenRequests,
                 )
                 SurgeGroupedRow(
                     title = "策略使用统计",
                     icon = Icons.Rounded.QueryStats,
-                    iconColor = SurgePalette.coral,
                     value = when {
                         stats.hasActiveStorm -> "风暴 ${stats.rejectRecentMinute}/分"
                         stats.rejectHits > 0L -> "拒绝 ${formatCompactCount(stats.rejectHits)}"
@@ -79,34 +76,28 @@ fun ToolsScreen(
                 )
                 SurgeGroupedRow(
                     title = "DNS 设置与查询",
-                    icon = Icons.Rounded.TravelExplore,
-                    iconColor = SurgePalette.blue,
+                    icon = Icons.Rounded.Dns,
                     onClick = onOpenDns,
                 )
                 SurgeGroupedRow(
                     title = "Tailscale",
                     icon = Icons.Rounded.Hub,
-                    iconColor = SurgePalette.sky,
                     value = tailscaleBadge(state),
                     onClick = onOpenTailscale,
                 )
                 SurgeGroupedRow(
                     title = "实时探测",
                     icon = Icons.Rounded.MonitorHeart,
-                    iconColor = SurgePalette.coral,
                     onClick = onOpenDnsProbe,
                 )
                 SurgeGroupedRow(
                     title = "核心日志",
                     icon = Icons.Rounded.Terminal,
-                    iconColor = SurgePalette.indigo,
                     onClick = onOpenLogs,
                 )
                 SurgeGroupedRow(
                     title = "MITM 抓包与 CA",
                     icon = LockSlash,
-                    iconColor = SurgePalette.mitmStart,
-                    iconEndColor = SurgePalette.mitmEnd,
                     value = when {
                         state.status.mitmCapture -> "正在抓包"
                         !state.mitmTrust.caExists -> "证书未生成"
@@ -123,21 +114,18 @@ fun ToolsScreen(
                 SurgeGroupedRow(
                     title = "配置与订阅",
                     icon = Icons.Rounded.FolderCopy,
-                    iconColor = SurgePalette.amber,
                     value = state.status.profileName,
                     onClick = onOpenProfilesManager,
                 )
                 SurgeGroupedRow(
                     title = "模块管理",
                     icon = Icons.Rounded.Extension,
-                    iconColor = SurgePalette.purple,
                     value = state.mitmModules.modules.size.takeIf { it > 0 }?.let { "$it 个" }.orEmpty(),
                     onClick = onOpenModulesManager,
                 )
                 SurgeGroupedRow(
                     title = "规则管理",
                     icon = Icons.Rounded.PushPin,
-                    iconColor = SurgePalette.purple,
                     value = if (state.rulesOverview.yamlParseError != null) {
                         "无法读取"
                     } else {
@@ -148,20 +136,17 @@ fun ToolsScreen(
                 SurgeGroupedRow(
                     title = "Providers 订阅集",
                     icon = Icons.Rounded.CloudSync,
-                    iconColor = SurgePalette.green,
                     onClick = onOpenProviders,
                 )
                 SurgeGroupedRow(
                     title = "分应用代理",
                     icon = Icons.Rounded.Apps,
-                    iconColor = SurgePalette.sky,
                     value = perAppLabel(state.settings?.settings?.perApp),
                     onClick = onOpenPerAppProxy,
                 )
                 SurgeGroupedRow(
                     title = "全屏 YAML 编辑",
                     icon = Icons.Rounded.EditNote,
-                    iconColor = SurgePalette.magenta,
                     divider = false,
                     onClick = onOpenEditor,
                 )

@@ -2,14 +2,24 @@ package io.concordsurge.ui
 
 import androidx.compose.ui.graphics.Color
 import io.concordsurge.data.ModuleIconCache
+import io.concordsurge.shared.model.CONTROLLER_ANY_ADDRESS
+import io.concordsurge.shared.model.CONTROLLER_LOOPBACK_ADDRESS
+import io.concordsurge.shared.model.ControllerConfig
+import io.concordsurge.shared.model.ControllerNetworkAddress
+import io.concordsurge.shared.model.ControllerStatus
 import io.concordsurge.shared.model.ProxyGroupItem
+import io.concordsurge.shared.model.formatControllerHostForUrl
 import io.concordsurge.ui.mitm.caDisplayName
 import io.concordsurge.ui.mitm.parseModuleHexColor
 import io.concordsurge.ui.proxies.finalTarget
 import io.concordsurge.ui.proxies.leadsThroughProxy
 import io.concordsurge.ui.proxies.splitLeadingEmoji
+import io.concordsurge.ui.rules.formatRuleForDisplay
+import io.concordsurge.ui.settings.formatLocalInterfaceLabel
+import io.concordsurge.ui.settings.resolveControllerEndpoints
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -71,6 +81,67 @@ class SurgePagesTest {
         assertEquals(1, ModuleIconCache.computeSampleSize(96, 96, 144))
         assertEquals(144 to 72, ModuleIconCache.scaledDimensions(400, 200, 144))
         assertEquals(64 to 64, ModuleIconCache.scaledDimensions(64, 64, 144))
+    }
+
+    @Test
+    fun rulePreviewFormatsCommasWithoutSplittingPolicyWords() {
+        val raw = "DOMAIN,v26-reading-video.qznovelvod.com,REJECT-DROP"
+        val display = formatRuleForDisplay(raw)
+        assertTrue(display.contains(",\u200B"))
+        assertTrue(display.endsWith("REJECT\u2011DROP"))
+        assertEquals(raw, display.replace("\u200B", "").replace('\u2011', '-'))
+
+        val ipRule = "IP-CIDR6,fd7a:115c:a1e0::52b:c41/128,DIRECT,no-resolve"
+        val ipDisplay = formatRuleForDisplay(ipRule)
+        assertTrue(ipDisplay.endsWith("no\u2011resolve"))
+        assertEquals(ipRule, ipDisplay.replace("\u200B", "").replace('\u2011', '-'))
+    }
+
+    @Test
+    fun controllerEndpointsHandleIpv6LabelsAndFallbackSafely() {
+        assertEquals("[fd7a:115c:a1e0::52b:c41]", formatControllerHostForUrl("fd7a:115c:a1e0::52b:c41"))
+        assertEquals("[fd7a:115c:a1e0::52b:c41]", formatControllerHostForUrl("[fd7a:115c:a1e0::52b:c41]"))
+        assertEquals("100.90.12.64", formatControllerHostForUrl("100.90.12.64"))
+
+        assertEquals("Wi-Fi · wlan0", formatLocalInterfaceLabel(ControllerNetworkAddress("192.168.1.5", "wlan0", "wifi")))
+        assertEquals("其他网络 · bridge0", formatLocalInterfaceLabel(ControllerNetworkAddress("10.82.29.37", "bridge0", "other")))
+        assertEquals("局域网地址", formatLocalInterfaceLabel(ControllerNetworkAddress("10.82.29.37", "", "other")))
+
+        val lanConfig = ControllerConfig(enabled = true, bindAddress = CONTROLLER_ANY_ADDRESS, port = 19091)
+        val exposedStatus = ControllerStatus(
+            running = true,
+            tailscaleIps = listOf("100.90.12.64", "fd7a:115c:a1e0::52b:c41"),
+            tailscaleControllerExposed = true,
+            localIps = listOf("192.168.1.5", "10.82.29.37"),
+            localInterfaces = listOf(
+                ControllerNetworkAddress("192.168.1.5", "wlan0", "wifi"),
+                ControllerNetworkAddress("10.82.29.37", "rmnet_data0", "cellular"),
+            ),
+        )
+        // Exposed Tailscale IPv4 is selected by default
+        val defaultRes = resolveControllerEndpoints(lanConfig, exposedStatus, preferredHost = null)
+        assertEquals("100.90.12.64", defaultRes.active?.host)
+        assertNull(defaultRes.fallbackNotice)
+
+        // When Tailscale exposure is turned off while a Tailscale IP was selected, fall back to Wi-Fi with explicit notice
+        val unexposedStatus = exposedStatus.copy(tailscaleControllerExposed = false)
+        val fallbackRes = resolveControllerEndpoints(lanConfig, unexposedStatus, preferredHost = "100.90.12.64")
+        assertEquals("192.168.1.5", fallbackRes.active?.host)
+        assertNotNull(fallbackRes.fallbackNotice)
+        assertTrue(fallbackRes.candidates.first { it.host == "100.90.12.64" }.badge == "未放行")
+        assertFalse(fallbackRes.candidates.first { it.host == "100.90.12.64" }.selectable)
+
+        // When previously selected LAN IP vanishes, fall back to remaining valid host with notice
+        val vanishedRes = resolveControllerEndpoints(lanConfig, unexposedStatus, preferredHost = "192.168.1.99")
+        assertEquals("192.168.1.5", vanishedRes.active?.host)
+        assertNotNull(vanishedRes.fallbackNotice)
+
+        // Loopback mode collapses to single loopback candidate
+        val loopbackConfig = ControllerConfig(enabled = true, bindAddress = CONTROLLER_LOOPBACK_ADDRESS, port = 19091)
+        val loopRes = resolveControllerEndpoints(loopbackConfig, exposedStatus, preferredHost = "100.90.12.64")
+        assertEquals(1, loopRes.candidates.size)
+        assertEquals(CONTROLLER_LOOPBACK_ADDRESS, loopRes.active?.host)
+        assertNull(loopRes.fallbackNotice)
     }
 
     private companion object {

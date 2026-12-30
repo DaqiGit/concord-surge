@@ -96,8 +96,10 @@ internal object ControllerRuntime {
         val bindAddress = base.bindAddress?.takeIf { it.isNotBlank() }
             ?: appContext?.let { ControllerSettings.get(it).bindAddress }.orEmpty()
         val exposedViaKernel = hasKernelTs && bindAddress == io.concordsurge.shared.model.CONTROLLER_ANY_ADDRESS
+        val localIfaces = localNetworkAddresses()
         return base.copy(
-            localIps = localAddresses(),
+            localIps = localIfaces.map { it.address },
+            localInterfaces = localIfaces,
             tailscaleIps = tsIps,
             tailscaleState = if (hasKernelTs) "running" else ts.state.wireValue,
             tailscaleControllerExposed = ts.controllerExposed || exposedViaKernel,

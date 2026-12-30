@@ -1,6 +1,10 @@
 package io.concordsurge.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Surface
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -46,7 +50,7 @@ import io.concordsurge.shared.model.SUGGESTED_LOCAL_PORT
 import io.concordsurge.shared.model.VpnRunState
 import io.concordsurge.shared.model.WarningLevel
 
-/** [color] is for problems. Without one the card is as quiet as any other. */
+/** [color] is reserved for real problems (≤8% static tint). Without one, the card stays neutral. */
 @Composable
 fun NoticeCard(
     icon: ImageVector,
@@ -57,13 +61,26 @@ fun NoticeCard(
     trailing: @Composable () -> Unit = {},
     content: (@Composable () -> Unit)? = null,
 ) {
-    SurgeCardSurface(modifier = modifier, glow = color, onClick = onClick) {
+    val cardShape = RoundedCornerShape(26.dp)
+    Surface(
+        shape = cardShape,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        border = BorderStroke(
+            0.75.dp,
+            color?.copy(alpha = 0.24f) ?: MaterialTheme.colorScheme.outlineVariant,
+        ),
+        modifier = modifier.fillMaxWidth(),
+    ) {
         Column(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            modifier = Modifier
+                .then(if (color != null) Modifier.background(color.copy(alpha = 0.07f)) else Modifier)
+                .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                SurgeRowBadgeIcon(icon, color ?: SurgeTints.Gray)
+                SurgeRowBadgeIcon(icon, color ?: Color.Unspecified)
                 Spacer(Modifier.width(12.dp))
                 Text(
                     text = title,
@@ -183,7 +200,7 @@ fun LocalProxySection(status: CoreStatus, connected: Boolean, onToggle: (Boolean
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            SurgeRowBadgeIcon(Icons.Outlined.SettingsEthernet, SurgeTints.Orange)
+            SurgeRowBadgeIcon(Icons.Outlined.SettingsEthernet)
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text("本地代理端口", style = MaterialTheme.typography.bodyLarge)

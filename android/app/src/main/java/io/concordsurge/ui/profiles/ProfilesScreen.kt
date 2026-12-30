@@ -161,25 +161,21 @@ fun ProfilesScreen(
                 icon = Icons.Outlined.CloudDownload,
                 title = "导入远程订阅",
                 summary = "Clash YAML、Base64 或分享链接订阅，后两种会自动转换",
-                iconColor = SurgePalette.blue,
             ) { choose { subDialogOpen = true } }
             SheetRow(
                 icon = Icons.Outlined.FileOpen,
                 title = "导入本地 YAML 文件",
                 summary = "从系统文件管理器选择 .yaml 或 .yml",
-                iconColor = SurgePalette.indigo,
             ) { choose(onImportLocalFile) }
             SheetRow(
                 icon = Icons.Outlined.ContentPaste,
                 title = "粘贴完整 YAML",
                 summary = "导入前先校验语法",
-                iconColor = SurgePalette.purple,
             ) { choose { pasteDialogOpen = true } }
             SheetRow(
                 icon = Icons.Outlined.Description,
                 title = "新建空白配置",
                 summary = "自带策略组和国内直连规则，加入节点就能用",
-                iconColor = SurgePalette.green,
             ) { choose { blankDialogOpen = true } }
         }
     }
@@ -347,7 +343,6 @@ private fun ProfileCard(
 ) {
     val remote = !profile.sourceUrl.isNullOrBlank()
     SurgeCardSurface(
-        glow = if (profile.active) MaterialTheme.colorScheme.primary else null,
         onClick = if (!profile.active && !busy) onSwitch else null,
     ) {
         Row(
@@ -356,7 +351,6 @@ private fun ProfileCard(
         ) {
             SurgeRowBadgeIcon(
                 icon = if (remote) Icons.Rounded.Cloud else Icons.Rounded.Description,
-                tint = if (remote) SurgeTints.Blue else SurgeTints.Indigo,
                 modifier = Modifier.align(Alignment.Top),
             )
             Spacer(Modifier.width(12.dp))

@@ -64,7 +64,7 @@ import io.concordsurge.shared.model.TailscaleState
 import io.concordsurge.shared.model.TrafficSnapshot
 import io.concordsurge.shared.model.VpnRunState
 import io.concordsurge.ui.stats.formatCompactCount
-import io.concordsurge.ui.theme.SurgePalette
+import io.concordsurge.ui.theme.extraColors
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.max
 
@@ -96,17 +96,8 @@ fun DashboardScreen(
     onJumpToTab: (AppTab) -> Unit,
 ) {
     val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
-    val ambientBg = if (dark) {
-        Brush.radialGradient(
-            colors = listOf(Color(0xFF10253A), Color(0xFF0A111C), Color(0xFF04060A)),
-            center = Offset(900f, 120f),
-            radius = 1500f,
-        )
-    } else {
-        Brush.verticalGradient(listOf(Color(0xFFEAF0F7), Color(0xFFF2F2F7)))
-    }
 
-    Box(modifier = Modifier.fillMaxSize().background(ambientBg)) {
+    Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = ListBottomPadding),
@@ -209,7 +200,7 @@ fun DashboardScreen(
     }
 }
 
-/** Surge 6 translucent glass card container used on the Home screen. */
+/** Calm neutral Home card container matching Concord Surge's OLED / grouped surface hierarchy. */
 @Composable
 private fun SurgeHomeGlassCard(
     dark: Boolean,
@@ -218,12 +209,8 @@ private fun SurgeHomeGlassCard(
     content: @Composable () -> Unit,
 ) {
     val shape = RoundedCornerShape(24.dp)
-    val bg = if (dark) Color(0xFF1A202C).copy(alpha = 0.76f) else Color.White.copy(alpha = 0.94f)
-    val borderBrush = if (dark) {
-        Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.16f), Color.White.copy(alpha = 0.05f)))
-    } else {
-        Brush.verticalGradient(listOf(Color.White, Color.Black.copy(alpha = 0.07f)))
-    }
+    val bg = MaterialTheme.colorScheme.surfaceContainer
+    val borderColor = MaterialTheme.extraColors.cardBorder
     val interaction = remember { MutableInteractionSource() }
     Box(
         modifier = modifier
@@ -231,7 +218,7 @@ private fun SurgeHomeGlassCard(
             .then(if (onClick != null) Modifier.pressScale(interaction, pressedScale = 0.985f) else Modifier)
             .clip(shape)
             .background(bg)
-            .border(BorderStroke(0.75.dp, borderBrush), shape)
+            .border(BorderStroke(0.6.dp, borderColor), shape)
             .then(
                 if (onClick != null) {
                     Modifier.clickable(interactionSource = interaction, indication = null, onClick = onClick)
@@ -244,7 +231,7 @@ private fun SurgeHomeGlassCard(
     }
 }
 
-/** Left: Surge colorful waveform logo + "Surge". Right: floating glass status pill ("● 运行中"). */
+/** Left: restrained monochrome Surge waveform logo + "Surge". Right: floating status pill. */
 @Composable
 private fun SurgeHomeHeader(
     state: MainUiState,
@@ -256,9 +243,9 @@ private fun SurgeHomeHeader(
     val pillInteraction = remember { MutableInteractionSource() }
     val dotColor by animateColorAsState(
         when (vpn) {
-            VpnRunState.RUNNING -> SurgePalette.green
+            VpnRunState.RUNNING -> MaterialTheme.colorScheme.secondary
             VpnRunState.ERROR -> MaterialTheme.colorScheme.error
-            VpnRunState.STARTING, VpnRunState.STOPPING -> SurgePalette.amber
+            VpnRunState.STARTING, VpnRunState.STOPPING -> MaterialTheme.colorScheme.tertiary
             VpnRunState.STOPPED -> MaterialTheme.colorScheme.outline
         },
         label = "homeDot",
@@ -270,7 +257,10 @@ private fun SurgeHomeHeader(
             .padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        SurgeWaveLogo(modifier = Modifier.size(width = 24.dp, height = 22.dp))
+        SurgeWaveLogo(
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(width = 24.dp, height = 22.dp),
+        )
         Spacer(Modifier.width(10.dp))
         Text(
             text = "Surge",
@@ -285,15 +275,13 @@ private fun SurgeHomeHeader(
             enabled = state.ipcConnected && !busy,
             interactionSource = pillInteraction,
             shape = CircleShape,
-            color = if (dark) Color(0xFF1F2633).copy(alpha = 0.88f) else Color.White,
+            color = MaterialTheme.colorScheme.surfaceContainer,
             border = BorderStroke(
                 0.75.dp,
                 if (vpn == VpnRunState.RUNNING) {
-                    dotColor.copy(alpha = if (dark) 0.42f else 0.35f)
-                } else if (dark) {
-                    Color.White.copy(alpha = 0.14f)
+                    dotColor.copy(alpha = if (dark) 0.36f else 0.30f)
                 } else {
-                    Color.Black.copy(alpha = 0.08f)
+                    MaterialTheme.extraColors.cardBorder
                 },
             ),
             modifier = Modifier.pressScale(pillInteraction, pressedScale = 0.95f),
@@ -327,26 +315,20 @@ private fun SurgeHomeHeader(
     }
 }
 
-/** Surge's 5-bar gradient waveform logo mark. */
+/** Restrained monochrome 5-bar waveform logo mark. */
 @Composable
-private fun SurgeWaveLogo(modifier: Modifier = Modifier) {
+private fun SurgeWaveLogo(color: Color, modifier: Modifier = Modifier) {
     Canvas(modifier = modifier) {
-        val barColors = listOf(
-            Color(0xFFA855F7),
-            Color(0xFFEC4899),
-            Color(0xFF818CF8),
-            Color(0xFF38BDF8),
-            Color(0xFF60A5FA),
-        )
+        val alphas = listOf(0.50f, 0.72f, 1.0f, 0.82f, 0.56f)
         val heights = listOf(0.35f, 0.58f, 0.92f, 0.72f, 0.42f)
         val barW = size.width / 8.5f
         val gap = (size.width - barW * 5) / 4f
-        barColors.forEachIndexed { idx, color ->
+        alphas.forEachIndexed { idx, alpha ->
             val bh = size.height * heights[idx]
             val x = idx * (barW + gap)
             val y = (size.height - bh) / 2f
             drawRoundRect(
-                color = color,
+                color = color.copy(alpha = alpha),
                 topLeft = Offset(x, y),
                 size = Size(barW, bh),
                 cornerRadius = CornerRadius(barW / 2f, barW / 2f),
@@ -374,8 +356,8 @@ private fun SurgeActivityCard(
 
     val peakDown = remember(history) { history.maxOfOrNull { it.downBps } ?: 0L }
     val peakUp = remember(history) { history.maxOfOrNull { it.upBps } ?: 0L }
-    val downloadBlue = Color(0xFF2EA8FF)
-    val uploadOrange = Color(0xFFFF9F0A)
+    val downloadBlue = MaterialTheme.colorScheme.primary
+    val uploadOrange = MaterialTheme.colorScheme.tertiary
 
     SurgeHomeGlassCard(dark = dark, onClick = onOpenRequests) {
         Column(modifier = Modifier.fillMaxWidth().padding(18.dp)) {
@@ -472,7 +454,7 @@ private fun SurgeActivityCard(
     }
 }
 
-/** Surge 6 bidirectional mirrored bar waveform: blue bars up (download), orange bars down (upload). */
+/** Bidirectional mirrored bar waveform: solid semantic blue (download) and amber (upload). */
 @Composable
 private fun MirroredTrafficBarChart(
     samples: List<TrafficSample>,
@@ -482,8 +464,6 @@ private fun MirroredTrafficBarChart(
     modifier: Modifier = Modifier,
 ) {
     val dash = remember { PathEffect.dashPathEffect(floatArrayOf(6f, 6f)) }
-    val downTop = Color(0xFF64D2FF)
-    val upBottom = Color(0xFFFFD60A)
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
@@ -514,9 +494,6 @@ private fun MirroredTrafficBarChart(
         val maxDownH = (h - centerY) - 3.dp.toPx()
         val minBar = 2.5.dp.toPx()
 
-        val downBrush = Brush.verticalGradient(listOf(downTop, downColor), startY = 0f, endY = centerY)
-        val upBrush = Brush.verticalGradient(listOf(upColor, upBottom), startY = centerY, endY = h)
-
         samples.forEachIndexed { idx, sample ->
             val x = idx * (barW + gap)
             val downRatio = (sample.downBps.toFloat() / maxDown.toFloat()).coerceIn(0f, 1f)
@@ -526,37 +503,19 @@ private fun MirroredTrafficBarChart(
             val orangeH = if (sample.upBps > 0L) max(minBar, upRatio * maxDownH) else minBar
 
             // Download bar (upward from center)
-            if (sample.downBps > 0L) {
-                drawRoundRect(
-                    brush = downBrush,
-                    topLeft = Offset(x, centerY - 1.5.dp.toPx() - blueH),
-                    size = Size(barW, blueH),
-                    cornerRadius = radius,
-                )
-            } else {
-                drawRoundRect(
-                    color = downColor.copy(alpha = 0.28f),
-                    topLeft = Offset(x, centerY - 1.5.dp.toPx() - blueH),
-                    size = Size(barW, blueH),
-                    cornerRadius = radius,
-                )
-            }
+            drawRoundRect(
+                color = if (sample.downBps > 0L) downColor else downColor.copy(alpha = 0.22f),
+                topLeft = Offset(x, centerY - 1.5.dp.toPx() - blueH),
+                size = Size(barW, blueH),
+                cornerRadius = radius,
+            )
             // Upload bar (downward from center)
-            if (sample.upBps > 0L) {
-                drawRoundRect(
-                    brush = upBrush,
-                    topLeft = Offset(x, centerY + 1.5.dp.toPx()),
-                    size = Size(barW, orangeH),
-                    cornerRadius = radius,
-                )
-            } else {
-                drawRoundRect(
-                    color = upColor.copy(alpha = 0.28f),
-                    topLeft = Offset(x, centerY + 1.5.dp.toPx()),
-                    size = Size(barW, orangeH),
-                    cornerRadius = radius,
-                )
-            }
+            drawRoundRect(
+                color = if (sample.upBps > 0L) upColor else upColor.copy(alpha = 0.22f),
+                topLeft = Offset(x, centerY + 1.5.dp.toPx()),
+                size = Size(barW, orangeH),
+                cornerRadius = radius,
+            )
         }
     }
 }
@@ -737,8 +696,10 @@ private fun SurgeNetworkCard(
 
 @Composable
 private fun NetworkPathBar(active: Boolean, modifier: Modifier = Modifier) {
-    val lineStart = if (active) Color(0xFF34D399) else Color(0xFF636366)
-    val lineEnd = if (active) Color(0xFF0A84FF) else Color(0xFF48484A)
+    val lineStart = if (active) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)
+    val lineEnd = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+    val cardBg = MaterialTheme.colorScheme.surfaceContainer
+    val nodeStart = MaterialTheme.colorScheme.onSurface
     Canvas(modifier = modifier) {
         val cy = size.height / 2f
         val r = 5.dp.toPx()
@@ -750,10 +711,10 @@ private fun NetworkPathBar(active: Boolean, modifier: Modifier = Modifier) {
             end = Offset(endX, cy),
             strokeWidth = 2.dp.toPx(),
         )
-        drawCircle(Color.White, radius = r, center = Offset(r, cy))
-        drawCircle(Color(0xFF141B26), radius = r, center = Offset(midX, cy))
+        drawCircle(nodeStart, radius = r, center = Offset(r, cy))
+        drawCircle(cardBg, radius = r, center = Offset(midX, cy))
         drawCircle(lineStart, radius = r - 1.5.dp.toPx(), center = Offset(midX, cy))
-        drawCircle(Color(0xFF141B26), radius = r, center = Offset(endX, cy))
+        drawCircle(cardBg, radius = r, center = Offset(endX, cy))
         drawCircle(lineEnd, radius = r - 1.5.dp.toPx(), center = Offset(endX, cy))
     }
 }
@@ -775,7 +736,7 @@ private fun CompactMemoryCard(
                 Icon(
                     Icons.Rounded.Memory,
                     contentDescription = null,
-                    tint = SurgePalette.purple,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(16.dp),
                 )
                 Spacer(Modifier.width(5.dp))
@@ -805,8 +766,8 @@ private fun CompactMemoryCard(
                 fraction = frac,
                 color = when {
                     frac >= 0.85f -> MaterialTheme.colorScheme.error
-                    frac >= 0.65f -> SurgePalette.amber
-                    else -> SurgePalette.purple
+                    frac >= 0.65f -> MaterialTheme.colorScheme.tertiary
+                    else -> MaterialTheme.colorScheme.primary
                 },
             )
             Spacer(Modifier.height(6.dp))
@@ -834,10 +795,10 @@ private fun SurgeTailscaleSummaryCard(
 ) {
     val st = overview.status
     val dotColor = when (st.state) {
-        TailscaleState.RUNNING -> SurgePalette.green
-        TailscaleState.NEEDS_LOGIN, TailscaleState.NEEDS_APPROVAL -> SurgePalette.amber
+        TailscaleState.RUNNING -> MaterialTheme.colorScheme.secondary
+        TailscaleState.NEEDS_LOGIN, TailscaleState.NEEDS_APPROVAL -> MaterialTheme.colorScheme.tertiary
         TailscaleState.FAILED -> MaterialTheme.colorScheme.error
-        TailscaleState.STARTING -> SurgePalette.blue
+        TailscaleState.STARTING -> MaterialTheme.colorScheme.primary
         TailscaleState.STOPPED -> MaterialTheme.colorScheme.outline
     }
     SurgeHomeGlassCard(dark = dark, onClick = onClick) {
@@ -848,7 +809,7 @@ private fun SurgeTailscaleSummaryCard(
             Icon(
                 Icons.Rounded.Hub,
                 contentDescription = null,
-                tint = SurgePalette.sky,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.size(18.dp),
             )
             Spacer(Modifier.width(10.dp))
@@ -909,7 +870,7 @@ private fun CompactDnsCard(
                     Icon(
                         Icons.Rounded.Dns,
                         contentDescription = null,
-                        tint = SurgePalette.blue,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(16.dp),
                     )
                     Spacer(Modifier.width(5.dp))
@@ -974,7 +935,7 @@ private fun SurgePolicySummaryCard(
                 Icon(
                     imageVector = Icons.Rounded.QueryStats,
                     contentDescription = null,
-                    tint = if (activeStorm != null) MaterialTheme.colorScheme.error else SurgePalette.coral,
+                    tint = if (activeStorm != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(16.dp),
                 )
                 Spacer(Modifier.width(6.dp))
@@ -991,7 +952,7 @@ private fun SurgePolicySummaryCard(
                     Box(
                         modifier = Modifier
                             .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.error.copy(alpha = 0.16f))
+                            .background(MaterialTheme.colorScheme.error.copy(alpha = 0.12f))
                             .padding(horizontal = 8.dp, vertical = 2.dp),
                     ) {
                         Text(
@@ -1005,7 +966,7 @@ private fun SurgePolicySummaryCard(
                     Text(
                         text = "REJECT 峰值 ${stats.rejectPeakPerMinute}/分",
                         style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                        color = SurgePalette.amber,
+                        color = MaterialTheme.colorScheme.tertiary,
                     )
                 } else if (stats.totalHits > 0L) {
                     Text(
@@ -1030,7 +991,7 @@ private fun SurgePolicySummaryCard(
                             Modifier
                                 .weight(proxyRatio.coerceAtLeast(0.02f))
                                 .fillMaxHeight()
-                                .background(SurgePalette.purple),
+                                .background(MaterialTheme.extraColors.violet),
                         )
                     }
                     if (directRatio > 0f) {
@@ -1038,7 +999,7 @@ private fun SurgePolicySummaryCard(
                             Modifier
                                 .weight(directRatio.coerceAtLeast(0.02f))
                                 .fillMaxHeight()
-                                .background(SurgePalette.green),
+                                .background(MaterialTheme.colorScheme.secondary),
                         )
                     }
                     if (rejectRatio > 0f) {
@@ -1053,8 +1014,8 @@ private fun SurgePolicySummaryCard(
             }
 
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                PolicySummaryStat("代理", stats.proxyHits, SurgePalette.purple, Modifier.weight(1f))
-                PolicySummaryStat("直连", stats.directHits, SurgePalette.green, Modifier.weight(1f))
+                PolicySummaryStat("代理", stats.proxyHits, MaterialTheme.extraColors.violet, Modifier.weight(1f))
+                PolicySummaryStat("直连", stats.directHits, MaterialTheme.colorScheme.secondary, Modifier.weight(1f))
                 PolicySummaryStat("拒绝", stats.rejectHits, MaterialTheme.colorScheme.error, Modifier.weight(1f))
             }
         }

@@ -3,12 +3,6 @@ package io.concordsurge.ui
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -17,9 +11,9 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -39,7 +33,7 @@ import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CloudSync
-import androidx.compose.material.icons.rounded.Explore
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -49,7 +43,6 @@ import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -61,7 +54,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -74,9 +66,7 @@ import io.concordsurge.shared.model.ProxyMode
 import io.concordsurge.shared.model.TailscaleState
 import io.concordsurge.shared.model.VpnRunState
 import io.concordsurge.ui.theme.LockSlash
-import io.concordsurge.ui.theme.SurgeHaptics.tick
 import io.concordsurge.ui.theme.SurgeMotion
-import io.concordsurge.ui.theme.SurgePalette
 import io.concordsurge.ui.theme.extraColors
 
 private enum class ConfigureSection(val label: String) {
@@ -86,9 +76,9 @@ private enum class ConfigureSection(val label: String) {
 }
 
 /**
- * Surge 6 for iOS Configure tab:
- * Profile switcher header + top-right </> / history / import capsule,
- * General / Capture / Modify sub-tabs, and colored-accent feature cards.
+ * Calm neutral Configure tab following Concord Surge Color Restraint rules (`DESIGN.md` §1):
+ * neutral cards, primary-text titles, neutral icon containers, real status indicators,
+ * and quiet footer actions (no rainbow glows or colored titles).
  */
 @Composable
 fun ConfigureScreen(
@@ -114,7 +104,6 @@ fun ConfigureScreen(
     onOpenPerAppProxy: () -> Unit,
 ) {
     var section by rememberSaveable { mutableStateOf(ConfigureSection.GENERAL) }
-    val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
 
     SurgeTabPage {
         Column(modifier = Modifier.fillMaxSize()) {
@@ -161,7 +150,7 @@ fun ConfigureScreen(
                         .clip(CircleShape)
                         .background(MaterialTheme.colorScheme.surfaceContainer)
                         .border(
-                            BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant),
+                            BorderStroke(0.75.dp, MaterialTheme.extraColors.cardBorder),
                             CircleShape,
                         )
                         .padding(horizontal = 4.dp, vertical = 2.dp),
@@ -236,203 +225,207 @@ fun ConfigureScreen(
                 label = "configureSection",
                 modifier = Modifier.fillMaxSize(),
             ) { activeSection ->
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = ListBottomPadding),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
-            ) {
-                when (activeSection) {
-                    ConfigureSection.GENERAL -> {
-                        item(key = "outbound") {
-                            OutboundModeCard(
-                                selected = state.status.mode,
-                                enabled = state.ipcConnected,
-                                dark = dark,
-                                onSelect = onSelectMode,
-                                onOpenProxies = onJumpToProxies,
-                                onOpenRules = onOpenRulesManager,
-                            )
-                        }
-                        item(key = "dns") {
-                            ConfigureFeatureCard(
-                                icon = Icons.Rounded.Explore,
-                                accent = SurgePalette.green,
-                                title = "DNS",
-                                description = "修改上游 DNS、Fake-IP、分流策略，查看解析历史或发起实时探测。",
-                                actions = {
-                                    SurgeTintedPill("DNS 设置", SurgePalette.green, onOpenDns)
-                                    SurgeTintedPill("实时探测", SurgePalette.green, onOpenDnsProbe)
-                                },
-                            )
-                        }
-                        item(key = "tailscale") {
-                            val tsOv = state.tailscaleOverview
-                            val tsEnabled = tsOv?.config?.enable == true
-                            val tsStatus = tsOv?.status
-                            val tsDesc = when {
-                                !tsEnabled -> "内置 Tailscale 组网，可与代理 VPN 共存，并支持通过 Tailscale IP 访问 MCP 控制器。"
-                                tsStatus?.state == TailscaleState.RUNNING -> buildString {
-                                    append("已连接")
-                                    tsStatus.ipv4?.let { append(" · $it") }
-                                    if (tsStatus.tailnetName.isNotBlank()) append(" (${tsStatus.tailnetName})")
-                                    if (tsStatus.peers.isNotEmpty()) append(" · ${tsStatus.onlinePeersCount}/${tsStatus.peers.size} 台设备在线")
-                                }
-                                tsStatus?.state == TailscaleState.NEEDS_LOGIN -> "等待登录授权，点击进入获取登录链接。"
-                                tsStatus?.state == TailscaleState.NEEDS_APPROVAL -> "已登录，等待 tailnet 管理员批准。"
-                                tsStatus?.state == TailscaleState.FAILED -> tsStatus.error.ifBlank { "Tailscale 连接失败，点击查看详情。" }
-                                else -> "已启用，${tsStatus?.state?.label ?: "等待服务启动"}。"
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = ListBottomPadding),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    when (activeSection) {
+                        ConfigureSection.GENERAL -> {
+                            item(key = "outbound") {
+                                OutboundModeCard(
+                                    selected = state.status.mode,
+                                    enabled = state.ipcConnected,
+                                    onSelect = onSelectMode,
+                                    onOpenProxies = onJumpToProxies,
+                                    onOpenRules = onOpenRulesManager,
+                                )
                             }
-                            ConfigureFeatureCard(
-                                icon = Icons.Rounded.Hub,
-                                accent = SurgePalette.sky,
-                                title = "Tailscale",
-                                description = tsDesc,
-                                trailing = {
-                                    SurgeSwitch(
-                                        checked = tsEnabled,
-                                        onCheckedChange = onToggleTailscale,
-                                        enabled = state.ipcConnected && !state.tailscaleBusy,
-                                    )
-                                },
-                                actions = {
-                                    SurgeTintedPill("状态与设置", SurgePalette.sky, onOpenTailscale)
-                                },
-                            )
+                            item(key = "dns") {
+                                val dnsModeLabel = state.settings?.dnsMode?.label
+                                ConfigureFeatureCard(
+                                    icon = Icons.Rounded.Dns,
+                                    title = "DNS",
+                                    description = "修改上游 DNS、Fake-IP、分流策略，查看解析历史或发起实时探测。",
+                                    statusText = dnsModeLabel,
+                                    actions = {
+                                        SurgeQuietAction("DNS 设置", onClick = onOpenDns)
+                                        SurgeQuietAction("实时探测", onClick = onOpenDnsProbe)
+                                    },
+                                )
+                            }
+                            item(key = "tailscale") {
+                                val tsOv = state.tailscaleOverview
+                                val tsEnabled = tsOv?.config?.enable == true
+                                val tsStatus = tsOv?.status
+                                val tsDesc = when {
+                                    !tsEnabled -> "内置 Tailscale 组网，可与代理 VPN 共存，并支持通过 Tailscale IP 访问 MCP 控制器。"
+                                    tsStatus?.state == TailscaleState.RUNNING -> buildString {
+                                        append("已连接")
+                                        tsStatus.ipv4?.let { append(" · $it") }
+                                        if (tsStatus.tailnetName.isNotBlank()) append(" (${tsStatus.tailnetName})")
+                                        if (tsStatus.peers.isNotEmpty()) append(" · ${tsStatus.onlinePeersCount}/${tsStatus.peers.size} 台设备在线")
+                                    }
+                                    tsStatus?.state == TailscaleState.NEEDS_LOGIN -> "等待登录授权，点击进入获取登录链接。"
+                                    tsStatus?.state == TailscaleState.NEEDS_APPROVAL -> "已登录，等待 tailnet 管理员批准。"
+                                    tsStatus?.state == TailscaleState.FAILED -> tsStatus.error.ifBlank { "Tailscale 连接失败，点击查看详情。" }
+                                    else -> "已启用，${tsStatus?.state?.label ?: "等待服务启动"}。"
+                                }
+                                ConfigureFeatureCard(
+                                    icon = Icons.Rounded.Hub,
+                                    title = "Tailscale",
+                                    description = tsDesc,
+                                    onClick = onOpenTailscale,
+                                    trailing = {
+                                        SurgeSwitch(
+                                            checked = tsEnabled,
+                                            onCheckedChange = onToggleTailscale,
+                                            enabled = state.ipcConnected && !state.tailscaleBusy,
+                                        )
+                                    },
+                                    actions = {
+                                        SurgeQuietAction("状态与设置", onClick = onOpenTailscale)
+                                    },
+                                )
+                            }
+                            item(key = "local_port") {
+                                val running = state.status.localProxy == VpnRunState.RUNNING
+                                val busy = state.status.localProxy == VpnRunState.STARTING || state.status.localProxy == VpnRunState.STOPPING
+                                val addr = state.status.engine.listeners.firstOrNull()?.address
+                                ConfigureFeatureCard(
+                                    icon = Icons.Rounded.Lan,
+                                    title = "本地代理端口",
+                                    description = if (running && !addr.isNullOrBlank()) {
+                                        "正在监听 $addr，可供本机或局域网应用手动连接。"
+                                    } else {
+                                        "无需系统 VPN，单独开启本地 HTTP / SOCKS5 混合代理端口。"
+                                    },
+                                    onClick = onOpenSettings,
+                                    trailing = {
+                                        SurgeSwitch(
+                                            checked = running,
+                                            onCheckedChange = onToggleLocalProxy,
+                                            enabled = state.ipcConnected && !busy,
+                                        )
+                                    },
+                                    actions = {
+                                        SurgeQuietAction("端口设置", onClick = onOpenSettings)
+                                    },
+                                )
+                            }
                         }
-                        item(key = "local_port") {
-                            val running = state.status.localProxy == VpnRunState.RUNNING
-                            val busy = state.status.localProxy == VpnRunState.STARTING || state.status.localProxy == VpnRunState.STOPPING
-                            val addr = state.status.engine.listeners.firstOrNull()?.address
-                            ConfigureFeatureCard(
-                                icon = Icons.Rounded.Lan,
-                                accent = SurgePalette.amber,
-                                title = "本地代理端口",
-                                description = if (running && !addr.isNullOrBlank()) {
-                                    "正在监听 $addr，可供本机或局域网应用手动连接。"
-                                } else {
-                                    "无需系统 VPN，单独开启本地 HTTP / SOCKS5 混合代理端口。"
-                                },
-                                trailing = {
-                                    SurgeSwitch(
-                                        checked = running,
-                                        onCheckedChange = onToggleLocalProxy,
-                                        enabled = state.ipcConnected && !busy,
-                                    )
-                                },
-                                actions = {
-                                    SurgeTintedPill("端口设置", SurgePalette.amber, onOpenSettings)
-                                },
-                            )
-                        }
-                    }
 
-                    ConfigureSection.CAPTURE -> {
-                        item(key = "capture_traffic") {
-                            ConfigureFeatureCard(
-                                icon = Icons.Rounded.Radar,
-                                accent = SurgePalette.amber,
-                                title = "捕获流量",
-                                description = "记录请求并捕获 HTTP 内容以供查看。",
-                                trailing = {
-                                    SurgeSwitch(
-                                        checked = state.status.mitmCapture,
-                                        onCheckedChange = onToggleMitmCapture,
-                                        enabled = state.ipcConnected,
-                                    )
-                                },
-                                actions = {
-                                    SurgeTintedPill("请求", SurgePalette.amber, onOpenRequests)
-                                    SurgeTintedPill("设置", SurgePalette.amber, onOpenMitmManager)
-                                },
-                            )
+                        ConfigureSection.CAPTURE -> {
+                            item(key = "capture_traffic") {
+                                ConfigureFeatureCard(
+                                    icon = Icons.Rounded.Radar,
+                                    title = "捕获流量",
+                                    description = "记录请求并捕获 HTTP 内容以供查看。",
+                                    trailing = {
+                                        SurgeSwitch(
+                                            checked = state.status.mitmCapture,
+                                            onCheckedChange = onToggleMitmCapture,
+                                            enabled = state.ipcConnected,
+                                        )
+                                    },
+                                    actions = {
+                                        SurgeQuietAction("请求", onClick = onOpenRequests)
+                                        SurgeQuietAction("设置", onClick = onOpenMitmManager)
+                                    },
+                                )
+                            }
+                            item(key = "mitm") {
+                                val mitmStatus = when {
+                                    !state.mitmConfig.enable -> "未开启" to MaterialTheme.colorScheme.onSurfaceVariant
+                                    !state.status.mitmTrusted -> "证书未信任" to MaterialTheme.colorScheme.tertiary
+                                    else -> "已启用" to MaterialTheme.colorScheme.secondary
+                                }
+                                ConfigureFeatureCard(
+                                    icon = LockSlash,
+                                    title = "MitM",
+                                    description = when {
+                                        !state.mitmConfig.enable -> "解密 HTTPS 流量，以查看和重写其中的请求。"
+                                        !state.status.mitmTrusted -> "MitM 已启用，但 CA 证书尚未安装或未受系统信任。"
+                                        else -> "MitM 已启用且 CA 证书已受信任，共配置 ${state.mitmConfig.hostnames.size} 个主机名。"
+                                    },
+                                    statusText = mitmStatus.first,
+                                    statusDotColor = if (state.mitmConfig.enable) mitmStatus.second else null,
+                                    onClick = onOpenMitmManager,
+                                    actions = {
+                                        SurgeQuietAction("设置与证书", onClick = onOpenMitmManager)
+                                        SurgeQuietAction("主机名", onClick = onOpenMitmManager)
+                                    },
+                                )
+                            }
+                            item(key = "logs") {
+                                ConfigureFeatureCard(
+                                    icon = Icons.Rounded.Terminal,
+                                    title = "核心日志",
+                                    description = "实时查看 Concord Rust 核心运行日志与连接诊断输出。",
+                                    onClick = onOpenLogs,
+                                )
+                            }
                         }
-                        item(key = "mitm") {
-                            ConfigureFeatureCard(
-                                icon = LockSlash,
-                                accent = SurgePalette.berry,
-                                title = "MitM",
-                                description = when {
-                                    !state.mitmConfig.enable -> "解密 HTTPS 流量，以查看和重写其中的请求。"
-                                    !state.status.mitmTrusted -> "MitM 已启用，但 CA 证书尚未安装或未受系统信任。"
-                                    else -> "MitM 已启用且 CA 证书已受信任，共配置 ${state.mitmConfig.hostnames.size} 个主机名。"
-                                },
-                                actions = {
-                                    SurgeTintedPill("设置", SurgePalette.berry, onOpenMitmManager)
-                                    SurgeTintedPill("主机名", SurgePalette.berry, onOpenMitmManager)
-                                },
-                            )
-                        }
-                        item(key = "logs") {
-                            ConfigureFeatureCard(
-                                icon = Icons.Rounded.Terminal,
-                                accent = SurgePalette.blue,
-                                title = "核心日志",
-                                description = "实时查看 Concord Rust 核心运行日志与连接诊断输出。",
-                                actions = {
-                                    SurgeTintedPill("日志", SurgePalette.blue, onOpenLogs)
-                                },
-                            )
-                        }
-                    }
 
-                    ConfigureSection.MODIFY -> {
-                        item(key = "modules") {
-                            val total = state.mitmModules.modules.size
-                            val enabled = state.mitmModules.modules.count { it.enabled }
-                            ConfigureFeatureCard(
-                                icon = Icons.Rounded.Extension,
-                                accent = SurgePalette.purple,
-                                title = "模块",
-                                description = if (total > 0) {
-                                    "用可复用的设置集合覆盖当前配置的部分设定（已启用 $enabled / 共 $total 个）。"
-                                } else {
-                                    "支持 Surge .sgmodule、Loon 插件、QX 片段和 Stash 覆写。"
-                                },
-                                actions = {
-                                    SurgeTintedPill("模块", SurgePalette.purple, onOpenModulesManager)
-                                },
-                            )
-                        }
-                        item(key = "rules") {
-                            ConfigureFeatureCard(
-                                icon = Icons.Rounded.PushPin,
-                                accent = SurgePalette.coral,
-                                title = "分流规则",
-                                description = if (state.rulesOverview.yamlParseError != null) {
-                                    "当前配置存在语法错误，请先在文本编辑器中修正。"
-                                } else {
-                                    "查看、添加或重排规则，当前配置共 ${state.rulesOverview.yamlRules.size} 条规则。"
-                                },
-                                actions = {
-                                    SurgeTintedPill("编辑规则", SurgePalette.coral, onOpenRulesManager)
-                                },
-                            )
-                        }
-                        item(key = "providers") {
-                            ConfigureFeatureCard(
-                                icon = Icons.Rounded.CloudSync,
-                                accent = SurgePalette.green,
-                                title = "Providers 订阅集",
-                                description = "管理远程代理集合与规则集合，支持更新与健康检查。",
-                                actions = {
-                                    SurgeTintedPill("订阅集", SurgePalette.green, onOpenProviders)
-                                },
-                            )
-                        }
-                        item(key = "per_app") {
-                            ConfigureFeatureCard(
-                                icon = Icons.Rounded.Apps,
-                                accent = SurgePalette.purple,
-                                title = "分应用代理",
-                                description = "当前模式：${perAppLabel(state.settings?.settings?.perApp).ifBlank { "全部应用" }}。",
-                                actions = {
-                                    SurgeTintedPill("应用列表", SurgePalette.purple, onOpenPerAppProxy)
-                                },
-                            )
+                        ConfigureSection.MODIFY -> {
+                            item(key = "modules") {
+                                val total = state.mitmModules.modules.size
+                                val enabled = state.mitmModules.modules.count { it.enabled }
+                                ConfigureFeatureCard(
+                                    icon = Icons.Rounded.Extension,
+                                    title = "模块",
+                                    description = if (total > 0) {
+                                        "用可复用的设置集合覆盖当前配置的部分设定（已启用 $enabled / 共 $total 个）。"
+                                    } else {
+                                        "支持 Surge .sgmodule、Loon 插件、QX 片段和 Stash 覆写。"
+                                    },
+                                    statusText = if (total > 0) "$enabled / $total" else null,
+                                    onClick = onOpenModulesManager,
+                                )
+                            }
+                            item(key = "rules") {
+                                ConfigureFeatureCard(
+                                    icon = Icons.Rounded.PushPin,
+                                    title = "分流规则",
+                                    description = if (state.rulesOverview.yamlParseError != null) {
+                                        "当前配置存在语法错误，请先在文本编辑器中修正。"
+                                    } else {
+                                        "查看、添加或重排规则，当前配置共 ${state.rulesOverview.yamlRules.size} 条规则。"
+                                    },
+                                    statusText = if (state.rulesOverview.yamlParseError != null) {
+                                        "配置异常"
+                                    } else {
+                                        "${state.rulesOverview.yamlRules.size} 条"
+                                    },
+                                    statusDotColor = if (state.rulesOverview.yamlParseError != null) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        null
+                                    },
+                                    onClick = onOpenRulesManager,
+                                )
+                            }
+                            item(key = "providers") {
+                                ConfigureFeatureCard(
+                                    icon = Icons.Rounded.CloudSync,
+                                    title = "Providers 订阅集",
+                                    description = "管理远程代理集合与规则集合，支持更新与健康检查。",
+                                    onClick = onOpenProviders,
+                                )
+                            }
+                            item(key = "per_app") {
+                                val label = perAppLabel(state.settings?.settings?.perApp).ifBlank { "全部应用" }
+                                ConfigureFeatureCard(
+                                    icon = Icons.Rounded.Apps,
+                                    title = "分应用代理",
+                                    description = "控制指定应用走代理或绕过 VPN。",
+                                    statusText = label,
+                                    onClick = onOpenPerAppProxy,
+                                )
+                            }
                         }
                     }
                 }
-            }
             }
         }
     }
@@ -458,34 +451,33 @@ private fun HeaderCapsuleIcon(icon: ImageVector, contentDescription: String, onC
     }
 }
 
-/** Surge 6 Outbound Mode card with deep-blue translucent selection block + bottom-right action pills. */
+/** Neutral Outbound Mode card: primary accent is reserved strictly for the active selection row and links. */
 @Composable
 private fun OutboundModeCard(
     selected: ProxyMode,
     enabled: Boolean,
-    dark: Boolean,
     onSelect: (ProxyMode) -> Unit,
     onOpenProxies: () -> Unit,
     onOpenRules: () -> Unit,
 ) {
-    val accent = Color(0xFF4C7EFF)
-    val selectedBg = if (dark) Color(0xFF1A2B45) else Color(0xFFDCEBFF)
+    val accent = MaterialTheme.colorScheme.primary
+    val selectedBg = accent.copy(alpha = 0.10f)
     val ordered = listOf(ProxyMode.DIRECT, ProxyMode.GLOBAL, ProxyMode.RULE)
     val haptics = LocalHapticFeedback.current
 
-    SurgeCardSurface(glow = accent) {
-        Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
+    SurgeCardSurface {
+        Column(modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.AutoMirrored.Rounded.AltRoute, contentDescription = null, tint = accent, modifier = Modifier.size(20.dp))
-                Spacer(Modifier.width(8.dp))
+                SurgeIconTile(icon = Icons.AutoMirrored.Rounded.AltRoute, size = 32.dp)
+                Spacer(Modifier.width(12.dp))
                 Text(
                     text = "出站模式",
                     style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = accent,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
                 )
             }
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(12.dp))
 
             ordered.forEach { mode ->
                 val isSelected = mode == selected
@@ -524,6 +516,7 @@ private fun OutboundModeCard(
                             text = mode.label,
                             style = MaterialTheme.typography.bodyLarge,
                             fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (isSelected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f),
                         )
                         AnimatedVisibility(
                             visible = isSelected,
@@ -540,15 +533,17 @@ private fun OutboundModeCard(
                     }
                 }
             }
-
-            Spacer(Modifier.height(12.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-            ) {
-                SurgeTintedPill("代理", accent, onOpenProxies)
-                SurgeTintedPill("规则", accent, onOpenRules)
-            }
+        }
+        SurgeIndentedDivider(start = 16.dp)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SurgeQuietAction("代理", onClick = onOpenProxies)
+            SurgeQuietAction("规则", onClick = onOpenRules)
         }
     }
 }
@@ -556,62 +551,73 @@ private fun OutboundModeCard(
 @Composable
 private fun ConfigureFeatureCard(
     icon: ImageVector,
-    accent: Color,
     title: String,
     description: String,
+    statusText: String? = null,
+    statusDotColor: Color? = null,
+    onClick: (() -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
-    actions: @Composable () -> Unit,
+    actions: (@Composable RowScope.() -> Unit)? = null,
 ) {
-    SurgeCardSurface(glow = accent) {
-        Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
+    SurgeCardSurface(onClick = onClick) {
+        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(20.dp))
-                Spacer(Modifier.width(8.dp))
+                SurgeIconTile(icon = icon, size = 32.dp)
+                Spacer(Modifier.width(12.dp))
                 Text(
                     text = title,
                     style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = accent,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.weight(1f),
                 )
-                trailing?.invoke()
+                if (trailing != null) {
+                    trailing()
+                } else {
+                    if (!statusText.isNullOrBlank()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            if (statusDotColor != null) {
+                                Box(Modifier.size(7.dp).background(statusDotColor, CircleShape))
+                            }
+                            Text(
+                                text = statusText,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = statusDotColor ?: MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                            )
+                        }
+                        if (onClick != null && actions == null) {
+                            Spacer(Modifier.width(6.dp))
+                        }
+                    }
+                    if (onClick != null && actions == null) {
+                        SurgeChevron()
+                    }
+                }
             }
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(8.dp))
             Text(
                 text = description,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Spacer(Modifier.height(14.dp))
+        }
+        if (actions != null) {
+            SurgeIndentedDivider(start = 16.dp)
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                content = { actions() },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically,
+                content = actions,
             )
         }
-    }
-}
-
-@Composable
-private fun SurgeTintedPill(text: String, tint: Color, onClick: () -> Unit) {
-    val interaction = remember { MutableInteractionSource() }
-    Surface(
-        onClick = onClick,
-        interactionSource = interaction,
-        shape = CircleShape,
-        color = tint.copy(alpha = 0.16f),
-        contentColor = tint,
-        border = BorderStroke(0.6.dp, tint.copy(alpha = 0.22f)),
-        modifier = Modifier.pressScale(interaction, pressedScale = 0.94f),
-    ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelLarge,
-            fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(horizontal = 15.dp, vertical = 7.dp),
-        )
     }
 }

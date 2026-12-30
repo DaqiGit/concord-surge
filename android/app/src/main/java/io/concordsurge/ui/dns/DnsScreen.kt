@@ -253,7 +253,7 @@ fun DnsScreen(
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            SurgeRowBadgeIcon(Icons.Outlined.Info, SurgeTints.Blue)
+                            SurgeRowBadgeIcon(Icons.Outlined.Info)
                             Spacer(Modifier.width(12.dp))
                             Text(
                                 text = "Fake-IP 和本地 hosts 直接返回地址，不会出现在这里。用「实时探测」可以查看真实解析结果。",

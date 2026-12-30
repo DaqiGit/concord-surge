@@ -146,20 +146,18 @@ fun ModulesScreen(
                     item(key = "yaml_error") { YamlErrorBanner(error, onOpenEditor) }
                 }
 
-                // Surge 6 Hero card
+                // Calm neutral Hero card
                 item(key = "hero") {
-                    SurgeCardSurface(glow = SurgePalette.purple) {
+                    SurgeCardSurface {
                         Column(modifier = Modifier.fillMaxWidth().padding(18.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 SurgeIconTile(
                                     icon = Icons.Rounded.Extension,
-                                    color = SurgePalette.purple,
-                                    endColor = Color(0xFF6B21A8),
-                                    size = 50.dp,
+                                    size = 48.dp,
                                     shape = RoundedCornerShape(14.dp),
                                 )
                                 Spacer(Modifier.weight(1f))
-                                MiniTag("已启用 $activeCount / ${overview.modules.size}", SurgePalette.purple)
+                                MiniTag("已启用 $activeCount / ${overview.modules.size}", MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             Spacer(Modifier.height(14.dp))
                             Text("模块", fontSize = 22.sp, fontWeight = FontWeight.Bold)
@@ -180,9 +178,9 @@ fun ModulesScreen(
                         ) {
                             Box(
                                 contentAlignment = Alignment.Center,
-                                modifier = Modifier.size(22.dp).background(SurgePalette.green, CircleShape),
+                                modifier = Modifier.size(22.dp).background(MaterialTheme.colorScheme.primary, CircleShape),
                             ) {
-                                Icon(Icons.Rounded.Add, contentDescription = null, tint = Color.Black, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Rounded.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
                             }
                             Spacer(Modifier.width(12.dp))
                             Text(
@@ -257,7 +255,6 @@ fun ModulesScreen(
                 icon = Icons.Outlined.Link,
                 title = "从 URL 安装",
                 summary = "粘贴 Surge .sgmodule / Loon / QX / Stash 远程链接",
-                iconColor = SurgePalette.blue,
             ) {
                 addSheetOpen = false
                 urlDialogOpen = true
@@ -266,7 +263,6 @@ fun ModulesScreen(
                 icon = Icons.Outlined.FileOpen,
                 title = "导入本地文件",
                 summary = "选择手机里的 .sgmodule / .plugin / .stoverride 文件",
-                iconColor = SurgePalette.indigo,
             ) {
                 addSheetOpen = false
                 onImportLocalFile()
@@ -275,7 +271,6 @@ fun ModulesScreen(
                 icon = Icons.Outlined.Code,
                 title = "粘贴模块文本",
                 summary = "直接粘贴模块原文内容并安装",
-                iconColor = SurgePalette.purple,
             ) {
                 addSheetOpen = false
                 pasteDialogOpen = true
@@ -405,7 +400,6 @@ fun ModulesScreen(
                 icon = Icons.Outlined.Refresh,
                 title = if (latest.sourceUrl.isNotBlank()) "更新模块与远程脚本" else "刷新远程脚本资源",
                 summary = if (latest.sourceUrl.isNotBlank()) "重新下载模块文件、图标与引用脚本" else "让核心拉取模块引用的远程脚本",
-                iconColor = SurgePalette.blue,
             ) {
                 selectedModule = null
                 onUpdateModule(latest.name)
@@ -462,9 +456,9 @@ private fun ModuleIconBadge(
 
     val hasProblem = !module.problem.isNullOrBlank()
     val fallbackColor = when {
-        hasProblem -> Color(0xFFFF453A)
-        !module.enabled -> SurgePalette.gray
-        else -> parseModuleHexColor(module.iconColor) ?: SurgePalette.purple
+        hasProblem -> MaterialTheme.colorScheme.error
+        !module.enabled -> Color.Unspecified
+        else -> parseModuleHexColor(module.iconColor) ?: Color.Unspecified
     }
     val disabledFilter = remember {
         ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0.35f) })

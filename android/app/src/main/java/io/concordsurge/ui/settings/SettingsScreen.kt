@@ -25,6 +25,7 @@ import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.VpnKey
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -96,7 +97,7 @@ fun SettingsScreen(
             ) {
                 item {
                     Section("外观") {
-                        SurgeListRow("主题", icon = Icons.Rounded.Contrast, tint = SurgeTints.Purple)
+                        SurgeListRow("主题", icon = Icons.Rounded.Contrast)
                         CardSegments(ThemeMode.entries, state.themeMode, ThemeMode::label, onSelect = onSelectTheme)
                     }
                 }
@@ -134,7 +135,7 @@ fun SettingsScreen(
                         note = "IPv6：${settings.ipv6Mode.summary}。当前${if (state.status.ipv6) "已开启" else "已关闭"}，" +
                             "VPN 运行时修改会重建连接。",
                     ) {
-                        SurgeListRow("IPv6", icon = Icons.Rounded.Language, tint = SurgeTints.Blue)
+                        SurgeListRow("IPv6", icon = Icons.Rounded.Language)
                         CardSegments(Ipv6Mode.entries, settings.ipv6Mode, Ipv6Mode::label, enabled, onSelectIpv6Mode)
                         SurgeIndentedDivider(start = 16.dp)
                         LocalProxySection(state.status, state.ipcConnected, onToggleLocalProxy)
@@ -142,7 +143,6 @@ fun SettingsScreen(
                         SurgeListRow(
                             title = "设置代理端口",
                             icon = Icons.Rounded.Numbers,
-                            tint = SurgeTints.Teal,
                             summary = "写入当前配置的 mixed-port",
                             enabled = enabled,
                             onClick = { portDialogOpen = true },
@@ -151,7 +151,6 @@ fun SettingsScreen(
                         SurgeListRow(
                             title = "Tailscale",
                             icon = Icons.Rounded.Hub,
-                            tint = SurgeTints.Blue,
                             summary = "内置 Tailscale 组网、出口节点与入站端口转发",
                             value = tailscaleBadge(state).ifBlank { "未开启" },
                             onClick = onOpenTailscale,
@@ -160,7 +159,6 @@ fun SettingsScreen(
                         SurgeListRow(
                             title = "远程控制 (MCP / CLI)",
                             icon = Icons.Rounded.Terminal,
-                            tint = SurgeTints.Indigo,
                             summary = "HTTP REST API 与 Streamable HTTP /mcp 控制器",
                             value = if (state.controllerState?.status?.running == true) {
                                 "运行中 :${state.controllerState.config.port}"
@@ -192,12 +190,12 @@ fun SettingsScreen(
                 }
                 item {
                     Section("历史与维护") {
-                        SurgeListRow("请求保留条数", icon = Icons.Rounded.SwapVert, tint = SurgeTints.Orange)
+                        SurgeListRow("请求保留条数", icon = Icons.Rounded.SwapVert)
                         CardSegments(CoreSettings.HISTORY_CHOICES, settings.maxRequests, Int::toString, enabled) {
                             onSetHistoryLimits(it, settings.maxDns)
                         }
                         SurgeIndentedDivider(start = 16.dp)
-                        SurgeListRow("DNS 保留条数", icon = Icons.Rounded.Dns, tint = SurgeTints.Blue)
+                        SurgeListRow("DNS 保留条数", icon = Icons.Rounded.Dns)
                         CardSegments(CoreSettings.HISTORY_CHOICES, settings.maxDns, Int::toString, enabled) {
                             onSetHistoryLimits(settings.maxRequests, it)
                         }
@@ -205,7 +203,6 @@ fun SettingsScreen(
                         SurgeListRow(
                             title = "释放核心内存",
                             icon = Icons.Rounded.Memory,
-                            tint = SurgeTints.Teal,
                             summary = "清理缓存，不影响现有连接",
                             enabled = enabled,
                             onClick = onReleaseMemory,
@@ -214,7 +211,6 @@ fun SettingsScreen(
                         SurgeListRow(
                             title = "重置流量统计",
                             icon = Icons.Rounded.RestartAlt,
-                            tint = SurgeTints.Green,
                             summary = "累计上传和下载从零开始",
                             enabled = enabled,
                             onClick = onResetTraffic,
@@ -223,7 +219,7 @@ fun SettingsScreen(
                         SurgeListRow(
                             title = "清空历史记录",
                             icon = Icons.Rounded.DeleteSweep,
-                            tint = SurgeTints.Red,
+                            tint = MaterialTheme.colorScheme.error,
                             summary = "删除已结束的请求和 DNS 记录",
                             enabled = enabled,
                             onClick = { confirmClear = true },
@@ -239,7 +235,6 @@ fun SettingsScreen(
                         SurgeListRow(
                             title = "忽略电池优化",
                             icon = Icons.Rounded.BatterySaver,
-                            tint = SurgeTints.Green,
                             summary = if (state.batteryUnrestricted) "已允许在后台持续运行" else "未允许，系统可能在后台结束代理",
                             value = if (state.batteryUnrestricted) "已允许" else "去设置",
                             onClick = onDisableBatteryOptimization,
@@ -248,7 +243,6 @@ fun SettingsScreen(
                         SurgeListRow(
                             title = "应用详情",
                             icon = Icons.Rounded.Info,
-                            tint = SurgeTints.Gray,
                             summary = "小米等系统要在这里允许自启动，并把省电策略设为无限制",
                             onClick = onOpenAppDetails,
                         )
@@ -256,7 +250,6 @@ fun SettingsScreen(
                         SurgeListRow(
                             title = "始终开启的 VPN",
                             icon = Icons.Rounded.VpnKey,
-                            tint = SurgeTints.Indigo,
                             summary = "在系统 VPN 设置中打开后，开机自动启动代理",
                             onClick = onOpenVpnSettings,
                         )
@@ -268,7 +261,6 @@ fun SettingsScreen(
                         SurgeListRow(
                             title = "检查应用更新",
                             icon = Icons.Rounded.SystemUpdate,
-                            tint = if (avail != null) SurgeTints.Green else SurgeTints.Blue,
                             summary = avail?.let { "发现新版本 v${it.versionName}，支持软件内下载与覆盖安装" }
                                 ?: "支持 GitHub Releases 与自定义更新源",
                             value = avail?.let { "v${it.versionName}" } ?: versionLabel(BuildConfig.VERSION_NAME),

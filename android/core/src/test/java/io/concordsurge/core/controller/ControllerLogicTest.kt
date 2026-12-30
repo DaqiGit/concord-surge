@@ -86,5 +86,15 @@ class ControllerLogicTest {
         assertFalse(isTailscaleIp(java.net.InetAddress.getByName("192.168.1.5")))
         assertTrue(isTailscaleIp(java.net.InetAddress.getByName("fd7a:115c:a1e0::1")))
         assertFalse(isTailscaleIp(java.net.InetAddress.getByName("fe80::1")))
+
+        assertEquals("wifi", classifyNetworkInterface("wlan0"))
+        assertEquals("wifi", classifyNetworkInterface("swlan0"))
+        assertEquals("ethernet", classifyNetworkInterface("eth0"))
+        assertEquals("ethernet", classifyNetworkInterface("rndis0"))
+        assertEquals("cellular", classifyNetworkInterface("rmnet_data0"))
+        assertEquals("cellular", classifyNetworkInterface("ccmni1"))
+        assertEquals("other", classifyNetworkInterface("ap0"))
+        assertEquals("other", classifyNetworkInterface("bridge0"))
+        assertEquals("other", classifyNetworkInterface(""))
     }
 }

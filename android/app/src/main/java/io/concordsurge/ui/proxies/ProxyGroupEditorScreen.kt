@@ -543,7 +543,7 @@ private fun GroupMembersPickerSubPage(
                 item(key = "builtins") {
                     SurgeInsetGroup(title = "内置策略") {
                         BUILTIN_POLICIES.forEachIndexed { idx, builtin ->
-                            val dot = if (builtin == "DIRECT") SurgePalette.green else Color(0xFFFF453A)
+                            val dot = if (builtin == "DIRECT") MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error
                             SurgeFormCheckRow(
                                 title = builtin,
                                 leadingDotColor = dot,
@@ -563,7 +563,7 @@ private fun GroupMembersPickerSubPage(
                         filteredGroups.forEachIndexed { idx, g ->
                             SurgeFormCheckRow(
                                 title = g,
-                                leadingDotColor = SurgePalette.purple,
+                                leadingDotColor = SurgePalette.indigo,
                                 selected = g in selectedMembers,
                                 onClick = { onToggle(g) },
                             )

@@ -252,8 +252,11 @@ fun SectionCard(
 }
 
 @Composable
-fun ThinDivider(modifier: Modifier = Modifier) =
-    HorizontalDivider(modifier = modifier, thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
+fun ThinDivider(modifier: Modifier = Modifier) = HorizontalDivider(
+    modifier = modifier,
+    thickness = surgeSeparatorThickness(),
+    color = MaterialTheme.extraColors.separator,
+)
 
 @Composable
 fun MiniTag(text: String, color: Color, modifier: Modifier = Modifier) {
@@ -830,7 +833,7 @@ fun ConcordSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
-        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        containerColor = MaterialTheme.extraColors.sheetBackground,
         dragHandle = {
             Box(
                 modifier = Modifier
@@ -882,7 +885,7 @@ fun ConcordMenu(expanded: Boolean, onDismissRequest: () -> Unit, content: @Compo
 @Composable
 private fun SheetSystemBars() {
     val view = LocalView.current
-    val lightSheet = MaterialTheme.colorScheme.surfaceContainer.luminance() > 0.5f
+    val lightSheet = MaterialTheme.extraColors.sheetBackground.luminance() > 0.5f
     SideEffect {
         val window = (view.parent as? DialogWindowProvider)?.window ?: return@SideEffect
         window.navigationBarColor = android.graphics.Color.TRANSPARENT
@@ -900,17 +903,19 @@ fun SheetRow(
     icon: ImageVector,
     title: String,
     summary: String,
-    iconColor: Color = SurgePalette.blue,
+    iconColor: Color = Color.Unspecified,
     destructive: Boolean = false,
+    showChevron: Boolean = true,
     onClick: () -> Unit,
 ) {
-    val tint = if (destructive) Color(0xFFFF453A) else iconColor
+    val tint = if (destructive) MaterialTheme.colorScheme.error else iconColor
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 14.dp, vertical = 3.dp)
             .clip(RoundedCornerShape(16.dp))
-            .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.55f))
+            .background(MaterialTheme.colorScheme.surfaceContainer)
+            .border(BorderStroke(0.6.dp, MaterialTheme.extraColors.cardBorder), RoundedCornerShape(16.dp))
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -933,13 +938,15 @@ fun SheetRow(
                 )
             }
         }
-        Spacer(Modifier.width(8.dp))
-        Icon(
-            Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.outline.copy(alpha = 0.48f),
-            modifier = Modifier.size(16.dp),
-        )
+        if (showChevron) {
+            Spacer(Modifier.width(8.dp))
+            Icon(
+                Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.outline.copy(alpha = 0.48f),
+                modifier = Modifier.size(16.dp),
+            )
+        }
     }
 }
 
@@ -1054,32 +1061,32 @@ fun SurgeInsetGroup(
     }
 }
 
-/** A jewel-like iOS 26 squircle icon tile with diagonal specular gradient and subtle glass rim. */
+/**
+ * Calm neutral squircle icon container by default (`surfaceContainerHigh` + crisp neutral glyph).
+ * When an explicit semantic status [color] is passed (e.g. error/warning notice), renders a
+ * restrained 10% tinted container instead of a solid high-saturation block.
+ */
 @Composable
 fun SurgeIconTile(
     icon: ImageVector,
-    color: Color,
+    color: Color = Color.Unspecified,
     modifier: Modifier = Modifier,
-    endColor: Color = lerp(color, Color.Black, 0.16f),
     size: Dp = 34.dp,
     shape: Shape = ConcordShapes.icon,
 ) {
-    val highlight = lerp(color, Color.White, 0.24f)
+    val hasSemanticTint = color != Color.Unspecified
+    val bg = if (hasSemanticTint) color.copy(alpha = 0.10f) else MaterialTheme.colorScheme.surfaceContainerHigh
+    val rim = if (hasSemanticTint) color.copy(alpha = 0.22f) else MaterialTheme.extraColors.cardBorder
+    val glyphTint = if (hasSemanticTint) color else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.78f)
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
             .size(size)
             .clip(shape)
-            .background(Brush.linearGradient(listOf(highlight, color, endColor)))
-            .border(
-                BorderStroke(
-                    0.6.dp,
-                    Brush.linearGradient(listOf(Color.White.copy(alpha = 0.34f), Color.White.copy(alpha = 0.04f))),
-                ),
-                shape,
-            ),
+            .background(bg)
+            .border(BorderStroke(0.6.dp, rim), shape),
     ) {
-        Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(size * 0.58f))
+        Icon(icon, contentDescription = null, tint = glyphTint, modifier = Modifier.size(size * 0.56f))
     }
 }
 
@@ -1093,8 +1100,7 @@ fun SurgeGroupedRow(
     onClick: (() -> Unit)?,
     modifier: Modifier = Modifier,
     icon: ImageVector? = null,
-    iconColor: Color = SurgePalette.blue,
-    iconEndColor: Color = lerp(iconColor, Color.Black, 0.16f),
+    iconColor: Color = Color.Unspecified,
     leading: (@Composable () -> Unit)? = null,
     subtitle: String? = null,
     subtitleMaxLines: Int = Int.MAX_VALUE,
@@ -1118,7 +1124,7 @@ fun SurgeGroupedRow(
                 leading()
                 Spacer(Modifier.width(16.dp))
             } else if (icon != null) {
-                SurgeIconTile(icon, iconColor, endColor = iconEndColor)
+                SurgeIconTile(icon, iconColor)
                 Spacer(Modifier.width(16.dp))
             }
             Column(Modifier.weight(1f)) {

@@ -127,7 +127,6 @@ private fun ProviderRow(
     ) {
         SurgeRowBadgeIcon(
             icon = if (rules) Icons.AutoMirrored.Rounded.Rule else Icons.Rounded.Cloud,
-            tint = if (rules) SurgeTints.Orange else SurgeTints.Blue,
             modifier = Modifier.align(Alignment.Top),
         )
         Spacer(Modifier.width(12.dp))

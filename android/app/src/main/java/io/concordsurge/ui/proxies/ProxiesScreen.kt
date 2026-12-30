@@ -308,25 +308,21 @@ fun ProxiesScreen(
                 icon = Icons.Outlined.AccountTree,
                 title = "添加策略组",
                 summary = "创建手动选择、自动测速、故障转移、负载均衡或链式代理组",
-                iconColor = SurgePalette.purple,
             ) { choose { onOpenGroupEditor(null) } }
             SheetRow(
                 icon = Icons.Outlined.Tune,
                 title = "手动填写节点",
                 summary = "Snell、VLESS、Hysteria2、Trojan、SS、VMess、TUIC、WireGuard、Naive、HTTP、SOCKS5",
-                iconColor = SurgePalette.blue,
             ) { choose { onOpenNodeEditor(null, false) } }
             SheetRow(
                 icon = Icons.Outlined.Link,
                 title = "导入分享链接",
                 summary = "一次可以粘贴多条，解析后再勾选",
-                iconColor = SurgePalette.indigo,
             ) { choose(onOpenLinkImport) }
             SheetRow(
                 icon = Icons.Outlined.Code,
                 title = "粘贴节点 YAML",
                 summary = "可以使用表单里没有的字段，保存前先校验",
-                iconColor = SurgePalette.sky,
             ) { choose { onOpenNodeEditor(null, true) } }
         }
     }
@@ -576,15 +572,12 @@ private fun PolicyGroupGrid(
 }
 
 @Composable
-private fun policyCardBackground(proxied: Boolean): Modifier =
-    if (proxied) Modifier.proxiedGroupBackground() else Modifier.background(MaterialTheme.colorScheme.surfaceContainer)
+private fun policyCardBackground(): Modifier =
+    Modifier.background(MaterialTheme.colorScheme.surfaceContainer)
 
 @Composable
-private fun policyCardBorderBrush(proxied: Boolean): Brush = if (proxied) {
-    Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.18f), Color.White.copy(alpha = 0.03f)))
-} else {
+private fun policyCardBorderBrush(): Brush =
     Brush.verticalGradient(listOf(MaterialTheme.extraColors.cardBorder, MaterialTheme.extraColors.cardBorder))
-}
 
 @Composable
 private fun PolicyGroupCard(
@@ -597,15 +590,15 @@ private fun PolicyGroupCard(
     onClick: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
-    val borderBrush = policyCardBorderBrush(proxied)
+    val borderBrush = policyCardBorderBrush()
     Box(
         modifier = modifier
             .fillMaxWidth()
             .height(PolicyCardHeight)
             .pressScale(interaction, pressedScale = SurgeInteraction.ScaleCard)
             .clip(PolicyCardShape)
-            .then(policyCardBackground(proxied))
-            .border(BorderStroke(0.55.dp, borderBrush), PolicyCardShape)
+            .then(policyCardBackground())
+            .border(BorderStroke(0.6.dp, borderBrush), PolicyCardShape)
             .clickable(
                 interactionSource = interaction,
                 indication = null,
@@ -632,84 +625,91 @@ private fun PolicyGroupCardCollapsedContent(
     hitCount: Long,
     testing: Boolean,
 ) {
-    val titleColor = if (proxied) Color.White else MaterialTheme.colorScheme.onSurface
-    val subColor = if (proxied) Color.White.copy(alpha = 0.78f) else MaterialTheme.colorScheme.onSurfaceVariant
+    val titleColor = MaterialTheme.colorScheme.onSurface
+    val subColor = MaterialTheme.colorScheme.onSurfaceVariant
     val (emoji, title) = remember(group.name) { splitLeadingEmoji(group.name) }
+    val isReject = group.now.startsWith("REJECT", ignoreCase = true)
+    val routeDotColor = when {
+        isReject -> MaterialTheme.colorScheme.error
+        proxied -> MaterialTheme.extraColors.violet
+        else -> MaterialTheme.colorScheme.secondary
+    }
+    val routeLabel = when {
+        isReject -> "拒绝"
+        proxied -> "代理"
+        else -> "直连"
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.SpaceBetween,
     ) {
-        Row(modifier = Modifier.fillMaxWidth().height(30.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(modifier = Modifier.fillMaxWidth().height(26.dp), verticalAlignment = Alignment.CenterVertically) {
             if (emoji != null) {
-                Text(emoji, fontSize = 25.sp)
+                Text(emoji, fontSize = 20.sp)
             } else {
                 Icon(
                     groupIcon(group),
                     contentDescription = null,
-                    tint = if (proxied) Color.White else MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(26.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(21.dp),
                 )
             }
             Spacer(Modifier.weight(1f))
             if (testing) {
-                CircularProgressIndicator(Modifier.size(13.dp), color = subColor, strokeWidth = 1.8.dp)
+                CircularProgressIndicator(Modifier.size(13.dp), color = MaterialTheme.colorScheme.primary, strokeWidth = 1.8.dp)
             } else if (delayMs != null) {
                 val (label, color) = latency(delayMs)
-                Box(Modifier.size(6.5.dp).background(if (proxied) latencyDotOnPurple(delayMs) else color, CircleShape))
-                Spacer(Modifier.width(5.dp))
-                Text(label, style = MaterialTheme.typography.labelMedium, color = subColor, maxLines = 1)
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                    fontWeight = FontWeight.Medium,
+                    color = color,
+                    maxLines = 1,
+                )
             }
         }
-        Column {
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
                 text = title,
                 style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
+                fontWeight = FontWeight.SemiBold,
                 color = titleColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            Text(
+                text = group.now.ifBlank { groupTypeLabel(group.type) },
+                style = MaterialTheme.typography.bodySmall,
+                color = subColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
+                Box(Modifier.size(6.dp).background(routeDotColor, CircleShape))
                 Text(
-                    text = group.now.ifBlank { groupTypeLabel(group.type) },
-                    style = MaterialTheme.typography.bodySmall,
+                    text = routeLabel,
+                    style = MaterialTheme.typography.labelSmall,
                     color = subColor,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
                 )
+                Spacer(Modifier.weight(1f))
                 if (hitCount > 0L) {
                     Text(
                         text = "${formatCompactCount(hitCount)}次",
                         style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                        color = subColor.copy(alpha = if (proxied) 0.85f else 0.9f),
+                        color = subColor,
                         maxLines = 1,
                     )
                 }
             }
         }
     }
-}
-
-/** Indigo, with wide arcs of light that spread from the upper left and end one after another on the right. */
-private fun Modifier.proxiedGroupBackground(): Modifier = drawBehind {
-    drawRect(
-        Brush.linearGradient(
-            colors = listOf(SurgePalette.groupStart, SurgePalette.groupEnd),
-            start = Offset.Zero,
-            end = Offset(size.width, size.height),
-        ),
-    )
-    val center = Offset(size.width * 0.04f, -size.height * 0.08f)
-    drawCircle(Color.White.copy(alpha = 0.055f), radius = size.width * 0.90f, center = center)
-    drawCircle(Color.White.copy(alpha = 0.065f), radius = size.width * 0.62f, center = center)
-    drawCircle(Color.White.copy(alpha = 0.11f), radius = size.width * 0.33f, center = center)
 }
 
 /**
@@ -747,8 +747,8 @@ private fun PolicyGroupExpandedOverlay(
     val (emoji, title) = remember(group.name) { splitLeadingEmoji(group.name) }
     val haptics = LocalHapticFeedback.current
     val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
-    val titleColor = if (proxied) Color.White else MaterialTheme.colorScheme.onSurface
-    val subColor = if (proxied) Color.White.copy(alpha = 0.78f) else MaterialTheme.colorScheme.onSurfaceVariant
+    val titleColor = MaterialTheme.colorScheme.onSurface
+    val subColor = MaterialTheme.colorScheme.onSurfaceVariant
 
     val fontScale = LocalDensity.current.fontScale.coerceIn(1f, 1.35f)
     val headerHeight = (64f * fontScale).dp
@@ -768,8 +768,8 @@ private fun PolicyGroupExpandedOverlay(
         desiredExpandedHeight = desiredExpandedHeight,
         onDismissRequest = onDismissRequest,
         onCollapsed = onCollapsed,
-        cardBackground = policyCardBackground(proxied),
-        borderBrush = policyCardBorderBrush(proxied),
+        cardBackground = policyCardBackground(),
+        borderBrush = policyCardBorderBrush(),
         collapsedCorner = SurgeRadius.policyCard,
         expandedCorner = SurgeRadius.card,
         horizontalMargin = 16.dp,
@@ -801,13 +801,13 @@ private fun PolicyGroupExpandedOverlay(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (emoji != null) {
-                        Text(emoji, fontSize = 26.sp)
+                        Text(emoji, fontSize = 24.sp)
                     } else {
                         Icon(
                             groupIcon(group),
                             contentDescription = null,
-                            tint = if (proxied) Color.White else MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(26.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(24.dp),
                         )
                     }
                     Spacer(Modifier.width(10.dp))
@@ -835,7 +835,6 @@ private fun PolicyGroupExpandedOverlay(
                     ) {
                         Box {
                             PolicyHeaderCircleButton(
-                                proxied = proxied,
                                 visualSize = 32.dp,
                                 enabled = expanded,
                                 contentDescription = "策略组操作",
@@ -844,7 +843,7 @@ private fun PolicyGroupExpandedOverlay(
                                 Icon(
                                     imageVector = Icons.Rounded.MoreHoriz,
                                     contentDescription = null,
-                                    tint = if (proxied) Color.White.copy(alpha = 0.85f) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.size(17.dp),
                                 )
                             }
@@ -878,7 +877,6 @@ private fun PolicyGroupExpandedOverlay(
 
                         // Iconic Surge circular speedometer button
                         PolicyHeaderCircleButton(
-                            proxied = proxied,
                             visualSize = 34.dp,
                             enabled = expanded,
                             contentDescription = if (testing) "停止测速" else "整组测速",
@@ -890,20 +888,20 @@ private fun PolicyGroupExpandedOverlay(
                             if (testing) {
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(26.dp),
-                                    color = if (proxied) Color.White else MaterialTheme.colorScheme.primary,
+                                    color = MaterialTheme.colorScheme.primary,
                                     strokeWidth = 2.dp,
                                 )
                                 Icon(
                                     imageVector = Icons.Outlined.Stop,
                                     contentDescription = null,
-                                    tint = if (proxied) Color.White else MaterialTheme.colorScheme.primary,
+                                    tint = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier.size(13.dp),
                                 )
                             } else {
                                 Icon(
                                     imageVector = Icons.Outlined.Speed,
                                     contentDescription = null,
-                                    tint = if (proxied) Color.White.copy(alpha = 0.92f) else MaterialTheme.colorScheme.onSurface,
+                                    tint = MaterialTheme.colorScheme.onSurface,
                                     modifier = Modifier.size(18.dp),
                                 )
                             }
@@ -980,7 +978,6 @@ private fun PolicyGroupExpandedOverlay(
 
 @Composable
 private fun PolicyHeaderCircleButton(
-    proxied: Boolean,
     visualSize: Dp,
     enabled: Boolean,
     contentDescription: String,
@@ -988,16 +985,8 @@ private fun PolicyHeaderCircleButton(
     content: @Composable () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
-    val fill = if (proxied) {
-        Color.Black.copy(alpha = 0.24f)
-    } else {
-        MaterialTheme.colorScheme.surfaceContainerHigh
-    }
-    val rim = if (proxied) {
-        Color.White.copy(alpha = 0.20f)
-    } else {
-        MaterialTheme.extraColors.cardBorder
-    }
+    val fill = MaterialTheme.colorScheme.surfaceContainerHigh
+    val rim = MaterialTheme.extraColors.cardBorder
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
@@ -1042,28 +1031,18 @@ private fun PolicyMemberTile(
     onLongClick: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
-    val tileBg = when {
-        proxied && selected -> Color(0xFF0A0812).copy(alpha = 0.68f)
-        proxied -> Color(0xFF0A0812).copy(alpha = 0.28f)
-        selected -> MaterialTheme.colorScheme.primary.copy(alpha = if (dark) 0.22f else 0.14f)
-        else -> MaterialTheme.colorScheme.surfaceContainerHigh
-    }
-    val tileBorder = when {
-        proxied && selected -> BorderStroke(0.55.dp, Color.White.copy(alpha = 0.14f))
-        !proxied && selected -> BorderStroke(0.55.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.30f))
-        else -> null
-    }
-    val titleColor = when {
-        proxied && selected -> Color.White
-        proxied -> Color.White.copy(alpha = 0.90f)
-        selected -> MaterialTheme.colorScheme.primary
-        else -> MaterialTheme.colorScheme.onSurface
-    }
-    val subColor = if (proxied) {
-        Color.White.copy(alpha = if (selected) 0.66f else 0.58f)
+    val tileBg = if (selected) {
+        MaterialTheme.colorScheme.primary.copy(alpha = if (dark) 0.12f else 0.10f)
     } else {
-        MaterialTheme.colorScheme.onSurfaceVariant
+        MaterialTheme.colorScheme.surfaceContainerHigh
     }
+    val tileBorder = if (selected) {
+        BorderStroke(0.8.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.36f))
+    } else {
+        BorderStroke(0.5.dp, MaterialTheme.extraColors.cardBorder)
+    }
+    val titleColor = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+    val subColor = MaterialTheme.colorScheme.onSurfaceVariant
 
     Box(
         modifier = Modifier
@@ -1072,7 +1051,7 @@ private fun PolicyMemberTile(
             .pressScale(interaction, pressedScale = 0.965f)
             .clip(PolicyMemberShape)
             .background(tileBg)
-            .then(if (tileBorder != null) Modifier.border(tileBorder, PolicyMemberShape) else Modifier)
+            .border(tileBorder, PolicyMemberShape)
             .combinedClickable(
                 interactionSource = interaction,
                 indication = null,
@@ -1113,7 +1092,7 @@ private fun PolicyMemberTile(
                     CircularProgressIndicator(
                         modifier = Modifier.size(13.dp),
                         strokeWidth = 1.8.dp,
-                        color = if (proxied) Color.White else MaterialTheme.colorScheme.primary,
+                        color = MaterialTheme.colorScheme.primary,
                     )
                 } else if (delayMs != null) {
                     PolicyLatencyPill(delayMs = delayMs)
@@ -1123,32 +1102,22 @@ private fun PolicyMemberTile(
     }
 }
 
-/** Surge iOS solid semantic latency pill inside expanded member tiles (e.g. crisp green "133 ms"). */
+/** Restrained semantic latency tag inside expanded member tiles (≤12% tinted background). */
 @Composable
 private fun PolicyLatencyPill(delayMs: Int) {
-    val label = when {
-        delayMs == -1 -> "超时"
-        delayMs <= 0 -> "失败"
-        else -> "$delayMs ms"
-    }
-    val pillBg = when {
-        delayMs <= 0 -> Color(0xFFC9352B)
-        delayMs < 150 -> Color(0xFF28A745)
-        delayMs <= 400 -> Color(0xFFD48806)
-        else -> Color(0xFFD9532F)
-    }
+    val (label, color) = latency(delayMs)
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
             .clip(ConcordShapes.tag)
-            .background(pillBg)
+            .background(color.copy(alpha = 0.12f))
             .padding(horizontal = 6.dp, vertical = 2.dp),
     ) {
         Text(
             text = label,
-            style = MaterialTheme.typography.labelSmall,
+            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
             fontWeight = FontWeight.SemiBold,
-            color = Color.White,
+            color = color,
             maxLines = 1,
             softWrap = false,
         )
@@ -1339,14 +1308,6 @@ private fun latency(delayMs: Int?): Pair<String, Color> = when {
     delayMs < 150 -> "$delayMs ms" to MaterialTheme.colorScheme.secondary
     delayMs <= 400 -> "$delayMs ms" to MaterialTheme.colorScheme.tertiary
     else -> "$delayMs ms" to MaterialTheme.extraColors.slow
-}
-
-/** The same steps as [latency] in colours that show on purple in both themes. */
-private fun latencyDotOnPurple(delayMs: Int): Color = when {
-    delayMs <= 0 -> Color(0xFFFF6961)
-    delayMs < 150 -> SurgePalette.green
-    delayMs <= 400 -> SurgePalette.amber
-    else -> SurgePalette.coral
 }
 
 @Composable

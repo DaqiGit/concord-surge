@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import io.concordsurge.shared.model.CONTROLLER_ANY_ADDRESS
 import io.concordsurge.shared.model.CONTROLLER_LOOPBACK_ADDRESS
 import io.concordsurge.shared.model.ControllerConfig
+import io.concordsurge.shared.model.ControllerNetworkAddress
 import io.concordsurge.shared.model.DEFAULT_CONTROLLER_PORT
 import io.concordsurge.shared.model.MAX_CONTROLLER_PORT
 import io.concordsurge.shared.model.MIN_CONTROLLER_PORT
@@ -47,17 +48,57 @@ internal fun isTailscaleIp(addr: InetAddress): Boolean = when (addr) {
     else -> false
 }
 
-/** Where another device on the LAN can reach this one: tunnels lead back to Concord itself. */
-internal fun localAddresses(): List<String> = runCatching {
+/**
+ * Conservative Android interface classification: only unambiguous names are categorized,
+ * anything uncertain falls back to `"other"` so we never mislabel an interface.
+ */
+internal fun classifyNetworkInterface(interfaceName: String): String {
+    val name = interfaceName.trim().lowercase()
+    return when {
+        name.startsWith("wlan") || name.startsWith("swlan") || name.startsWith("wifi") -> "wifi"
+        name.startsWith("eth") || name.startsWith("usb") || name.startsWith("rndis") -> "ethernet"
+        name.startsWith("rmnet") || name.startsWith("v4-rmnet") || name.startsWith("ccmni") ||
+            name.startsWith("wwan") || name.startsWith("pdp") -> "cellular"
+        else -> "other"
+    }
+}
+
+private fun interfaceKindPriority(kind: String): Int = when (kind) {
+    "wifi" -> 0
+    "ethernet" -> 1
+    "other" -> 2
+    "cellular" -> 3
+    else -> 4
+}
+
+/** Candidate local IPv4 addresses with interface metadata, prioritizing Wi-Fi and Ethernet. */
+internal fun localNetworkAddresses(): List<ControllerNetworkAddress> = runCatching {
+    val seen = LinkedHashSet<String>()
     NetworkInterface.getNetworkInterfaces().asSequence()
         .filter { it.isUp && !it.isLoopback && !it.isPointToPoint && !it.name.startsWith("tun") && !it.name.startsWith("tailscale") }
-        .flatMap { it.inetAddresses.asSequence() }
-        .filterIsInstance<Inet4Address>()
-        .filterNot { it.isLinkLocalAddress || isTailscaleIp(it) }
-        .mapNotNull { it.hostAddress }
-        .distinct()
+        .flatMap { iface ->
+            val ifaceName = iface.name.orEmpty()
+            val kind = classifyNetworkInterface(ifaceName)
+            iface.inetAddresses.asSequence()
+                .filterIsInstance<Inet4Address>()
+                .filterNot { it.isLinkLocalAddress || isTailscaleIp(it) }
+                .mapNotNull { addr ->
+                    addr.hostAddress?.let { ip ->
+                        ControllerNetworkAddress(
+                            address = ip,
+                            interfaceName = ifaceName,
+                            kind = kind,
+                        )
+                    }
+                }
+        }
+        .filter { seen.add(it.address) }
+        .sortedWith(compareBy<ControllerNetworkAddress>({ interfaceKindPriority(it.kind) }, { it.interfaceName }, { it.address }))
         .toList()
 }.getOrDefault(emptyList())
+
+/** Where another device on the LAN can reach this one: tunnels lead back to Concord itself. */
+internal fun localAddresses(): List<String> = localNetworkAddresses().map { it.address }
 
 /**
  * Tailscale addresses assigned to this device, combining Concord's built-in `mesh.tailscale`

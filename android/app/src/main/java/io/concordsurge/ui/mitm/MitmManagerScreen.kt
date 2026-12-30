@@ -528,9 +528,7 @@ private fun MitmHero(trust: MitmTrustStatus) {
             Column(Modifier.padding(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 14.dp)) {
                 SurgeIconTile(
                     icon = LockSlash,
-                    color = SurgePalette.mitmStart,
-                    endColor = SurgePalette.mitmEnd,
-                    size = 52.dp,
+                    size = 48.dp,
                     shape = ConcordShapes.tile,
                 )
                 Spacer(Modifier.height(12.dp))

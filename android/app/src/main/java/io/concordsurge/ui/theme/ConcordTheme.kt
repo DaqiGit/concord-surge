@@ -28,19 +28,19 @@ import io.concordsurge.shared.model.ThemeMode
  */
 
 private val OledDark = darkColorScheme(
-    primary = Color(0xFF0A84FF),
+    primary = Color(0xFF3B88F0),
     onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFF0D2F54),
-    onPrimaryContainer = Color(0xFFD3E7FF),
-    secondary = Color(0xFF30D158),
-    onSecondary = Color(0xFF00210A),
+    primaryContainer = Color(0xFF142B47),
+    onPrimaryContainer = Color(0xFFD6E8FF),
+    secondary = Color(0xFF48BE83),
+    onSecondary = Color(0xFF002112),
     // Selection colour of tonal buttons; green stays reserved for "running/OK".
-    secondaryContainer = Color(0xFF17324F),
-    onSecondaryContainer = Color(0xFFD3E7FF),
-    tertiary = Color(0xFFFFB340),
+    secondaryContainer = Color(0xFF172C44),
+    onSecondaryContainer = Color(0xFFD6E8FF),
+    tertiary = Color(0xFFDDA75A),
     onTertiary = Color(0xFF261900),
-    tertiaryContainer = Color(0xFF3D2A08),
-    onTertiaryContainer = Color(0xFFFFE3AE),
+    tertiaryContainer = Color(0xFF352814),
+    onTertiaryContainer = Color(0xFFFFE5BC),
     background = Color(0xFF000000),
     onBackground = Color(0xFFFFFFFF),
     surface = Color(0xFF000000),
@@ -49,7 +49,7 @@ private val OledDark = darkColorScheme(
     // equal surfaceVariant would turn all text on cards into the dimmed onSurfaceVariant.
     surfaceVariant = Color(0xFF2C2C2F),
     onSurfaceVariant = Color(0xFF8E8E93),
-    surfaceTint = Color(0xFF0A84FF),
+    surfaceTint = Color(0xFF3B88F0),
     surfaceContainerLowest = Color(0xFF000001),
     surfaceContainerLow = Color(0xFF101012),
     surfaceContainer = Color(0xFF171719),
@@ -60,33 +60,33 @@ private val OledDark = darkColorScheme(
     inversePrimary = Color(0xFF6DB6FF),
     outline = Color(0xFF636366),
     outlineVariant = Color(0x14FFFFFF),
-    error = Color(0xFFFF453A),
+    error = Color(0xFFF07171),
     onError = Color(0xFFFFFFFF),
-    errorContainer = Color(0xFF4A1613),
+    errorContainer = Color(0xFF3B1A1A),
     onErrorContainer = Color(0xFFFFDAD6),
 )
 
 private val CanvasLight = lightColorScheme(
-    primary = Color(0xFF007AFF),
+    primary = Color(0xFF1463CC),
     onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFFD9EAFF),
-    onPrimaryContainer = Color(0xFF003E82),
+    primaryContainer = Color(0xFFDDEAFF),
+    onPrimaryContainer = Color(0xFF0B3A7A),
     // Darker than the green of switches, because it is mostly used for text.
-    secondary = Color(0xFF1B8038),
+    secondary = Color(0xFF217A50),
     onSecondary = Color(0xFFFFFFFF),
-    secondaryContainer = Color(0xFFDCEBFE),
-    onSecondaryContainer = Color(0xFF00458F),
-    tertiary = Color(0xFF946200),
+    secondaryContainer = Color(0xFFE0ECFC),
+    onSecondaryContainer = Color(0xFF0F4085),
+    tertiary = Color(0xFF905C14),
     onTertiary = Color(0xFFFFFFFF),
-    tertiaryContainer = Color(0xFFFCEFD0),
-    onTertiaryContainer = Color(0xFF4D3300),
+    tertiaryContainer = Color(0xFFFAEFDC),
+    onTertiaryContainer = Color(0xFF4A2F07),
     background = Color(0xFFF2F2F7),
     onBackground = Color(0xFF000000),
     surface = Color(0xFFF2F2F7),
     onSurface = Color(0xFF000000),
     surfaceVariant = Color(0xFFE5E5EB),
     onSurfaceVariant = Color(0xFF6C6C70),
-    surfaceTint = Color(0xFF007AFF),
+    surfaceTint = Color(0xFF1463CC),
     surfaceContainerLowest = Color(0xFFFFFFFE),
     surfaceContainerLow = Color(0xFFFAFAFC),
     surfaceContainer = Color(0xFFFFFFFF),
@@ -97,10 +97,10 @@ private val CanvasLight = lightColorScheme(
     inversePrimary = Color(0xFF6DB6FF),
     outline = Color(0xFF8E8E93),
     outlineVariant = Color(0x293C3C43),
-    error = Color(0xFFD70015),
+    error = Color(0xFFBF3434),
     onError = Color(0xFFFFFFFF),
-    errorContainer = Color(0xFFFFE2E0),
-    onErrorContainer = Color(0xFF68110F),
+    errorContainer = Color(0xFFFCE3E3),
+    onErrorContainer = Color(0xFF631717),
 )
 
 /** Colours Material has no role for. */
@@ -117,6 +117,10 @@ data class ExtraColors(
     val switchOff: Color,
     /** Subtle top specular border for inset cards & glass controls. */
     val cardBorder: Color,
+    /** Dedicated modal sheet backdrop, one step below surfaceContainer cards. */
+    val sheetBackground: Color,
+    /** Row separator inside grouped cards, independent of cardBorder and outlineVariant. */
+    val separator: Color,
     /** The floating tab bar and round buttons, top to bottom. */
     val glassTop: Color,
     val glassBottom: Color,
@@ -128,13 +132,15 @@ data class ExtraColors(
 )
 
 private val DarkExtras = ExtraColors(
-    violet = Color(0xFFBF7AFF),
-    slow = Color(0xFFFF8A4C),
+    violet = Color(0xFF9898DC),
+    slow = Color(0xFFE08B5A),
     segmentThumb = Color(0xFF3A3A3F),
     segmentTrack = Color(0xFF1C1C1F),
-    switchOn = Color(0xFF34C759),
+    switchOn = Color(0xFF3DAE73),
     switchOff = Color(0xFF39393D),
     cardBorder = Color(0x14FFFFFF),
+    sheetBackground = Color(0xFF101012),
+    separator = Color(0x24FFFFFF),
     glassTop = Color(0xCC2C2D33),
     glassBottom = Color(0xD618191D),
     glassEdgeTop = Color(0x66FFFFFF),
@@ -143,13 +149,15 @@ private val DarkExtras = ExtraColors(
 )
 
 private val LightExtras = ExtraColors(
-    violet = Color(0xFF7F3FC9),
-    slow = Color(0xFFB84A0E),
+    violet = Color(0xFF5959A5),
+    slow = Color(0xFFA84C1C),
     segmentThumb = Color(0xFFFFFFFF),
     segmentTrack = Color(0x1F767680),
-    switchOn = Color(0xFF34C759),
+    switchOn = Color(0xFF2E9A61),
     switchOff = Color(0xFFD6D6DB),
     cardBorder = Color(0x0D000000),
+    sheetBackground = Color(0xFFF2F2F7),
+    separator = Color(0x293C3C43),
     glassTop = Color(0xE8FFFFFF),
     glassBottom = Color(0xE0F4F4F8),
     glassEdgeTop = Color(0xFFFFFFFF),
@@ -162,25 +170,17 @@ private val LocalExtraColors = staticCompositionLocalOf { DarkExtras }
 val MaterialTheme.extraColors: ExtraColors
     @Composable get() = LocalExtraColors.current
 
-/** Fixed colours, the same in both themes: whatever lies on them is white. */
+/**
+ * Strictly restrained 5-hue semantic palette + neutral gray (see `DESIGN.md` §1 Color Restraint).
+ * Neon/candy decorative accents (`magenta`, `berry`, `coral`, pink gradients) are intentionally absent.
+ */
 object SurgePalette {
-    val amber = Color(0xFFF5A623)
-    val blue = Color(0xFF0A84FF)
-    val coral = Color(0xFFFF6B4A)
-    val berry = Color(0xFFE63B7A)
-    val green = Color(0xFF30D158)
-    val magenta = Color(0xFFD946EF)
-    val purple = Color(0xFFAF52DE)
-    val indigo = Color(0xFF5E5CE6)
-    val sky = Color(0xFF32ADE6)
+    val blue = Color(0xFF3B88F0)
+    val green = Color(0xFF48BE83)
+    val amber = Color(0xFFDDA75A)
+    val red = Color(0xFFF07171)
+    val indigo = Color(0xFF9898DC)
     val gray = Color(0xFF7C7C82)
-
-    /** Cards of the policy groups that lead through a proxy. */
-    val groupStart = Color(0xFF50309A)
-    val groupEnd = Color(0xFF38207F)
-
-    val mitmStart = Color(0xFFE24C9A)
-    val mitmEnd = Color(0xFFA838A8)
 }
 
 /** The only corner sizes in the app — aligned to iOS 26 Surge inset-grouped surfaces. */

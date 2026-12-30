@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
@@ -44,6 +45,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Cancel
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
@@ -137,15 +139,13 @@ val SurgeInsetShape = RoundedCornerShape(14.dp)
 /** Where the text of a row with a badge starts, and with it the line below the row. */
 private val BadgeTextIndent = 66.dp
 
-/** Canonical badge tints, aligned with [SurgePalette]. */
+/** Canonical semantic tints aligned with [SurgePalette]; functional icons default to [Neutral]. */
 object SurgeTints {
+    val Neutral = Color.Unspecified
     val Blue = SurgePalette.blue
     val Green = SurgePalette.green
-    val Orange = SurgePalette.amber
-    val Red = Color(0xFFFF453A)
-    val Purple = SurgePalette.purple
-    val Pink = SurgePalette.berry
-    val Teal = SurgePalette.sky
+    val Amber = SurgePalette.amber
+    val Red = SurgePalette.red
     val Indigo = SurgePalette.indigo
     val Gray = SurgePalette.gray
 }
@@ -253,11 +253,10 @@ fun SurgeBottomBar(modifier: Modifier = Modifier, content: @Composable RowScope.
 
 // ---- Cards ----
 
-/** [glow] is a soft colour in the upper left corner, for a state worth noticing. */
+/** Neutral inset-grouped card surface. No decorative colored glows (see `DESIGN.md` §1). */
 @Composable
 fun SurgeCardSurface(
     modifier: Modifier = Modifier,
-    glow: Color? = null,
     onClick: (() -> Unit)? = null,
     enabled: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
@@ -266,21 +265,11 @@ fun SurgeCardSurface(
         shape = CardShape,
         color = MaterialTheme.colorScheme.surfaceContainer,
         contentColor = MaterialTheme.colorScheme.onSurface,
-        border = BorderStroke(
-            0.6.dp,
-            glow?.copy(alpha = 0.30f) ?: MaterialTheme.extraColors.cardBorder,
-        ),
+        border = BorderStroke(0.6.dp, MaterialTheme.extraColors.cardBorder),
         modifier = modifier.fillMaxWidth(),
     ) {
         Column(
             modifier = Modifier
-                .then(
-                    if (glow == null) {
-                        Modifier
-                    } else {
-                        Modifier.background(Brush.linearGradient(listOf(glow.copy(alpha = 0.16f), glow.copy(alpha = 0.02f))))
-                    },
-                )
                 .then(if (onClick != null) Modifier.clickable(enabled = enabled, onClick = onClick) else Modifier),
             content = content,
         )
@@ -317,17 +306,26 @@ fun SurgeFootnote(text: String, modifier: Modifier = Modifier, color: Color = Ma
         modifier = modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp),
     )
 
+/** Physical-pixel-rounded 0.5dp separator thickness (always at least 1px). */
+@Composable
+fun surgeSeparatorThickness(): Dp {
+    val density = LocalDensity.current
+    return remember(density) {
+        with(density) { maxOf(1, 0.5.dp.roundToPx()).toDp() }
+    }
+}
+
 @Composable
 fun SurgeIndentedDivider(modifier: Modifier = Modifier, start: Dp = BadgeTextIndent, end: Dp = 16.dp) = HorizontalDivider(
     modifier = modifier.padding(start = start, end = end),
-    thickness = Dp.Hairline,
-    color = MaterialTheme.colorScheme.outlineVariant,
+    thickness = surgeSeparatorThickness(),
+    color = MaterialTheme.extraColors.separator,
 )
 
 // ---- Rows ----
 
 @Composable
-fun SurgeRowBadgeIcon(icon: ImageVector, tint: Color, modifier: Modifier = Modifier, size: Dp = 34.dp) =
+fun SurgeRowBadgeIcon(icon: ImageVector, tint: Color = Color.Unspecified, modifier: Modifier = Modifier, size: Dp = 34.dp) =
     SurgeIconTile(icon = icon, color = tint, modifier = modifier, size = size)
 
 /** [trailing] takes the place of the arrow. */
@@ -336,7 +334,7 @@ fun SurgeListRow(
     title: String,
     modifier: Modifier = Modifier,
     icon: ImageVector? = null,
-    tint: Color = SurgeTints.Gray,
+    tint: Color = Color.Unspecified,
     summary: String? = null,
     summaryColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
     value: String = "",
@@ -365,7 +363,14 @@ fun SurgeListRow(
         }
         if (value.isNotEmpty()) {
             Spacer(Modifier.width(12.dp))
-            Text(value, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                text = value,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 160.dp),
+            )
         }
         if (trailing != null) {
             Spacer(Modifier.width(12.dp))
@@ -409,7 +414,14 @@ fun SurgeCheckRow(
         }
         if (value.isNotEmpty()) {
             Spacer(Modifier.width(12.dp))
-            Text(value, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                text = value,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 160.dp),
+            )
         }
         Spacer(Modifier.width(12.dp))
         Box(Modifier.size(22.dp)) {
@@ -437,9 +449,9 @@ fun SurgeKeyValueRow(key: String, value: String, last: Boolean = false) {
     if (!last) SurgeIndentedDivider(start = 16.dp)
 }
 
-/** The head of a card with a badge, and room for one action. */
+/** The head of a card with a neutral badge, and room for one action. */
 @Composable
-fun SurgeCardHeader(title: String, icon: ImageVector, tint: Color, trailing: @Composable () -> Unit = {}) {
+fun SurgeCardHeader(title: String, icon: ImageVector, tint: Color = Color.Unspecified, trailing: @Composable () -> Unit = {}) {
     Row(
         modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp).padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -624,6 +636,260 @@ fun <T> SurgePillSegments(
                     )
                 }
             }
+        }
+    }
+}
+
+/** Borderless quiet action for card headers & secondary utilities (Copy, Probe, Expand). */
+@Composable
+fun SurgeQuietAction(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    icon: ImageVector? = null,
+    tint: Color = MaterialTheme.colorScheme.primary,
+    enabled: Boolean = true,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    Row(
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .pressScale(interaction, pressedScale = 0.94f)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(
+                enabled = enabled,
+                interactionSource = interaction,
+                indication = null,
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .alpha(if (enabled) 1f else 0.4f)
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (icon != null) {
+            Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(4.dp))
+        }
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.Medium,
+            color = tint,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/** Neutral tonal action tile for equal-weight inline actions (e.g. quick top-rule shortcuts). */
+@Composable
+fun SurgeTonalAction(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    accentDot: Color? = null,
+    icon: ImageVector? = null,
+    tint: Color = MaterialTheme.colorScheme.onSurface,
+    enabled: Boolean = true,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        interactionSource = interaction,
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        contentColor = tint,
+        border = BorderStroke(0.6.dp, MaterialTheme.extraColors.cardBorder),
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .pressScale(interaction, pressedScale = 0.96f)
+            .alpha(if (enabled) 1f else 0.4f),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (accentDot != null) {
+                Box(Modifier.size(7.dp).background(accentDot, CircleShape))
+                Spacer(Modifier.width(6.dp))
+            } else if (icon != null) {
+                Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(5.dp))
+            }
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/** Form single-select chip with explicit neutral surface unselected and clear highlight + check selected. */
+@Composable
+fun SurgeChoiceChip(
+    text: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    accent: Color = MaterialTheme.colorScheme.primary,
+    showCheckmark: Boolean = false,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val bg by animateColorAsState(
+        if (selected) accent.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceContainerHigh,
+        label = "choiceChipBg",
+    )
+    val fg by animateColorAsState(
+        if (selected) accent else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.84f),
+        label = "choiceChipFg",
+    )
+    val border by animateColorAsState(
+        if (selected) accent.copy(alpha = 0.55f) else MaterialTheme.extraColors.cardBorder,
+        label = "choiceChipBorder",
+    )
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .pressScale(interaction, pressedScale = 0.95f)
+            .clip(RoundedCornerShape(12.dp))
+            .selectable(
+                selected = selected,
+                interactionSource = interaction,
+                indication = null,
+                role = Role.RadioButton,
+                onClick = onClick,
+            )
+            .padding(vertical = 5.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+            modifier = Modifier
+                .heightIn(min = 38.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(bg)
+                .border(BorderStroke(if (selected) 1.dp else 0.6.dp, border), RoundedCornerShape(12.dp))
+                .padding(horizontal = 13.dp, vertical = 8.dp),
+        ) {
+            if (selected && showCheckmark) {
+                Icon(
+                    imageVector = Icons.Rounded.Check,
+                    contentDescription = null,
+                    tint = fg,
+                    modifier = Modifier.size(15.dp),
+                )
+                Spacer(Modifier.width(5.dp))
+            }
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                color = fg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/**
+ * Dedicated two-line network endpoint row (IPv4, IPv6, URL) with full non-truncating monospace value
+ * and an independent 48dp copy hit-target. Never cram long endpoints into [SurgeListRow.value].
+ */
+@Composable
+fun SurgeEndpointRow(
+    title: String,
+    endpoint: String,
+    onCopy: () -> Unit,
+    modifier: Modifier = Modifier,
+    icon: ImageVector? = null,
+    tint: Color = Color.Unspecified,
+    badge: String? = null,
+    badgeColor: Color = MaterialTheme.colorScheme.tertiary,
+    selected: Boolean = false,
+    onSelect: (() -> Unit)? = null,
+    copyDescription: String = "复制地址",
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .then(
+                if (onSelect != null) {
+                    Modifier.selectable(
+                        selected = selected,
+                        role = Role.RadioButton,
+                        onClick = onSelect,
+                    )
+                } else {
+                    Modifier
+                },
+            )
+            .padding(start = 16.dp, end = 6.dp, top = 11.dp, bottom = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (icon != null) {
+            SurgeRowBadgeIcon(icon = icon, tint = tint, size = 32.dp)
+            Spacer(Modifier.width(14.dp))
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (!badge.isNullOrBlank()) {
+                    MiniTag(text = badge, color = badgeColor)
+                }
+            }
+            Text(
+                text = endpoint,
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontFeatureSettings = "tnum",
+                    lineHeight = 18.sp,
+                ),
+                color = if (selected) {
+                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f)
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+            )
+        }
+        if (selected) {
+            Spacer(Modifier.width(6.dp))
+            Icon(
+                imageVector = Icons.Rounded.Check,
+                contentDescription = "当前配置地址",
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(19.dp),
+            )
+        }
+        IconButton(onClick = onCopy) {
+            Icon(
+                imageVector = Icons.Outlined.ContentCopy,
+                contentDescription = copyDescription,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(19.dp),
+            )
         }
     }
 }

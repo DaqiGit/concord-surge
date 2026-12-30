@@ -51,6 +51,7 @@ import io.concordsurge.ui.SurgeIndentedDivider
 import io.concordsurge.ui.SurgeInsetShape
 import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgePillSegments
+import io.concordsurge.ui.SurgeQuietAction
 import io.concordsurge.ui.SurgeSecondaryPage
 import io.concordsurge.ui.SurgeTints
 import io.concordsurge.ui.theme.extraColors
@@ -155,7 +156,7 @@ private fun OverviewTab(
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         item {
-            SurgeCardSurface(glow = statusColor) {
+            SurgeCardSurface {
                 Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         MiniTag(s.method.ifBlank { "HTTP" }, MaterialTheme.colorScheme.primary)
@@ -177,8 +178,8 @@ private fun OverviewTab(
         }
 
         item {
-            InspectorCard("请求摘要", Icons.Outlined.Http, SurgeTints.Blue, trailing = {
-                SurgePillButton("复制 URL", icon = Icons.Outlined.ContentCopy, onClick = {
+            InspectorCard("请求摘要", Icons.Outlined.Http, trailing = {
+                SurgeQuietAction("复制 URL", icon = Icons.Outlined.ContentCopy, onClick = {
                     clipboard.setText(AnnotatedString(s.url))
                     onCopied("已复制 URL")
                 })
@@ -197,7 +198,7 @@ private fun OverviewTab(
 
         detail.route?.let { route ->
             item {
-                InspectorCard("分流路由", Icons.AutoMirrored.Outlined.AltRoute, SurgeTints.Green) {
+                InspectorCard("分流路由", Icons.AutoMirrored.Outlined.AltRoute) {
                     MetaLine("命中规则", listOf(route.rule, route.rulePayload).filter { it.isNotBlank() }.joinToString(", ").ifBlank { "—" })
                     MetaLine("策略链", route.chains.asReversed().joinToString(" → ").ifBlank { "—" })
                 }
@@ -206,7 +207,7 @@ private fun OverviewTab(
 
         if (detail.actions.isNotEmpty()) {
             item {
-                InspectorCard("改写与脚本动作 (${detail.actions.size})", Icons.Outlined.AutoFixHigh, SurgeTints.Purple) {
+                InspectorCard("改写与脚本动作 (${detail.actions.size})", Icons.Outlined.AutoFixHigh) {
                     detail.actions.forEach { act ->
                         Text(
                             text = "• [${act.phase.ifBlank { act.kind }}] ${act.kind}: ${act.detail}" +
@@ -238,7 +239,7 @@ private fun HeadersAndBodyTab(
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         item {
-            InspectorCard("Headers (${headers.size})", Icons.AutoMirrored.Outlined.ListAlt, SurgeTints.Orange) {
+            InspectorCard("Headers (${headers.size})", Icons.AutoMirrored.Outlined.ListAlt) {
                 if (headers.isEmpty()) {
                     Text("无 Header", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 } else {
@@ -268,9 +269,9 @@ private fun HeadersAndBodyTab(
         }
 
         item {
-            InspectorCard("Body", Icons.Outlined.DataObject, SurgeTints.Teal, trailing = {
+            InspectorCard("Body", Icons.Outlined.DataObject, trailing = {
                 if (decodedPreview.text.isNotEmpty()) {
-                    SurgePillButton("复制正文", icon = Icons.Outlined.ContentCopy, onClick = {
+                    SurgeQuietAction("复制正文", icon = Icons.Outlined.ContentCopy, onClick = {
                         clipboard.setText(AnnotatedString(decodedPreview.text))
                         onCopied("已复制正文 (${Formatters.formatBytes(decodedPreview.text.length.toLong())})")
                     })
@@ -371,7 +372,7 @@ private fun decodeAndFormatBody(body: MitmBodyPayload?): DecodedBodyPreview {
 private fun InspectorCard(
     title: String,
     icon: ImageVector,
-    tint: Color,
+    tint: Color = Color.Unspecified,
     trailing: @Composable () -> Unit = {},
     content: @Composable () -> Unit,
 ) {

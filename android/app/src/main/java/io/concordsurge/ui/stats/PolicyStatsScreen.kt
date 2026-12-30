@@ -79,12 +79,15 @@ import io.concordsurge.ui.SurgeIndentedDivider
 import io.concordsurge.ui.SurgeInsetGroup
 import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgePillSegments
+import io.concordsurge.ui.SurgeQuietAction
 import io.concordsurge.ui.SurgeSecondaryPage
+import io.concordsurge.ui.SurgeTonalAction
 import io.concordsurge.ui.pressScale
 import io.concordsurge.ui.rules.QuickAddRuleSheet
 import io.concordsurge.ui.rules.QuickRuleTargetContext
 import io.concordsurge.ui.theme.SurgeHaptics.tick
 import io.concordsurge.ui.theme.SurgePalette
+import io.concordsurge.ui.theme.extraColors
 import kotlinx.coroutines.flow.StateFlow
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -526,8 +529,8 @@ private fun StormAlertCard(
         modifier = Modifier
             .fillMaxWidth()
             .clip(shape)
-            .background(accent.copy(alpha = if (dark) 0.14f else 0.10f))
-            .border(BorderStroke(0.75.dp, accent.copy(alpha = 0.42f)), shape)
+            .background(accent.copy(alpha = if (dark) 0.08f else 0.07f))
+            .border(BorderStroke(0.75.dp, accent.copy(alpha = 0.26f)), shape)
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -581,10 +584,13 @@ private fun StormAlertCard(
             )
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            SurgePillButton(text = "一键规则处理", filled = true, onClick = onQuickRule)
-            SurgePillButton(text = "查看请求", filled = false, onClick = onViewRejectRequests)
-            SurgePillButton(text = "建议", filled = false, onClick = onOpenGuide)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            SurgeTonalAction(text = "一键规则处理", accentDot = accent, onClick = onQuickRule)
+            SurgeQuietAction(text = "查看请求", onClick = onViewRejectRequests)
+            SurgeQuietAction(text = "建议", onClick = onOpenGuide)
         }
     }
 }
@@ -608,8 +614,8 @@ private fun DnsStormAlertCard(
         modifier = Modifier
             .fillMaxWidth()
             .clip(shape)
-            .background(accent.copy(alpha = if (dark) 0.14f else 0.10f))
-            .border(BorderStroke(0.75.dp, accent.copy(alpha = 0.42f)), shape)
+            .background(accent.copy(alpha = if (dark) 0.08f else 0.07f))
+            .border(BorderStroke(0.75.dp, accent.copy(alpha = 0.26f)), shape)
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -654,11 +660,16 @@ private fun DnsStormAlertCard(
             )
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             if (onQuickRule != null) {
-                SurgePillButton(text = "一键规则处理", filled = true, onClick = onQuickRule)
+                SurgeTonalAction(text = "一键规则处理", accentDot = accent, onClick = onQuickRule)
+                SurgeQuietAction(text = "查看 DNS 刷屏", onClick = onViewDnsTab)
+            } else {
+                SurgeTonalAction(text = "查看 DNS 刷屏", accentDot = accent, onClick = onViewDnsTab)
             }
-            SurgePillButton(text = "查看 DNS 刷屏", filled = onQuickRule == null, onClick = onViewDnsTab)
         }
     }
 }
@@ -745,7 +756,7 @@ private fun OverviewDistributionCard(
                             Modifier
                                 .weight(proxyRatio.coerceAtLeast(0.015f))
                                 .fillMaxHeight()
-                                .background(SurgePalette.purple),
+                                .background(MaterialTheme.extraColors.violet),
                         )
                     }
                     if (directRatio > 0f) {
@@ -753,7 +764,7 @@ private fun OverviewDistributionCard(
                             Modifier
                                 .weight(directRatio.coerceAtLeast(0.015f))
                                 .fillMaxHeight()
-                                .background(SurgePalette.green),
+                                .background(MaterialTheme.colorScheme.secondary),
                         )
                     }
                     if (rejectRatio > 0f) {
@@ -772,14 +783,14 @@ private fun OverviewDistributionCard(
                     label = "代理",
                     count = stats.proxyHits,
                     pct = if (stats.totalHits > 0L) proxyRatio * 100f else 0f,
-                    color = SurgePalette.purple,
+                    color = MaterialTheme.extraColors.violet,
                     modifier = Modifier.weight(1f),
                 )
                 CategoryStatTile(
                     label = "直连",
                     count = stats.directHits,
                     pct = if (stats.totalHits > 0L) directRatio * 100f else 0f,
-                    color = SurgePalette.green,
+                    color = MaterialTheme.colorScheme.secondary,
                     modifier = Modifier.weight(1f),
                 )
                 CategoryStatTile(
@@ -1331,8 +1342,8 @@ private fun rememberAppVisual(key: String?, appInfoCache: AppInfoCache): AppVisu
 @Composable
 private fun categoryColor(category: PolicyCategory): Color = when (category) {
     PolicyCategory.REJECT -> MaterialTheme.colorScheme.error
-    PolicyCategory.DIRECT -> SurgePalette.green
-    PolicyCategory.PROXY -> SurgePalette.purple
+    PolicyCategory.DIRECT -> MaterialTheme.colorScheme.secondary
+    PolicyCategory.PROXY -> MaterialTheme.extraColors.violet
 }
 
 private fun aggregateTargets(items: List<HitTargetItem>): List<HitTargetItem> {
