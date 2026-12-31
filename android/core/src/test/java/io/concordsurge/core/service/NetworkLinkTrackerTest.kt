@@ -88,4 +88,57 @@ class NetworkLinkTrackerTest {
         assertEquals(listOf("9.9.9.9:53"), switched!!.dnsServers)
         assertTrue(switched.interfaceChanged)
     }
+
+    @Test
+    fun hasMeaningfulIpChangeIgnoresIpv6AdditionsAndOverlappingPrivacyRotations() {
+        val v4 = "192.168.1.10"
+        val v4New = "192.168.1.99"
+        val v6a = "240e:3b0:1::a"
+        val v6b = "240e:3b0:1::b"
+        val v6c = "240e:3b0:2::c"
+
+        // Adding IPv6 alongside existing IPv4 -> NOT a switch.
+        assertFalse(NetworkLinkTracker.hasMeaningfulIpChange(setOf(v4), setOf(v4, v6a)))
+        // Adding a second IPv6 temporary/privacy address -> NOT a switch.
+        assertFalse(NetworkLinkTracker.hasMeaningfulIpChange(setOf(v4, v6a), setOf(v4, v6a, v6b)))
+        // Retiring old privacy IPv6 while another previous IPv6 survives -> NOT a switch.
+        assertFalse(NetworkLinkTracker.hasMeaningfulIpChange(setOf(v4, v6a, v6b), setOf(v4, v6b)))
+        // Adding IPv4 alongside existing IPv6 -> NOT a switch.
+        assertFalse(NetworkLinkTracker.hasMeaningfulIpChange(setOf(v6a), setOf(v4, v6a)))
+
+        // Replacing IPv4 -> IS a switch.
+        assertTrue(NetworkLinkTracker.hasMeaningfulIpChange(setOf(v4, v6a), setOf(v4New, v6a)))
+        // Losing IPv4 completely -> IS a switch.
+        assertTrue(NetworkLinkTracker.hasMeaningfulIpChange(setOf(v4, v6a), setOf(v6a)))
+        // All previous IPv6 addresses vanished (prefix rotated to completely new address) -> IS a switch.
+        assertTrue(NetworkLinkTracker.hasMeaningfulIpChange(setOf(v4, v6b), setOf(v4, v6c)))
+        // All previous IPv6 addresses dropped completely -> IS a switch.
+        assertTrue(NetworkLinkTracker.hasMeaningfulIpChange(setOf(v4, v6b), setOf(v4)))
+    }
+
+    @Test
+    fun sameNetworkIpv6ChurnDoesNotTriggerInterfaceChangedWhilePrefixLossDoes() {
+        val tracker = NetworkLinkTracker<String>()
+        val dns = listOf("223.5.5.5:53")
+        val dns2 = listOf("119.29.29.29:53")
+
+        tracker.onBestNetworkChanged("wifi", dns, setOf("192.168.1.10"))
+
+        // 1. SLAAC adds first IPv6 -> no-op (same DNS, non-meaningful IP add).
+        assertNull(tracker.onLinkPropertiesChanged("wifi", dns, setOf("192.168.1.10", "240e::1")))
+
+        // 2. Privacy extension adds second IPv6 -> still no-op.
+        assertNull(tracker.onLinkPropertiesChanged("wifi", dns, setOf("192.168.1.10", "240e::1", "240e::2")))
+
+        // 3. Old privacy IPv6 expires while 240e::2 remains, plus DNS changes -> DNS-only update, interfaceChanged=false!
+        val dnsOnly = tracker.onLinkPropertiesChanged("wifi", dns2, setOf("192.168.1.10", "240e::2"))
+        assertNotNull(dnsOnly)
+        assertEquals(dns2, dnsOnly!!.dnsServers)
+        assertFalse(dnsOnly.interfaceChanged)
+
+        // 4. All previous IPv6 addresses disappear (240e::2 gone, replaced by 240e::99) -> interfaceChanged=true!
+        val prefixRotated = tracker.onLinkPropertiesChanged("wifi", dns2, setOf("192.168.1.10", "240e::99"))
+        assertNotNull(prefixRotated)
+        assertTrue(prefixRotated!!.interfaceChanged)
+    }
 }

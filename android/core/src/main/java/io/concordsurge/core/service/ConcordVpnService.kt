@@ -463,7 +463,7 @@ class ConcordVpnService : VpnService() {
                 ?.let { NetworkLinkTracker.extractRoutableDnsServers(it.dnsServers) }
                 ?.takeIf { it.isNotEmpty() }
         }
-        CoreRuntime.updateNetworkAsync(dnsServers = dns, interfaceChanged = true)
+        CoreRuntime.triggerWakeRecoveryAsync(dnsServers = dns)
     }
 
     private fun registerScreenReceiver() {
