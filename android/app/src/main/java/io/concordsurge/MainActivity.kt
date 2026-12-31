@@ -630,24 +630,6 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                                         onResetHomeCardLayout = viewModel::resetHomeCardLayout,
                                     )
 
-                                    AppTab.CONFIGURE -> ConfigureScreen(
-                                        state = state,
-                                        onOpenProfilesManager = viewModel::openProfilesManager,
-                                        onOpenEditor = viewModel::openYamlEditor,
-                                        onImportYaml = ::pickYamlFile,
-                                        onOpenProxyConfig = viewModel::openProxyConfig,
-                                        onOpenRulesManager = viewModel::openRulesManager,
-                                        onOpenProviders = viewModel::openProviders,
-                                        onOpenPerAppProxy = viewModel::openPerAppProxy,
-                                        onOpenMitmManager = viewModel::openMitmManager,
-                                        onOpenModulesManager = viewModel::openModulesManager,
-                                        onToggleLocalProxy = viewModel::toggleLocalProxy,
-                                        onSetLocalPort = viewModel::setLocalPort,
-                                    )
-
-                                    // Opens as pages of their own, see MainViewModel.selectTab.
-                                    AppTab.REQUESTS, AppTab.DNS -> Unit
-
                                     AppTab.PROXIES -> ProxiesScreen(
                                         state = state,
                                         policyStats = viewModel.policyStats,
@@ -675,6 +657,24 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                                         onOpenLinkImport = viewModel::openLinkImportDialog,
                                         onToast = viewModel::showToast,
                                     )
+
+                                    AppTab.CONFIGURE -> ConfigureScreen(
+                                        state = state,
+                                        onOpenProfilesManager = viewModel::openProfilesManager,
+                                        onOpenEditor = viewModel::openYamlEditor,
+                                        onImportYaml = ::pickYamlFile,
+                                        onOpenProxyConfig = viewModel::openProxyConfig,
+                                        onOpenRulesManager = viewModel::openRulesManager,
+                                        onOpenProviders = viewModel::openProviders,
+                                        onOpenPerAppProxy = viewModel::openPerAppProxy,
+                                        onOpenMitmManager = viewModel::openMitmManager,
+                                        onOpenModulesManager = viewModel::openModulesManager,
+                                        onToggleLocalProxy = viewModel::toggleLocalProxy,
+                                        onSetLocalPort = viewModel::setLocalPort,
+                                    )
+
+                                    // Opens as pages of their own, see MainViewModel.selectTab.
+                                    AppTab.REQUESTS, AppTab.DNS -> Unit
 
                                     AppTab.MORE -> MoreScreen(
                                         state = state,
@@ -793,9 +793,9 @@ private fun <T : Any> keepLast(value: T?, key: Any?): T? {
     return value ?: last.value
 }
 
-private val DockTabs: List<Pair<AppTab, SurgeTab>> = listOf(
+internal val DockTabs: List<Pair<AppTab, SurgeTab>> = listOf(
     AppTab.DASHBOARD to SurgeTab(AppTab.DASHBOARD.label, Icons.Outlined.Home, Icons.Rounded.Home),
-    AppTab.CONFIGURE to SurgeTab(AppTab.CONFIGURE.label, Icons.Outlined.Tune, Icons.Rounded.Tune),
     AppTab.PROXIES to SurgeTab(AppTab.PROXIES.label, Icons.Outlined.Route, Icons.Rounded.Route),
+    AppTab.CONFIGURE to SurgeTab(AppTab.CONFIGURE.label, Icons.Outlined.Tune, Icons.Rounded.Tune),
     AppTab.MORE to SurgeTab(AppTab.MORE.label, Icons.Outlined.MoreHoriz, Icons.Rounded.MoreHoriz),
 )

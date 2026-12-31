@@ -176,7 +176,7 @@ fun MoreScreen(
                         SurgeGroupedRow(
                             title = "保留条数",
                             icon = Icons.Outlined.History,
-                            value = historyLimitsLabel(settings),
+                            subtitle = historyLimitsLabel(settings),
                             enabled = canEditSettings,
                             onClick = { activeSheet = MoreSheet.HISTORY },
                         )
