@@ -117,6 +117,47 @@ class ControllerHttpServerTest {
     }
 
     @Test
+    fun restNormalizesSnakeCaseTopLevelKeysAndPrefersExplicitCamelCase() {
+        val snakeQuery = request("GET", "/api/v1/connections?failed_only=true&state=closed")
+        assertEquals(200, snakeQuery.status)
+        assertEquals("list_connections", lastTool)
+        assertEquals("true", lastArgs?.text("failedOnly"))
+        assertEquals("closed", lastArgs?.text("state"))
+
+        val camelQuery = request("GET", "/api/v1/connections?failedOnly=true")
+        assertEquals(200, camelQuery.status)
+        assertEquals("true", lastArgs?.text("failedOnly"))
+
+        val bothQuerySnakeFirst = request("GET", "/api/v1/connections?failed_only=true&failedOnly=false")
+        assertEquals(200, bothQuerySnakeFirst.status)
+        assertEquals("false", lastArgs?.text("failedOnly"))
+
+        val bothQueryCamelFirst = request("GET", "/api/v1/connections?failedOnly=false&failed_only=true")
+        assertEquals(200, bothQueryCamelFirst.status)
+        assertEquals("false", lastArgs?.text("failedOnly"))
+
+        val snakeBody = request(
+            "POST",
+            "/api/v1/diagnostics/probe",
+            """{"url":"https://example.com","timeout_ms":3000,"follow_redirects":true,"headers":{"X_Custom":"1","snake_header":"2"}}""",
+        )
+        assertEquals(200, snakeBody.status)
+        assertEquals("3000", lastArgs?.text("timeoutMs"))
+        assertEquals(true, lastArgs?.flag("followRedirects"))
+        val headers = lastArgs?.objectAt("headers")!!
+        assertEquals("1", headers.text("X_Custom"))
+        assertEquals("2", headers.text("snake_header"))
+
+        val bothBody = request(
+            "POST",
+            "/api/v1/diagnostics/probe",
+            """{"url":"https://example.com","follow_redirects":true,"followRedirects":false}""",
+        )
+        assertEquals(200, bothBody.status)
+        assertEquals(false, lastArgs?.flag("followRedirects"))
+    }
+
+    @Test
     fun mcpInitializeToolsListCallNotificationAndErrors() {
         assertEquals(405, request("GET", "/mcp").status)
 

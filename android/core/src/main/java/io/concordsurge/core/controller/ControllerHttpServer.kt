@@ -266,7 +266,7 @@ internal class ControllerHttpServer(
                 extraHeaders = mapOf("Allow" to matching.joinToString { it.method }),
             )
         val arguments = if (tool.method == "GET") request.query else request.jsonBody()
-        return succeeded(runBlocking { runLogged(tool, ControllerArgs(arguments)) })
+        return succeeded(runBlocking { runLogged(tool, restArguments(arguments)) })
     }
 
     private fun serveMcp(request: HttpRequest): HttpResponse {

@@ -199,8 +199,10 @@ data class RequestRecord(
             failure != null -> true
             // A UDP flow has no other end than going idle.
             end?.reason == "timeout" -> !network.equals("udp", ignoreCase = true)
+            // After bidirectional traffic, a reset is commonly an OS-killed idle keep-alive socket (e.g. SOCK_DESTROY).
+            end?.reason == "reset" -> upload <= 0L || download <= 0L
             else -> when (end?.reason) {
-                "failed", "reset", "error" -> true
+                "failed", "error" -> true
                 else -> false
             }
         }
@@ -233,6 +235,7 @@ data class RequestRecord(
                 "error" -> "异常中断"
                 else -> "连接失败"
             }
+            end?.reason == "reset" -> "连接被重置"
             end?.reason == "core" -> "已断开"
             else -> "已完成"
         }
