@@ -17,12 +17,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.Code
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Extension
 import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.Lan
 import androidx.compose.material.icons.outlined.Numbers
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Route
+import androidx.compose.material.icons.outlined.SettingsEthernet
 import androidx.compose.material.icons.rounded.UnfoldMore
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -41,6 +43,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.concordsurge.shared.model.EngineInfo
 import io.concordsurge.shared.model.EngineListener
 import io.concordsurge.shared.model.PerAppConfig
 import io.concordsurge.shared.model.PerAppMode
@@ -112,6 +115,38 @@ internal fun extractRunningLocalPort(listeners: List<EngineListener>): String {
     return port.takeIf { it.toIntOrNull() in 1..65535 }.orEmpty()
 }
 
+internal fun subtitleLocalProxyListener(
+    localProxyRunning: Boolean,
+    listeners: List<EngineListener>,
+): EngineListener? = if (localProxyRunning) {
+    selectRunningLocalProxyListener(listeners)?.takeIf { it.address.isNotBlank() }
+} else {
+    null
+}
+
+internal fun resolveDisplayedLocalListeners(
+    engineRunning: Boolean,
+    listeners: List<EngineListener>,
+    localProxyRunning: Boolean,
+): List<EngineListener> {
+    if (!engineRunning || listeners.isEmpty()) return emptyList()
+    val subtitleListener = subtitleLocalProxyListener(localProxyRunning, listeners)
+    if (listeners.size == 1 && listeners.single() == subtitleListener) {
+        return emptyList()
+    }
+    return listeners
+}
+
+internal fun engineListenerLabel(listener: EngineListener): String =
+    listener.name.ifBlank { listener.service }
+
+internal fun resolveLocalAccessFooter(engine: EngineInfo): String? =
+    if (engine.running && engine.listeners.isEmpty() && engine.faults.isEmpty()) {
+        "核心运行中，配置没有打开本地端口"
+    } else {
+        null
+    }
+
 internal fun perAppLabel(config: PerAppConfig?): String = when (config?.mode) {
     null -> ""
     PerAppMode.ALL -> config.mode.label
@@ -172,19 +207,30 @@ fun ConfigureScreen(
     val totalModules = state.mitmModules.modules.size
     val enabledModules = state.mitmModules.modules.count { it.enabled }
 
+    val engine = state.status.engine
     val localProxyRunning = state.status.localProxy == VpnRunState.RUNNING
     val localProxyBusy = state.status.localProxy == VpnRunState.STARTING ||
         state.status.localProxy == VpnRunState.STOPPING
-    val runningAddress = extractRunningLocalAddress(state.status.engine.listeners)
+    val subtitleListener = subtitleLocalProxyListener(
+        localProxyRunning = localProxyRunning,
+        listeners = engine.listeners,
+    )
     val localProxySubtitle = when {
         state.status.localProxy == VpnRunState.STARTING -> "正在启动…"
         state.status.localProxy == VpnRunState.STOPPING -> "正在停止…"
         state.status.localProxy == VpnRunState.ERROR -> "启动失败"
-        localProxyRunning && runningAddress.isNotBlank() -> "正在监听 $runningAddress"
+        subtitleListener != null -> "正在监听 ${subtitleListener.address}"
         localProxyRunning -> "运行中"
         else -> "无需系统 VPN，供本机或局域网应用连接"
     }
-    val runningPort = extractRunningLocalPort(state.status.engine.listeners)
+    val runningPort = extractRunningLocalPort(engine.listeners)
+    val displayedListeners = resolveDisplayedLocalListeners(
+        engineRunning = engine.running,
+        listeners = engine.listeners,
+        localProxyRunning = localProxyRunning,
+    )
+    val engineFaults = engine.faults
+    val localAccessFooter = resolveLocalAccessFooter(engine)
 
     SurgeTabPage {
         LazyColumn(
@@ -267,7 +313,8 @@ fun ConfigureScreen(
             }
 
             item(key = "local_access") {
-                SurgeInsetGroup(title = "本机接入", modifier = group) {
+                val hasExtraRows = displayedListeners.isNotEmpty() || engineFaults.isNotEmpty()
+                SurgeInsetGroup(title = "本机接入", footer = localAccessFooter, modifier = group) {
                     SurgeGroupedRow(
                         title = "本地代理端口",
                         icon = Icons.Outlined.Lan,
@@ -286,9 +333,28 @@ fun ConfigureScreen(
                         icon = Icons.Outlined.Numbers,
                         value = runningPort,
                         enabled = !state.settingsBusy,
-                        divider = false,
+                        divider = hasExtraRows,
                         onClick = { portDialogOpen = true },
                     )
+                    displayedListeners.forEachIndexed { index, listener ->
+                        SurgeGroupedRow(
+                            title = engineListenerLabel(listener),
+                            icon = Icons.Outlined.SettingsEthernet,
+                            subtitle = listener.address,
+                            divider = index < displayedListeners.lastIndex || engineFaults.isNotEmpty(),
+                            onClick = null,
+                        )
+                    }
+                    engineFaults.forEachIndexed { index, fault ->
+                        SurgeGroupedRow(
+                            title = "${fault.title}：${fault.reasonText}",
+                            titleColor = MaterialTheme.colorScheme.error,
+                            icon = Icons.Outlined.ErrorOutline,
+                            iconColor = MaterialTheme.colorScheme.error,
+                            divider = index < engineFaults.lastIndex,
+                            onClick = null,
+                        )
+                    }
                 }
             }
         }

@@ -9,6 +9,8 @@ import io.concordsurge.shared.model.ControllerNetworkAddress
 import io.concordsurge.shared.model.ControllerState
 import io.concordsurge.shared.model.ControllerStatus
 import io.concordsurge.shared.model.CoreSettings
+import io.concordsurge.shared.model.EngineFault
+import io.concordsurge.shared.model.EngineInfo
 import io.concordsurge.shared.model.EngineListener
 import io.concordsurge.shared.model.MemoryBudget
 import io.concordsurge.shared.model.PerAppConfig
@@ -184,6 +186,85 @@ class SurgePagesTest {
         assertEquals("1080", extractRunningLocalPort(socksOnly))
 
         assertEquals("", extractRunningLocalPort(listOf(EngineListener("mixed", "127.0.0.1:0"))))
+    }
+
+    @Test
+    fun resolveDisplayedLocalListenersAvoidsDuplicateAndKeepsNonSubtitleEntries() {
+        val mixed = EngineListener("mixed", "127.0.0.1:7890")
+        val socks = EngineListener("socks", "[fd7a:115c:a1e0::52b:c41]:1080")
+        val dns = EngineListener("dns", "127.0.0.1:5353")
+        val named = EngineListener("listener", "[::]:8443", name = "corp-in")
+
+        // 未运行
+        assertEquals(
+            emptyList<EngineListener>(),
+            resolveDisplayedLocalListeners(engineRunning = false, listeners = listOf(mixed), localProxyRunning = true),
+        )
+        assertEquals(
+            emptyList<EngineListener>(),
+            resolveDisplayedLocalListeners(engineRunning = false, listeners = listOf(mixed, socks), localProxyRunning = false),
+        )
+
+        // 空列表
+        assertEquals(
+            emptyList<EngineListener>(),
+            resolveDisplayedLocalListeners(engineRunning = true, listeners = emptyList(), localProxyRunning = true),
+        )
+        assertEquals(
+            emptyList<EngineListener>(),
+            resolveDisplayedLocalListeners(engineRunning = true, listeners = emptyList(), localProxyRunning = false),
+        )
+
+        // 仅一个且已显示（副标题已显示正在监听该地址）
+        assertEquals(
+            emptyList<EngineListener>(),
+            resolveDisplayedLocalListeners(engineRunning = true, listeners = listOf(mixed), localProxyRunning = true),
+        )
+        assertEquals(
+            emptyList<EngineListener>(),
+            resolveDisplayedLocalListeners(engineRunning = true, listeners = listOf(named), localProxyRunning = true),
+        )
+        // 仅一个但本地代理开关未开（例如仅 VPN 运行，副标题未显示监听地址）时仍应列出
+        assertEquals(
+            listOf(mixed),
+            resolveDisplayedLocalListeners(engineRunning = true, listeners = listOf(mixed), localProxyRunning = false),
+        )
+
+        // 多个
+        val multiple = listOf(mixed, socks, dns)
+        assertEquals(
+            multiple,
+            resolveDisplayedLocalListeners(engineRunning = true, listeners = multiple, localProxyRunning = true),
+        )
+        assertEquals(
+            multiple,
+            resolveDisplayedLocalListeners(engineRunning = true, listeners = multiple, localProxyRunning = false),
+        )
+
+        // 只有 dns（副标题不会把 dns 当作代理端口显示）
+        assertEquals(
+            listOf(dns),
+            resolveDisplayedLocalListeners(engineRunning = true, listeners = listOf(dns), localProxyRunning = true),
+        )
+        assertEquals(
+            listOf(dns),
+            resolveDisplayedLocalListeners(engineRunning = true, listeners = listOf(dns), localProxyRunning = false),
+        )
+
+        assertEquals("mixed", engineListenerLabel(mixed))
+        assertEquals("corp-in", engineListenerLabel(named))
+
+        assertEquals(
+            "核心运行中，配置没有打开本地端口",
+            resolveLocalAccessFooter(EngineInfo(state = "running")),
+        )
+        assertNull(resolveLocalAccessFooter(EngineInfo(state = "stopped")))
+        assertNull(resolveLocalAccessFooter(EngineInfo(state = "running", listeners = listOf(mixed))))
+        assertNull(
+            resolveLocalAccessFooter(
+                EngineInfo(state = "running", faults = listOf(EngineFault(service = "mixed", address = "127.0.0.1:7890"))),
+            ),
+        )
     }
 
     @Test
