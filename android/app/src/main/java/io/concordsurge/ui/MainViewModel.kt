@@ -727,7 +727,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             when (tab) {
                 // The memory figures are sampled by the loop that runs while this tab is shown.
                 AppTab.DASHBOARD -> inParallel(::refreshMitmState, ::refreshRules, ::refreshPolicyStatsSummary, ::refreshTailscale)
-                AppTab.CONFIGURE -> inParallel(::refreshProfiles, ::refreshSettings, ::refreshMitmState, ::refreshRules, ::refreshMitmModules)
+                AppTab.CONFIGURE -> inParallel(
+                    ::refreshProfiles,
+                    ::refreshSettings,
+                    ::refreshMitmState,
+                    ::refreshRules,
+                    ::refreshMitmModules,
+                    ::refreshProviders,
+                )
 
                 AppTab.REQUESTS, AppTab.DNS -> Unit
                 AppTab.PROXIES -> inParallel(::refreshProxies, ::refreshPolicyStatsSummary)
@@ -2021,17 +2028,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun updateHomeCardLayout(transform: (HomeCardLayout) -> HomeCardLayout) {
-        var updated: HomeCardLayout? = null
-        _uiState.update { cur ->
-            val next = transform(cur.homeCardLayout)
-            if (next == cur.homeCardLayout) {
-                cur
-            } else {
-                updated = next
-                cur.copy(homeCardLayout = next)
-            }
-        }
-        updated?.let { prefs.homeCardLayout = it }
+        updateHomeCardLayoutState(_uiState, transform)?.let { prefs.homeCardLayout = it }
     }
 
     fun setNotificationsEnabled(enabled: Boolean) {
@@ -2248,11 +2245,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearHistory() {
         viewModelScope.launch {
-            repository.clearObservabilityHistory()
-            showToast("历史记录已清空")
-            refreshRequests()
-            refreshDns()
-            _uiState.update { it.copy(pausedRequestSnapshot = emptyList(), pausedNewRequests = 0) }
+            val res = repository.clearObservabilityHistory()
+            showToast(res.message)
+            if (res.ok) {
+                refreshRequests()
+                refreshDns()
+                _uiState.update { it.copy(pausedRequestSnapshot = emptyList(), pausedNewRequests = 0) }
+            }
         }
     }
 
@@ -2382,8 +2381,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         Unit
     }
 
-    private suspend fun refreshAfterProfileChange() =
-        inParallel(::refreshProfileMeta, ::refreshProfiles, ::refreshProxies, ::refreshRules, ::refreshMitmState)
+    private suspend fun refreshAfterProfileChange() {
+        _uiState.update { it.copy(providers = null) }
+        inParallel(
+            ::refreshProfileMeta,
+            ::refreshProfiles,
+            ::refreshProxies,
+            ::refreshRules,
+            ::refreshMitmState,
+            ::refreshProviders,
+        )
+    }
 
     /** Becoming visible and getting connected happen together at a start; fetch only what's needed on screen. */
     private fun startRefresh() {
@@ -2433,6 +2441,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             add(::refreshMitmState)
                             add(::refreshRules)
                             add(::refreshMitmModules)
+                            add(::refreshProviders)
                         }
                         AppTab.PROXIES -> {
                             add(::refreshProxies)
@@ -2531,4 +2540,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
     }
+}
+
+internal inline fun updateHomeCardLayoutState(
+    stateFlow: MutableStateFlow<MainUiState>,
+    transform: (HomeCardLayout) -> HomeCardLayout,
+): HomeCardLayout? {
+    var updated: HomeCardLayout? = null
+    stateFlow.update { cur ->
+        updated = null
+        val next = transform(cur.homeCardLayout)
+        if (next == cur.homeCardLayout) {
+            cur
+        } else {
+            updated = next
+            cur.copy(homeCardLayout = next)
+        }
+    }
+    return updated
 }

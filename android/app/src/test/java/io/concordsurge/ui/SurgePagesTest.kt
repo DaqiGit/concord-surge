@@ -1,7 +1,10 @@
 package io.concordsurge.ui
 
 import androidx.compose.ui.graphics.Color
+import io.concordsurge.data.HomeCardId
+import io.concordsurge.data.HomeCardLayout
 import io.concordsurge.data.ModuleIconCache
+import io.concordsurge.data.clearObservabilityHistoryWith
 import io.concordsurge.shared.model.CONTROLLER_ANY_ADDRESS
 import io.concordsurge.shared.model.CONTROLLER_LOOPBACK_ADDRESS
 import io.concordsurge.shared.model.ControllerConfig
@@ -28,6 +31,7 @@ import io.concordsurge.ui.proxies.splitLeadingEmoji
 import io.concordsurge.ui.rules.formatRuleForDisplay
 import io.concordsurge.ui.settings.formatLocalInterfaceLabel
 import io.concordsurge.ui.settings.resolveControllerEndpoints
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -364,6 +368,57 @@ class SurgePagesTest {
         assertEquals(2, overlayDepth(OverlayScreen.NodeEditor("hk", returnTo = OverlayScreen.ProxyConfig)))
         assertEquals(2, overlayDepth(OverlayScreen.RequestDetail(1L, returnTo = OverlayScreen.Requests)))
         assertEquals(3, overlayDepth(OverlayScreen.ExchangeDetail(9L, returnTo = OverlayScreen.RequestDetail(1L, OverlayScreen.Requests))))
+    }
+
+    @Test
+    fun updateHomeCardLayoutStateResetsStaleCandidateAcrossCasRetries() {
+        val targetLayout = HomeCardLayout.Default.setVisible(HomeCardId.DNS, false)
+        val flow = MutableStateFlow(MainUiState())
+
+        // Normal change returns the new layout.
+        assertEquals(targetLayout, updateHomeCardLayoutState(flow) { targetLayout })
+        assertEquals(targetLayout, flow.value.homeCardLayout)
+
+        // No-op returns null so nothing redundant is persisted.
+        assertNull(updateHomeCardLayoutState(flow) { targetLayout })
+
+        // Simulate CAS contention: first attempt computes a new layout, then a concurrent writer
+        // lands that same layout before compareAndSet, making the retry a no-op.
+        val flowUnderContention = MutableStateFlow(MainUiState())
+        var attempts = 0
+        val resultAfterNoOpRetry = updateHomeCardLayoutState(flowUnderContention) { cur ->
+            attempts++
+            if (attempts == 1) {
+                flowUnderContention.value = flowUnderContention.value.copy(
+                    homeCardLayout = targetLayout,
+                    settingsBusy = true,
+                )
+            }
+            targetLayout
+        }
+        assertEquals(2, attempts)
+        assertNull(resultAfterNoOpRetry)
+    }
+
+    @Test
+    fun clearObservabilityHistoryReportsDisconnectedAndRemoteFailures() {
+        val disconnected = clearObservabilityHistoryWith(null)
+        assertFalse(disconnected.ok)
+        assertEquals("核心服务未连接", disconnected.message)
+
+        val failedWithDetail = clearObservabilityHistoryWith { throw IllegalStateException("Binder 已断开") }
+        assertFalse(failedWithDetail.ok)
+        assertEquals("清空历史记录失败：Binder 已断开", failedWithDetail.message)
+
+        val failedWithoutDetail = clearObservabilityHistoryWith { throw IllegalStateException("") }
+        assertFalse(failedWithoutDetail.ok)
+        assertEquals("清空历史记录失败", failedWithoutDetail.message)
+
+        var invoked = false
+        val succeeded = clearObservabilityHistoryWith { invoked = true }
+        assertTrue(invoked)
+        assertTrue(succeeded.ok)
+        assertEquals("历史记录已清空", succeeded.message)
     }
 
     private companion object {

@@ -39,6 +39,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -223,6 +224,11 @@ fun ConfigureScreen(
         localProxyRunning -> "运行中"
         else -> "无需系统 VPN，供本机或局域网应用连接"
     }
+    val localProxySubtitleColor = if (state.status.localProxy == VpnRunState.ERROR) {
+        MaterialTheme.colorScheme.error
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
     val runningPort = extractRunningLocalPort(engine.listeners)
     val displayedListeners = resolveDisplayedLocalListeners(
         engineRunning = engine.running,
@@ -319,12 +325,14 @@ fun ConfigureScreen(
                         title = "本地代理端口",
                         icon = Icons.Outlined.Lan,
                         subtitle = localProxySubtitle,
+                        subtitleColor = localProxySubtitleColor,
                         onClick = null,
                         trailing = {
                             SurgeSwitch(
                                 checked = localProxyRunning,
                                 onCheckedChange = onToggleLocalProxy,
                                 enabled = state.ipcConnected && !localProxyBusy,
+                                modifier = Modifier.semantics { contentDescription = "本地代理端口" },
                             )
                         },
                     )
@@ -332,7 +340,7 @@ fun ConfigureScreen(
                         title = "端口号",
                         icon = Icons.Outlined.Numbers,
                         value = runningPort,
-                        enabled = !state.settingsBusy,
+                        enabled = state.ipcConnected && !state.settingsBusy,
                         divider = hasExtraRows,
                         onClick = { portDialogOpen = true },
                     )
@@ -364,7 +372,7 @@ fun ConfigureScreen(
         LocalPortDialog(
             title = "设置代理端口",
             confirm = "写入配置",
-            busy = state.settingsBusy,
+            busy = state.settingsBusy || !state.ipcConnected,
             onConfirm = {
                 portDialogOpen = false
                 onSetLocalPort(it)

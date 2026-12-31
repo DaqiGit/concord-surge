@@ -915,8 +915,9 @@ class CoreRepository(private val appContext: Context) {
             .getOrElse { RpcCallResult(ok = false, errorKind = "decode", errorMessage = it.message) }
     }
 
-    suspend fun clearObservabilityHistory() = withContext(Dispatchers.IO) {
-        runCatching { service?.clearObservabilityHistory() }
+    suspend fun clearObservabilityHistory(): OperationResult = withContext(Dispatchers.IO) {
+        val svc = service
+        clearObservabilityHistoryWith(svc?.let { { it.clearObservabilityHistory() } })
     }
 
     suspend fun probeDns(domain: String, qtype: String = "A"): Result<DnsProbeResult> {
@@ -1299,4 +1300,20 @@ class CoreRepository(private val appContext: Context) {
 
     private fun JsonObject.bool(key: String): Boolean? =
         this[key]?.let { if (it is JsonNull) null else it.jsonPrimitive.booleanOrNull }
+}
+
+internal fun clearObservabilityHistoryWith(clearCall: (() -> Unit)?): OperationResult {
+    if (clearCall == null) {
+        return OperationResult(ok = false, message = "核心服务未连接")
+    }
+    return runCatching { clearCall() }.fold(
+        onSuccess = { OperationResult(ok = true, message = "历史记录已清空") },
+        onFailure = { err ->
+            val detail = err.message?.takeIf { it.isNotBlank() }
+            OperationResult(
+                ok = false,
+                message = if (detail != null) "清空历史记录失败：$detail" else "清空历史记录失败",
+            )
+        },
+    )
 }

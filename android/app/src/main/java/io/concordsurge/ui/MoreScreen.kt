@@ -140,7 +140,8 @@ fun MoreScreen(
                 item(key = "background_memory") {
                     SurgeInsetGroup(
                         title = "后台与内存",
-                        footer = "小米等系统还要在「自启动与省电策略」中允许自启动，并把省电策略设为无限制。",
+                        footer = "小米等系统还要在「自启动与省电策略」中允许自启动，并把省电策略设为无限制。" +
+                            "当前配置无法加载时，核心会改用上次成功的配置，并在首页提示。",
                         modifier = group,
                     ) {
                         SurgeGroupedRow(
@@ -183,7 +184,7 @@ fun MoreScreen(
                             title = "重置流量统计",
                             icon = Icons.Outlined.RestartAlt,
                             subtitle = "累计上传和下载从零开始",
-                            enabled = !state.settingsBusy,
+                            enabled = state.ipcConnected && !state.settingsBusy,
                             showChevron = false,
                             onClick = onResetTraffic,
                         )
@@ -193,7 +194,7 @@ fun MoreScreen(
                             icon = Icons.Outlined.DeleteSweep,
                             iconColor = MaterialTheme.colorScheme.error,
                             subtitle = "删除已结束的请求和 DNS 记录",
-                            enabled = !state.settingsBusy,
+                            enabled = state.ipcConnected && !state.settingsBusy,
                             divider = false,
                             showChevron = false,
                             onClick = { confirmClearHistory = true },

@@ -892,6 +892,7 @@ fun SurgeGroupedRow(
     iconInContainer: Boolean = false,
     leading: (@Composable () -> Unit)? = null,
     subtitle: String? = null,
+    subtitleColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
     subtitleMaxLines: Int = Int.MAX_VALUE,
     value: String = "",
     enabled: Boolean = true,
@@ -927,7 +928,7 @@ fun SurgeGroupedRow(
                     Text(
                         text = subtitle,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = subtitleColor,
                         maxLines = subtitleMaxLines,
                         overflow = TextOverflow.Ellipsis,
                     )

@@ -640,7 +640,7 @@ private fun HomeLayoutEditorSheet(
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             SurgeInsetGroup(
-                footer = "出站模式、DNS 与 Tailscale 仅在首页提供入口；隐藏后可随时在此重新显示。",
+                footer = "出站模式、释放内存、DNS 与 Tailscale 仅在首页提供入口；隐藏后可随时在此重新显示。",
             ) {
                 layout.items.forEachIndexed { index, item ->
                     HomeCardEditRow(
@@ -727,7 +727,7 @@ private fun HomeCardEditRow(
         ) {
             Icon(
                 imageVector = Icons.Outlined.ArrowUpward,
-                contentDescription = "上移",
+                contentDescription = "上移 ${item.card.label}",
                 tint = if (canMoveUp) {
                     MaterialTheme.colorScheme.onSurfaceVariant
                 } else {
@@ -743,7 +743,7 @@ private fun HomeCardEditRow(
         ) {
             Icon(
                 imageVector = Icons.Outlined.ArrowDownward,
-                contentDescription = "下移",
+                contentDescription = "下移 ${item.card.label}",
                 tint = if (canMoveDown) {
                     MaterialTheme.colorScheme.onSurfaceVariant
                 } else {
