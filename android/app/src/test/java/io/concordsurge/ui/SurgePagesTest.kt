@@ -8,7 +8,10 @@ import io.concordsurge.shared.model.ControllerConfig
 import io.concordsurge.shared.model.ControllerNetworkAddress
 import io.concordsurge.shared.model.ControllerStatus
 import io.concordsurge.shared.model.EngineListener
+import io.concordsurge.shared.model.ProfileItem
 import io.concordsurge.shared.model.ProxyGroupItem
+import io.concordsurge.shared.model.ProxyNodeItem
+import io.concordsurge.shared.model.ProxyOverview
 import io.concordsurge.shared.model.formatControllerHostForUrl
 import io.concordsurge.ui.mitm.caDisplayName
 import io.concordsurge.ui.mitm.parseModuleHexColor
@@ -155,21 +158,75 @@ class SurgePagesTest {
     }
 
     @Test
-    fun extractRunningLocalPortPrefersMixedAndIgnoresNonProxyOrStopped() {
+    fun extractRunningLocalAddressAndPortSharePreferredListenerWithoutNonProxyFallback() {
+        assertEquals("", extractRunningLocalAddress(emptyList()))
         assertEquals("", extractRunningLocalPort(emptyList()))
-        assertEquals("", extractRunningLocalPort(listOf(EngineListener("dns", "127.0.0.1:5353"))))
-        assertEquals(
-            "7890",
-            extractRunningLocalPort(
-                listOf(
-                    EngineListener("dns", "127.0.0.1:5353"),
-                    EngineListener("http", "127.0.0.1:8080"),
-                    EngineListener("mixed", "[::]:7890"),
-                ),
-            ),
+
+        val dnsOnly = listOf(EngineListener("dns", "127.0.0.1:5353"))
+        assertEquals("", extractRunningLocalAddress(dnsOnly))
+        assertEquals("", extractRunningLocalPort(dnsOnly))
+
+        val mixedWithOthers = listOf(
+            EngineListener("dns", "127.0.0.1:5353"),
+            EngineListener("http", "127.0.0.1:8080"),
+            EngineListener("mixed", "[::]:7890"),
         )
-        assertEquals("1080", extractRunningLocalPort(listOf(EngineListener("socks", "127.0.0.1:1080"))))
+        assertEquals("[::]:7890", extractRunningLocalAddress(mixedWithOthers))
+        assertEquals("7890", extractRunningLocalPort(mixedWithOthers))
+
+        val socksOnly = listOf(EngineListener("socks", "127.0.0.1:1080"))
+        assertEquals("127.0.0.1:1080", extractRunningLocalAddress(socksOnly))
+        assertEquals("1080", extractRunningLocalPort(socksOnly))
+
         assertEquals("", extractRunningLocalPort(listOf(EngineListener("mixed", "127.0.0.1:0"))))
+    }
+
+    @Test
+    fun configureProxySummaryPrefersActiveProfileOverStaleProxyOverview() {
+        val staleOverview = ProxyOverview(
+            groups = listOf(ProxyGroupItem("Proxy"), ProxyGroupItem("Hidden", hidden = true)),
+            nodes = listOf(ProxyNodeItem("OldNode")),
+        )
+        val freshProfile = ProfileItem(
+            id = "p2",
+            name = "Fresh",
+            proxyCount = 12,
+            groupCount = 4,
+            active = true,
+        )
+
+        val preferred = resolveConfigureProxySummary(
+            activeProfile = freshProfile,
+            proxyOverview = staleOverview,
+            proxiesLoaded = true,
+        )
+        assertEquals("12 节点 · 4 组", preferred.value)
+        assertNull(preferred.parseError)
+
+        val brokenProfile = freshProfile.copy(yamlParseError = "bad yaml")
+        val errored = resolveConfigureProxySummary(
+            activeProfile = brokenProfile,
+            proxyOverview = staleOverview,
+            proxiesLoaded = true,
+        )
+        assertEquals("", errored.value)
+        assertEquals("bad yaml", errored.parseError)
+
+        val fallback = resolveConfigureProxySummary(
+            activeProfile = null,
+            proxyOverview = staleOverview,
+            proxiesLoaded = true,
+        )
+        assertEquals("1 节点 · 1 组", fallback.value)
+        assertNull(fallback.parseError)
+
+        val empty = resolveConfigureProxySummary(
+            activeProfile = null,
+            proxyOverview = staleOverview,
+            proxiesLoaded = false,
+        )
+        assertEquals("", empty.value)
+        assertNull(empty.parseError)
     }
 
     private companion object {

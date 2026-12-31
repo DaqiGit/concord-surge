@@ -42,6 +42,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.concordsurge.shared.model.EngineListener
+import io.concordsurge.shared.model.ProfileItem
+import io.concordsurge.shared.model.ProxyOverview
 import io.concordsurge.shared.model.VpnRunState
 import io.concordsurge.ui.theme.ConcordShapes
 import io.concordsurge.ui.theme.LockSlash
@@ -64,13 +66,46 @@ internal fun resolveConfigureMitmStatus(
     else -> ConfigureMitmStatus.ENABLED
 }
 
+internal data class ConfigureProxySummary(
+    val value: String,
+    val parseError: String?,
+)
+
+internal fun resolveConfigureProxySummary(
+    activeProfile: ProfileItem?,
+    proxyOverview: ProxyOverview,
+    proxiesLoaded: Boolean,
+): ConfigureProxySummary {
+    val parseError = when {
+        activeProfile != null -> activeProfile.yamlParseError
+        proxiesLoaded -> proxyOverview.yamlParseError
+        else -> null
+    }
+    val value = when {
+        parseError != null -> ""
+        activeProfile != null -> "${activeProfile.proxyCount} 节点 · ${activeProfile.groupCount} 组"
+        proxiesLoaded -> {
+            val groupCount = proxyOverview.groups.count { !it.hidden }
+            "${proxyOverview.nodes.size} 节点 · $groupCount 组"
+        }
+        else -> ""
+    }
+    return ConfigureProxySummary(value = value, parseError = parseError)
+}
+
 private val LOCAL_PROXY_SERVICES = setOf("mixed", "http", "socks", "listener")
 
-internal fun extractRunningLocalPort(listeners: List<EngineListener>): String {
+internal fun selectRunningLocalProxyListener(listeners: List<EngineListener>): EngineListener? {
     val proxyListeners = listeners.filter { it.service in LOCAL_PROXY_SERVICES }
-    val preferred = proxyListeners.firstOrNull { it.service == "mixed" }
+    return proxyListeners.firstOrNull { it.service == "mixed" }
         ?: proxyListeners.firstOrNull()
-        ?: return ""
+}
+
+internal fun extractRunningLocalAddress(listeners: List<EngineListener>): String =
+    selectRunningLocalProxyListener(listeners)?.address.orEmpty()
+
+internal fun extractRunningLocalPort(listeners: List<EngineListener>): String {
+    val preferred = selectRunningLocalProxyListener(listeners) ?: return ""
     val port = preferred.address.substringAfterLast(':', "")
     return port.takeIf { it.toIntOrNull() in 1..65535 }.orEmpty()
 }
@@ -99,20 +134,13 @@ fun ConfigureScreen(
 
     val activeProfile = state.profiles.firstOrNull { it.active }
         ?: state.profiles.firstOrNull { it.id == state.activeProfileId }
-    val proxyParseError = if (state.proxiesLoaded) {
-        state.proxyOverview.yamlParseError
-    } else {
-        activeProfile?.yamlParseError
-    }
-    val proxyValue = when {
-        proxyParseError != null -> ""
-        state.proxiesLoaded -> {
-            val groupCount = state.proxyOverview.groups.count { !it.hidden }
-            "${state.proxyOverview.nodes.size} 节点 · $groupCount 组"
-        }
-        activeProfile != null -> "${activeProfile.proxyCount} 节点 · ${activeProfile.groupCount} 组"
-        else -> ""
-    }
+    val proxySummary = resolveConfigureProxySummary(
+        activeProfile = activeProfile,
+        proxyOverview = state.proxyOverview,
+        proxiesLoaded = state.proxiesLoaded,
+    )
+    val proxyParseError = proxySummary.parseError
+    val proxyValue = proxySummary.value
 
     val rulesParseError = state.rulesOverview.yamlParseError
     val providersValue = state.providers
@@ -139,15 +167,12 @@ fun ConfigureScreen(
     val localProxyRunning = state.status.localProxy == VpnRunState.RUNNING
     val localProxyBusy = state.status.localProxy == VpnRunState.STARTING ||
         state.status.localProxy == VpnRunState.STOPPING
-    val runningAddress = state.status.engine.listeners
-        .firstOrNull { it.service in LOCAL_PROXY_SERVICES }
-        ?.address
-        ?: state.status.engine.listeners.firstOrNull()?.address
+    val runningAddress = extractRunningLocalAddress(state.status.engine.listeners)
     val localProxySubtitle = when {
         state.status.localProxy == VpnRunState.STARTING -> "正在启动…"
         state.status.localProxy == VpnRunState.STOPPING -> "正在停止…"
         state.status.localProxy == VpnRunState.ERROR -> "启动失败"
-        localProxyRunning && !runningAddress.isNullOrBlank() -> "正在监听 $runningAddress"
+        localProxyRunning && runningAddress.isNotBlank() -> "正在监听 $runningAddress"
         localProxyRunning -> "运行中"
         else -> "无需系统 VPN，供本机或局域网应用连接"
     }
