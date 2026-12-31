@@ -194,6 +194,11 @@ class LosslessYamlNodeEditorTest {
         val nodes = LosslessYamlNodeEditor.extractProxyNodes(yaml)
         assertEquals(listOf("US-01", "US-01 #2"), nodes.map { it.name })
         assertTrue(nodes[0].memberGroups.containsAll(listOf("PROXY", "Auto")))
+        assertTrue(nodes[1].memberGroups.containsAll(listOf("PROXY", "Auto")))
+        val autoGroup = LosslessYamlNodeEditor.getProxyGroupEditData(yaml, "Auto")
+        assertTrue(autoGroup.found)
+        assertEquals("smart", autoGroup.type)
+        assertEquals(listOf("US-01", "US-01 #2"), autoGroup.proxies)
         assertTrue(YamlRuleEditor.listRules(yaml).any { it.startsWith("MATCH,") })
     }
 

@@ -1182,6 +1182,10 @@ class CoreRepository(private val appContext: Context) {
         decodeOpResult(runCatching { service?.setIpv6Mode(mode.name) }.getOrNull())
     }
 
+    suspend fun setSmartUrlTest(enabled: Boolean): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.setSmartUrlTest(enabled) }.getOrNull())
+    }
+
     suspend fun setThemeMode(mode: ThemeMode): OperationResult = withContext(Dispatchers.IO) {
         decodeOpResult(runCatching { service?.setThemeMode(mode.name) }.getOrNull())
     }

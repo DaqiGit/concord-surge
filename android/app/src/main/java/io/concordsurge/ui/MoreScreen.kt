@@ -23,6 +23,7 @@ import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.RocketLaunch
+import androidx.compose.material.icons.outlined.Route
 import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.TravelExplore
@@ -63,6 +64,7 @@ fun MoreScreen(
     onOpenDnsProbe: () -> Unit,
     onOpenLogs: () -> Unit,
     onSelectIpv6Mode: (Ipv6Mode) -> Unit,
+    onSetSmartUrlTest: (Boolean) -> Unit,
     onOpenControllerSettings: () -> Unit,
     onOpenVpnSettings: () -> Unit,
     onSelectMemoryBudget: (MemoryBudget) -> Unit,
@@ -120,6 +122,25 @@ fun MoreScreen(
                             value = settings?.ipv6Mode?.label.orEmpty(),
                             enabled = canEditSettings,
                             onClick = { activeSheet = MoreSheet.IPV6 },
+                        )
+                        val smartUrlTest = settings?.smartUrlTest == true
+                        SurgeGroupedRow(
+                            title = "自动测速组改用智能选路",
+                            icon = Icons.Outlined.Route,
+                            subtitle = "运行时将自动测速（url-test）策略组以智能选路执行，请求失败时自动尝试其他可用节点；不修改原配置。",
+                            enabled = canEditSettings,
+                            showChevron = false,
+                            onClick = {
+                                haptics.tick()
+                                onSetSmartUrlTest(!smartUrlTest)
+                            },
+                            trailing = {
+                                SurgeSwitch(
+                                    checked = smartUrlTest,
+                                    onCheckedChange = null,
+                                    enabled = canEditSettings,
+                                )
+                            },
                         )
                         SurgeGroupedRow(
                             title = "远程控制 (MCP / CLI)",

@@ -797,7 +797,7 @@ object LosslessYamlNodeEditor {
 
     /**
      * Wraps proxies converted from a Base64/URI subscription into a full ready-to-run Clash YAML
-     * template with `PROXY` (`select`) and `Auto` (`url-test`) groups populated.
+     * template with `PROXY` (`select`) and `Auto` (`smart`) groups populated.
      */
     fun buildProfileFromConvertedProxies(
         convertedProxies: List<LinkedHashMap<String, Any?>>,
@@ -825,7 +825,11 @@ object LosslessYamlNodeEditor {
             if (gName.equals("PROXY", ignoreCase = true) || gType.equals("select", ignoreCase = true)) {
                 proxyNames.forEach { n -> if (n !in members) members.add(n) }
                 group["proxies"] = members
-            } else if (gType.equals("url-test", ignoreCase = true) || gType.equals("fallback", ignoreCase = true)) {
+            } else if (
+                gType.equals("smart", ignoreCase = true) ||
+                gType.equals("url-test", ignoreCase = true) ||
+                gType.equals("fallback", ignoreCase = true)
+            ) {
                 val updated = proxyNames.ifEmpty { listOf("DIRECT") }
                 group["proxies"] = updated
             }

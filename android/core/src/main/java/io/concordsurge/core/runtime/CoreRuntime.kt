@@ -12,6 +12,7 @@ import io.concordsurge.core.config.ParsedProfileMetadata
 import io.concordsurge.core.config.ProfileHistoryStore
 import io.concordsurge.core.config.ProfileMetadataCache
 import io.concordsurge.core.config.ProfileStore
+import io.concordsurge.core.config.SmartGroupRuntimeRewriter
 import io.concordsurge.core.config.SubscriptionBaseStore
 import io.concordsurge.core.config.SubscriptionFetcher
 import io.concordsurge.core.config.YamlConfigEditor
@@ -1896,6 +1897,30 @@ object CoreRuntime {
         OperationResult(ok = true, message = "IPv6 已设为「${mode.label}」")
     }
 
+    suspend fun setSmartUrlTest(enabled: Boolean): OperationResult = lifecycleMutex.withLock {
+        val previous = settings().smartUrlTest
+        if (previous == enabled) {
+            return OperationResult(
+                ok = true,
+                message = if (enabled) "自动测速组已设为智能选路" else "自动测速组已恢复默认测速",
+            )
+        }
+        requireSettingsStore().update { it.copy(smartUrlTest = enabled) }
+        if (configRunning) {
+            try {
+                // Re-applies only the ephemeral runtime copy; never touches stored profile YAML or history.
+                reapplyActiveLocked(ensureReadyLocked())
+            } catch (t: Throwable) {
+                requireSettingsStore().update { it.copy(smartUrlTest = previous) }
+                throw t
+            }
+        }
+        OperationResult(
+            ok = true,
+            message = if (enabled) "已开启自动测速组改用智能选路" else "已关闭自动测速组改用智能选路",
+        )
+    }
+
     fun setHistoryLimits(maxRequests: Int, maxDns: Int): OperationResult {
         val saved = requireSettingsStore().update { it.copy(maxRequests = maxRequests, maxDns = maxDns) }
         updateCounts(observability.setLimits(saved.maxRequests, saved.maxDns))
@@ -2631,20 +2656,41 @@ object CoreRuntime {
         includeTailscale: Boolean = false,
         includeInternalProxy: Boolean = false,
         parsedRoot: Map<*, *>? = null,
+    ): String = applyRuntimeGuards(
+        yaml = yaml,
+        settings = settings(),
+        includeTailscale = includeTailscale,
+        includeInternalProxy = includeInternalProxy,
+        internalProxyPort = if (includeInternalProxy) ensureInternalHttpPort() else null,
+        parsedRoot = parsedRoot,
+    )
+
+    internal fun applyRuntimeGuards(
+        yaml: String,
+        settings: CoreSettings,
+        includeTailscale: Boolean = false,
+        includeInternalProxy: Boolean = false,
+        internalProxyPort: Int? = null,
+        parsedRoot: Map<*, *>? = null,
     ): String = try {
-        val root = parsedRoot ?: if (includeTailscale || includeInternalProxy) {
+        val root = parsedRoot ?: if (includeTailscale || includeInternalProxy || settings.smartUrlTest) {
             LosslessYamlNodeEditor.parseRootMapReadOnly(yaml)
         } else {
             null
         }
-        val memGuarded = YamlMemoryGuard.applyConservativeMitmLimits(yaml, YamlMemoryGuard.limitsFor(settings().memoryBudget))
-        val withTs = if (includeTailscale) {
-            YamlTailscaleInjector.applyOverlay(memGuarded, settings().tailscale, parsedRoot = root)
+        val memGuarded = YamlMemoryGuard.applyConservativeMitmLimits(yaml, YamlMemoryGuard.limitsFor(settings.memoryBudget))
+        val withSmart = if (settings.smartUrlTest) {
+            SmartGroupRuntimeRewriter.rewriteUrlTestToSmart(memGuarded, parsedRoot = root)
         } else {
             memGuarded
         }
-        if (includeInternalProxy) {
-            YamlInternalProxyInjector.applyOverlay(withTs, ensureInternalHttpPort(), parsedRoot = root)
+        val withTs = if (includeTailscale) {
+            YamlTailscaleInjector.applyOverlay(withSmart, settings.tailscale, parsedRoot = root)
+        } else {
+            withSmart
+        }
+        if (includeInternalProxy && internalProxyPort != null) {
+            YamlInternalProxyInjector.applyOverlay(withTs, internalProxyPort, parsedRoot = root)
         } else {
             withTs
         }
