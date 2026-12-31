@@ -177,17 +177,20 @@ class CoreIpcService : Service() {
             CoreRuntime.getMemorySnapshot()
         }
 
-        override fun queryRequestsFilteredJson(query: String?, filterMode: String?, limit: Int, offset: Int) =
-            LargeText(
+        override fun queryRequestsFilteredJson(query: String?, filterMode: String?, limit: Int, offset: Int): LargeText {
+            val (mode, excluded) = RequestFilterMode.decodeFilterSpec(filterMode)
+            return LargeText(
                 codec.encodeToString(
                     CoreRuntime.observability.queryRequestsFiltered(
                         query = query.orEmpty(),
-                        filterMode = RequestFilterMode.fromWire(filterMode),
+                        filterMode = mode,
+                        excludedModes = excluded,
                         limit = limit,
                         offset = offset,
                     ),
                 ),
             )
+        }
 
         override fun getRequestByIdJson(id: Long): String =
             CoreRuntime.observability.getRequestById(id)?.let { codec.encodeToString(it) }.orEmpty()

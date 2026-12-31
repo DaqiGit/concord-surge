@@ -51,6 +51,27 @@ enum class RequestFilterMode(val label: String) {
     companion object {
         fun fromWire(raw: String?): RequestFilterMode =
             entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: ALL
+
+        /** Wire format for `queryRequestsFilteredJson`: `"MODE"` or `"MODE!EX1,EX2"` (backward compatible). */
+        fun encodeFilterSpec(mode: RequestFilterMode, excluded: Set<RequestFilterMode> = emptySet()): String {
+            if (excluded.isEmpty()) return mode.name
+            val clean = excluded.filter { it != ALL }
+            return if (clean.isEmpty()) mode.name else "${mode.name}!${clean.joinToString(",") { it.name }}"
+        }
+
+        fun decodeFilterSpec(raw: String?): Pair<RequestFilterMode, Set<RequestFilterMode>> {
+            if (raw.isNullOrBlank()) return ALL to emptySet()
+            val bang = raw.indexOf('!')
+            if (bang < 0) return fromWire(raw) to emptySet()
+            val mode = fromWire(raw.substring(0, bang))
+            val excluded = raw.substring(bang + 1)
+                .split(',')
+                .mapNotNull { token ->
+                    entries.firstOrNull { it.name.equals(token.trim(), ignoreCase = true) && it != ALL }
+                }
+                .toSet()
+            return mode to excluded
+        }
     }
 }
 
@@ -192,6 +213,15 @@ data class RequestRecord(
     val isReject: Boolean
         get() = exitNode.startsWith("REJECT", ignoreCase = true)
 
+    val isRejectDrop: Boolean
+        get() = exitNode.equals("REJECT-DROP", ignoreCase = true)
+
+    val isDropping: Boolean
+        get() = active && isRejectDrop
+
+    val isEffectiveActive: Boolean
+        get() = active && !isDropping
+
     val isFailed: Boolean
         get() = when {
             // The rule did what it is there for; how the refused client hung up says nothing.
@@ -219,6 +249,7 @@ data class RequestRecord(
 
     val statusLabel: String
         get() = when {
+            isDropping -> "丢弃中"
             active -> "活跃中"
             isReject -> "已拒绝"
             failure != null -> when (failure.kind) {
@@ -248,8 +279,9 @@ data class RequestRecord(
 
     val displayProtocol: String
         get() = when {
-            mitm -> "HTTPS"
             network.equals("udp", ignoreCase = true) && destinationPort == 443 -> "QUIC"
+            // timing.tls measures the outbound proxy TLS; only decrypted/targetTls indicate MITM client HTTPS.
+            mitm -> if (timing?.decrypted != null || timing?.targetTls != null || destinationPort == 443) "HTTPS" else "HTTP"
             network.equals("tcp", ignoreCase = true) && destinationPort == 443 -> "HTTPS"
             network.equals("tcp", ignoreCase = true) && destinationPort == 80 -> "HTTP"
             else -> network.uppercase()

@@ -333,6 +333,7 @@ class ObservabilityStore(
     fun queryRequestsFiltered(
         query: String = "",
         filterMode: RequestFilterMode = RequestFilterMode.ALL,
+        excludedModes: Set<RequestFilterMode> = emptySet(),
         limit: Int = 100,
         offset: Int = 0,
     ): RequestPage {
@@ -348,20 +349,23 @@ class ObservabilityStore(
         val needle = query.trim().lowercase()
         val hasNeedle = needle.isNotEmpty()
         val asciiNeedle = hasNeedle && isAscii(needle)
-        val estimatedCapacity = if (filterMode == RequestFilterMode.ALL && !hasNeedle) {
+        val hasExclusions = excludedModes.isNotEmpty()
+        val estimatedCapacity = if (filterMode == RequestFilterMode.ALL && !hasExclusions && !hasNeedle) {
             activeSnapshot.size + (closedSnapshot?.size ?: 0)
         } else {
             minOf(activeSnapshot.size + (closedSnapshot?.size ?: 0), 256)
         }
         val filtered = ArrayList<RequestRecord>(estimatedCapacity)
+        var effectiveActiveCount = 0
         for (rec in activeSnapshot) {
-            if (matchesFilterMode(rec, filterMode) && (!hasNeedle || matchesRequest(rec, needle, asciiNeedle))) {
+            if (rec.isEffectiveActive) effectiveActiveCount++
+            if (matchesFilter(rec, filterMode, excludedModes) && (!hasNeedle || matchesRequest(rec, needle, asciiNeedle))) {
                 filtered.add(rec)
             }
         }
         if (closedSnapshot != null) {
             for (rec in closedSnapshot) {
-                if (matchesFilterMode(rec, filterMode) && (!hasNeedle || matchesRequest(rec, needle, asciiNeedle))) {
+                if (matchesFilter(rec, filterMode, excludedModes) && (!hasNeedle || matchesRequest(rec, needle, asciiNeedle))) {
                     filtered.add(rec)
                 }
             }
@@ -380,7 +384,7 @@ class ObservabilityStore(
         }
         return RequestPage(
             items = pageItems,
-            activeCount = activeSnapshot.size,
+            activeCount = effectiveActiveCount,
             totalCount = filtered.size,
         )
     }
@@ -468,10 +472,24 @@ class ObservabilityStore(
         statsRevision = statsRevision,
     )
 
+    private fun matchesFilter(
+        rec: RequestRecord,
+        mode: RequestFilterMode,
+        excludedModes: Set<RequestFilterMode>,
+    ): Boolean {
+        if (!matchesFilterMode(rec, mode)) return false
+        if (excludedModes.isNotEmpty()) {
+            for (ex in excludedModes) {
+                if (ex != RequestFilterMode.ALL && matchesFilterMode(rec, ex)) return false
+            }
+        }
+        return true
+    }
+
     private fun matchesFilterMode(rec: RequestRecord, mode: RequestFilterMode): Boolean =
         when (mode) {
             RequestFilterMode.ALL -> true
-            RequestFilterMode.ACTIVE -> rec.active
+            RequestFilterMode.ACTIVE -> rec.isEffectiveActive
             RequestFilterMode.PROXY -> rec.isProxy
             RequestFilterMode.DIRECT -> rec.isDirect
             RequestFilterMode.REJECT -> rec.isReject

@@ -375,4 +375,48 @@ class ObservabilityStoreTest {
         readers.forEach { it.join(10_000L) }
         assertTrue("Unexpected concurrency errors: $errors", errors.isEmpty())
     }
+
+    @Test
+    fun droppingConnectionsAreExcludedFromActiveAndExcludedModesCombine() {
+        val store = ObservabilityStore(maxRequests = 50, maxDns = 50)
+        val delta = json.parseToJsonElement(
+            """
+            {
+              "opened": [
+                {"id": 1, "start": 100, "host": "proxy.test", "chains": ["HK-01", "PROXY"], "rule": "MATCH"},
+                {"id": 2, "start": 200, "host": "direct.test", "chains": ["DIRECT"], "rule": "GEOIP"},
+                {"id": 3, "start": 300, "host": "drop.test", "chains": ["REJECT-DROP"], "rule": "DOMAIN"}
+              ]
+            }
+            """.trimIndent(),
+        ).jsonObject
+        store.applyConnectionDelta(delta)
+
+        val allPage = store.queryRequestsFiltered(filterMode = RequestFilterMode.ALL)
+        assertEquals(listOf(3L, 2L, 1L), allPage.items.map { it.id })
+        // Active count excludes active REJECT-DROP (id=3).
+        assertEquals(2, allPage.activeCount)
+
+        val activePage = store.queryRequestsFiltered(filterMode = RequestFilterMode.ACTIVE)
+        assertEquals(listOf(2L, 1L), activePage.items.map { it.id })
+        assertEquals(2, activePage.activeCount)
+
+        // REJECT filter still includes active REJECT-DROP.
+        val rejectPage = store.queryRequestsFiltered(filterMode = RequestFilterMode.REJECT)
+        assertEquals(listOf(3L), rejectPage.items.map { it.id })
+
+        // Multiple excluded modes with ALL.
+        val excludeRejectAndDirect = store.queryRequestsFiltered(
+            filterMode = RequestFilterMode.ALL,
+            excludedModes = setOf(RequestFilterMode.REJECT, RequestFilterMode.DIRECT),
+        )
+        assertEquals(listOf(1L), excludeRejectAndDirect.items.map { it.id })
+
+        // Positive ACTIVE combined with excluding DIRECT.
+        val activeExcludeDirect = store.queryRequestsFiltered(
+            filterMode = RequestFilterMode.ACTIVE,
+            excludedModes = setOf(RequestFilterMode.DIRECT),
+        )
+        assertEquals(listOf(1L), activeExcludeDirect.items.map { it.id })
+    }
 }

@@ -98,10 +98,14 @@ import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -939,29 +943,72 @@ fun SurgeEndpointRow(
 }
 
 /** One of the filters above a list; the chosen one is filled with ink. */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-fun SurgeFilterPill(text: String, selected: Boolean, onClick: () -> Unit) {
+fun SurgeFilterPill(
+    text: String,
+    selected: Boolean,
+    excluded: Boolean = false,
+    onLongClick: (() -> Unit)? = null,
+    excludeActionLabel: String? = null,
+    onClick: () -> Unit,
+) {
     val interaction = remember { MutableInteractionSource() }
     val bg by animateColorAsState(
-        if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainer,
+        when {
+            excluded -> MaterialTheme.colorScheme.error.copy(alpha = 0.12f)
+            selected -> MaterialTheme.colorScheme.primary
+            else -> MaterialTheme.colorScheme.surfaceContainer
+        },
         label = "filterPillBg",
     )
     val fg by animateColorAsState(
-        if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+        when {
+            excluded -> MaterialTheme.colorScheme.error
+            selected -> MaterialTheme.colorScheme.onPrimary
+            else -> MaterialTheme.colorScheme.onSurfaceVariant
+        },
         label = "filterPillFg",
     )
+    val touchModifier = if (onLongClick != null) {
+        Modifier.combinedClickable(
+            interactionSource = interaction,
+            indication = null,
+            role = Role.Button,
+            onClick = onClick,
+            onLongClick = onLongClick,
+        )
+    } else {
+        Modifier.selectable(
+            selected = selected,
+            interactionSource = interaction,
+            indication = null,
+            role = Role.RadioButton,
+            onClick = onClick,
+        )
+    }
     Box(
         contentAlignment = Alignment.Center,
         // The capsule is 34 dp high, the area that reacts to touch 48 dp.
         modifier = Modifier
             .pressScale(interaction, pressedScale = SurgeInteraction.ScalePill)
-            .selectable(
-                selected = selected,
-                interactionSource = interaction,
-                indication = null,
-                role = Role.RadioButton,
-                onClick = onClick,
-            )
+            .semantics {
+                when {
+                    excluded -> stateDescription = "已排除"
+                    selected -> stateDescription = "已选中"
+                }
+                if (onLongClick != null) {
+                    customActions = listOf(
+                        CustomAccessibilityAction(
+                            label = excludeActionLabel ?: if (excluded) "取消排除" else "排除",
+                        ) {
+                            onLongClick()
+                            true
+                        },
+                    )
+                }
+            }
+            .then(touchModifier)
             .padding(vertical = 7.dp),
     ) {
         Box(
@@ -976,6 +1023,7 @@ fun SurgeFilterPill(text: String, selected: Boolean, onClick: () -> Unit) {
                 text = text,
                 style = MaterialTheme.typography.labelMedium,
                 color = fg,
+                textDecoration = if (excluded) androidx.compose.ui.text.style.TextDecoration.LineThrough else null,
                 maxLines = 1,
             )
         }

@@ -884,11 +884,13 @@ class CoreRepository(private val appContext: Context) {
     suspend fun queryRequestsFiltered(
         query: String = "",
         filterMode: RequestFilterMode = RequestFilterMode.ALL,
+        excludedModes: Set<RequestFilterMode> = emptySet(),
         limit: Int = 200,
         offset: Int = 0,
     ): RequestPage = withContext(Dispatchers.IO) {
+        val filterSpec = RequestFilterMode.encodeFilterSpec(filterMode, excludedModes)
         val raw = runCatching {
-            service?.queryRequestsFilteredJson(query, filterMode.name, limit, offset)?.value
+            service?.queryRequestsFilteredJson(query, filterSpec, limit, offset)?.value
         }.getOrNull() ?: return@withContext RequestPage()
         runCatching { codec.decodeFromString<RequestPage>(raw) }.getOrDefault(RequestPage())
     }

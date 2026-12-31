@@ -296,6 +296,8 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                             mitmEnabled = state.mitmConfig.enable || state.status.mitmCapture,
                             onQueryChange = viewModel::updateRequestQuery,
                             onFilterModeChange = viewModel::updateRequestFilterMode,
+                            onFilterExcludeToggle = viewModel::toggleRequestFilterExcluded,
+                            onClearFilters = viewModel::clearRequestFilters,
                             onTogglePause = viewModel::toggleRequestsPaused,
                             onClearHistory = viewModel::clearHistory,
                             onSelectRequest = viewModel::openRequestDetail,
