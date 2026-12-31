@@ -93,6 +93,7 @@ import io.concordsurge.shared.model.VpnRunState
 import io.concordsurge.shared.model.WarningLevel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -155,6 +156,8 @@ object CoreRuntime {
     private val networkUpdateDispatcher = NetworkUpdateDispatcher(scope) { dnsServers, interfaceChanged ->
         sendNetworkUpdate(dnsServers, interfaceChanged)
     }
+    private val wakeRecoveryLock = Any()
+    private var wakeRecoveryJob: Job? = null
     private val rpcReconnectCoordinator = RpcReconnectCoordinator(
         scope = scope,
         shouldReconnect = {
@@ -1736,6 +1739,7 @@ object CoreRuntime {
     }
 
     suspend fun detachTun(): CoreStatus = lifecycleMutex.withLock {
+        cancelWakeRecovery()
         if (_status.value.state == VpnRunState.STOPPED) return@withLock statusSnapshot()
         _status.update { it.copy(state = VpnRunState.STOPPING) }
         val client = rpc?.takeIf { it.isOpen() && initialized }
@@ -2073,7 +2077,70 @@ object CoreRuntime {
     }
 
     fun updateNetworkAsync(dnsServers: List<String>?, interfaceChanged: Boolean) {
+        if (interfaceChanged) {
+            cancelWakeRecovery()
+        }
         networkUpdateDispatcher.enqueue(dnsServers, interfaceChanged)
+    }
+
+    /**
+     * Gentle screen-wake / Doze-exit recovery: calls `network.reset`, probes up to 3 active proxy
+     * nodes, and escalates to full `network.update(interfaceChanged = true)` only if `network.reset`
+     * fails or all probed nodes fail twice. Cancelled immediately on any real network switch.
+     */
+    fun triggerWakeRecoveryAsync(dnsServers: List<String>?) {
+        synchronized(wakeRecoveryLock) {
+            wakeRecoveryJob?.cancel()
+            wakeRecoveryJob = scope.launch {
+                val client = runningRpcOrNull() ?: return@launch
+                WakeRecoveryCoordinator.recover(
+                    dnsServers = dnsServers,
+                    resetNetwork = {
+                        client.call("network.reset", JsonObject(emptyMap()), READ_RPC_TIMEOUT_MS)
+                    },
+                    syncDnsOnly = { dns ->
+                        networkUpdateDispatcher.enqueue(dns, interfaceChanged = false)
+                    },
+                    triggerFullReset = { dns ->
+                        networkUpdateDispatcher.enqueue(dns, interfaceChanged = true)
+                    },
+                    activeRecords = { observability.activeRecords() },
+                    probeProxy = { proxyName ->
+                        val params = buildJsonObject {
+                            put("proxy", proxyName)
+                            put("url", WakeRecoveryCoordinator.PROBE_URL)
+                            put("timeout", WakeRecoveryCoordinator.PROBE_TIMEOUT_MS)
+                        }
+                        val reply = client.call(
+                            "delay.test",
+                            params,
+                            timeoutMs = WakeRecoveryCoordinator.PROBE_TIMEOUT_MS + 2_000L,
+                        ).jsonObject
+                        val delayVal = reply["value"]?.jsonPrimitive?.intOrNull ?: -2
+                        delayVal > 0
+                    },
+                    closeConnectionsBatch = { batch ->
+                        client.call(
+                            "connection.close",
+                            buildJsonObject {
+                                put("ids", buildJsonArray { batch.forEach { add(JsonPrimitive(it)) } })
+                            },
+                            READ_RPC_TIMEOUT_MS,
+                        )
+                    },
+                    onWarning = { msg, err ->
+                        Log.w(TAG, "$msg: ${err.javaClass.simpleName}")
+                    },
+                )
+            }
+        }
+    }
+
+    private fun cancelWakeRecovery() {
+        synchronized(wakeRecoveryLock) {
+            wakeRecoveryJob?.cancel()
+            wakeRecoveryJob = null
+        }
     }
 
     private suspend fun sendNetworkUpdate(dnsServers: List<String>?, interfaceChanged: Boolean) {
