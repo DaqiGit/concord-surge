@@ -80,6 +80,28 @@ import io.concordsurge.ui.theme.SurgeHaptics.longPress
 import io.concordsurge.ui.theme.SurgeHaptics.tick
 import io.concordsurge.ui.theme.surgeDisclosureClip
 
+internal data class RequestFilterState(
+    val mode: RequestFilterMode = RequestFilterMode.ALL,
+    val excluded: Set<RequestFilterMode> = emptySet(),
+)
+
+internal fun applyFilterClick(state: RequestFilterState, clicked: RequestFilterMode): RequestFilterState {
+    if (clicked != RequestFilterMode.ALL && clicked in state.excluded) {
+        return state.copy(excluded = state.excluded - clicked)
+    }
+    return state.copy(mode = clicked)
+}
+
+internal fun applyFilterLongPress(state: RequestFilterState, target: RequestFilterMode): RequestFilterState {
+    if (target == RequestFilterMode.ALL) return state
+    return if (target in state.excluded) {
+        state.copy(excluded = state.excluded - target)
+    } else {
+        val nextMode = if (state.mode == target) RequestFilterMode.ALL else state.mode
+        state.copy(mode = nextMode, excluded = state.excluded + target)
+    }
+}
+
 /**
  * Recent requests as a dense flat list on the canvas: host and time, then route and traffic, then
  * protocol and duration. A finished request has no colour; one in flight or broken says so.
@@ -92,6 +114,11 @@ fun RequestsScreen(
     mitmEnabled: Boolean,
     onQueryChange: (String) -> Unit,
     onFilterModeChange: (RequestFilterMode) -> Unit,
+    onFilterExcludeToggle: (RequestFilterMode) -> Unit = {},
+    onClearFilters: () -> Unit = {
+        onQueryChange("")
+        onFilterModeChange(RequestFilterMode.ALL)
+    },
     onTogglePause: () -> Unit,
     onClearHistory: () -> Unit,
     onSelectRequest: (RequestRecord) -> Unit,
@@ -165,11 +192,24 @@ fun RequestsScreen(
             }
 
             ChipRow(Modifier.padding(bottom = 4.dp)) {
+                val haptics = LocalHapticFeedback.current
                 RequestFilterMode.entries.forEach { mode ->
                     val active = state.requestsPage.activeCount
+                    val excluded = mode in state.requestExcludedModes
+                    val canExclude = mode != RequestFilterMode.ALL
                     SurgeFilterPill(
                         text = if (mode == RequestFilterMode.ACTIVE && active > 0) "${mode.label} $active" else mode.label,
-                        selected = state.requestFilterMode == mode,
+                        selected = !excluded && state.requestFilterMode == mode,
+                        excluded = excluded,
+                        onLongClick = if (canExclude) {
+                            {
+                                haptics.longPress()
+                                onFilterExcludeToggle(mode)
+                            }
+                        } else {
+                            null
+                        },
+                        excludeActionLabel = if (excluded) "取消排除${mode.label}" else "排除${mode.label}",
                         onClick = { onFilterModeChange(mode) },
                     )
                 }
@@ -215,7 +255,9 @@ fun RequestsScreen(
 
             SurgeIndentedDivider(start = 0.dp, end = 0.dp)
 
-            val filtered = state.requestQuery.isNotBlank() || state.requestFilterMode != RequestFilterMode.ALL
+            val filtered = state.requestQuery.isNotBlank() ||
+                state.requestFilterMode != RequestFilterMode.ALL ||
+                state.requestExcludedModes.isNotEmpty()
             if (displayedItems.isEmpty()) {
                 if (filtered) {
                     EmptyState(
@@ -223,10 +265,7 @@ fun RequestsScreen(
                         summary = "换一个搜索词或筛选条件",
                         icon = Icons.Outlined.SearchOff,
                         action = {
-                            SurgePillButton("清除筛选", onClick = {
-                                onQueryChange("")
-                                onFilterModeChange(RequestFilterMode.ALL)
-                            })
+                            SurgePillButton("清除筛选", onClick = onClearFilters)
                         },
                     )
                 } else {
@@ -321,10 +360,11 @@ private fun SurgeFlatRequestRow(
     onQuickRule: () -> Unit,
 ) {
     val haptics = LocalHapticFeedback.current
-    // Only what is not the normal course of things gets a word and a colour: in flight, or broken.
+    // Only what is not the normal course of things gets a word and a colour: in flight, dropping, or broken.
     val state: Pair<String, Color>? = when {
+        record.isDropping -> "丢弃中" to MaterialTheme.colorScheme.tertiary
         record.isFailed -> "失败" to MaterialTheme.colorScheme.error
-        record.isReject -> "拒绝" to MaterialTheme.colorScheme.error
+        record.isReject -> "已拒绝" to MaterialTheme.colorScheme.error
         record.active -> "活跃" to MaterialTheme.colorScheme.secondary
         else -> null
     }

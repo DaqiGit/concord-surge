@@ -114,7 +114,11 @@ fun RequestDetailScreen(
 
     val totalDurationText = remember(record) {
         val elapsed = record.durationMs(System.currentTimeMillis())?.let(Formatters::formatElapsedMs)
-        if (record.active) "活跃中 (${elapsed ?: "—"})" else elapsed ?: "—"
+        when {
+            record.isDropping -> "丢弃中 (${elapsed ?: "—"})"
+            record.active -> "活跃中 (${elapsed ?: "—"})"
+            else -> elapsed ?: "—"
+        }
     }
 
     val dnsEmptyExplanation = if (record.isFakeIp) {
@@ -145,6 +149,7 @@ fun RequestDetailScreen(
             item {
                 // Finished is the normal end of a request and stays neutral; only live and failed are coloured.
                 val statusColor = when {
+                    record.isDropping -> MaterialTheme.colorScheme.tertiary
                     record.isFailed || record.isReject -> MaterialTheme.colorScheme.error
                     record.active -> MaterialTheme.colorScheme.secondary
                     else -> MaterialTheme.colorScheme.onSurfaceVariant

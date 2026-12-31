@@ -211,6 +211,7 @@ data class MainUiState(
     val requestsPage: RequestPage = RequestPage(),
     val requestQuery: String = "",
     val requestFilterMode: RequestFilterMode = RequestFilterMode.ALL,
+    val requestExcludedModes: Set<RequestFilterMode> = emptySet(),
     val requestsPaused: Boolean = false,
     val pausedRequestSnapshot: List<RequestRecord> = emptyList(),
     val pausedNewRequests: Int = 0,
@@ -2200,7 +2201,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateRequestFilterMode(mode: RequestFilterMode) {
-        _uiState.update { it.copy(requestFilterMode = mode) }
+        _uiState.update { cur ->
+            val next = io.concordsurge.ui.requests.applyFilterClick(
+                io.concordsurge.ui.requests.RequestFilterState(cur.requestFilterMode, cur.requestExcludedModes),
+                mode,
+            )
+            cur.copy(requestFilterMode = next.mode, requestExcludedModes = next.excluded)
+        }
+        requestSearchController.submit(immediate = true) {
+            refreshRequests()
+            if (_uiState.value.requestsPaused) {
+                _uiState.update { it.copy(pausedRequestSnapshot = it.requestsPage.items) }
+            }
+        }
+    }
+
+    fun toggleRequestFilterExcluded(mode: RequestFilterMode) {
+        _uiState.update { cur ->
+            val next = io.concordsurge.ui.requests.applyFilterLongPress(
+                io.concordsurge.ui.requests.RequestFilterState(cur.requestFilterMode, cur.requestExcludedModes),
+                mode,
+            )
+            cur.copy(requestFilterMode = next.mode, requestExcludedModes = next.excluded)
+        }
+        requestSearchController.submit(immediate = true) {
+            refreshRequests()
+            if (_uiState.value.requestsPaused) {
+                _uiState.update { it.copy(pausedRequestSnapshot = it.requestsPage.items) }
+            }
+        }
+    }
+
+    fun clearRequestFilters() {
+        _uiState.update {
+            it.copy(
+                requestQuery = "",
+                requestFilterMode = RequestFilterMode.ALL,
+                requestExcludedModes = emptySet(),
+            )
+        }
         requestSearchController.submit(immediate = true) {
             refreshRequests()
             if (_uiState.value.requestsPaused) {
@@ -2528,13 +2567,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val state = _uiState.value
         val expectedQuery = state.requestQuery
         val expectedMode = state.requestFilterMode
+        val expectedExcluded = state.requestExcludedModes
         val page = repository.queryRequestsFiltered(
             query = expectedQuery,
             filterMode = expectedMode,
+            excludedModes = expectedExcluded,
             limit = 200,
         )
         _uiState.update { cur ->
-            if (cur.requestQuery != expectedQuery || cur.requestFilterMode != expectedMode) {
+            if (cur.requestQuery != expectedQuery ||
+                cur.requestFilterMode != expectedMode ||
+                cur.requestExcludedModes != expectedExcluded
+            ) {
                 cur
             } else {
                 cur.copy(requestsPage = page)

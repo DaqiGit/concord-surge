@@ -75,4 +75,82 @@ class RequestRecordTest {
         )
         assertTrue(withFailure.isFailed)
     }
+
+    @Test
+    fun displayProtocolDistinguishesPlainHttpMitmFromHttps() {
+        val httpMitmPort80 = RequestRecord(
+            id = 1,
+            startMs = 100,
+            network = "tcp",
+            destinationPort = 80,
+            mitm = true,
+            timing = ConnectionTiming(accepted = 100, tls = 120),
+        )
+        assertEquals("HTTP", httpMitmPort80.displayProtocol)
+
+        val httpMitmPort8080 = httpMitmPort80.copy(destinationPort = 8080)
+        assertEquals("HTTP", httpMitmPort8080.displayProtocol)
+
+        val httpsMitmPort8443Decrypted = httpMitmPort80.copy(
+            destinationPort = 8443,
+            timing = ConnectionTiming(accepted = 100, tls = 120, decrypted = 140),
+        )
+        assertEquals("HTTPS", httpsMitmPort8443Decrypted.displayProtocol)
+
+        val httpsMitmPort8443TargetTls = httpMitmPort80.copy(
+            destinationPort = 8443,
+            timing = ConnectionTiming(accepted = 100, targetTls = 135),
+        )
+        assertEquals("HTTPS", httpsMitmPort8443TargetTls.displayProtocol)
+
+        val httpsMitmPort443 = httpMitmPort80.copy(destinationPort = 443)
+        assertEquals("HTTPS", httpsMitmPort443.displayProtocol)
+
+        val quic = httpMitmPort80.copy(network = "udp", destinationPort = 443, mitm = false)
+        assertEquals("QUIC", quic.displayProtocol)
+    }
+
+    @Test
+    fun rejectDropActiveStateIsDroppingAndNotEffectiveActive() {
+        val dropping = RequestRecord(
+            id = 1,
+            startMs = 100,
+            chains = listOf("REJECT-DROP"),
+            active = true,
+        )
+        assertTrue(dropping.isReject)
+        assertTrue(dropping.isRejectDrop)
+        assertTrue(dropping.isDropping)
+        assertFalse(dropping.isEffectiveActive)
+        assertEquals("丢弃中", dropping.statusLabel)
+
+        val finishedDrop = dropping.copy(active = false, end = ConnectionEndInfo(reason = "timeout", endedAt = 500))
+        assertTrue(finishedDrop.isRejectDrop)
+        assertFalse(finishedDrop.isDropping)
+        assertFalse(finishedDrop.isEffectiveActive)
+        assertEquals("已拒绝", finishedDrop.statusLabel)
+
+        val normalActive = RequestRecord(id = 2, startMs = 100, chains = listOf("HK"), active = true)
+        assertFalse(normalActive.isDropping)
+        assertTrue(normalActive.isEffectiveActive)
+        assertEquals("活跃中", normalActive.statusLabel)
+    }
+
+    @Test
+    fun filterSpecRoundTripsWithBackwardCompatibility() {
+        assertEquals("ACTIVE", RequestFilterMode.encodeFilterSpec(RequestFilterMode.ACTIVE))
+        assertEquals(
+            RequestFilterMode.ACTIVE to emptySet<RequestFilterMode>(),
+            RequestFilterMode.decodeFilterSpec("ACTIVE"),
+        )
+        val encoded = RequestFilterMode.encodeFilterSpec(
+            RequestFilterMode.ALL,
+            setOf(RequestFilterMode.REJECT, RequestFilterMode.DIRECT, RequestFilterMode.ALL),
+        )
+        assertEquals("ALL!REJECT,DIRECT", encoded)
+        assertEquals(
+            RequestFilterMode.ALL to setOf(RequestFilterMode.REJECT, RequestFilterMode.DIRECT),
+            RequestFilterMode.decodeFilterSpec(encoded),
+        )
+    }
 }
