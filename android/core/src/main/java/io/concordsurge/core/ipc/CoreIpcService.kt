@@ -28,6 +28,8 @@ import io.concordsurge.shared.model.NodeEditData
 import io.concordsurge.shared.model.OperationResult
 import io.concordsurge.shared.model.PerAppConfig
 import io.concordsurge.shared.model.PerAppMode
+import io.concordsurge.shared.model.ProfileHistoryDiff
+import io.concordsurge.shared.model.ProfileHistoryListResult
 import io.concordsurge.shared.model.ProfileListResult
 import io.concordsurge.shared.model.ProfileMeta
 import io.concordsurge.shared.model.ProviderListResult
@@ -319,6 +321,27 @@ class CoreIpcService : Service() {
 
         override fun saveProfileYamlById(profileId: String?, yamlContent: LargeText): String =
             operation { CoreRuntime.saveProfileYamlById(profileId.orEmpty(), yamlContent.value) }
+
+        override fun listProfileHistoryJson(profileId: String?): LargeText = LargeText(
+            runBlocking(Dispatchers.IO) {
+                codec.encodeToString(
+                    runCatching { CoreRuntime.listProfileHistory(profileId.orEmpty()) }
+                        .getOrElse { ProfileHistoryListResult(profileId = profileId.orEmpty(), error = describe(it)) },
+                )
+            },
+        )
+
+        override fun getProfileHistoryDiffJson(profileId: String?, versionId: String?): LargeText = LargeText(
+            runBlocking(Dispatchers.IO) {
+                codec.encodeToString(
+                    runCatching { CoreRuntime.getProfileHistoryDiff(profileId.orEmpty(), versionId.orEmpty()) }
+                        .getOrElse { ProfileHistoryDiff(error = describe(it)) },
+                )
+            },
+        )
+
+        override fun rollbackProfileHistoryJson(profileId: String?, versionId: String?): String =
+            operation { CoreRuntime.rollbackProfileToHistory(profileId.orEmpty(), versionId.orEmpty()) }
 
         // ---- Policy groups, nodes, links and delay tests ----
 

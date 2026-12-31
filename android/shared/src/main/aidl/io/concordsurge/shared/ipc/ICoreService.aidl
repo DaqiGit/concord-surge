@@ -134,4 +134,7 @@ interface ICoreService {
     String setThemePalette(String palette);
     String getMitmTrustJson(boolean forceRefresh);
     LargeText getStormMatcherRulesJson();
+    LargeText listProfileHistoryJson(String profileId);
+    LargeText getProfileHistoryDiffJson(String profileId, String versionId);
+    String rollbackProfileHistoryJson(String profileId, String versionId);
 }

@@ -9,6 +9,7 @@ import android.util.Log
 import io.concordsurge.core.config.LastGoodProfile
 import io.concordsurge.core.config.LosslessYamlNodeEditor
 import io.concordsurge.core.config.ParsedProfileMetadata
+import io.concordsurge.core.config.ProfileHistoryStore
 import io.concordsurge.core.config.ProfileMetadataCache
 import io.concordsurge.core.config.ProfileStore
 import io.concordsurge.core.config.SubscriptionFetcher
@@ -62,6 +63,9 @@ import io.concordsurge.shared.model.OperationResult
 import io.concordsurge.shared.model.PerAppConfig
 import io.concordsurge.shared.model.PerAppMode
 import io.concordsurge.shared.model.PolicyStatsSnapshot
+import io.concordsurge.shared.model.ProfileHistoryDiff
+import io.concordsurge.shared.model.ProfileHistoryListResult
+import io.concordsurge.shared.model.ProfileHistorySource
 import io.concordsurge.shared.model.ProfileItem
 import io.concordsurge.shared.model.ProfileListResult
 import io.concordsurge.shared.model.ProfileMeta
@@ -197,6 +201,9 @@ object CoreRuntime {
     private var profileStore: ProfileStore? = null
 
     @Volatile
+    private var profileHistoryStore: ProfileHistoryStore? = null
+
+    @Volatile
     private var connectionStream: StreamHandle? = null
 
     @Volatile
@@ -278,19 +285,42 @@ object CoreRuntime {
 
     private fun profilesDir(): File = File(concordHomeDir(), "profiles").apply { mkdirs() }
 
+    private fun profilesHistoryDir(): File = File(concordHomeDir(), "profiles_history").apply { mkdirs() }
+
     private fun tmpDir(): File = File(concordHomeDir(), "tmp").apply { mkdirs() }
 
     private fun effectiveProfileFile(): File = File(profilesDir(), "active.effective.yaml")
 
     private fun lastGoodFile(): File = File(profilesDir(), "last_good.json")
 
+    private fun requireProfileHistoryStore(): ProfileHistoryStore {
+        val existing = profileHistoryStore
+        if (existing != null) return existing
+        return synchronized(this) {
+            profileHistoryStore ?: ProfileHistoryStore(profilesHistoryDir()).also { profileHistoryStore = it }
+        }
+    }
+
     private fun requireProfileStore(): ProfileStore {
         val existing = profileStore
         if (existing != null) return existing
         return synchronized(this) {
-            profileStore ?: ProfileStore(profilesDir(), profileMetadataCache).also { profileStore = it }
+            profileStore ?: ProfileStore(
+                profilesDir = profilesDir(),
+                metadataCache = profileMetadataCache,
+                historyStore = requireProfileHistoryStore(),
+            ).also { profileStore = it }
         }
     }
+
+    private fun profileHistoryCoordinator(): ProfileHistoryCoordinator = ProfileHistoryCoordinator(
+        store = requireProfileStore(),
+        historyStore = requireProfileHistoryStore(),
+        onHistoryError = { err ->
+            // Never log YAML bodies or secrets.
+            Log.w(TAG, "profile history archive skipped: ${err.javaClass.simpleName}")
+        },
+    )
 
     private fun requireSettingsStore(): SettingsStore =
         settingsStore ?: synchronized(this) {
@@ -351,13 +381,18 @@ object CoreRuntime {
         statusSnapshot()
     }
 
-    suspend fun saveAndApplyProfile(name: String, yamlContent: String): CoreStatus =
+    suspend fun saveAndApplyProfile(
+        name: String,
+        yamlContent: String,
+        source: ProfileHistorySource = ProfileHistorySource.MANUAL,
+    ): CoreStatus =
         lifecycleMutex.withLock {
             val active = requireProfileStore().activeProfile()
             commitProfileLocked(
                 profile = active,
                 yaml = yamlContent,
                 newName = name.trim().ifEmpty { active.name },
+                source = source,
             )
             statusSnapshot()
         }
@@ -399,7 +434,10 @@ object CoreRuntime {
         }
     }
 
-    suspend fun updateSubscription(profileId: String): OperationResult {
+    suspend fun updateSubscription(
+        profileId: String,
+        source: ProfileHistorySource = ProfileHistorySource.SUBSCRIPTION,
+    ): OperationResult {
         val url = requireNotNull(findProfile(profileId).sourceUrl?.takeIf { it.isNotBlank() }) {
             "该配置没有绑定远程订阅地址"
         }
@@ -408,7 +446,7 @@ object CoreRuntime {
             val finalYaml = resolveSubscriptionYamlLocked(ensureReadyLocked(), downloaded.body)
             // Look it up again: it may have been switched, renamed or deleted during the download.
             val target = findProfile(profileId)
-            val warnings = commitProfileLocked(target, finalYaml, subscription = downloaded.usage)
+            val warnings = commitProfileLocked(target, finalYaml, subscription = downloaded.usage, source = source)
             OperationResult(ok = true, message = "订阅「${target.name}」已更新", warnings = warnings)
         }
     }
@@ -455,11 +493,38 @@ object CoreRuntime {
         }.delete(profileId)
     }
 
-    suspend fun saveProfileYamlById(profileId: String, yamlContent: String): OperationResult =
+    suspend fun saveProfileYamlById(
+        profileId: String,
+        yamlContent: String,
+        source: ProfileHistorySource = ProfileHistorySource.MANUAL,
+    ): OperationResult =
         lifecycleMutex.withLock {
             val target = findProfile(profileId)
-            val warnings = commitProfileLocked(target, yamlContent)
+            val warnings = commitProfileLocked(target, yamlContent, source = source)
             OperationResult(ok = true, message = "已保存「${target.name}」", warnings = warnings)
+        }
+
+    // ---- Profile Version History & Rollback ----
+
+    fun listProfileHistory(profileId: String): ProfileHistoryListResult =
+        profileHistoryCoordinator().list(profileId)
+
+    fun getProfileHistoryDiff(profileId: String, versionId: String): ProfileHistoryDiff =
+        profileHistoryCoordinator().diffAgainstCurrent(profileId, versionId)
+
+    suspend fun rollbackProfileToHistory(profileId: String, versionId: String): OperationResult =
+        lifecycleMutex.withLock {
+            val client = ensureReadyLocked()
+            val coordinator = profileHistoryCoordinator()
+            val result = coordinator.rollback(
+                profileId = profileId,
+                versionId = versionId,
+                validate = { yaml -> requireValidLocked(client, yaml) },
+                applyIfActive = { profile, yaml, name -> applyProfileLocked(client, profile.id, yaml, name) },
+            )
+            val resolvedId = profileId.trim().ifEmpty { requireProfileStore().activeProfile().id }
+            runCatching { inspectProfileLocked(client, resolvedId, requireProfileStore().readYaml(resolvedId)) }
+            result
         }
 
     // ---- Stage 3 Policy Groups, Delay Testing & Lossless Node CRUD ----
@@ -816,11 +881,15 @@ object CoreRuntime {
     }
 
     /** [baseDigest] is the `rulesDigest` of the overview the edit started from. */
-    suspend fun saveRulesList(rules: List<String>, baseDigest: String): OperationResult = lifecycleMutex.withLock {
+    suspend fun saveRulesList(
+        rules: List<String>,
+        baseDigest: String,
+        source: ProfileHistorySource = ProfileHistorySource.MANUAL,
+    ): OperationResult = lifecycleMutex.withLock {
         val active = requireProfileStore().activeProfile()
         val currentYaml = requireProfileStore().readYaml(active.id)
         val updatedYaml = YamlRuleEditor.replaceRulesIfUnchanged(currentYaml, rules, baseDigest)
-        validateAndApplyConfigLocked(active, updatedYaml, "已保存 ${rules.size} 条规则并生效")
+        validateAndApplyConfigLocked(active, updatedYaml, "已保存 ${rules.size} 条规则并生效", source = source)
     }
 
     // ---- Providers ----
@@ -1009,7 +1078,11 @@ object CoreRuntime {
         MitmModulesOverview(modules = enriched)
     }
 
-    suspend fun installMitmModuleFromUrl(url: String, customName: String = ""): OperationResult = withContext(Dispatchers.IO) {
+    suspend fun installMitmModuleFromUrl(
+        url: String,
+        customName: String = "",
+        source: ProfileHistorySource = ProfileHistorySource.MANUAL,
+    ): OperationResult = withContext(Dispatchers.IO) {
         val trimmedUrl = url.trim()
         require(trimmedUrl.startsWith("http://", true) || trimmedUrl.startsWith("https://", true)) {
             "请输入有效的 http/https 模块链接"
@@ -1021,6 +1094,7 @@ object CoreRuntime {
             text = download.body,
             sourceUrl = trimmedUrl,
             fallbackName = fallbackName,
+            source = source,
         )
     }
 
@@ -1029,6 +1103,7 @@ object CoreRuntime {
         text: String,
         sourceUrl: String = "",
         fallbackName: String = "",
+        source: ProfileHistorySource = ProfileHistorySource.MANUAL,
     ): OperationResult =
         withContext(Dispatchers.IO) {
             val cleanText = text.trim()
@@ -1088,7 +1163,7 @@ object CoreRuntime {
                 prefetchModuleIcon(meta.iconUrl, forceRefresh = false)
             }
 
-            editActiveProfile { yaml ->
+            editActiveProfile(source = source) { yaml ->
                 val current = YamlConfigEditor.parseMitmModules(yaml)
                 val updated = current.filterNot { it.name == resolvedName || it.name in replacedNamesSet } + MitmModuleItem(
                     name = resolvedName,
@@ -1119,11 +1194,15 @@ object CoreRuntime {
             OperationResult(ok = true, message = "已安装模块「$resolvedName」")
         }
 
-    suspend fun setMitmModuleEnabled(name: String, enabled: Boolean): OperationResult {
+    suspend fun setMitmModuleEnabled(
+        name: String,
+        enabled: Boolean,
+        source: ProfileHistorySource = ProfileHistorySource.MANUAL,
+    ): OperationResult {
         val label = runCatching {
             listMitmModules().modules.firstOrNull { it.name == name }?.displayTitle
         }.getOrNull().orEmpty().ifBlank { name }
-        editActiveProfile { yaml ->
+        editActiveProfile(source = source) { yaml ->
             val current = YamlConfigEditor.parseMitmModules(yaml)
             val updated = current.map { if (it.name == name) it.copy(enabled = enabled) else it }
             YamlConfigEditor.updateMitmModulesInYaml(yaml, updated)
@@ -1131,7 +1210,10 @@ object CoreRuntime {
         return OperationResult(ok = true, message = if (enabled) "已启用「$label」" else "已停用「$label」")
     }
 
-    suspend fun updateMitmModule(name: String): OperationResult = withContext(Dispatchers.IO) {
+    suspend fun updateMitmModule(
+        name: String,
+        source: ProfileHistorySource = ProfileHistorySource.MANUAL,
+    ): OperationResult = withContext(Dispatchers.IO) {
         val overview = listMitmModules()
         val item = overview.modules.firstOrNull { it.name == name }
             ?: return@withContext OperationResult(ok = false, message = "未找到模块「$name」")
@@ -1157,7 +1239,7 @@ object CoreRuntime {
                 }
             }
             // Re-apply active profile so Concord reloads the updated module text.
-            editActiveProfile { it }
+            editActiveProfile(source = source) { it }
         } else if (item.iconUrl.isNotBlank()) {
             prefetchModuleIcon(item.iconUrl, forceRefresh = true)
         }
@@ -1171,7 +1253,10 @@ object CoreRuntime {
         OperationResult(ok = true, message = "已更新模块「$latestTitle」")
     }
 
-    suspend fun deleteMitmModule(name: String): OperationResult = withContext(Dispatchers.IO) {
+    suspend fun deleteMitmModule(
+        name: String,
+        source: ProfileHistorySource = ProfileHistorySource.MANUAL,
+    ): OperationResult = withContext(Dispatchers.IO) {
         val overviewBefore = runCatching { listMitmModules() }.getOrNull()
         val existingItem = overviewBefore?.modules?.firstOrNull { it.name == name }
         val existing = existingItem ?: runCatching {
@@ -1181,7 +1266,7 @@ object CoreRuntime {
         }.getOrNull()
         val label = existing?.displayTitle?.ifBlank { name } ?: name
 
-        editActiveProfile { yaml ->
+        editActiveProfile(source = source) { yaml ->
             val current = YamlConfigEditor.parseMitmModules(yaml)
             val updated = current.filterNot { it.name == name }
             YamlConfigEditor.updateMitmModulesInYaml(yaml, updated)
@@ -1280,9 +1365,12 @@ object CoreRuntime {
         MitmModuleIconStore.pruneUnusedIcons(mitmIconsDir(), activeSources)
     }
 
-    private suspend fun editActiveProfile(edit: (String) -> String): CoreStatus = lifecycleMutex.withLock {
+    private suspend fun editActiveProfile(
+        source: ProfileHistorySource = ProfileHistorySource.MANUAL,
+        edit: (String) -> String,
+    ): CoreStatus = lifecycleMutex.withLock {
         val active = requireProfileStore().activeProfile()
-        commitProfileLocked(active, edit(requireProfileStore().readYaml(active.id)))
+        commitProfileLocked(active, edit(requireProfileStore().readYaml(active.id)), source = source)
         statusSnapshot()
     }
 
@@ -2061,29 +2149,33 @@ object CoreRuntime {
         active: ProfileItem,
         updatedYaml: String,
         successMessage: String,
+        source: ProfileHistorySource = ProfileHistorySource.MANUAL,
     ): OperationResult {
-        val warnings = commitProfileLocked(active, updatedYaml)
+        val warnings = commitProfileLocked(active, updatedYaml, source = source)
         return OperationResult(ok = true, message = successMessage, warnings = warnings)
     }
 
     /**
      * Validates [yaml], runs it when [profile] is the active one, and only then writes it to disk:
-     * a rejected edit never replaces the last working profile.
+     * a rejected edit never replaces the last working profile. Archives the overwritten snapshot
+     * into [ProfileHistoryStore] under [source].
      */
     private suspend fun commitProfileLocked(
         profile: ProfileItem,
         yaml: String,
         newName: String = profile.name,
         subscription: SubscriptionUsage? = null,
+        source: ProfileHistorySource = ProfileHistorySource.MANUAL,
     ): List<CoreWarning> {
         val client = ensureReadyLocked()
-        requireValidLocked(client, yaml)
-        val warnings = if (profile.active) applyProfileLocked(client, profile.id, yaml, newName) else emptyList()
-        requireProfileStore().updateProfileYaml(
-            profileId = profile.id,
-            yamlContent = yaml,
+        val warnings = profileHistoryCoordinator().commit(
+            profile = profile,
+            yaml = yaml,
             newName = newName,
             subscription = subscription,
+            source = source,
+            validate = { candidate -> requireValidLocked(client, candidate) },
+            applyIfActive = { target, candidate, name -> applyProfileLocked(client, target.id, candidate, name) },
         )
         inspectProfileLocked(client, profile.id, yaml)
         return warnings

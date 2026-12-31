@@ -24,6 +24,7 @@ import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.DriveFileRenameOutline
 import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.FileOpen
+import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.rounded.Add
@@ -79,6 +80,7 @@ fun ProfilesScreen(
     onImportPastedYaml: (name: String, yaml: String) -> Unit,
     onSwitchProfile: (profileId: String) -> Unit,
     onEditFullYaml: (profileId: String, name: String) -> Unit,
+    onOpenHistory: (profileId: String, name: String) -> Unit,
     onRenameProfile: (profileId: String, newName: String) -> Unit,
     onDuplicateProfile: (profileId: String) -> Unit,
     onDeleteProfile: (profileId: String) -> Unit,
@@ -119,6 +121,7 @@ fun ProfilesScreen(
                             onSwitch = { onSwitchProfile(profile.id) },
                             onUpdate = { onUpdateSubscription(profile.id) },
                             onEdit = { onEditFullYaml(profile.id, profile.name) },
+                            onHistory = { onOpenHistory(profile.id, profile.name) },
                             onRename = { renameTarget = profile },
                             onDuplicate = { onDuplicateProfile(profile.id) },
                             onDelete = { deleteTarget = profile },
@@ -137,6 +140,7 @@ fun ProfilesScreen(
                             onSwitch = { onSwitchProfile(profile.id) },
                             onUpdate = { onUpdateSubscription(profile.id) },
                             onEdit = { onEditFullYaml(profile.id, profile.name) },
+                            onHistory = { onOpenHistory(profile.id, profile.name) },
                             onRename = { renameTarget = profile },
                             onDuplicate = { onDuplicateProfile(profile.id) },
                             onDelete = { deleteTarget = profile },
@@ -333,6 +337,7 @@ private fun ProfileCard(
     onSwitch: () -> Unit,
     onUpdate: () -> Unit,
     onEdit: () -> Unit,
+    onHistory: () -> Unit,
     onRename: () -> Unit,
     onDuplicate: () -> Unit,
     onDelete: () -> Unit,
@@ -390,7 +395,7 @@ private fun ProfileCard(
             if (remote) {
                 SurgeCircleActionButton(Icons.Outlined.Refresh, "更新订阅", onUpdate, enabled = !busy)
             }
-            ProfileMenu(profile.active, deletable, onSwitch, onEdit, onRename, onDuplicate, onDelete)
+            ProfileMenu(profile.active, deletable, onSwitch, onEdit, onHistory, onRename, onDuplicate, onDelete)
         }
     }
 }
@@ -401,6 +406,7 @@ private fun ProfileMenu(
     deletable: Boolean,
     onSwitch: () -> Unit,
     onEdit: () -> Unit,
+    onHistory: () -> Unit,
     onRename: () -> Unit,
     onDuplicate: () -> Unit,
     onDelete: () -> Unit,
@@ -421,6 +427,7 @@ private fun ProfileMenu(
                 )
             if (!active) entry("切换并应用", Icons.Outlined.Check, action = onSwitch)
             entry("编辑完整 YAML", Icons.Outlined.EditNote, action = onEdit)
+            entry("历史版本", Icons.Outlined.History, action = onHistory)
             entry("重命名", Icons.Outlined.DriveFileRenameOutline, action = onRename)
             entry("复制配置", Icons.Outlined.ContentCopy, action = onDuplicate)
             if (deletable) entry("删除配置", Icons.Outlined.Delete, MaterialTheme.colorScheme.error, onDelete)

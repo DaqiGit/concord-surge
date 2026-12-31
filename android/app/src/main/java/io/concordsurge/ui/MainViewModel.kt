@@ -59,6 +59,8 @@ import io.concordsurge.shared.model.NodeReferences
 import io.concordsurge.shared.model.OperationResult
 import io.concordsurge.shared.model.PerAppConfig
 import io.concordsurge.shared.model.PolicyStatsSnapshot
+import io.concordsurge.shared.model.ProfileHistoryDiff
+import io.concordsurge.shared.model.ProfileHistoryEntry
 import io.concordsurge.shared.model.ProfileItem
 import io.concordsurge.shared.model.ProfileMeta
 import io.concordsurge.shared.model.ProviderListResult
@@ -141,6 +143,19 @@ sealed class OverlayScreen {
 
     data object RulesManager : OverlayScreen()
     data object ProfilesManager : OverlayScreen()
+    data class ProfileHistory(
+        val profileId: String,
+        val profileName: String = "",
+        val returnTo: OverlayScreen = ProfilesManager,
+    ) : OverlayScreen()
+
+    data class ProfileHistoryDiff(
+        val profileId: String,
+        val profileName: String = "",
+        val versionId: String,
+        val returnTo: OverlayScreen,
+    ) : OverlayScreen()
+
     data object Providers : OverlayScreen()
     data object PerAppProxy : OverlayScreen()
     data object Logs : OverlayScreen()
@@ -162,6 +177,8 @@ internal fun overlayDepth(overlay: OverlayScreen): Int = when (overlay) {
     is OverlayScreen.Tailscale -> 1 + overlayDepth(overlay.returnTo)
     is OverlayScreen.AppUpdate -> 1 + overlayDepth(overlay.returnTo)
     is OverlayScreen.YamlEditor -> 1 + overlayDepth(overlay.returnTo)
+    is OverlayScreen.ProfileHistory -> 1 + overlayDepth(overlay.returnTo)
+    is OverlayScreen.ProfileHistoryDiff -> 1 + overlayDepth(overlay.returnTo)
     else -> 1
 }
 
@@ -298,6 +315,14 @@ data class MainUiState(
     val profiles: List<ProfileItem> = emptyList(),
     val activeProfileId: String = "",
     val profilesBusy: Boolean = false,
+
+    // Profile version history (loaded strictly on-demand, cleared on exit)
+    val profileHistoryEntries: List<ProfileHistoryEntry> = emptyList(),
+    val profileHistoryLoading: Boolean = false,
+    val profileHistoryError: String? = null,
+    val profileHistoryDiff: ProfileHistoryDiff? = null,
+    val profileHistoryDiffLoading: Boolean = false,
+    val profileHistoryRollingBack: Boolean = false,
 
     // Settings, per-app proxy, core logs, remote controller
     val settings: SettingsState? = null,
@@ -816,6 +841,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(overlay = current.returnTo, editor = null, editorError = null)
             }
 
+            is OverlayScreen.ProfileHistoryDiff -> _uiState.update {
+                it.copy(
+                    overlay = current.returnTo,
+                    profileHistoryDiff = null,
+                    profileHistoryDiffLoading = false,
+                    profileHistoryRollingBack = false,
+                )
+            }
+
+            is OverlayScreen.ProfileHistory -> _uiState.update {
+                it.copy(
+                    overlay = current.returnTo,
+                    profileHistoryEntries = emptyList(),
+                    profileHistoryLoading = false,
+                    profileHistoryError = null,
+                    profileHistoryDiff = null,
+                    profileHistoryDiffLoading = false,
+                    profileHistoryRollingBack = false,
+                )
+            }
+
             OverlayScreen.Requests,
             OverlayScreen.MitmManager,
             OverlayScreen.Modules,
@@ -1073,6 +1119,127 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun openProfilesManager() {
         _uiState.update { it.copy(overlay = OverlayScreen.ProfilesManager) }
         viewModelScope.launch { refreshProfiles() }
+    }
+
+    /**
+     * Opens version history for [profileId]. Can be invoked from `ProfilesScreen` or directly by
+     * `profileId` (e.g. notification deep link in Wave 1 Task 4).
+     */
+    fun openProfileHistory(
+        profileId: String,
+        profileName: String = "",
+        returnTo: OverlayScreen = _uiState.value.overlay,
+    ) {
+        val cleanId = profileId.trim()
+        val resolvedName = profileName.ifBlank {
+            _uiState.value.profiles.firstOrNull { it.id == cleanId }?.name.orEmpty()
+        }
+        _uiState.update {
+            it.copy(
+                overlay = OverlayScreen.ProfileHistory(
+                    profileId = cleanId,
+                    profileName = resolvedName,
+                    returnTo = returnTo,
+                ),
+                profileHistoryEntries = emptyList(),
+                profileHistoryLoading = true,
+                profileHistoryError = null,
+                profileHistoryDiff = null,
+                profileHistoryDiffLoading = false,
+            )
+        }
+        viewModelScope.launch {
+            if (_uiState.value.profiles.isEmpty() && _uiState.value.ipcConnected) {
+                refreshProfiles()
+            }
+            if (_uiState.value.ipcConnected) {
+                loadProfileHistory(cleanId)
+            }
+        }
+    }
+
+    private suspend fun loadProfileHistory(profileId: String) {
+        val res = repository.listProfileHistory(profileId)
+        _uiState.update { state ->
+            val current = state.overlay as? OverlayScreen.ProfileHistory
+            if (current == null || current.profileId != profileId) return@update state
+            val resolvedName = current.profileName.ifBlank {
+                state.profiles.firstOrNull { it.id == res.profileId || it.id == profileId }?.name.orEmpty()
+            }
+            state.copy(
+                overlay = if (resolvedName != current.profileName) current.copy(profileName = resolvedName) else current,
+                profileHistoryEntries = res.entries,
+                profileHistoryLoading = false,
+                profileHistoryError = res.error,
+            )
+        }
+    }
+
+    fun openProfileHistoryDiff(profileId: String, profileName: String, versionId: String) {
+        val returnTo = _uiState.value.overlay
+        _uiState.update {
+            it.copy(
+                overlay = OverlayScreen.ProfileHistoryDiff(
+                    profileId = profileId,
+                    profileName = profileName,
+                    versionId = versionId,
+                    returnTo = returnTo,
+                ),
+                profileHistoryDiff = null,
+                profileHistoryDiffLoading = true,
+                profileHistoryRollingBack = false,
+            )
+        }
+        viewModelScope.launch {
+            if (_uiState.value.ipcConnected) {
+                loadProfileHistoryDiff(profileId, versionId)
+            }
+        }
+    }
+
+    private suspend fun loadProfileHistoryDiff(profileId: String, versionId: String) {
+        val diff = repository.getProfileHistoryDiff(profileId, versionId)
+        _uiState.update { state ->
+            val current = state.overlay as? OverlayScreen.ProfileHistoryDiff
+            if (current == null || current.profileId != profileId || current.versionId != versionId) {
+                return@update state
+            }
+            state.copy(
+                profileHistoryDiff = diff,
+                profileHistoryDiffLoading = false,
+            )
+        }
+    }
+
+    fun rollbackProfileHistory(profileId: String, versionId: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(profileHistoryRollingBack = true) }
+            val res = repository.rollbackProfileHistory(profileId, versionId)
+            if (res.ok) {
+                refreshAfterProfileChange()
+                val backOverlay = (_uiState.value.overlay as? OverlayScreen.ProfileHistoryDiff)?.returnTo
+                _uiState.update { state ->
+                    state.copy(
+                        overlay = backOverlay ?: state.overlay,
+                        profileHistoryDiff = null,
+                        profileHistoryDiffLoading = false,
+                        profileHistoryRollingBack = false,
+                        profileHistoryLoading = backOverlay is OverlayScreen.ProfileHistory,
+                        snackbarMessage = res.message.ifBlank { "已恢复到所选历史版本" },
+                    )
+                }
+                if (backOverlay is OverlayScreen.ProfileHistory) {
+                    loadProfileHistory(backOverlay.profileId)
+                }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        profileHistoryRollingBack = false,
+                        snackbarMessage = res.message.ifBlank { "恢复历史版本失败" },
+                    )
+                }
+            }
+        }
     }
 
     fun openProviders() {
@@ -2519,6 +2686,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     OverlayScreen.Modules -> add(::refreshMitmModules)
                     OverlayScreen.RulesManager -> add(::refreshRules)
                     OverlayScreen.ProfilesManager -> add(::refreshProfiles)
+                    is OverlayScreen.ProfileHistory -> {
+                        add(::refreshProfiles)
+                        add { loadProfileHistory(ov.profileId) }
+                    }
+                    is OverlayScreen.ProfileHistoryDiff -> {
+                        add(::refreshProfiles)
+                        add { loadProfileHistoryDiff(ov.profileId, ov.versionId) }
+                    }
                     OverlayScreen.ProxyConfig -> {
                         add(::refreshProxies)
                         add(::refreshPolicyStatsSummary)
