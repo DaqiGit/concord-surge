@@ -8,7 +8,7 @@ Every operation is both a CLI command and an MCP tool, driven by the same 34-ope
 
 ## Quickstart (macOS)
 
-1. In Concord Surge on the phone, enable the remote controller in settings and copy its token.
+1. In Concord Surge on the phone, enable the remote controller under More and copy its token.
 2. Build, then save the connection. The file is `~/.config/concord-cli/config.json`, mode `0600`.
 
 ```sh
