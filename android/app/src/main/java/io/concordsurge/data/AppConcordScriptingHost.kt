@@ -14,6 +14,7 @@ import io.concordsurge.scripting.host.ConcordSnapshot
 import io.concordsurge.shared.ipc.ICoreService
 import io.concordsurge.shared.model.CoreStatus
 import io.concordsurge.shared.model.EngineListener
+import io.concordsurge.shared.model.ProxyGroupItem
 import io.concordsurge.shared.model.ProxyOverview
 import io.concordsurge.shared.model.SharedJson
 import io.concordsurge.shared.model.TrafficSnapshot
@@ -22,7 +23,10 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -31,19 +35,8 @@ import java.util.concurrent.atomic.AtomicReference
 object ConcordSnapshotMapper {
     private val localProxyServices = setOf("mixed", "http", "listener")
 
-    fun map(
-        status: CoreStatus,
-        traffic: TrafficSnapshot,
-        proxyOverview: ProxyOverview = ProxyOverview(),
-    ): ConcordSnapshot {
-        val running = isEngineActive(status)
-        val (proxyHost, proxyPort) = if (running) {
-            resolveHttpProxyEndpoint(status.internalProxyPort, status.engine.listeners)
-        } else {
-            null to 0
-        }
-
-        val groups = proxyOverview.groups
+    fun mapPolicyGroups(groups: List<ProxyGroupItem>): List<ConcordPolicyGroupInfo> =
+        groups
             .asSequence()
             .filterNot { it.hidden }
             .map { group ->
@@ -55,6 +48,21 @@ object ConcordSnapshotMapper {
                 )
             }
             .toList()
+
+    fun map(
+        status: CoreStatus,
+        traffic: TrafficSnapshot,
+        proxyOverview: ProxyOverview = ProxyOverview(),
+        preMappedGroups: List<ConcordPolicyGroupInfo>? = null,
+    ): ConcordSnapshot {
+        val running = isEngineActive(status)
+        val (proxyHost, proxyPort) = if (running) {
+            resolveHttpProxyEndpoint(status.internalProxyPort, status.engine.listeners)
+        } else {
+            null to 0
+        }
+
+        val groups = preMappedGroups ?: mapPolicyGroups(proxyOverview.groups)
 
         return ConcordSnapshot(
             isRunning = running,
@@ -137,27 +145,21 @@ internal class ConcordSnapshotDiskCache(
 }
 
 /**
- * Production `:app` implementation of [ConcordScriptingHost].
- *
- * - Foreground: receives zero-overhead in-memory updates from [io.concordsurge.ui.MainViewModel]
- *   and throttles persisting a non-sensitive summary snapshot to `filesDir/scripting/concord_snapshot.json`.
- * - Background (when only `ScriptWidgetWorker` wakes `:app`): reads the cached summary and performs
- *   a short, non-starting (`flags = 0`) bind probe to `:core` if it is already running, then unbinds
- *   immediately (zero persistent background services, zero cold-start of `:core`).
+ * Coalescing asynchronous writer + reference-equality policy-group mapper so 1 Hz foreground
+ * traffic updates on the main thread never perform disk I/O or rebuild unchanged group lists.
  */
-class AppConcordScriptingHost(
-    private val appContext: Context,
-) : ConcordScriptingHost {
+internal class SnapshotLiveStateCoordinator(
+    private val diskCache: ConcordSnapshotDiskCache,
+    private val persistExecutor: Executor,
+    private val nowMs: () -> Long = System::currentTimeMillis,
+    private val persistThrottleMs: Long = 15_000L,
+) {
+    private val groupLock = Any()
+    private var lastRawGroupsRef: List<ProxyGroupItem>? = null
+    private var lastMappedGroups: List<ConcordPolicyGroupInfo> = emptyList()
 
-    private val diskCache = ConcordSnapshotDiskCache(
-        File(File(appContext.filesDir, "scripting"), "concord_snapshot.json"),
-    )
-
-    @Volatile
-    private var liveSnapshot: ConcordSnapshot? = null
-
-    @Volatile
-    private var liveUpdatedAtMs: Long = 0L
+    private val pendingWrite = AtomicReference<ConcordSnapshot?>(null)
+    private val writeScheduled = AtomicBoolean(false)
 
     @Volatile
     private var lastPersistedAtMs: Long = 0L
@@ -165,28 +167,110 @@ class AppConcordScriptingHost(
     @Volatile
     private var lastPersistedKey: String = ""
 
+    @Volatile
+    var liveSnapshot: ConcordSnapshot? = null
+        private set
+
+    @Volatile
+    var liveUpdatedAtMs: Long = 0L
+        private set
+
+    fun updateLive(
+        status: CoreStatus,
+        traffic: TrafficSnapshot,
+        proxyOverview: ProxyOverview,
+    ): ConcordSnapshot {
+        val mappedGroups = mapGroupsCached(proxyOverview.groups)
+        val mapped = ConcordSnapshotMapper.map(
+            status = status,
+            traffic = traffic,
+            proxyOverview = proxyOverview,
+            preMappedGroups = mappedGroups,
+        )
+        val now = nowMs()
+        liveSnapshot = mapped
+        liveUpdatedAtMs = now
+
+        val structuralKey = "${mapped.isRunning}|${mapped.activeProfileName}|${mapped.outboundMode}|${mapped.httpProxyPort}|${mapped.policyGroups.size}"
+        if (structuralKey != lastPersistedKey || now - lastPersistedAtMs >= persistThrottleMs) {
+            lastPersistedKey = structuralKey
+            lastPersistedAtMs = now
+            enqueueDiskWrite(mapped)
+        }
+        return mapped
+    }
+
+    fun recordAndPersistAsync(snapshot: ConcordSnapshot) {
+        liveSnapshot = snapshot
+        liveUpdatedAtMs = nowMs()
+        enqueueDiskWrite(snapshot)
+    }
+
+    private fun mapGroupsCached(groups: List<ProxyGroupItem>): List<ConcordPolicyGroupInfo> =
+        synchronized(groupLock) {
+            if (groups === lastRawGroupsRef) {
+                return lastMappedGroups
+            }
+            val mapped = ConcordSnapshotMapper.mapPolicyGroups(groups)
+            lastRawGroupsRef = groups
+            lastMappedGroups = mapped
+            mapped
+        }
+
+    private fun enqueueDiskWrite(snapshot: ConcordSnapshot) {
+        pendingWrite.set(snapshot)
+        if (!writeScheduled.compareAndSet(false, true)) return
+        persistExecutor.execute {
+            while (true) {
+                val latest = pendingWrite.getAndSet(null)
+                if (latest != null) {
+                    diskCache.write(latest)
+                }
+                writeScheduled.set(false)
+                if (pendingWrite.get() == null || !writeScheduled.compareAndSet(false, true)) {
+                    break
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Production `:app` implementation of [ConcordScriptingHost].
+ *
+ * - Foreground: receives zero-I/O in-memory updates from [io.concordsurge.ui.MainViewModel],
+ *   reuses mapped policy-group lists by reference identity, and coalesces disk persistence onto a
+ *   single daemon background executor.
+ * - Background (when only `ScriptWidgetWorker` wakes `:app`): reads the cached summary and performs
+ *   a short, non-starting (`flags = 0`) bind probe to `:core` if it is already running. The
+ *   `ServiceConnection.onServiceConnected` callback only stores the binder reference and signals a
+ *   latch so all Binder IPC + JSON decoding execute strictly on the caller's background thread.
+ */
+class AppConcordScriptingHost(
+    private val appContext: Context,
+    persistExecutor: Executor = defaultPersistExecutor,
+) : ConcordScriptingHost {
+
+    private val diskCache = ConcordSnapshotDiskCache(
+        File(File(appContext.filesDir, "scripting"), "concord_snapshot.json"),
+    )
+    private val coordinator = SnapshotLiveStateCoordinator(
+        diskCache = diskCache,
+        persistExecutor = persistExecutor,
+    )
+
     fun updateLive(
         status: CoreStatus,
         traffic: TrafficSnapshot,
         proxyOverview: ProxyOverview,
     ) {
-        val mapped = ConcordSnapshotMapper.map(status, traffic, proxyOverview)
-        val now = System.currentTimeMillis()
-        liveSnapshot = mapped
-        liveUpdatedAtMs = now
-
-        val structuralKey = "${mapped.isRunning}|${mapped.activeProfileName}|${mapped.outboundMode}|${mapped.httpProxyPort}|${mapped.policyGroups.size}"
-        if (structuralKey != lastPersistedKey || now - lastPersistedAtMs >= PERSIST_THROTTLE_MS) {
-            lastPersistedKey = structuralKey
-            lastPersistedAtMs = now
-            diskCache.write(mapped)
-        }
+        coordinator.updateLive(status, traffic, proxyOverview)
     }
 
     override fun getSnapshot(): ConcordSnapshot {
         val now = System.currentTimeMillis()
-        val live = liveSnapshot
-        if (live != null && now - liveUpdatedAtMs <= LIVE_FRESH_WINDOW_MS) {
+        val live = coordinator.liveSnapshot
+        if (live != null && now - coordinator.liveUpdatedAtMs <= LIVE_FRESH_WINDOW_MS) {
             return live
         }
 
@@ -204,10 +288,9 @@ class AppConcordScriptingHost(
                     totalUp = cached.uploadBytes,
                     totalDown = cached.downloadBytes,
                 ),
-            ).copy(policyGroups = cached.policyGroups)
-            liveSnapshot = merged
-            liveUpdatedAtMs = now
-            diskCache.write(merged)
+                preMappedGroups = cached.policyGroups,
+            )
+            coordinator.recordAndPersistAsync(merged)
             return merged
         }
 
@@ -233,25 +316,22 @@ class AppConcordScriptingHost(
     }
 
     /**
-     * Binds to `CoreIpcService` with `flags = 0` (never spawns `:core` if stopped), fetches live
-     * `CoreStatus` JSON with a 500ms budget, and unbinds immediately.
+     * Binds to `CoreIpcService` with `flags = 0` (never spawns `:core` if stopped).
+     * `onServiceConnected` runs on the main thread and ONLY hands off the `ICoreService` proxy;
+     * the actual Binder IPC (`statusJson`) and JSON decoding run here on the caller's background
+     * thread before unbinding immediately in `finally`.
      */
     private fun probeRunningCoreStatus(): CoreStatus? {
         val latch = CountDownLatch(1)
-        val resultStatus = AtomicReference<CoreStatus?>(null)
+        val serviceRef = AtomicReference<ICoreService?>(null)
         val conn = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-                runCatching {
-                    val svc = ICoreService.Stub.asInterface(binder)
-                    val raw = svc?.statusJson
-                    if (!raw.isNullOrBlank()) {
-                        resultStatus.set(SharedJson.codec.decodeFromString<CoreStatus>(raw))
-                    }
-                }
+                serviceRef.set(ICoreService.Stub.asInterface(binder))
                 latch.countDown()
             }
 
             override fun onServiceDisconnected(name: ComponentName?) {
+                serviceRef.set(null)
                 latch.countDown()
             }
         }
@@ -262,9 +342,16 @@ class AppConcordScriptingHost(
 
         if (!bound) return null
         return try {
-            latch.await(CORE_PROBE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-            resultStatus.get()
+            if (!latch.await(CORE_PROBE_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                return null
+            }
+            val svc = serviceRef.get() ?: return null
+            val raw = runCatching { svc.statusJson }.getOrNull()
+            if (raw.isNullOrBlank()) null else runCatching {
+                SharedJson.codec.decodeFromString<CoreStatus>(raw)
+            }.getOrNull()
         } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
             null
         } finally {
             runCatching { appContext.unbindService(conn) }
@@ -272,9 +359,14 @@ class AppConcordScriptingHost(
     }
 
     companion object {
-        private const val PERSIST_THROTTLE_MS = 15_000L
         private const val LIVE_FRESH_WINDOW_MS = 30_000L
         private const val CORE_PROBE_TIMEOUT_MS = 500L
         const val EXTRA_SCRIPTING_DEEP_LINK = "concord_scripting_deep_link"
+
+        private val defaultPersistExecutor: Executor by lazy {
+            Executors.newSingleThreadExecutor { r ->
+                Thread(r, "concord-scripting-snapshot-io").apply { isDaemon = true }
+            }
+        }
     }
 }

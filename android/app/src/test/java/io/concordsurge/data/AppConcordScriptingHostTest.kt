@@ -1,5 +1,7 @@
 package io.concordsurge.data
 
+import io.concordsurge.isCoreProcessName
+import io.concordsurge.parseCmdlineProcessName
 import io.concordsurge.scripting.host.ConcordPolicyGroupInfo
 import io.concordsurge.scripting.host.ConcordSnapshot
 import io.concordsurge.shared.model.CoreStatus
@@ -14,12 +16,16 @@ import io.concordsurge.ui.OverlayScreen
 import io.concordsurge.ui.overlayDepth
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicLong
 
 class AppConcordScriptingHostTest {
 
@@ -144,5 +150,81 @@ class AppConcordScriptingHostTest {
     @Test
     fun scriptingOverlayHasSingleLevelNavigationDepth() {
         assertEquals(1, overlayDepth(OverlayScreen.Scripting))
+    }
+
+    @Test
+    fun coreProcessDetectionSkipsCoreAndAllowsMainProcess() {
+        assertTrue(isCoreProcessName("io.concordsurge:core"))
+        assertTrue(isCoreProcessName("  io.concordsurge:core  "))
+        assertFalse(isCoreProcessName("io.concordsurge"))
+        assertFalse(isCoreProcessName("io.concordsurge:core2"))
+        assertFalse(isCoreProcessName(""))
+        assertFalse(isCoreProcessName(null))
+
+        val coreCmdline = "io.concordsurge:core\u0000ignored".toByteArray(Charsets.UTF_8)
+        val mainCmdline = "io.concordsurge\u0000\u0000".toByteArray(Charsets.UTF_8)
+        assertTrue(isCoreProcessName(parseCmdlineProcessName(coreCmdline)))
+        assertFalse(isCoreProcessName(parseCmdlineProcessName(mainCmdline)))
+        assertNull(parseCmdlineProcessName(ByteArray(0)))
+    }
+
+    @Test
+    fun liveCoordinatorPersistsAsynchronouslyCoalescesWritesAndReusesMappedGroups() {
+        val cacheFile = File(tempFolder.newFolder("coord"), "concord_snapshot.json")
+        val diskCache = ConcordSnapshotDiskCache(cacheFile)
+        val queuedTasks = mutableListOf<Runnable>()
+        val manualExecutor = Executor { task -> queuedTasks += task }
+        val clock = AtomicLong(1_000L)
+
+        val coordinator = SnapshotLiveStateCoordinator(
+            diskCache = diskCache,
+            persistExecutor = manualExecutor,
+            nowMs = { clock.get() },
+            persistThrottleMs = 15_000L,
+        )
+
+        val sharedGroups = listOf(
+            ProxyGroupItem(name = "Proxy", type = "select", now = "HK-01", all = listOf("HK-01", "JP-01")),
+            ProxyGroupItem(name = "Hidden", type = "select", now = "DIRECT", hidden = true),
+        )
+        val overview = ProxyOverview(groups = sharedGroups)
+        val status1 = CoreStatus(state = VpnRunState.RUNNING, mode = ProxyMode.RULE, profileName = "Alpha")
+        val status2 = CoreStatus(state = VpnRunState.RUNNING, mode = ProxyMode.GLOBAL, profileName = "Beta")
+
+        // First call schedules background disk write without writing synchronously on caller thread
+        val snap1 = coordinator.updateLive(status1, TrafficSnapshot(totalDown = 100L), overview)
+        assertFalse("Disk write must not happen synchronously on caller thread", cacheFile.exists())
+        assertEquals(1, queuedTasks.size)
+
+        // Second rapid call with same groups reference reuses mapped policyGroups and coalesces into pending write
+        clock.set(2_000L)
+        val snap2 = coordinator.updateLive(status2, TrafficSnapshot(totalDown = 200L), overview)
+        assertSame("Unchanged ProxyOverview.groups reference must reuse mapped list", snap1.policyGroups, snap2.policyGroups)
+        assertEquals(1, queuedTasks.size)
+
+        // Drain async executor -> writes latest coalesced snapshot ("Beta")
+        queuedTasks.removeAt(0).run()
+        val persisted = diskCache.read()
+        assertEquals("Beta", persisted?.activeProfileName)
+        assertEquals("global", persisted?.outboundMode)
+        assertEquals(200L, persisted?.downloadBytes)
+
+        // 1 Hz traffic tick inside 15s throttle window does NOT schedule another disk write
+        clock.set(5_000L)
+        val snap3 = coordinator.updateLive(status2, TrafficSnapshot(totalDown = 350L), overview)
+        assertSame(snap2.policyGroups, snap3.policyGroups)
+        assertTrue("Throttled traffic tick should not schedule disk write", queuedTasks.isEmpty())
+
+        // After 15s throttle window with a new groups list instance -> remaps & schedules async write
+        clock.set(18_000L)
+        val updatedGroups = listOf(
+            ProxyGroupItem(name = "Proxy", type = "select", now = "JP-01", all = listOf("HK-01", "JP-01")),
+        )
+        val snap4 = coordinator.updateLive(status2, TrafficSnapshot(totalDown = 500L), ProxyOverview(groups = updatedGroups))
+        assertNotSame(snap3.policyGroups, snap4.policyGroups)
+        assertEquals("JP-01", snap4.policyGroups.single().selected)
+        assertEquals(1, queuedTasks.size)
+        queuedTasks.removeAt(0).run()
+        assertEquals("JP-01", diskCache.read()?.policyGroups?.single()?.selected)
     }
 }
