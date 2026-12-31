@@ -1,6 +1,7 @@
 package io.concordsurge.ui
 
 import androidx.compose.ui.graphics.Color
+import io.concordsurge.DockTabs
 import io.concordsurge.data.HomeCardId
 import io.concordsurge.data.HomeCardLayout
 import io.concordsurge.data.ModuleIconCache
@@ -419,6 +420,14 @@ class SurgePagesTest {
         assertTrue(invoked)
         assertTrue(succeeded.ok)
         assertEquals("历史记录已清空", succeeded.message)
+    }
+
+    @Test
+    fun dockTabOrderPlacesProxiesBeforeConfigure() {
+        assertEquals(
+            listOf(AppTab.DASHBOARD, AppTab.PROXIES, AppTab.CONFIGURE, AppTab.MORE),
+            DockTabs.map { it.first },
+        )
     }
 
     private companion object {
