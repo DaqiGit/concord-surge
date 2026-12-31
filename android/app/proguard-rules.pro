@@ -1,6 +1,11 @@
-# Keep JNI callback interfaces referenced by libconcord_jni.so
+# Keep JNI callback interfaces referenced by libconcord_jni.so and libconcord_scripting.so
 -keep class io.concordsurge.core.jni.** { *; }
 -keep interface io.concordsurge.core.jni.** { *; }
+-keep class io.concordsurge.scripting.jni.** { *; }
+-keep interface io.concordsurge.scripting.jni.** { *; }
+-keep class io.concordsurge.scripting.widget.ScriptWidgetWorker {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
+}
 
 # Keep AIDL Parcelables and generated IPC stubs intact under R8
 -keep class io.concordsurge.shared.ipc.** { *; }

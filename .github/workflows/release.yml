@@ -369,7 +369,7 @@ jobs:
 
           # Verify all required native shared libraries are bundled inside the APK.
           APK_CONTENTS="$(unzip -l "$SRC_APK")"
-          for req_so in libconcord.so libconcord_jni.so libconcord_tsnet.so; do
+          for req_so in libconcord.so libconcord_jni.so libconcord_tsnet.so libconcord_scripting.so; do
             if ! grep -q "lib/arm64-v8a/${req_so}" <<<"$APK_CONTENTS"; then
               echo "ERROR: Missing lib/arm64-v8a/${req_so} in $SRC_APK" >&2
               exit 1

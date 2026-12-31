@@ -92,6 +92,7 @@ android {
 dependencies {
     implementation(project(":shared"))
     implementation(project(":core"))
+    implementation(project(":scripting"))
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)

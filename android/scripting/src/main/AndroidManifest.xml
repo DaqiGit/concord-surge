@@ -19,7 +19,7 @@
             android:name=".widget.ScriptWidgetConfigActivity"
             android:exported="true"
             android:label="@string/concord_script_widget_config_title"
-            android:theme="@android:style/Theme.DeviceDefault.DayNight.NoActionBar">
+            android:theme="@style/Theme.ConcordScripting.Config">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
             </intent-filter>

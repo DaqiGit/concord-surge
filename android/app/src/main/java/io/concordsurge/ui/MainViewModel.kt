@@ -9,9 +9,12 @@ import androidx.compose.runtime.Immutable
 import androidx.core.app.NotificationManagerCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import io.concordsurge.ConcordSurgeApplication
 import io.concordsurge.core.runtime.EngineParser
 import io.concordsurge.core.settings.SettingsStore
+import io.concordsurge.data.AppConcordScriptingHost
 import io.concordsurge.data.AppInfoCache
+import io.concordsurge.scripting.host.ScriptingHostRegistry
 import io.concordsurge.data.CaExporter
 import io.concordsurge.data.CoreRepository
 import io.concordsurge.data.HomeCardId
@@ -119,6 +122,7 @@ sealed class OverlayScreen {
     data class RequestDetail(val requestId: Long, val returnTo: OverlayScreen = Requests) : OverlayScreen()
     data object MitmManager : OverlayScreen()
     data object Modules : OverlayScreen()
+    data object Scripting : OverlayScreen()
     data object ProxyConfig : OverlayScreen()
     data object DnsManager : OverlayScreen()
     data class ExchangeDetail(val exchangeId: Long, val returnTo: OverlayScreen) : OverlayScreen()
@@ -357,6 +361,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
+    val scriptingHost: AppConcordScriptingHost =
+        (application as? ConcordSurgeApplication)?.scriptingHost
+            ?: AppConcordScriptingHost(application).also { ScriptingHostRegistry.register(it) }
+
     val updateManager = AppUpdateManager(
         context = application,
         proxyProvider = {
@@ -413,6 +421,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val sameWarnings = status.warnings == it.status.warnings && status.warningTotal == it.status.warningTotal
                     it.copy(status = status, allWarnings = it.allWarnings.takeIf { sameWarnings })
                 }
+                syncScriptingHost()
             }
         }
 
@@ -429,6 +438,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         add(TrafficSample(snap.upBps, snap.downBps))
                     }
                 }
+                syncScriptingHost()
             }
         }
 
@@ -799,6 +809,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             OverlayScreen.Requests,
             OverlayScreen.MitmManager,
             OverlayScreen.Modules,
+            OverlayScreen.Scripting,
             OverlayScreen.ProxyConfig,
             OverlayScreen.DnsManager,
             OverlayScreen.RulesManager,
@@ -820,6 +831,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun openModulesManager() {
         _uiState.update { it.copy(overlay = OverlayScreen.Modules) }
         viewModelScope.launch { refreshMitmModules() }
+    }
+
+    fun openScripting() {
+        syncScriptingHost()
+        _uiState.update { it.copy(overlay = OverlayScreen.Scripting) }
+    }
+
+    private fun syncScriptingHost() {
+        val current = _uiState.value
+        scriptingHost.updateLive(
+            status = current.status,
+            traffic = repository.traffic.value,
+            proxyOverview = current.proxyOverview,
+        )
     }
 
     fun openProxyConfig() {

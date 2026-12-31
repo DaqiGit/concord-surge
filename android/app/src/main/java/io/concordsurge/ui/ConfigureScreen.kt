@@ -25,6 +25,7 @@ import androidx.compose.material.icons.outlined.Numbers
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Route
 import androidx.compose.material.icons.outlined.SettingsEthernet
+import androidx.compose.material.icons.outlined.Widgets
 import androidx.compose.material.icons.rounded.UnfoldMore
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -170,8 +171,10 @@ fun ConfigureScreen(
     onOpenPerAppProxy: () -> Unit,
     onOpenMitmManager: () -> Unit,
     onOpenModulesManager: () -> Unit,
+    onOpenScripting: () -> Unit,
     onToggleLocalProxy: (Boolean) -> Unit,
     onSetLocalPort: (Int) -> Unit,
+    scriptCount: Int = 0,
 ) {
     var portDialogOpen by remember { mutableStateOf(false) }
     val group = Modifier.padding(horizontal = 16.dp)
@@ -312,8 +315,14 @@ fun ConfigureScreen(
                         } else {
                             null
                         },
-                        divider = false,
                         onClick = onOpenModulesManager,
+                    )
+                    SurgeGroupedRow(
+                        title = "脚本与小部件",
+                        icon = Icons.Outlined.Widgets,
+                        value = if (scriptCount > 0) "$scriptCount 个" else "",
+                        divider = false,
+                        onClick = onOpenScripting,
                     )
                 }
             }
