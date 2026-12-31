@@ -1,5 +1,6 @@
 package io.concordsurge.core.controller
 
+import io.concordsurge.shared.model.ControllerAccessMode
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonElement
@@ -42,6 +43,7 @@ internal class ControllerHttpServer(
     private val token: () -> String,
     private val log: (String) -> Unit,
     private val tools: List<ControllerTool> = controllerTools,
+    private val accessMode: () -> ControllerAccessMode = { ControllerAccessMode.FULL_CONTROL },
     private val run: suspend (ControllerTool, ControllerArgs) -> JsonElement,
 ) {
     private val mcp = ControllerMcp(tools, ::runLogged)
@@ -294,13 +296,22 @@ internal class ControllerHttpServer(
         }
     }
 
-    private suspend fun runLogged(tool: ControllerTool, arguments: ControllerArgs): JsonElement = try {
-        run(tool, arguments)
-    } catch (error: ControllerException) {
-        throw error
-    } catch (error: Exception) {
-        log("${tool.name} failed: $error")
-        throw internalError(error)
+    private suspend fun runLogged(tool: ControllerTool, arguments: ControllerArgs): JsonElement {
+        if (accessMode() == ControllerAccessMode.READ_ONLY && tool.access == ControllerAccessMode.FULL_CONTROL) {
+            throw ControllerException(
+                403,
+                "forbidden",
+                "当前远程控制器处于只读模式，请在应用内切换为「完全控制」后重试",
+            )
+        }
+        return try {
+            run(tool, arguments)
+        } catch (error: ControllerException) {
+            throw error
+        } catch (error: Exception) {
+            log("${tool.name} failed: ${error.javaClass.simpleName}")
+            throw internalError(error)
+        }
     }
 
     private fun internalError(error: Exception): ControllerException =
@@ -346,6 +357,7 @@ internal class ControllerHttpServer(
         202 -> "Accepted"
         400 -> "Bad Request"
         401 -> "Unauthorized"
+        403 -> "Forbidden"
         404 -> "Not Found"
         405 -> "Method Not Allowed"
         409 -> "Conflict"

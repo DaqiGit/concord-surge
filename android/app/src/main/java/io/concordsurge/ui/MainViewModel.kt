@@ -32,6 +32,7 @@ import io.concordsurge.data.update.UpdateConfig
 import io.concordsurge.data.update.UpdateDownloadState
 import io.concordsurge.data.update.UpdatePrefs
 import io.concordsurge.data.update.UpdateReleaseInfo
+import io.concordsurge.shared.model.ControllerAccessMode
 import io.concordsurge.shared.model.ControllerState
 import io.concordsurge.shared.model.CoreStatus
 import io.concordsurge.shared.model.CoreWarning
@@ -1500,10 +1501,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         bindAddress: String? = null,
         port: Int? = null,
         keepAliveInBackground: Boolean? = null,
+        accessMode: ControllerAccessMode? = null,
+        redactSecrets: Boolean? = null,
     ) {
         viewModelScope.launch {
             _uiState.update { it.copy(controllerBusy = true) }
-            val res = repository.updateControllerConfig(enabled, bindAddress, port, keepAliveInBackground)
+            val res = repository.updateControllerConfig(
+                enabled = enabled,
+                bindAddress = bindAddress,
+                port = port,
+                keepAliveInBackground = keepAliveInBackground,
+                accessMode = accessMode,
+                redactSecrets = redactSecrets,
+            )
             res.onSuccess { st ->
                 _uiState.update { it.copy(controllerState = st) }
             }.onFailure { err ->

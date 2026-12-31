@@ -72,8 +72,7 @@ internal object ProfileSections {
         return revision to summaries
     }
 
-    fun getSection(yaml: String, section: String, offsetLine: Int, limitLines: Int): SectionReadResult {
-        val revision = revisionOf(yaml)
+    fun extractFullSection(yaml: String, section: String): Pair<Boolean, String> {
         val cleanSection = section.trim()
         val lines = YamlBlocks.normalizeLines(yaml)
         val sectionLines: List<String>? = if (cleanSection.equals("ALL", ignoreCase = true)) {
@@ -82,7 +81,21 @@ internal object ProfileSections {
             val header = YamlBlocks.findTopLevelKey(lines, cleanSection)
             if (header == -1) null else lines.subList(header, YamlBlocks.findBlockEnd(lines, header)).toList()
         }
-        if (sectionLines == null) {
+        if (sectionLines == null) return false to ""
+        val content = if (sectionLines.isEmpty()) "" else sectionLines.joinToString("\n") + "\n"
+        return true to content
+    }
+
+    fun paginateSection(
+        section: String,
+        revision: String,
+        exists: Boolean,
+        fullContent: String,
+        offsetLine: Int,
+        limitLines: Int,
+    ): SectionReadResult {
+        val cleanSection = section.trim()
+        if (!exists) {
             return SectionReadResult(
                 section = cleanSection,
                 exists = false,
@@ -94,6 +107,7 @@ internal object ProfileSections {
                 truncated = false,
             )
         }
+        val sectionLines = YamlBlocks.normalizeLines(fullContent)
         val total = sectionLines.size
         val start = offsetLine.coerceIn(0, total)
         val end = (start + limitLines).coerceAtMost(total)
@@ -108,6 +122,12 @@ internal object ProfileSections {
             totalLines = total,
             truncated = end < total,
         )
+    }
+
+    fun getSection(yaml: String, section: String, offsetLine: Int, limitLines: Int): SectionReadResult {
+        val revision = revisionOf(yaml)
+        val (exists, fullContent) = extractFullSection(yaml, section)
+        return paginateSection(section, revision, exists, fullContent, offsetLine, limitLines)
     }
 
     fun replaceSection(yaml: String, section: String, content: String, expectedRevision: String): String {

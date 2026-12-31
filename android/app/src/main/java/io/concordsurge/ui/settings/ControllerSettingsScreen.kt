@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.concordsurge.shared.model.CONTROLLER_ANY_ADDRESS
 import io.concordsurge.shared.model.CONTROLLER_LOOPBACK_ADDRESS
+import io.concordsurge.shared.model.ControllerAccessMode
 import io.concordsurge.shared.model.ControllerConfig
 import io.concordsurge.shared.model.ControllerNetworkAddress
 import io.concordsurge.shared.model.ControllerState
@@ -210,7 +211,14 @@ fun ControllerSettingsScreen(
     state: ControllerState?,
     busy: Boolean,
     onBack: () -> Unit,
-    onUpdateConfig: (enabled: Boolean?, bindAddress: String?, port: Int?, keepAlive: Boolean?) -> Unit,
+    onUpdateConfig: (
+        enabled: Boolean?,
+        bindAddress: String?,
+        port: Int?,
+        keepAlive: Boolean?,
+        accessMode: ControllerAccessMode?,
+        redactSecrets: Boolean?,
+    ) -> Unit,
     onRegenerateToken: () -> Unit,
     onOpenTailscale: () -> Unit,
     onToast: (String) -> Unit,
@@ -305,7 +313,7 @@ fun ControllerSettingsScreen(
                         title = "启用远程控制",
                         checked = config.enabled,
                         enabled = !busy,
-                        onCheckedChange = { onUpdateConfig(it, null, null, null) },
+                        onCheckedChange = { onUpdateConfig(it, null, null, null, null, null) },
                     )
                     SurgeIndentedDivider(start = 16.dp, end = 16.dp)
                     Row(
@@ -343,7 +351,39 @@ fun ControllerSettingsScreen(
                         subtitle = "独立于 VPN 保持监听，应用退到后台或停止 VPN 后仍可远程操作。",
                         checked = config.keepAliveInBackground,
                         enabled = !busy,
-                        onCheckedChange = { onUpdateConfig(null, null, null, it) },
+                        onCheckedChange = { onUpdateConfig(null, null, null, it, null, null) },
+                    )
+                }
+            }
+
+            // 1.5 Security & access guardrails
+            item(key = "guardrails") {
+                val guardFooter = when (config.accessMode) {
+                    ControllerAccessMode.READ_ONLY ->
+                        "当前为只读模式：仅允许查看状态、日志、规则与诊断，所有修改配置、切换节点和开关 VPN 的操作均会被拒绝。"
+                    ControllerAccessMode.FULL_CONTROL ->
+                        "当前为完全控制模式：允许远程修改配置、编辑规则、切换节点与开关 VPN。永久修改配置后会发送系统通知。"
+                }
+                SurgeInsetGroup(title = "安全与权限", footer = guardFooter) {
+                    SurgeFormPickerRow(
+                        title = "访问权限",
+                        selected = config.accessMode,
+                        options = ControllerAccessMode.entries,
+                        optionLabel = { it.label },
+                        enabled = !busy,
+                        onSelect = { mode ->
+                            if (mode != config.accessMode) {
+                                onUpdateConfig(null, null, null, null, mode, null)
+                            }
+                        },
+                    )
+                    SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                    SurgeFormSwitchRow(
+                        title = "配置与抓包脱敏",
+                        subtitle = "隐藏密码、私钥、订阅链接与认证头，并在回写配置时自动保护原密钥。",
+                        checked = config.redactSecrets,
+                        enabled = !busy,
+                        onCheckedChange = { onUpdateConfig(null, null, null, null, null, it) },
                     )
                 }
             }
@@ -365,7 +405,7 @@ fun ControllerSettingsScreen(
                         enabled = !busy,
                         onSelect = {
                             persistedFallbackNotice = null
-                            onUpdateConfig(null, it.first, null, null)
+                            onUpdateConfig(null, it.first, null, null, null, null)
                         },
                     )
                     SurgeIndentedDivider(start = 16.dp, end = 16.dp)
@@ -598,7 +638,7 @@ fun ControllerSettingsScreen(
                     onClick = {
                         portDialogOpen = false
                         if (parsed != null && parsed != state.config.port) {
-                            onUpdateConfig(null, null, parsed, null)
+                            onUpdateConfig(null, null, parsed, null, null, null)
                         }
                     },
                 )

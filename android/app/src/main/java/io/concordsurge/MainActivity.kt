@@ -170,7 +170,7 @@ class MainActivity : ComponentActivity() {
     }
     companion object {
         /** Intent extra allowing deep-linking directly to a profile's version history screen. */
-        const val EXTRA_PROFILE_HISTORY_ID = "io.concordsurge.extra.PROFILE_HISTORY_ID"
+        const val EXTRA_PROFILE_HISTORY_ID = io.concordsurge.shared.model.EXTRA_PROFILE_HISTORY_ID
     }
 }
 

@@ -3,6 +3,8 @@ package io.concordsurge.core.config
 import org.snakeyaml.engine.v2.api.ConstructNode
 import org.snakeyaml.engine.v2.api.Load
 import org.snakeyaml.engine.v2.api.LoadSettings
+import org.snakeyaml.engine.v2.api.lowlevel.Compose
+import org.snakeyaml.engine.v2.nodes.Node
 import org.snakeyaml.engine.v2.nodes.Tag
 import org.snakeyaml.engine.v2.resolver.ScalarResolver
 import org.snakeyaml.engine.v2.schema.JsonSchema
@@ -49,6 +51,11 @@ object SafeYaml {
 
     /** Throws [YamlParseException], and nothing else, for a document that cannot be read. */
     fun load(yaml: String): Any? = guarded { Load(settings).loadFromReader(SafeYamlReader(yaml)) }
+
+    /** Composes [yaml] into a SnakeYAML AST [Node] with source marks, or `null` for an empty document. */
+    fun compose(yaml: String): Node? = guarded {
+        Compose(settings).composeReader(SafeYamlReader(yaml)).orElse(null)
+    }
 
     /**
      * The library fails with more than its own exception type on odd input, and an alias inside its

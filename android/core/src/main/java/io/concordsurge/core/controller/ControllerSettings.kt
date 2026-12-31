@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import io.concordsurge.shared.model.CONTROLLER_ANY_ADDRESS
 import io.concordsurge.shared.model.CONTROLLER_LOOPBACK_ADDRESS
+import io.concordsurge.shared.model.ControllerAccessMode
 import io.concordsurge.shared.model.ControllerConfig
 import io.concordsurge.shared.model.ControllerNetworkAddress
 import io.concordsurge.shared.model.DEFAULT_CONTROLLER_PORT
@@ -122,6 +123,29 @@ internal fun tailscaleAddresses(): List<String> {
     return combined.sortedBy { if (':' in it) 1 else 0 }
 }
 
+/**
+ * Pure-JVM migration rule for [ControllerConfig.accessMode]:
+ * - Explicit persisted value wins.
+ * - Upgrades with remote controller already enabled keep [ControllerAccessMode.FULL_CONTROL].
+ * - Fresh/disabled installs default safely to [ControllerAccessMode.READ_ONLY].
+ */
+internal fun resolveControllerAccessMode(
+    storedRaw: String?,
+    enabled: Boolean,
+): ControllerAccessMode =
+    ControllerAccessMode.fromWire(storedRaw)
+        ?: if (enabled) ControllerAccessMode.FULL_CONTROL else ControllerAccessMode.READ_ONLY
+
+internal fun resolveAccessModeAfterPatch(
+    priorStoredRaw: String?,
+    priorEnabled: Boolean,
+    patchedMode: ControllerAccessMode?,
+): ControllerAccessMode? = when {
+    patchedMode != null -> patchedMode
+    priorStoredRaw == null -> resolveControllerAccessMode(null, priorEnabled)
+    else -> null
+}
+
 internal object ControllerSettings {
     private const val PREFERENCES = "concord_surge_mcp_controller"
     private const val ENABLED = "enabled"
@@ -129,6 +153,8 @@ internal object ControllerSettings {
     private const val PORT = "port"
     private const val TOKEN = "token"
     private const val KEEP_ALIVE = "keepAliveInBackground"
+    private const val ACCESS_MODE = "accessMode"
+    private const val REDACT_SECRETS = "redactSecrets"
 
     private fun preferences(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
@@ -137,14 +163,18 @@ internal object ControllerSettings {
     fun get(context: Context): ControllerConfig {
         val stored = preferences(context)
         val token = stored.getString(TOKEN, null)?.takeIf { it.isNotBlank() } ?: regenerateToken(context)
+        val enabled = stored.getBoolean(ENABLED, false)
+        val accessMode = resolveControllerAccessMode(stored.getString(ACCESS_MODE, null), enabled)
         return ControllerConfig(
-            enabled = stored.getBoolean(ENABLED, false),
+            enabled = enabled,
             bindAddress = stored.getString(BIND_ADDRESS, null)?.takeIf(::isControllerBindAddress)
                 ?: CONTROLLER_LOOPBACK_ADDRESS,
             port = stored.getInt(PORT, DEFAULT_CONTROLLER_PORT).takeIf { it in CONTROLLER_PORTS }
                 ?: DEFAULT_CONTROLLER_PORT,
             token = token,
             keepAliveInBackground = stored.getBoolean(KEEP_ALIVE, true),
+            accessMode = accessMode,
+            redactSecrets = stored.getBoolean(REDACT_SECRETS, true),
         )
     }
 
@@ -158,11 +188,26 @@ internal object ControllerSettings {
         require(port == null || port in CONTROLLER_PORTS) {
             "端口必须在 $MIN_CONTROLLER_PORT–$MAX_CONTROLLER_PORT 之间"
         }
-        preferences(context).edit().apply {
+        val rawAccessMode = (patch[ACCESS_MODE] as? JsonPrimitive)?.contentOrNull
+        val parsedAccessMode = if (rawAccessMode != null) {
+            requireNotNull(ControllerAccessMode.fromWire(rawAccessMode)) {
+                "不支持的访问权限：$rawAccessMode"
+            }
+        } else {
+            null
+        }
+        val stored = preferences(context)
+        val priorEnabled = stored.getBoolean(ENABLED, false)
+        val priorStoredAccessMode = stored.getString(ACCESS_MODE, null)
+        stored.edit().apply {
             (patch[ENABLED] as? JsonPrimitive)?.booleanOrNull?.let { putBoolean(ENABLED, it) }
             bindAddress?.let { putString(BIND_ADDRESS, it) }
             port?.let { putInt(PORT, it) }
             (patch[KEEP_ALIVE] as? JsonPrimitive)?.booleanOrNull?.let { putBoolean(KEEP_ALIVE, it) }
+            resolveAccessModeAfterPatch(priorStoredAccessMode, priorEnabled, parsedAccessMode)?.let { mode ->
+                putString(ACCESS_MODE, mode.wireValue)
+            }
+            (patch[REDACT_SECRETS] as? JsonPrimitive)?.booleanOrNull?.let { putBoolean(REDACT_SECRETS, it) }
         }.commit()
         return get(context)
     }
