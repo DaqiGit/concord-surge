@@ -370,12 +370,14 @@ object LosslessYamlNodeEditor {
         }
 
         val normalizedType = normalizeGroupType(draft.type)
+        val isKnownType = normalizedType in KNOWN_GROUP_TYPES
         val cleanProxies = draft.proxies.map(String::trim).filter { it.isNotEmpty() && it != newName }.distinct()
         val cleanUse = draft.use.map(String::trim).filter(String::isNotEmpty).distinct()
 
         val baseMap = if (existingIndex >= 0) deepCopyMap(groups[existingIndex]) else LinkedHashMap()
         val keepsImplicitMembers = draft.includeAll || cleanUse.isNotEmpty() ||
-            (parseBoolFlexible(baseMap["include-all-providers"]) == true)
+            (parseBoolFlexible(baseMap["include-all-providers"]) == true) ||
+            (parseBoolFlexible(baseMap["include-all-proxies"]) == true)
         require(cleanProxies.isNotEmpty() || keepsImplicitMembers) {
             "请至少选择一个成员节点/策略、代理订阅集，或开启「引入全部节点」"
         }
@@ -393,36 +395,43 @@ object LosslessYamlNodeEditor {
             baseMap.remove("use")
         }
 
-        val supportsHealthCheck = normalizedType in setOf("url-test", "fallback", "load-balance")
-        if (supportsHealthCheck) {
-            val cleanUrl = draft.url.trim().ifBlank { DEFAULT_TEST_URL }
-            baseMap["url"] = cleanUrl
-            baseMap["interval"] = (draft.interval ?: 300).coerceIn(10, 86400)
-        } else {
-            baseMap.remove("url")
-            baseMap.remove("interval")
-        }
+        if (isKnownType) {
+            val supportsHealthCheck = normalizedType in setOf("url-test", "fallback", "load-balance", "smart")
+            if (supportsHealthCheck) {
+                val cleanUrl = draft.url.trim().ifBlank { DEFAULT_TEST_URL }
+                baseMap["url"] = cleanUrl
+                baseMap["interval"] = (draft.interval ?: 300).coerceIn(10, 86400)
+            } else {
+                baseMap.remove("url")
+                baseMap.remove("interval")
+            }
 
-        if (normalizedType == "url-test") {
-            val tol = draft.tolerance
-            if (tol != null && tol >= 0) baseMap["tolerance"] = tol else baseMap.remove("tolerance")
-        } else {
-            baseMap.remove("tolerance")
-        }
+            if (normalizedType == "url-test") {
+                val tol = draft.tolerance
+                if (tol != null && tol >= 0) baseMap["tolerance"] = tol else baseMap.remove("tolerance")
+            } else if (normalizedType != "smart") {
+                // Keep existing unexposed smart fields (e.g. tolerance, policy-priority, icon, lazy) intact.
+                baseMap.remove("tolerance")
+            }
 
-        if (normalizedType == "load-balance") {
-            val strat = draft.strategy.trim().ifBlank { "consistent-hashing" }
-            baseMap["strategy"] = strat
-        } else {
-            baseMap.remove("strategy")
+            if (normalizedType == "load-balance") {
+                val strat = draft.strategy.trim().ifBlank { "consistent-hashing" }
+                baseMap["strategy"] = strat
+            } else if (normalizedType != "smart") {
+                baseMap.remove("strategy")
+            }
         }
 
         if (draft.hidden) baseMap["hidden"] = true else baseMap.remove("hidden")
         if (draft.includeAll) {
-            baseMap["include-all"] = true
+            if (parseBoolFlexible(baseMap["include-all-proxies"]) != true) {
+                baseMap["include-all"] = true
+            }
         } else {
             baseMap.remove("include-all")
-            baseMap.remove("include-all-proxies")
+            if (isKnownType) {
+                baseMap.remove("include-all-proxies")
+            }
         }
         val cleanFilter = draft.filter.trim()
         if (cleanFilter.isNotEmpty()) baseMap["filter"] = cleanFilter else baseMap.remove("filter")
@@ -472,13 +481,16 @@ object LosslessYamlNodeEditor {
         return writeNodeEdit(yaml, root, proxies, groups, Rename(groupName, dialer = null, target = fallback))
     }
 
+    private val KNOWN_GROUP_TYPES = setOf("select", "url-test", "fallback", "load-balance", "relay", "smart")
+
     private fun normalizeGroupType(raw: String?): String = when (raw.orEmpty().trim().lowercase().replace("_", "-")) {
         "select", "selector", "" -> "select"
         "url-test", "urltest" -> "url-test"
         "fallback" -> "fallback"
         "load-balance", "loadbalance" -> "load-balance"
         "relay" -> "relay"
-        else -> raw.orEmpty().trim().lowercase()
+        "smart" -> "smart"
+        else -> raw.orEmpty().trim()
     }
 
     private val BUILTIN_TARGETS = setOf("DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE")

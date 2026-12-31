@@ -1465,6 +1465,7 @@ internal fun groupTypeLabel(type: String): String = when (type.lowercase().repla
     "fallback" -> "故障转移"
     "loadbalance" -> "负载均衡"
     "relay" -> "链式"
+    "smart" -> "智能"
     else -> type.uppercase()
 }
 
@@ -1529,7 +1530,7 @@ private fun groupIcon(group: ProxyGroupItem): ImageVector {
         has("direct", "直连", "国内") -> Icons.Outlined.NearMe
         has("global", "全球", "国外", "漏网", "final") -> Icons.Outlined.Public
         else -> when (group.type.lowercase().replace("-", "")) {
-            "urltest" -> Icons.Outlined.Speed
+            "urltest", "smart" -> Icons.Outlined.Speed
             "fallback" -> Icons.Outlined.SwapHoriz
             "loadbalance" -> Icons.Outlined.Balance
             "relay" -> Icons.Outlined.Link
