@@ -803,6 +803,7 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                                         onOpenDnsProbe = { viewModel.openDnsProbeDialog("") },
                                         onOpenLogs = viewModel::openLogs,
                                         onSelectIpv6Mode = viewModel::setIpv6Mode,
+                                        onSetSmartUrlTest = viewModel::setSmartUrlTest,
                                         onOpenControllerSettings = viewModel::openControllerSettings,
                                         onOpenVpnSettings = ::openVpnSettings,
                                         onSelectMemoryBudget = viewModel::setMemoryBudget,

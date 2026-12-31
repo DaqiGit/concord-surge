@@ -525,6 +525,9 @@ class CoreIpcService : Service() {
         override fun setIpv6Mode(mode: String): String =
             operation { CoreRuntime.setIpv6Mode(Ipv6Mode.valueOf(mode)) }
 
+        override fun setSmartUrlTest(enabled: Boolean): String =
+            operation { CoreRuntime.setSmartUrlTest(enabled) }
+
         override fun setThemeMode(mode: String): String =
             operation { CoreRuntime.setThemeMode(ThemeMode.valueOf(mode)) }
 

@@ -75,6 +75,8 @@ data class CoreSettings(
     val modeOverride: ProxyMode? = null,
     val modeOverrideProfileId: String = "",
     val ipv6Mode: Ipv6Mode = Ipv6Mode.FOLLOW_PROFILE,
+    /** Runtime-only option: run `url-test` proxy groups as `smart` without modifying stored YAML. */
+    val smartUrlTest: Boolean = false,
     /** Kept so that capturing goes on after the system killed and restarted `:core`. */
     val mitmCapture: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,

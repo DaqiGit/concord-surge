@@ -1717,6 +1717,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setIpv6Mode(mode: Ipv6Mode) = changeSetting { repository.setIpv6Mode(mode) }
 
+    fun setSmartUrlTest(enabled: Boolean) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(settingsBusy = true) }
+            val res = repository.setSmartUrlTest(enabled)
+            inParallel(::refreshSettings, ::refreshProxies)
+            _uiState.update { it.copy(settingsBusy = false, snackbarMessage = res.message) }
+        }
+    }
+
     fun setThemeMode(mode: ThemeMode) {
         // At once: waiting for `:core` would make the switch feel stuck.
         _uiState.update { it.copy(themeMode = mode) }

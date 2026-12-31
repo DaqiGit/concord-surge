@@ -371,7 +371,7 @@ class ProfileStore(
         private val PROFILE_FILE = Regex("(default|p_[0-9a-f]+)\\.yaml")
 
         /**
-         * Clean ready-to-use Clash YAML template with `PROXY` (`select`) & `Auto` (`url-test`)
+         * Clean ready-to-use Clash YAML template with `PROXY` (`select`) & `Auto` (`smart`)
          * groups plus standard private/CN/global routing rules so users can add a manual node
          * and immediately browse.
          */
@@ -407,7 +407,7 @@ class ProfileStore(
                   - Auto
                   - DIRECT
               - name: Auto
-                type: url-test
+                type: smart
                 url: https://www.gstatic.com/generate_204
                 interval: 300
                 proxies:
