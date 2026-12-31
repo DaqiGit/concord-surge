@@ -43,6 +43,7 @@ private data class SelectionsFile(
 class ProfileStore(
     private val profilesDir: File,
     private val metadataCache: ProfileMetadataCache? = null,
+    private val historyStore: ProfileHistoryStore? = null,
 ) {
 
     private val lock = Any()
@@ -249,11 +250,12 @@ class ProfileStore(
         profileFile(profileId).delete()
         val nextActive = if (idx.activeId == profileId) remaining.first().id else idx.activeId
         writeIndexLocked(ProfileStoreIndex(activeId = nextActive, profiles = remaining))
-        // Clean persisted selections for deleted profile.
+        // Clean persisted selections and version history for deleted profile.
         val sel = readSelectionsLocked()
         if (profileId in sel.byProfile) {
             writeSelectionsLocked(SelectionsFile(sel.byProfile - profileId))
         }
+        historyStore?.deleteProfileHistory(profileId)
         nextActive
     }
 

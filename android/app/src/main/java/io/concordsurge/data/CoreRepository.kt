@@ -42,6 +42,8 @@ import io.concordsurge.shared.model.NodeReferences
 import io.concordsurge.shared.model.OperationResult
 import io.concordsurge.shared.model.PerAppConfig
 import io.concordsurge.shared.model.PolicyStatsSnapshot
+import io.concordsurge.shared.model.ProfileHistoryDiff
+import io.concordsurge.shared.model.ProfileHistoryListResult
 import io.concordsurge.shared.model.ProfileListResult
 import io.concordsurge.shared.model.ProfileMeta
 import io.concordsurge.shared.model.ProviderListResult
@@ -357,6 +359,27 @@ class CoreRepository(private val appContext: Context) {
     suspend fun saveProfileYamlById(profileId: String, yamlContent: String): OperationResult =
         withContext(Dispatchers.IO) {
             decodeOpResult(runCatching { service?.saveProfileYamlById(profileId, LargeText(yamlContent)) }.getOrNull())
+        }
+
+    suspend fun listProfileHistory(profileId: String): ProfileHistoryListResult =
+        withContext(Dispatchers.IO) {
+            val raw = runCatching { service?.listProfileHistoryJson(profileId)?.value }.getOrNull()
+                ?: return@withContext ProfileHistoryListResult(profileId = profileId, error = NOT_CONNECTED)
+            runCatching { codec.decodeFromString<ProfileHistoryListResult>(raw) }
+                .getOrElse { ProfileHistoryListResult(profileId = profileId, error = it.message ?: "解码失败") }
+        }
+
+    suspend fun getProfileHistoryDiff(profileId: String, versionId: String): ProfileHistoryDiff =
+        withContext(Dispatchers.IO) {
+            val raw = runCatching { service?.getProfileHistoryDiffJson(profileId, versionId)?.value }.getOrNull()
+                ?: return@withContext ProfileHistoryDiff(error = NOT_CONNECTED)
+            runCatching { codec.decodeFromString<ProfileHistoryDiff>(raw) }
+                .getOrElse { ProfileHistoryDiff(error = it.message ?: "解码失败") }
+        }
+
+    suspend fun rollbackProfileHistory(profileId: String, versionId: String): OperationResult =
+        withContext(Dispatchers.IO) {
+            decodeOpResult(runCatching { service?.rollbackProfileHistoryJson(profileId, versionId) }.getOrNull())
         }
 
     // ---- Policy Groups, Delay Testing & Lossless Node CRUD ----

@@ -87,6 +87,8 @@ import io.concordsurge.ui.logs.LogsScreen
 import io.concordsurge.ui.mitm.HttpExchangeDetailScreen
 import io.concordsurge.ui.mitm.MitmManagerScreen
 import io.concordsurge.ui.mitm.ModulesScreen
+import io.concordsurge.ui.profiles.ProfileHistoryDiffScreen
+import io.concordsurge.ui.profiles.ProfileHistoryScreen
 import io.concordsurge.ui.profiles.ProfilesScreen
 import io.concordsurge.ui.providers.ProvidersScreen
 import io.concordsurge.ui.proxies.LinkImportDialog
@@ -114,6 +116,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        handleNavigationIntent(intent)
         setContent {
             val themeMode by remember { viewModel.uiState.map { it.themeMode }.distinctUntilChanged() }
                 .collectAsStateWithLifecycle(viewModel.uiState.value.themeMode)
@@ -136,6 +139,20 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleNavigationIntent(intent)
+    }
+
+    private fun handleNavigationIntent(intent: Intent?) {
+        val profileId = intent?.getStringExtra(EXTRA_PROFILE_HISTORY_ID)?.trim().orEmpty()
+        if (profileId.isNotEmpty()) {
+            intent?.removeExtra(EXTRA_PROFILE_HISTORY_ID)
+            viewModel.openProfileHistory(profileId = profileId, returnTo = OverlayScreen.None)
+        }
+    }
+
     override fun onStart() {
         super.onStart()
         viewModel.setUiVisible(true)
@@ -150,6 +167,10 @@ class MainActivity : ComponentActivity() {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         viewModel.onTrimMemory(level)
+    }
+    companion object {
+        /** Intent extra allowing deep-linking directly to a profile's version history screen. */
+        const val EXTRA_PROFILE_HISTORY_ID = "io.concordsurge.extra.PROFILE_HISTORY_ID"
     }
 }
 
@@ -502,9 +523,52 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                         onImportPastedYaml = viewModel::importLocalProfile,
                         onSwitchProfile = viewModel::switchProfile,
                         onEditFullYaml = { id, name -> viewModel.openYamlEditorForProfile(id, name) },
+                        onOpenHistory = { id, name -> viewModel.openProfileHistory(id, name) },
                         onRenameProfile = viewModel::renameProfile,
                         onDuplicateProfile = viewModel::duplicateProfile,
                         onDeleteProfile = viewModel::deleteProfile,
+                    )
+                }
+
+                is OverlayScreen.ProfileHistory -> {
+                    val matchedProfile = state.profiles.firstOrNull { it.id == overlay.profileId }
+                    val resolvedName = overlay.profileName.ifBlank { matchedProfile?.name.orEmpty() }
+                    val inHistoryFlow = state.overlay is OverlayScreen.ProfileHistory ||
+                        state.overlay is OverlayScreen.ProfileHistoryDiff
+                    val entries = keepLast(
+                        state.profileHistoryEntries.takeIf { inHistoryFlow },
+                        overlay.profileId,
+                    ).orEmpty()
+                    ProfileHistoryScreen(
+                        profileName = resolvedName,
+                        entries = entries,
+                        loading = if (inHistoryFlow) state.profileHistoryLoading else false,
+                        error = if (inHistoryFlow) state.profileHistoryError else null,
+                        onBack = viewModel::navigateBack,
+                        onSelectVersion = { entry ->
+                            viewModel.openProfileHistoryDiff(
+                                profileId = overlay.profileId,
+                                profileName = resolvedName,
+                                versionId = entry.id,
+                            )
+                        },
+                    )
+                }
+
+                is OverlayScreen.ProfileHistoryDiff -> {
+                    val matchedProfile = state.profiles.firstOrNull { it.id == overlay.profileId }
+                    val resolvedName = overlay.profileName.ifBlank { matchedProfile?.name.orEmpty() }
+                    val isSubscription = !matchedProfile?.sourceUrl.isNullOrBlank()
+                    ProfileHistoryDiffScreen(
+                        profileName = resolvedName,
+                        isSubscription = isSubscription,
+                        diff = keepLast(state.profileHistoryDiff, "${overlay.profileId}:${overlay.versionId}"),
+                        loading = state.profileHistoryDiffLoading,
+                        rollingBack = state.profileHistoryRollingBack,
+                        onBack = viewModel::navigateBack,
+                        onConfirmRollback = { versionId ->
+                            viewModel.rollbackProfileHistory(overlay.profileId, versionId)
+                        },
                     )
                 }
 

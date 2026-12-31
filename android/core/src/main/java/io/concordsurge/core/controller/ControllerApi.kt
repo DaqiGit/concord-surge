@@ -13,6 +13,7 @@ import io.concordsurge.shared.model.CONTROLLER_ANY_ADDRESS
 import io.concordsurge.shared.model.CoreWarning
 import io.concordsurge.shared.model.PerAppConfig
 import io.concordsurge.shared.model.PerAppMode
+import io.concordsurge.shared.model.ProfileHistorySource
 import io.concordsurge.shared.model.ProxyMode
 import io.concordsurge.shared.model.RequestRecord
 import io.concordsurge.shared.model.TailscalePeer
@@ -679,7 +680,7 @@ internal class ControllerApi(private val context: Context) {
 
     suspend fun updateProfile(args: ControllerArgs): JsonObject {
         val id = resolveProfileId(args.text("id"))
-        val res = runProfileOp { CoreRuntime.updateSubscription(id) }
+        val res = runProfileOp { CoreRuntime.updateSubscription(id, source = ProfileHistorySource.REMOTE) }
         return jsonOf(
             "id" to id,
             "message" to res.message,
@@ -771,7 +772,9 @@ internal class ControllerApi(private val context: Context) {
         val profile = findProfileOrThrow(args.text("id"))
         val currentYaml = CoreRuntime.readProfileYaml(profile.id)
         val updatedYaml = ProfileSections.replaceSection(currentYaml, section, content, revision)
-        val res = runProfileOp { CoreRuntime.saveProfileYamlById(profile.id, updatedYaml) }
+        val res = runProfileOp {
+            CoreRuntime.saveProfileYamlById(profile.id, updatedYaml, source = ProfileHistorySource.REMOTE)
+        }
         val newRevision = ProfileSections.revisionOf(updatedYaml)
         return jsonOf(
             "id" to profile.id,
@@ -945,7 +948,9 @@ internal class ControllerApi(private val context: Context) {
             }
             else -> throw invalidArgument("Unknown action: $action")
         }
-        val res = runProfileOp { CoreRuntime.saveRulesList(updated, overview.rulesDigest) }
+        val res = runProfileOp {
+            CoreRuntime.saveRulesList(updated, overview.rulesDigest, source = ProfileHistorySource.REMOTE)
+        }
         return jsonOf(
             "action" to action,
             "ruleCount" to updated.size,
@@ -978,12 +983,20 @@ internal class ControllerApi(private val context: Context) {
         val action = args.required("action")
         val res = try {
             when (action) {
-                "enable" -> CoreRuntime.setMitmModuleEnabled(args.required("name"), true)
-                "disable" -> CoreRuntime.setMitmModuleEnabled(args.required("name"), false)
-                "install_url" -> CoreRuntime.installMitmModuleFromUrl(args.required("url"), args.text("name").orEmpty())
-                "install_text" -> CoreRuntime.installMitmModuleText(args.text("name").orEmpty(), args.required("content"))
-                "update" -> CoreRuntime.updateMitmModule(args.required("name"))
-                "delete" -> CoreRuntime.deleteMitmModule(args.required("name"))
+                "enable" -> CoreRuntime.setMitmModuleEnabled(args.required("name"), true, source = ProfileHistorySource.REMOTE)
+                "disable" -> CoreRuntime.setMitmModuleEnabled(args.required("name"), false, source = ProfileHistorySource.REMOTE)
+                "install_url" -> CoreRuntime.installMitmModuleFromUrl(
+                    args.required("url"),
+                    args.text("name").orEmpty(),
+                    source = ProfileHistorySource.REMOTE,
+                )
+                "install_text" -> CoreRuntime.installMitmModuleText(
+                    args.text("name").orEmpty(),
+                    args.required("content"),
+                    source = ProfileHistorySource.REMOTE,
+                )
+                "update" -> CoreRuntime.updateMitmModule(args.required("name"), source = ProfileHistorySource.REMOTE)
+                "delete" -> CoreRuntime.deleteMitmModule(args.required("name"), source = ProfileHistorySource.REMOTE)
                 else -> throw invalidArgument("Unknown action: $action")
             }
         } catch (e: IllegalArgumentException) {
