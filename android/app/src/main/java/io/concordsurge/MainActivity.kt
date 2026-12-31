@@ -61,6 +61,9 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.concordsurge.core.tile.VpnConsent
+import io.concordsurge.scripting.host.ScriptingHostRegistry
+import io.concordsurge.scripting.storage.ScriptingPaths
+import io.concordsurge.scripting.ui.ScriptingManagerScreen
 import io.concordsurge.shared.model.VpnConsentDenialKind
 import io.concordsurge.shared.model.VpnRunState
 import io.concordsurge.ui.AppTab
@@ -365,6 +368,16 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                     )
                 }
 
+                OverlayScreen.Scripting -> {
+                    LaunchedEffect(viewModel.scriptingHost) {
+                        ScriptingHostRegistry.register(viewModel.scriptingHost)
+                    }
+                    ScriptingManagerScreen(
+                        host = viewModel.scriptingHost,
+                        onBack = viewModel::navigateBack,
+                    )
+                }
+
                 OverlayScreen.ProxyConfig -> {
                     ProxyConfigScreen(
                         state = state,
@@ -658,20 +671,27 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                                         onToast = viewModel::showToast,
                                     )
 
-                                    AppTab.CONFIGURE -> ConfigureScreen(
-                                        state = state,
-                                        onOpenProfilesManager = viewModel::openProfilesManager,
-                                        onOpenEditor = viewModel::openYamlEditor,
-                                        onImportYaml = ::pickYamlFile,
-                                        onOpenProxyConfig = viewModel::openProxyConfig,
-                                        onOpenRulesManager = viewModel::openRulesManager,
-                                        onOpenProviders = viewModel::openProviders,
-                                        onOpenPerAppProxy = viewModel::openPerAppProxy,
-                                        onOpenMitmManager = viewModel::openMitmManager,
-                                        onOpenModulesManager = viewModel::openModulesManager,
-                                        onToggleLocalProxy = viewModel::toggleLocalProxy,
-                                        onSetLocalPort = viewModel::setLocalPort,
-                                    )
+                                    AppTab.CONFIGURE -> {
+                                        val scriptCount = remember(state.overlay) {
+                                            runCatching { ScriptingPaths.repository(context).listScripts().size }.getOrDefault(0)
+                                        }
+                                        ConfigureScreen(
+                                            state = state,
+                                            onOpenProfilesManager = viewModel::openProfilesManager,
+                                            onOpenEditor = viewModel::openYamlEditor,
+                                            onImportYaml = ::pickYamlFile,
+                                            onOpenProxyConfig = viewModel::openProxyConfig,
+                                            onOpenRulesManager = viewModel::openRulesManager,
+                                            onOpenProviders = viewModel::openProviders,
+                                            onOpenPerAppProxy = viewModel::openPerAppProxy,
+                                            onOpenMitmManager = viewModel::openMitmManager,
+                                            onOpenModulesManager = viewModel::openModulesManager,
+                                            onOpenScripting = viewModel::openScripting,
+                                            onToggleLocalProxy = viewModel::toggleLocalProxy,
+                                            onSetLocalPort = viewModel::setLocalPort,
+                                            scriptCount = scriptCount,
+                                        )
+                                    }
 
                                     // Opens as pages of their own, see MainViewModel.selectTab.
                                     AppTab.REQUESTS, AppTab.DNS -> Unit

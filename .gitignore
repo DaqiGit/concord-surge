@@ -16,6 +16,7 @@ captures/
 target/
 **/target/
 core-jni/target/
+scripting-jni/target/
 
 # Large native shared libraries, APK outputs, CLI binaries, and build caches (keep headers & schema contracts)
 *.so
@@ -26,6 +27,7 @@ core-jni/target/
 *.aab
 native/jniLibs/
 android/core/src/main/jniLibs/
+android/scripting/src/main/jniLibs/
 cli/bin/
 .cache/
 

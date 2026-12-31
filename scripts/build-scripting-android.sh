@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Build arm64-v8a libconcord_scripting.so (QuickJS-NG + Oxc TS/TSX transpiler)
+# and sync it into native/jniLibs/arm64-v8a/ and android/scripting/src/main/jniLibs/arm64-v8a/.
+#
+# Usage:
+#   scripts/build-scripting-android.sh [--profile release|dev] [--api 24]
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CRATE_DIR="$ROOT_DIR/scripting-jni"
+TARGET="aarch64-linux-android"
+CLANG_PREFIX="aarch64-linux-android"
+ABI="arm64-v8a"
+ANDROID_API="${ANDROID_API:-24}"
+PROFILE="release"
+RECOMMENDED_NDK="28.2.13676358"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --profile)
+      PROFILE="${2:?missing value for --profile}"
+      shift 2
+      ;;
+    --api)
+      ANDROID_API="${2:?missing value for --api}"
+      shift 2
+      ;;
+    -h|--help)
+      sed -n '3,8p' "$0"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+for cmd in cargo rustup; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "ERROR: Required tool '$cmd' not found on PATH." >&2
+    exit 1
+  fi
+done
+
+detect_sdk() {
+  local candidates=(
+    "${ANDROID_SDK_ROOT:-}"
+    "${ANDROID_HOME:-}"
+    "$HOME/Library/Android/sdk"
+    "$HOME/Android/Sdk"
+  )
+  for dir in "${candidates[@]}"; do
+    if [[ -n "$dir" && -d "$dir" ]]; then
+      echo "$dir"
+      return 0
+    fi
+  done
+  return 1
+}
+
+detect_ndk() {
+  local sdk_dir="$1"
+  local candidates=(
+    "${ANDROID_NDK_ROOT:-}"
+    "${ANDROID_NDK_HOME:-}"
+    "${sdk_dir:+$sdk_dir/ndk/$RECOMMENDED_NDK}"
+  )
+  for dir in "${candidates[@]}"; do
+    if [[ -n "$dir" && -d "$dir/toolchains/llvm/prebuilt" ]]; then
+      echo "$dir"
+      return 0
+    fi
+  done
+  if [[ -n "$sdk_dir" && -d "$sdk_dir/ndk" ]]; then
+    local latest
+    latest="$(ls -1 "$sdk_dir/ndk" | sort -V | tail -n 1 || true)"
+    if [[ -n "$latest" && -d "$sdk_dir/ndk/$latest/toolchains/llvm/prebuilt" ]]; then
+      echo "$sdk_dir/ndk/$latest"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+SDK_DIR="$(detect_sdk || true)"
+NDK_DIR="$(detect_ndk "$SDK_DIR" || true)"
+if [[ -z "$NDK_DIR" ]]; then
+  echo "ERROR: Android NDK not found. Install ndk;$RECOMMENDED_NDK via sdkmanager." >&2
+  exit 1
+fi
+
+HOST_PREBUILT="$(ls -d "$NDK_DIR"/toolchains/llvm/prebuilt/*/ | head -n 1)"
+HOST_PREBUILT="${HOST_PREBUILT%/}"
+CLANG="${HOST_PREBUILT}/bin/${CLANG_PREFIX}${ANDROID_API}-clang"
+LLVM_AR="${HOST_PREBUILT}/bin/llvm-ar"
+LLVM_NM="${HOST_PREBUILT}/bin/llvm-nm"
+LLVM_READELF="${HOST_PREBUILT}/bin/llvm-readelf"
+
+if [[ ! -x "$CLANG" ]]; then
+  echo "ERROR: NDK clang wrapper not found at $CLANG" >&2
+  exit 1
+fi
+
+if ! rustup target list --installed | grep -qx "$TARGET"; then
+  echo "Installing Rust target $TARGET..."
+  rustup target add "$TARGET"
+fi
+
+UNDER_TARGET="${TARGET//-/_}"
+UPPER_TARGET="$(printf '%s' "$UNDER_TARGET" | tr '[:lower:]' '[:upper:]')"
+
+export ANDROID_NDK_HOME="$NDK_DIR"
+export ANDROID_NDK_ROOT="$NDK_DIR"
+export "CC_${UNDER_TARGET}=$CLANG"
+export "CXX_${UNDER_TARGET}=${CLANG}++"
+export "AR_${UNDER_TARGET}=$LLVM_AR"
+export "CARGO_TARGET_${UPPER_TARGET}_LINKER=$CLANG"
+export LIBCLANG_PATH="${HOST_PREBUILT}/lib"
+export BINDGEN_EXTRA_CLANG_ARGS="--sysroot=${HOST_PREBUILT}/sysroot -target ${CLANG_PREFIX}${ANDROID_API}"
+
+echo "=== Concord Scripting JNI Android Build ==="
+echo "  Rust          : $(rustc --version)"
+echo "  Android NDK   : $NDK_DIR (API $ANDROID_API)"
+echo "  Target / ABI  : $TARGET ($ABI)"
+echo "  LIBCLANG_PATH : $LIBCLANG_PATH"
+echo "  Profile       : $PROFILE"
+echo "==========================================="
+
+CARGO_ARGS=(build --target "$TARGET")
+if [[ "$PROFILE" == "release" ]]; then
+  CARGO_ARGS+=(--release)
+  SO_SRC="$CRATE_DIR/target/$TARGET/release/libconcord_scripting.so"
+else
+  SO_SRC="$CRATE_DIR/target/$TARGET/debug/libconcord_scripting.so"
+fi
+
+(cd "$CRATE_DIR" && cargo "${CARGO_ARGS[@]}")
+
+if [[ ! -f "$SO_SRC" ]]; then
+  echo "ERROR: Expected JNI artifact missing: $SO_SRC" >&2
+  exit 1
+fi
+
+NATIVE_OUT="$ROOT_DIR/native/jniLibs/$ABI"
+ANDROID_OUT="$ROOT_DIR/android/scripting/src/main/jniLibs/$ABI"
+mkdir -p "$NATIVE_OUT" "$ANDROID_OUT"
+
+cp "$SO_SRC" "$NATIVE_OUT/libconcord_scripting.so"
+cp "$SO_SRC" "$ANDROID_OUT/libconcord_scripting.so"
+
+echo ""
+echo "=== Verification (libconcord_scripting.so) ==="
+ls -lh "$ANDROID_OUT/libconcord_scripting.so"
+if stat -f%z "$ANDROID_OUT/libconcord_scripting.so" >/dev/null 2>&1; then
+  echo "Exact size: $(stat -f%z "$ANDROID_OUT/libconcord_scripting.so") bytes"
+else
+  echo "Exact size: $(stat -c%s "$ANDROID_OUT/libconcord_scripting.so") bytes"
+fi
+file "$ANDROID_OUT/libconcord_scripting.so"
+if [[ -x "$LLVM_READELF" ]]; then
+  echo "Dynamic dependencies (NEEDED):"
+  "$LLVM_READELF" -d "$ANDROID_OUT/libconcord_scripting.so" | grep 'NEEDED' || true
+fi
+if [[ -x "$LLVM_NM" ]]; then
+  echo "Exported JNI symbols:"
+  "$LLVM_NM" -D --defined-only "$ANDROID_OUT/libconcord_scripting.so" | grep -E ' (JNI_OnLoad|Java_)' || true
+fi
