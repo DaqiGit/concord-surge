@@ -241,4 +241,142 @@ class LosslessYamlNodeEditorTest {
         val mainAfter = LosslessYamlNodeEditor.getProxyGroupEditData(afterDelete, "MainProxy")
         assertEquals(listOf("JP-Auto", "DIRECT"), mainAfter.proxies)
     }
+
+    @Test
+    fun smartGroupEditPreservesUnexposedFieldsAndCreatesNewSmartGroup() {
+        val smartYaml = """
+            proxy-groups:
+              - name: Smart-Auto
+                type: smart
+                proxies:
+                  - HK-Snell
+                  - JP-VLESS
+                url: https://cp.cloudflare.com/generate_204
+                interval: 120
+                tolerance: 30
+                policy-priority: "HK:1.2;JP:0.8"
+                uselightgbm: true
+                collectdata: true
+                prefer-asn: true
+                icon: https://example.com/smart.png
+                lazy: false
+            proxies:
+              - name: HK-Snell
+                type: snell
+                server: hk.example.com
+                port: 443
+              - name: JP-VLESS
+                type: vless
+                server: jp.example.com
+                port: 443
+        """.trimIndent() + "\n"
+
+        val editData = LosslessYamlNodeEditor.getProxyGroupEditData(smartYaml, "Smart-Auto")
+        assertTrue(editData.found)
+        assertEquals("smart", editData.type)
+        assertEquals("https://cp.cloudflare.com/generate_204", editData.url)
+        assertEquals(120, editData.interval)
+
+        val (savedYaml, savedMap) = LosslessYamlNodeEditor.upsertProxyGroup(
+            yaml = smartYaml,
+            originalName = "Smart-Auto",
+            draft = ProxyGroupDraft(
+                name = editData.name,
+                type = editData.type,
+                proxies = editData.proxies,
+                use = editData.use,
+                url = "https://www.gstatic.com/generate_204",
+                interval = 180,
+                tolerance = null,
+                strategy = "",
+                hidden = editData.hidden,
+                includeAll = editData.includeAll,
+                filter = editData.filter,
+            ),
+        )
+        assertEquals("smart", savedMap["type"])
+        assertEquals("https://www.gstatic.com/generate_204", savedMap["url"])
+        assertEquals(180, savedMap["interval"])
+        assertEquals(30, savedMap["tolerance"])
+        assertEquals("HK:1.2;JP:0.8", savedMap["policy-priority"])
+        assertEquals(true, savedMap["uselightgbm"])
+        assertEquals(true, savedMap["collectdata"])
+        assertEquals(true, savedMap["prefer-asn"])
+        assertEquals("https://example.com/smart.png", savedMap["icon"])
+        assertEquals(false, savedMap["lazy"])
+        assertTrue(savedYaml.contains("type: smart"))
+
+        // Create a brand new smart group
+        val (_, createdMap) = LosslessYamlNodeEditor.upsertProxyGroup(
+            yaml = savedYaml,
+            originalName = null,
+            draft = ProxyGroupDraft(
+                name = "New-Smart",
+                type = "smart",
+                proxies = listOf("HK-Snell", "JP-VLESS"),
+                url = "https://www.gstatic.com/generate_204",
+                interval = 240,
+            ),
+        )
+        assertEquals("New-Smart", createdMap["name"])
+        assertEquals("smart", createdMap["type"])
+        assertEquals("https://www.gstatic.com/generate_204", createdMap["url"])
+        assertEquals(240, createdMap["interval"])
+        assertEquals(listOf("HK-Snell", "JP-VLESS"), createdMap["proxies"])
+        assertFalse(createdMap.containsKey("tolerance"))
+        assertFalse(createdMap.containsKey("strategy"))
+    }
+
+    @Test
+    fun unknownProxyGroupTypePreservesTypeAndAllUnexposedFields() {
+        val customYaml = """
+            proxy-groups:
+              - name: Custom-Group
+                type: my-custom-group
+                proxies:
+                  - HK-Snell
+                url: https://cp.cloudflare.com/generate_204
+                interval: 90
+                tolerance: 25
+                strategy: round-robin
+                include-all-proxies: true
+                include-all-providers: true
+                extra-opt: keep-this-value
+            proxies:
+              - name: HK-Snell
+                type: snell
+                server: hk.example.com
+                port: 443
+        """.trimIndent() + "\n"
+
+        val editData = LosslessYamlNodeEditor.getProxyGroupEditData(customYaml, "Custom-Group")
+        assertTrue(editData.found)
+        assertEquals("my-custom-group", editData.type)
+
+        val (_, savedMap) = LosslessYamlNodeEditor.upsertProxyGroup(
+            yaml = customYaml,
+            originalName = "Custom-Group",
+            draft = ProxyGroupDraft(
+                name = editData.name,
+                type = editData.type,
+                proxies = editData.proxies,
+                use = editData.use,
+                url = "",
+                interval = null,
+                tolerance = null,
+                strategy = "",
+                hidden = editData.hidden,
+                includeAll = editData.includeAll,
+                filter = editData.filter,
+            ),
+        )
+        assertEquals("my-custom-group", savedMap["type"])
+        assertEquals("https://cp.cloudflare.com/generate_204", savedMap["url"])
+        assertEquals(90, savedMap["interval"])
+        assertEquals(25, savedMap["tolerance"])
+        assertEquals("round-robin", savedMap["strategy"])
+        assertEquals(true, savedMap["include-all-proxies"])
+        assertEquals(true, savedMap["include-all-providers"])
+        assertEquals("keep-this-value", savedMap["extra-opt"])
+    }
 }

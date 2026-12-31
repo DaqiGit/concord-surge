@@ -66,7 +66,7 @@ import io.concordsurge.ui.theme.SurgeHaptics.tick
 import io.concordsurge.ui.theme.SurgeMotion
 import io.concordsurge.ui.theme.surgeDisclosureClip
 
-private enum class GroupTypeOption(
+internal enum class GroupTypeOption(
     val wire: String,
     val label: String,
     val summary: String,
@@ -76,11 +76,22 @@ private enum class GroupTypeOption(
     FALLBACK("fallback", "故障转移", "按顺序优先使用靠前节点，不可用时自动切换下一节点。"),
     LOAD_BALANCE("load-balance", "负载均衡", "将并发连接按策略分摊到多个节点上。"),
     RELAY("relay", "链式代理", "按成员先后顺序依次中转流量（前置 → 落地）。"),
+    SMART("smart", "智能", "根据测速与连接表现自动选择合适节点。"),
     ;
 
+    val supportsHealthCheck: Boolean
+        get() = this == URL_TEST || this == FALLBACK || this == LOAD_BALANCE || this == SMART
+
     companion object {
-        fun fromWire(wire: String): GroupTypeOption =
-            entries.firstOrNull { it.wire.equals(wire, ignoreCase = true) } ?: SELECT
+        fun fromWire(wire: String): GroupTypeOption? = when (wire.trim().lowercase().replace("_", "-")) {
+            "select", "selector" -> SELECT
+            "url-test", "urltest" -> URL_TEST
+            "fallback" -> FALLBACK
+            "load-balance", "loadbalance" -> LOAD_BALANCE
+            "relay" -> RELAY
+            "smart" -> SMART
+            else -> null
+        }
     }
 }
 
@@ -114,6 +125,7 @@ fun ProxyGroupEditorScreen(
     var subPage by remember(originalName) { mutableStateOf(GroupEditorSubPage.MAIN) }
     var name by remember(originalName) { mutableStateOf(originalName.orEmpty()) }
     var type by remember(originalName) { mutableStateOf(GroupTypeOption.SELECT) }
+    var rawUnknownType by remember(originalName) { mutableStateOf<String?>(null) }
     var url by remember(originalName) { mutableStateOf(DEFAULT_HEALTH_URL) }
     var interval by remember(originalName) { mutableStateOf("300") }
     var tolerance by remember(originalName) { mutableStateOf("50") }
@@ -136,7 +148,14 @@ fun ProxyGroupEditorScreen(
         selectedProviders.clear()
         if (editData.found) {
             name = editData.name
-            type = GroupTypeOption.fromWire(editData.type)
+            val parsedType = GroupTypeOption.fromWire(editData.type)
+            if (parsedType != null) {
+                type = parsedType
+                rawUnknownType = null
+            } else {
+                type = GroupTypeOption.SELECT
+                rawUnknownType = editData.type.trim()
+            }
             url = editData.url.ifBlank { DEFAULT_HEALTH_URL }
             interval = (editData.interval ?: 300).toString()
             tolerance = (editData.tolerance ?: 50).toString()
@@ -149,6 +168,7 @@ fun ProxyGroupEditorScreen(
         } else {
             name = ""
             type = GroupTypeOption.SELECT
+            rawUnknownType = null
             url = DEFAULT_HEALTH_URL
             interval = "300"
             tolerance = "50"
@@ -159,7 +179,8 @@ fun ProxyGroupEditorScreen(
         }
     }
 
-    val needsHealthCheck = type in setOf(GroupTypeOption.URL_TEST, GroupTypeOption.FALLBACK, GroupTypeOption.LOAD_BALANCE)
+    val isUnknownType = rawUnknownType != null
+    val needsHealthCheck = !isUnknownType && type.supportsHealthCheck
     val canSave = !loading && !saving && editData.yamlParseError == null &&
         name.trim().isNotEmpty() &&
         (selectedMembers.isNotEmpty() || selectedProviders.isNotEmpty() || includeAll)
@@ -181,15 +202,16 @@ fun ProxyGroupEditorScreen(
     }
 
     fun handleSave() {
+        val effectiveType = rawUnknownType ?: type.wire
         val draft = ProxyGroupDraft(
             name = name.trim(),
-            type = type.wire,
+            type = effectiveType,
             proxies = selectedMembers.toList(),
             use = selectedProviders.toList(),
             url = if (needsHealthCheck) url.trim() else "",
             interval = if (needsHealthCheck) interval.toIntOrNull() else null,
-            tolerance = if (type == GroupTypeOption.URL_TEST) tolerance.toIntOrNull() else null,
-            strategy = if (type == GroupTypeOption.LOAD_BALANCE) strategy else "",
+            tolerance = if (!isUnknownType && type == GroupTypeOption.URL_TEST) tolerance.toIntOrNull() else null,
+            strategy = if (!isUnknownType && type == GroupTypeOption.LOAD_BALANCE) strategy else "",
             hidden = hidden,
             includeAll = includeAll,
             filter = filter.trim(),
@@ -277,14 +299,24 @@ fun ProxyGroupEditorScreen(
                                     onValueChange = { name = it },
                                 )
                                 SurgeIndentedDivider(start = 16.dp, end = 16.dp)
-                                SurgeFormPickerRow(
-                                    title = "组类型",
-                                    subtitle = type.summary,
-                                    selected = type,
-                                    options = GroupTypeOption.entries,
-                                    optionLabel = GroupTypeOption::label,
-                                    onSelect = { type = it },
-                                )
+                                if (rawUnknownType != null) {
+                                    SurgeFormNavRow(
+                                        title = "组类型",
+                                        subtitle = "当前类型不在表单支持列表中，保存时会保留原类型与未展示字段。",
+                                        value = rawUnknownType.orEmpty(),
+                                        enabled = false,
+                                        onClick = {},
+                                    )
+                                } else {
+                                    SurgeFormPickerRow(
+                                        title = "组类型",
+                                        subtitle = type.summary,
+                                        selected = type,
+                                        options = GroupTypeOption.entries,
+                                        optionLabel = GroupTypeOption::label,
+                                        onSelect = { type = it },
+                                    )
+                                }
                             }
                         }
 
@@ -317,7 +349,7 @@ fun ProxyGroupEditorScreen(
                             }
                         }
 
-                        // 3. 测速与调度 (visible when url-test / fallback / load-balance)
+                        // 3. 测速与调度 (visible when url-test / fallback / load-balance / smart)
                         item(key = "health") {
                             // The card floats: its shadow needs room below, which the disclosure's own clip would cut.
                             AnimatedVisibility(
