@@ -137,4 +137,6 @@ interface ICoreService {
     LargeText listProfileHistoryJson(String profileId);
     LargeText getProfileHistoryDiffJson(String profileId, String versionId);
     String rollbackProfileHistoryJson(String profileId, String versionId);
+    LargeText readMitmModuleArgumentsJson(String moduleName);
+    String saveMitmModuleArgumentsJson(String moduleName, in LargeText argumentsJson);
 }

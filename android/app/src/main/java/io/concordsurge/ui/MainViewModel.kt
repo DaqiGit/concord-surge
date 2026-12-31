@@ -50,6 +50,7 @@ import io.concordsurge.shared.model.MitmBodyPayload
 import io.concordsurge.shared.model.MitmConfigState
 import io.concordsurge.shared.model.MitmExchangeDetail
 import io.concordsurge.shared.model.MitmExchangeSummary
+import io.concordsurge.shared.model.MitmModuleArgumentsState
 import io.concordsurge.shared.model.MitmModuleHeaderParser
 import io.concordsurge.shared.model.MitmModulesOverview
 import io.concordsurge.shared.model.MitmQueryPage
@@ -127,6 +128,11 @@ sealed class OverlayScreen {
     data class RequestDetail(val requestId: Long, val returnTo: OverlayScreen = Requests) : OverlayScreen()
     data object MitmManager : OverlayScreen()
     data object Modules : OverlayScreen()
+    data class ModuleArguments(
+        val moduleName: String,
+        val moduleTitle: String,
+        val returnTo: OverlayScreen = Modules,
+    ) : OverlayScreen()
     data object Scripting : OverlayScreen()
     data object ProxyConfig : OverlayScreen()
     data object DnsManager : OverlayScreen()
@@ -180,6 +186,7 @@ internal fun overlayDepth(overlay: OverlayScreen): Int = when (overlay) {
     is OverlayScreen.YamlEditor -> 1 + overlayDepth(overlay.returnTo)
     is OverlayScreen.ProfileHistory -> 1 + overlayDepth(overlay.returnTo)
     is OverlayScreen.ProfileHistoryDiff -> 1 + overlayDepth(overlay.returnTo)
+    is OverlayScreen.ModuleArguments -> 1 + overlayDepth(overlay.returnTo)
     else -> 1
 }
 
@@ -267,6 +274,11 @@ data class MainUiState(
     val mitmConfig: MitmConfigState = MitmConfigState(),
     val mitmModules: MitmModulesOverview = MitmModulesOverview(),
     val mitmModulesBusy: Boolean = false,
+    // On-demand module arguments (loaded when inspecting module detail/form, cleared on exit)
+    val moduleArguments: MitmModuleArgumentsState? = null,
+    val moduleArgumentsLoading: Boolean = false,
+    val moduleArgumentsSaving: Boolean = false,
+    val moduleArgumentsSaveError: String? = null,
     val mitmSearchText: String = "",
     val mitmSearchMethod: String? = null,
     val mitmSearchStatus: String? = null,
@@ -863,9 +875,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
 
+            is OverlayScreen.ModuleArguments -> _uiState.update {
+                it.copy(
+                    overlay = current.returnTo,
+                    moduleArguments = null,
+                    moduleArgumentsLoading = false,
+                    moduleArgumentsSaving = false,
+                    moduleArgumentsSaveError = null,
+                )
+            }
+
+            OverlayScreen.Modules -> _uiState.update {
+                it.copy(
+                    overlay = OverlayScreen.None,
+                    moduleArguments = null,
+                    moduleArgumentsLoading = false,
+                    moduleArgumentsSaving = false,
+                    moduleArgumentsSaveError = null,
+                )
+            }
+
             OverlayScreen.Requests,
             OverlayScreen.MitmManager,
-            OverlayScreen.Modules,
             OverlayScreen.Scripting,
             OverlayScreen.ProxyConfig,
             OverlayScreen.DnsManager,
@@ -976,6 +1007,94 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             res
         }
+
+    private var moduleArgumentsLoadJob: Job? = null
+
+    fun loadMitmModuleArguments(moduleName: String) {
+        val cleanName = moduleName.trim()
+        if (cleanName.isEmpty()) return
+        moduleArgumentsLoadJob?.cancel()
+        _uiState.update {
+            it.copy(
+                moduleArguments = it.moduleArguments?.takeIf { cur -> cur.moduleName == cleanName },
+                moduleArgumentsLoading = true,
+                moduleArgumentsSaveError = null,
+            )
+        }
+        moduleArgumentsLoadJob = viewModelScope.launch {
+            val loaded = repository.readMitmModuleArguments(cleanName)
+            _uiState.update { state ->
+                val ov = state.overlay
+                if (ov !is OverlayScreen.Modules && (ov !is OverlayScreen.ModuleArguments || ov.moduleName != cleanName)) {
+                    return@update state
+                }
+                state.copy(
+                    moduleArguments = loaded,
+                    moduleArgumentsLoading = false,
+                )
+            }
+        }
+    }
+
+    fun clearMitmModuleArguments() {
+        moduleArgumentsLoadJob?.cancel()
+        _uiState.update {
+            it.copy(
+                moduleArguments = null,
+                moduleArgumentsLoading = false,
+                moduleArgumentsSaveError = null,
+            )
+        }
+    }
+
+    fun openMitmModuleArguments(moduleName: String, moduleTitle: String) {
+        val returnTo = _uiState.value.overlay
+        val alreadyLoaded = _uiState.value.moduleArguments?.moduleName == moduleName &&
+            _uiState.value.moduleArguments?.error == null
+        _uiState.update {
+            it.copy(
+                overlay = OverlayScreen.ModuleArguments(
+                    moduleName = moduleName,
+                    moduleTitle = moduleTitle,
+                    returnTo = returnTo,
+                ),
+                moduleArgumentsLoading = !alreadyLoaded,
+                moduleArgumentsSaving = false,
+                moduleArgumentsSaveError = null,
+            )
+        }
+        if (!alreadyLoaded) {
+            loadMitmModuleArguments(moduleName)
+        }
+    }
+
+    fun saveMitmModuleArguments(moduleName: String, arguments: Map<String, String>) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(moduleArgumentsSaving = true, moduleArgumentsSaveError = null) }
+            val res = repository.saveMitmModuleArguments(moduleName, arguments)
+            if (res.ok) {
+                inParallel(::refreshMitmModules, ::refreshMitmState, ::refreshProfiles)
+                _uiState.update { state ->
+                    val back = (state.overlay as? OverlayScreen.ModuleArguments)?.returnTo ?: OverlayScreen.Modules
+                    state.copy(
+                        overlay = back,
+                        moduleArguments = null,
+                        moduleArgumentsLoading = false,
+                        moduleArgumentsSaving = false,
+                        moduleArgumentsSaveError = null,
+                        snackbarMessage = res.message.ifBlank { "模块参数已保存并生效" },
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        moduleArgumentsSaving = false,
+                        moduleArgumentsSaveError = res.message.ifBlank { "保存模块参数失败" },
+                    )
+                }
+            }
+        }
+    }
 
     private fun activeIconProxies(): List<java.net.Proxy> {
         val st = _uiState.value.status

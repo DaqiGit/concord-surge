@@ -86,6 +86,7 @@ import io.concordsurge.ui.editor.YamlEditorScreen
 import io.concordsurge.ui.logs.LogsScreen
 import io.concordsurge.ui.mitm.HttpExchangeDetailScreen
 import io.concordsurge.ui.mitm.MitmManagerScreen
+import io.concordsurge.ui.mitm.ModuleArgumentsScreen
 import io.concordsurge.ui.mitm.ModulesScreen
 import io.concordsurge.ui.profiles.ProfileHistoryDiffScreen
 import io.concordsurge.ui.profiles.ProfileHistoryScreen
@@ -380,6 +381,7 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                         busy = state.mitmModulesBusy,
                         iconCache = viewModel.moduleIconCache,
                         proxyActive = proxyReady,
+                        moduleArguments = state.moduleArguments,
                         onBack = viewModel::navigateBack,
                         onInstallFromUrl = viewModel::installMitmModuleFromUrl,
                         onInstallFromText = viewModel::installMitmModuleFromText,
@@ -387,7 +389,26 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                         onToggleEnabled = viewModel::setMitmModuleEnabled,
                         onUpdateModule = viewModel::updateMitmModule,
                         onDeleteModule = viewModel::deleteMitmModule,
+                        onLoadModuleArguments = viewModel::loadMitmModuleArguments,
+                        onClearModuleArguments = viewModel::clearMitmModuleArguments,
+                        onOpenModuleArguments = viewModel::openMitmModuleArguments,
                         onOpenEditor = viewModel::openYamlEditor,
+                    )
+                }
+
+                is OverlayScreen.ModuleArguments -> {
+                    val activeArgs = keepLast(
+                        state.moduleArguments?.takeIf { it.moduleName == overlay.moduleName },
+                        overlay.moduleName,
+                    )
+                    ModuleArgumentsScreen(
+                        moduleTitle = overlay.moduleTitle,
+                        state = activeArgs,
+                        loading = state.moduleArgumentsLoading && activeArgs == null,
+                        saving = state.moduleArgumentsSaving,
+                        saveError = state.moduleArgumentsSaveError,
+                        onBack = viewModel::navigateBack,
+                        onSave = { values -> viewModel.saveMitmModuleArguments(overlay.moduleName, values) },
                     )
                 }
 

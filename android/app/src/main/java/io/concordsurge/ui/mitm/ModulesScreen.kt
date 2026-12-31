@@ -14,11 +14,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.Delete
@@ -26,10 +28,12 @@ import androidx.compose.material.icons.outlined.Extension
 import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -49,20 +53,29 @@ import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.concordsurge.data.ModuleIconCache
+import io.concordsurge.shared.model.MitmModuleArgumentKind
+import io.concordsurge.shared.model.MitmModuleArgumentSpec
+import io.concordsurge.shared.model.MitmModuleArgumentsState
 import io.concordsurge.shared.model.MitmModuleItem
 import io.concordsurge.shared.model.MitmModulesOverview
+import io.concordsurge.ui.ConcordCard
 import io.concordsurge.ui.ConcordDialog
 import io.concordsurge.ui.ConcordSheet
 import io.concordsurge.ui.ConfirmDialog
+import io.concordsurge.ui.EmptyState
 import io.concordsurge.ui.ListBottomPadding
 import io.concordsurge.ui.MiniTag
 import io.concordsurge.ui.SheetRow
 import io.concordsurge.ui.SurgeCardSurface
 import io.concordsurge.ui.SurgeChevron
 import io.concordsurge.ui.SurgeCircleButton
+import io.concordsurge.ui.SurgeFormPickerRow
+import io.concordsurge.ui.SurgeFormSwitchRow
+import io.concordsurge.ui.SurgeFormTextRow
 import io.concordsurge.ui.SurgeGroupedRow
 import io.concordsurge.ui.SurgeIconTile
 import io.concordsurge.ui.SurgeIndentedDivider
@@ -73,6 +86,7 @@ import io.concordsurge.ui.SurgeSearchBar
 import io.concordsurge.ui.SurgeSecondaryPage
 import io.concordsurge.ui.SurgeSwitch
 import io.concordsurge.ui.SurgeTextField
+import io.concordsurge.ui.ThinDivider
 import io.concordsurge.ui.YamlErrorBanner
 import io.concordsurge.ui.theme.ConcordShapes
 
@@ -82,6 +96,7 @@ fun ModulesScreen(
     busy: Boolean,
     iconCache: ModuleIconCache,
     proxyActive: Boolean,
+    moduleArguments: MitmModuleArgumentsState?,
     onBack: () -> Unit,
     onInstallFromUrl: (url: String, customName: String) -> Unit,
     onInstallFromText: (name: String, text: String) -> Unit,
@@ -89,6 +104,9 @@ fun ModulesScreen(
     onToggleEnabled: (name: String, enabled: Boolean) -> Unit,
     onUpdateModule: (name: String) -> Unit,
     onDeleteModule: (name: String) -> Unit,
+    onLoadModuleArguments: (name: String) -> Unit,
+    onClearModuleArguments: () -> Unit,
+    onOpenModuleArguments: (name: String, title: String) -> Unit,
     onOpenEditor: () -> Unit,
 ) {
     var addSheetOpen by remember { mutableStateOf(false) }
@@ -347,9 +365,16 @@ fun ModulesScreen(
 
     selectedModule?.let { mod ->
         val latest = overview.modules.firstOrNull { it.name == mod.name } ?: mod
+        LaunchedEffect(latest.name) {
+            onLoadModuleArguments(latest.name)
+        }
+        val argsForModule = moduleArguments?.takeIf { it.moduleName == latest.name && it.specs.isNotEmpty() }
         ConcordSheet(
             title = latest.displayTitle,
-            onDismiss = { selectedModule = null },
+            onDismiss = {
+                selectedModule = null
+                onClearModuleArguments()
+            },
             leading = {
                 ModuleIconBadge(
                     module = latest,
@@ -390,12 +415,28 @@ fun ModulesScreen(
                 }
             }
             Spacer(Modifier.height(10.dp))
+            if (argsForModule != null) {
+                val customizedCount = argsForModule.specs.count { spec -> spec.name in argsForModule.currentValues }
+                SheetRow(
+                    icon = Icons.Outlined.Tune,
+                    title = "参数",
+                    summary = if (customizedCount > 0) {
+                        "共 ${argsForModule.specs.size} 项 · 已自定义 $customizedCount 项"
+                    } else {
+                        "共 ${argsForModule.specs.size} 项参数"
+                    },
+                ) {
+                    selectedModule = null
+                    onOpenModuleArguments(latest.name, latest.displayTitle)
+                }
+            }
             SheetRow(
                 icon = Icons.Outlined.Refresh,
                 title = if (latest.sourceUrl.isNotBlank()) "更新模块与远程脚本" else "刷新远程脚本资源",
                 summary = if (latest.sourceUrl.isNotBlank()) "重新下载模块文件、图标与引用脚本" else "让核心拉取模块引用的远程脚本",
             ) {
                 selectedModule = null
+                onClearModuleArguments()
                 onUpdateModule(latest.name)
             }
             SheetRow(
@@ -405,6 +446,7 @@ fun ModulesScreen(
                 destructive = true,
             ) {
                 selectedModule = null
+                onClearModuleArguments()
                 deleteConfirmTarget = latest
             }
         }
@@ -523,4 +565,194 @@ internal fun parseModuleHexColor(raw: String): Color? {
         else -> return null
     }
     return Color(argb.toInt())
+}
+
+@Composable
+fun ModuleArgumentsScreen(
+    moduleTitle: String,
+    state: MitmModuleArgumentsState?,
+    loading: Boolean,
+    saving: Boolean,
+    saveError: String?,
+    onBack: () -> Unit,
+    onSave: (Map<String, String>) -> Unit,
+) {
+    val specs = state?.specs.orEmpty()
+    val defaultValues = remember(specs) {
+        specs.associate { spec -> spec.name to defaultValueForSpec(spec) }
+    }
+    var draftValues by remember(state?.moduleName, specs, state?.currentValues) {
+        mutableStateOf(
+            specs.associate { spec ->
+                spec.name to initialValueForSpec(spec, state?.currentValues.orEmpty())
+            },
+        )
+    }
+    val allAtDefault = remember(draftValues, defaultValues) {
+        specs.all { spec -> (draftValues[spec.name] ?: "") == (defaultValues[spec.name] ?: "") }
+    }
+
+    SurgeSecondaryPage(
+        title = "模块参数",
+        subtitle = moduleTitle.ifBlank { state?.moduleName },
+        onBack = onBack,
+        bottomBar = {
+            if (!loading && specs.isNotEmpty()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.background,
+                    contentColor = MaterialTheme.colorScheme.onBackground,
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        ThinDivider()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .navigationBarsPadding()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            TextButton(
+                                enabled = !saving && !allAtDefault,
+                                onClick = { draftValues = defaultValues },
+                            ) {
+                                Text("恢复默认")
+                            }
+                            Spacer(Modifier.weight(1f))
+                            SurgePillButton(
+                                text = if (saving) "保存中…" else "保存",
+                                filled = true,
+                                enabled = !saving,
+                                onClick = { onSave(draftValues) },
+                            )
+                        }
+                    }
+                }
+            }
+        },
+    ) { innerPadding ->
+        Column(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+            if (saving) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            when {
+                loading -> EmptyState("正在读取模块参数", loading = true)
+                state == null || !state.error.isNullOrBlank() -> EmptyState(
+                    title = "无法读取模块参数",
+                    summary = state?.error ?: "模块内容不可读",
+                    icon = Icons.Outlined.Tune,
+                )
+                specs.isEmpty() -> EmptyState(
+                    title = "该模块没有可配置参数",
+                    icon = Icons.Outlined.Tune,
+                )
+                else -> LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    if (!saveError.isNullOrBlank()) {
+                        item(key = "save_error") {
+                            ConcordCard {
+                                Text(
+                                    text = saveError,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.fillMaxWidth().padding(16.dp),
+                                )
+                            }
+                        }
+                    }
+                    item(key = "arguments_form") {
+                        val footer = buildString {
+                            if (state.argumentsDesc.isNotBlank()) {
+                                append(state.argumentsDesc)
+                                append("\n")
+                            }
+                            append("修改完成后点击「保存」，将一次性校验并应用到当前配置。")
+                        }
+                        SurgeInsetGroup(
+                            title = "参数配置 (${specs.size})",
+                            footer = footer,
+                        ) {
+                            specs.forEachIndexed { index, spec ->
+                                val currentVal = draftValues[spec.name] ?: defaultValues[spec.name].orEmpty()
+                                when (spec.kind) {
+                                    MitmModuleArgumentKind.SWITCH -> {
+                                        SurgeFormSwitchRow(
+                                            title = spec.displayLabel,
+                                            subtitle = spec.desc,
+                                            checked = currentVal.equals("true", ignoreCase = true),
+                                            enabled = !saving,
+                                            onCheckedChange = { checked ->
+                                                draftValues = draftValues + (spec.name to checked.toString())
+                                            },
+                                        )
+                                    }
+                                    MitmModuleArgumentKind.SELECT -> {
+                                        val options = spec.options.ifEmpty { listOf(currentVal) }
+                                        val selected = if (currentVal in options) currentVal else options.first()
+                                        SurgeFormPickerRow(
+                                            title = spec.displayLabel,
+                                            subtitle = spec.desc,
+                                            selected = selected,
+                                            options = options,
+                                            optionLabel = { it },
+                                            enabled = !saving,
+                                            onSelect = { chosen ->
+                                                draftValues = draftValues + (spec.name to chosen)
+                                            },
+                                        )
+                                    }
+                                    MitmModuleArgumentKind.TEXT -> {
+                                        SurgeFormTextRow(
+                                            label = spec.displayLabel,
+                                            value = currentVal,
+                                            onValueChange = { next ->
+                                                draftValues = draftValues + (spec.name to next)
+                                            },
+                                            placeholder = spec.defaultValue.ifBlank { "留空使用默认" },
+                                            subtitle = spec.desc,
+                                            enabled = !saving,
+                                            keyboardOptions = if (spec.number) {
+                                                KeyboardOptions(keyboardType = KeyboardType.Number)
+                                            } else {
+                                                KeyboardOptions.Default
+                                            },
+                                        )
+                                    }
+                                }
+                                if (index < specs.lastIndex) {
+                                    SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun defaultValueForSpec(spec: MitmModuleArgumentSpec): String = when (spec.kind) {
+    MitmModuleArgumentKind.SWITCH ->
+        if (spec.defaultValue.trim().equals("true", ignoreCase = true)) "true" else "false"
+    MitmModuleArgumentKind.SELECT ->
+        if (spec.defaultValue in spec.options) spec.defaultValue else spec.options.firstOrNull().orEmpty()
+    MitmModuleArgumentKind.TEXT -> spec.defaultValue
+}
+
+private fun initialValueForSpec(
+    spec: MitmModuleArgumentSpec,
+    saved: Map<String, String>,
+): String {
+    val raw = saved[spec.name]
+    return when (spec.kind) {
+        MitmModuleArgumentKind.SWITCH -> when (raw?.trim()?.lowercase()) {
+            "true" -> "true"
+            "false" -> "false"
+            else -> defaultValueForSpec(spec)
+        }
+        MitmModuleArgumentKind.SELECT ->
+            if (raw != null && raw in spec.options) raw else defaultValueForSpec(spec)
+        MitmModuleArgumentKind.TEXT -> raw ?: spec.defaultValue
+    }
 }

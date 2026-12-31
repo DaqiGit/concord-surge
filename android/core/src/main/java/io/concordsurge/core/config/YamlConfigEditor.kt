@@ -472,6 +472,34 @@ object YamlConfigEditor {
             }
         }
 
+        // Preserve leading comment lines right before each `- name:` entry inside `mitm.modules`.
+        val preservedItemComments = LinkedHashMap<String, List<String>>()
+        if (foundIdx != -1) {
+            val blockEnd = findBlockEnd(lines, foundIdx, parentIndent = childIndent)
+            val pendingComments = mutableListOf<String>()
+            for (i in (foundIdx + 1) until blockEnd) {
+                val line = lines[i]
+                val trimmed = line.trimStart()
+                when {
+                    trimmed.startsWith("#") -> pendingComments += line
+                    trimmed.isEmpty() -> Unit
+                    trimmed.startsWith("-") && leadingSpaces(line) == childIndent + 2 -> {
+                        val afterDash = trimmed.removePrefix("-").trimStart()
+                        val itemName = if (isYamlKey(afterDash, "name")) {
+                            unquoteScalar(YamlBlocks.stripComment(valueAfterColon(afterDash)))
+                        } else {
+                            ""
+                        }
+                        if (itemName.isNotEmpty() && pendingComments.isNotEmpty()) {
+                            preservedItemComments[itemName] = pendingComments.toList()
+                        }
+                        pendingComments.clear()
+                    }
+                    else -> pendingComments.clear()
+                }
+            }
+        }
+
         val block = mutableListOf<String>()
         val pad = " ".repeat(childIndent)
         if (modules.isEmpty()) {
@@ -487,14 +515,18 @@ object YamlConfigEditor {
         val fieldPad = " ".repeat(childIndent + 4)
         val mapPad = " ".repeat(childIndent + 6)
         modules.forEach { mod ->
+            preservedItemComments[mod.name]?.let(block::addAll)
             block.add("$itemPad- name: ${quoteYaml(mod.name)}")
             if (mod.path.isNotBlank()) {
                 block.add("${fieldPad}path: ${quoteYaml(mod.path)}")
             } else {
                 val rawText = existingRawByName[mod.name]?.get("text")?.toString()
                 if (!rawText.isNullOrBlank()) {
-                    block.add("${fieldPad}text: |")
-                    rawText.replace("\r\n", "\n").split("\n").forEach { line ->
+                    val normalizedText = rawText.replace("\r\n", "\n")
+                    val hasTrailingNewline = normalizedText.endsWith("\n")
+                    val body = if (hasTrailingNewline) normalizedText.dropLast(1) else normalizedText
+                    block.add("${fieldPad}text: ${if (hasTrailingNewline) "|" else "|-"}")
+                    body.split("\n").forEach { line ->
                         block.add("$mapPad$line")
                     }
                 }
@@ -511,6 +543,30 @@ object YamlConfigEditor {
                 block.add("${fieldPad}attachments:")
                 rawAttachments.forEach { (k, v) ->
                     block.add("$mapPad${quoteYaml(k.toString())}: ${quoteYaml(v?.toString().orEmpty())}")
+                }
+            }
+            val existingMap = existingRawByName[mod.name]
+            if (existingMap != null) {
+                val handledKeys = setOf("name", "path", "text", "enabled", "arguments", "attachments")
+                existingMap.forEach { (rawKey, rawVal) ->
+                    val keyStr = rawKey?.toString() ?: return@forEach
+                    if (keyStr in handledKeys || rawVal == null) return@forEach
+                    when (rawVal) {
+                        is Map<*, *> -> if (rawVal.isNotEmpty()) {
+                            block.add("$fieldPad$keyStr:")
+                            rawVal.forEach { (mk, mv) ->
+                                block.add("$mapPad${quoteYaml(mk.toString())}: ${quoteYaml(mv?.toString().orEmpty())}")
+                            }
+                        }
+                        is List<*> -> if (rawVal.isNotEmpty()) {
+                            block.add("$fieldPad$keyStr:")
+                            rawVal.forEach { item ->
+                                block.add("$mapPad- ${quoteYaml(item?.toString().orEmpty())}")
+                            }
+                        }
+                        is Boolean, is Number -> block.add("$fieldPad$keyStr: $rawVal")
+                        else -> block.add("$fieldPad$keyStr: ${quoteYaml(rawVal.toString())}")
+                    }
                 }
             }
         }
@@ -540,7 +596,12 @@ object YamlConfigEditor {
     }
 
     private fun quoteYaml(text: String): String {
-        val escaped = text.replace("\\", "\\\\").replace("\"", "\\\"")
+        val escaped = text
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+            .replace("\t", "\\t")
         return "\"$escaped\""
     }
 

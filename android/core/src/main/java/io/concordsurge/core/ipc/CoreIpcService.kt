@@ -22,6 +22,7 @@ import io.concordsurge.shared.model.Ipv6Mode
 import io.concordsurge.shared.model.MemoryBudget
 import io.concordsurge.shared.model.MemorySnapshot
 import io.concordsurge.shared.model.MitmConfigState
+import io.concordsurge.shared.model.MitmModuleArgumentsState
 import io.concordsurge.shared.model.MitmModulesOverview
 import io.concordsurge.shared.model.MitmTrustStatus
 import io.concordsurge.shared.model.NodeEditData
@@ -279,6 +280,22 @@ class CoreIpcService : Service() {
 
         override fun deleteMitmModuleJson(name: String?): String =
             operation { CoreRuntime.deleteMitmModule(name.orEmpty()) }
+
+        override fun readMitmModuleArgumentsJson(moduleName: String?): LargeText = LargeText(
+            runBlocking(Dispatchers.IO) {
+                val target = moduleName.orEmpty()
+                codec.encodeToString(
+                    runCatching { CoreRuntime.readMitmModuleArguments(target) }
+                        .getOrElse { MitmModuleArgumentsState(moduleName = target, error = describe(it)) },
+                )
+            },
+        )
+
+        override fun saveMitmModuleArgumentsJson(moduleName: String?, argumentsJson: LargeText): String =
+            operation {
+                val args = codec.decodeFromString<Map<String, String>>(argumentsJson.value)
+                CoreRuntime.saveMitmModuleArguments(moduleName.orEmpty(), args)
+            }
 
         // ---- Profiles and subscriptions ----
 
