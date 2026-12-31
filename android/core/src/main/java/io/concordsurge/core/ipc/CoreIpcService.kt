@@ -39,6 +39,7 @@ import io.concordsurge.shared.model.RpcCallResult
 import io.concordsurge.shared.model.RulesOverview
 import io.concordsurge.shared.model.SettingsState
 import io.concordsurge.shared.model.SharedJson
+import io.concordsurge.shared.model.StormMatcherRules
 import io.concordsurge.shared.model.TailscaleConfig
 import io.concordsurge.shared.model.TailscaleOverview
 import io.concordsurge.shared.model.TailscalePingResult
@@ -102,9 +103,18 @@ class CoreIpcService : Service() {
         override fun registerCallback(callback: ICoreCallback?) {
             callback ?: return
             callbacks.register(callback)
+            val counts = CoreRuntime.counts.value
             runCatching {
                 callback.onStatusChanged(codec.encodeToString(CoreRuntime.statusSnapshot()))
                 callback.onTrafficUpdated(codec.encodeToString(CoreRuntime.traffic.value))
+                callback.onObservabilityChanged(
+                    counts.activeConnections,
+                    counts.recentRequests,
+                    counts.recentDns,
+                    counts.requestsRevision,
+                    counts.dnsRevision,
+                    counts.statsRevision,
+                )
             }
         }
 
@@ -112,7 +122,12 @@ class CoreIpcService : Service() {
             if (callback != null) callbacks.unregister(callback)
         }
 
-        override fun setUiVisible(visible: Boolean) = CoreRuntime.setUiVisible(visible)
+        override fun setUiVisible(visible: Boolean) {
+            CoreRuntime.setUiVisible(visible)
+            if (visible && callbacks.registeredCallbackCount > 0) {
+                scope.launch { pushForegroundSnapshot() }
+            }
+        }
 
         override fun getStatusJson(): String = codec.encodeToString(CoreRuntime.statusSnapshot())
 
@@ -205,11 +220,18 @@ class CoreIpcService : Service() {
 
         override fun resetPolicyStats() = CoreRuntime.resetPolicyStats()
 
-        override fun syncMitmTrustJson(): String = runBlocking(Dispatchers.IO) {
+        override fun syncMitmTrustJson(): String = getMitmTrustJson(true)
+
+        override fun getMitmTrustJson(forceRefresh: Boolean): String = runBlocking(Dispatchers.IO) {
             codec.encodeToString(
-                runCatching { CoreRuntime.syncMitmTrust() }.getOrElse { MitmTrustStatus(error = describe(it)) },
+                runCatching { CoreRuntime.syncMitmTrust(forceRefresh = forceRefresh) }
+                    .getOrElse { MitmTrustStatus(error = describe(it)) },
             )
         }
+
+        override fun getStormMatcherRulesJson() = LargeText(
+            query(StormMatcherRules()) { CoreRuntime.getStormMatcherRules() },
+        )
 
         override fun prependRuleAndApply(ruleLine: String?): String =
             statusCall { CoreRuntime.prependRuleAndApply(ruleLine.orEmpty()) }
@@ -508,12 +530,15 @@ class CoreIpcService : Service() {
         }
         scope.launch {
             CoreRuntime.status.collect {
+                if (callbacks.registeredCallbackCount == 0) return@collect
                 val payload = codec.encodeToString(CoreRuntime.statusSnapshot())
                 broadcast { it.onStatusChanged(payload) }
             }
         }
         scope.launch {
             CoreRuntime.traffic.collect { snap ->
+                // Skip JSON serialization and Binder wakeups while UI is backgrounded or detached.
+                if (!CoreRuntime.isUiVisibleNow() || callbacks.registeredCallbackCount == 0) return@collect
                 val payload = codec.encodeToString(snap)
                 broadcast { it.onTrafficUpdated(payload) }
             }
@@ -522,7 +547,7 @@ class CoreIpcService : Service() {
             CoreRuntime.counts.collect { c ->
                 // Keep counting in `:core` while backgrounded, but avoid waking the UI process
                 // over Binder until it returns to the foreground.
-                if (CoreRuntime.isUiVisibleNow()) {
+                if (CoreRuntime.isUiVisibleNow() && callbacks.registeredCallbackCount > 0) {
                     broadcast {
                         it.onObservabilityChanged(
                             c.activeConnections,
@@ -537,6 +562,25 @@ class CoreIpcService : Service() {
                 // Busy devices open dozens of connections a second; the state flow keeps the latest.
                 delay(OBSERVABILITY_INTERVAL_MS)
             }
+        }
+    }
+
+    private fun pushForegroundSnapshot() {
+        if (!CoreRuntime.isUiVisibleNow() || callbacks.registeredCallbackCount == 0) return
+        val statusPayload = codec.encodeToString(CoreRuntime.statusSnapshot())
+        val trafficPayload = codec.encodeToString(CoreRuntime.traffic.value)
+        val counts = CoreRuntime.counts.value
+        broadcast { cb ->
+            cb.onStatusChanged(statusPayload)
+            cb.onTrafficUpdated(trafficPayload)
+            cb.onObservabilityChanged(
+                counts.activeConnections,
+                counts.recentRequests,
+                counts.recentDns,
+                counts.requestsRevision,
+                counts.dnsRevision,
+                counts.statsRevision,
+            )
         }
     }
 

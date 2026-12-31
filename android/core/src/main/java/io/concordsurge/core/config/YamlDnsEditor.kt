@@ -17,11 +17,11 @@ object YamlDnsEditor {
 
     fun readDnsConfig(yaml: String): DnsConfigState {
         val root = try {
-            LosslessYamlNodeEditor.parseRootMapStrict(yaml)
+            LosslessYamlNodeEditor.parseRootMapReadOnly(yaml)
         } catch (e: YamlParseException) {
             return DnsConfigState(yamlParseError = e.message ?: "YAML 语法错误")
         }
-        val rawDns = root["dns"] as? Map<*, *>
+        val rawDns = (root["dns"] as? Map<*, *>)?.let(LosslessYamlNodeEditor::expandMergeIfPresent)
             ?: return DnsConfigState(
                 enable = true,
                 enhancedMode = "fake-ip",

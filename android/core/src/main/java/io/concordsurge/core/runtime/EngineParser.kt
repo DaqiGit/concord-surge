@@ -1,5 +1,6 @@
 package io.concordsurge.core.runtime
 
+import io.concordsurge.core.config.ParsedProfileMetadata
 import io.concordsurge.core.config.YamlInternalProxyInjector
 import io.concordsurge.shared.model.CoreWarning
 import io.concordsurge.shared.model.EngineFault
@@ -110,6 +111,23 @@ object EngineParser {
                 name = listener["name"]?.toString().orEmpty(),
             )
         }
+        return out
+    }
+
+    fun configuredListenersFromMetadata(general: JsonObject?, metadata: ParsedProfileMetadata): List<EngineListener> {
+        val host = when {
+            (general?.get("allowLan") as? JsonPrimitive)?.booleanOrNull != true -> "127.0.0.1"
+            else -> general.text("bindAddress").let { if (it.isBlank() || it == "*") "0.0.0.0" else it }
+        }
+        val out = mutableListOf<EngineListener>()
+        for ((key, service) in PORTS) {
+            val port = (general?.get(key) as? JsonPrimitive)?.intOrNull ?: 0
+            if (port > 0) out += EngineListener(service, joinHostPort(host, port.toString()))
+        }
+        if (metadata.dnsEnabled && metadata.dnsListenAddress.isNotBlank()) {
+            out += EngineListener("dns", metadata.dnsListenAddress)
+        }
+        out += metadata.customListeners
         return out
     }
 

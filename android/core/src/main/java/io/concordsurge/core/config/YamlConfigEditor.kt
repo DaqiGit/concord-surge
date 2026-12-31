@@ -45,7 +45,7 @@ object YamlConfigEditor {
 
     /** Refuses an unreadable profile, and an edit that would touch more than [section]. */
     private fun editSection(yaml: String, section: String, edit: () -> String): String {
-        LosslessYamlNodeEditor.parseRootMapStrict(yaml)
+        LosslessYamlNodeEditor.parseRootMapReadOnly(yaml)
         return YamlEditGuard.verify(yaml, edit(), setOf(section))
     }
 
@@ -329,16 +329,44 @@ object YamlConfigEditor {
     }
 
     /**
+     * Reads `enable`, `decrypt-tls`, `ca-fingerprint`, and `hostname` from a pre-parsed YAML root.
+     */
+    fun readMitmConfigFromRoot(root: Map<*, *>): MitmConfigState {
+        val rawMitm = root["mitm"] as? Map<*, *> ?: return MitmConfigState()
+        val mitm = LosslessYamlNodeEditor.expandMergeIfPresent(rawMitm)
+        val enable = parseBoolScalar(mitm["enable"])
+        val decryptTls = parseBoolScalar(mitm["decrypt-tls"])
+        val caFingerprint = mitm["ca-fingerprint"]?.toString()?.trim().orEmpty()
+        val hostnames = (mitm["hostname"] as? List<*>)
+            ?.mapNotNull { it?.toString()?.trim()?.takeIf(String::isNotEmpty) }
+            .orEmpty()
+        return MitmConfigState(
+            enable = enable,
+            decryptTls = decryptTls,
+            caFingerprint = caFingerprint,
+            hostnames = hostnames,
+        )
+    }
+
+    private fun parseBoolScalar(raw: Any?): Boolean = when (raw) {
+        is Boolean -> raw
+        else -> raw?.toString()?.trim().equals("true", ignoreCase = true)
+    }
+
+    /**
      * Reads `mitm.modules` from [yaml] via [SafeYaml]. Returns an empty list if absent.
      * Throws [YamlParseException] if the document is not valid YAML.
      */
-    @Suppress("UNCHECKED_CAST")
-    fun parseMitmModules(yaml: String): List<MitmModuleItem> {
-        val root = SafeYaml.load(yaml) as? Map<*, *> ?: return emptyList()
-        val mitm = root["mitm"] as? Map<*, *> ?: return emptyList()
+    fun parseMitmModules(yaml: String): List<MitmModuleItem> =
+        parseMitmModules(LosslessYamlNodeEditor.parseRootMapReadOnly(yaml))
+
+    fun parseMitmModules(root: Map<*, *>): List<MitmModuleItem> {
+        val rawMitm = root["mitm"] as? Map<*, *> ?: return emptyList()
+        val mitm = LosslessYamlNodeEditor.expandMergeIfPresent(rawMitm)
         val rawModules = mitm["modules"] as? List<*> ?: return emptyList()
         return rawModules.mapNotNull { entry ->
-            val map = entry as? Map<*, *> ?: return@mapNotNull null
+            val rawMap = entry as? Map<*, *> ?: return@mapNotNull null
+            val map = LosslessYamlNodeEditor.expandMergeIfPresent(rawMap)
             val name = map["name"]?.toString()?.trim().orEmpty()
             if (name.isEmpty()) return@mapNotNull null
             val path = map["path"]?.toString()?.trim().orEmpty()
@@ -362,13 +390,17 @@ object YamlConfigEditor {
      * Reads inline `text:` payloads from `mitm.modules` keyed by module name, so header metadata
      * (`#!name`, `#!desc`, `#!icon`, etc.) can also be parsed for inline modules.
      */
-    fun parseMitmModuleInlineTexts(yaml: String): Map<String, String> {
-        val root = SafeYaml.load(yaml) as? Map<*, *> ?: return emptyMap()
-        val mitm = root["mitm"] as? Map<*, *> ?: return emptyMap()
-        val rawModules = mitm["modules"] as? List<*> ?: return emptyMap()
+    fun parseMitmModuleInlineTexts(yaml: String): Map<String, String> =
+        parseMitmModuleInlineTexts(LosslessYamlNodeEditor.parseRootMapReadOnly(yaml))
+
+    fun parseMitmModuleInlineTexts(root: Map<*, *>): Map<String, String> {
+        val rawMitm = root["mitm"] as? Map<*, *> ?: return emptyMap()
+        val mitm = LosslessYamlNodeEditor.expandMergeIfPresent(rawMitm)
+        val rawModules = mitm["modules"] as? List<*> ?: return emptyList<Pair<String, String>>().toMap()
         val out = LinkedHashMap<String, String>()
         for (entry in rawModules) {
-            val map = entry as? Map<*, *> ?: continue
+            val rawMap = entry as? Map<*, *> ?: continue
+            val map = LosslessYamlNodeEditor.expandMergeIfPresent(rawMap)
             val name = map["name"]?.toString()?.trim().orEmpty()
             val text = map["text"]?.toString()
             if (name.isNotEmpty() && !text.isNullOrBlank()) {

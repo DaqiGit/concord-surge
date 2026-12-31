@@ -27,10 +27,10 @@ object YamlInternalProxyInjector {
      * Overlays [INTERNAL_HTTP_LISTENER_NAME] into `listeners:` in [yaml].
      * Leaves the YAML untouched if [port] is invalid or [yaml] fails to parse.
      */
-    fun applyOverlay(yaml: String, port: Int): String {
+    fun applyOverlay(yaml: String, port: Int, parsedRoot: Map<*, *>? = null): String {
         if (port !in 1..65535) return yaml
-        val root = try {
-            LosslessYamlNodeEditor.parseRootMapStrict(yaml)
+        val root = parsedRoot ?: try {
+            LosslessYamlNodeEditor.parseRootMapReadOnly(yaml)
         } catch (_: YamlParseException) {
             return yaml
         }

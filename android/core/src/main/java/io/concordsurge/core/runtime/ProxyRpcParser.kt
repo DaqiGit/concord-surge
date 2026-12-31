@@ -1,8 +1,7 @@
 package io.concordsurge.core.runtime
 
-import io.concordsurge.core.config.LosslessYamlNodeEditor
-import io.concordsurge.core.config.YamlParseException
-import io.concordsurge.core.config.YamlRuleEditor
+import io.concordsurge.core.config.ParsedProfileMetadata
+import io.concordsurge.core.config.ProfileMetadataCache
 import io.concordsurge.shared.model.ActiveRuleItem
 import io.concordsurge.shared.model.DecodedProxyPreview
 import io.concordsurge.shared.model.ProxyGroupItem
@@ -48,12 +47,21 @@ object ProxyRpcParser {
         groupsJson: JsonObject?,
         statesJson: JsonObject?,
         activeYaml: String,
+    ): ProxyOverview = parseProxyOverview(
+        groupsJson = groupsJson,
+        statesJson = statesJson,
+        metadata = ProfileMetadataCache.parse(activeYaml),
+    )
+
+    fun parseProxyOverview(
+        groupsJson: JsonObject?,
+        statesJson: JsonObject?,
+        metadata: ParsedProfileMetadata,
+        savedSelections: Map<String, String> = emptyMap(),
     ): ProxyOverview {
-        val parsedNodes = runCatching { LosslessYamlNodeEditor.extractProxyNodes(activeYaml) }
-        val yamlNodes = parsedNodes.getOrDefault(emptyList())
+        val yamlNodes = metadata.proxyNodes
         val yamlByName = yamlNodes.associateBy { it.name }
-        val yamlGroupNames = runCatching { LosslessYamlNodeEditor.extractGroupNames(activeYaml) }
-            .getOrDefault(emptyList())
+        val yamlGroupNames = metadata.yamlGroupNames
 
         // Parse proxy.states history into latest delay + alive status.
         val stateByName = HashMap<String, Pair<Boolean, Int?>>()
@@ -69,26 +77,44 @@ object ProxyRpcParser {
             stateByName[name] = alive to lastDelay
         }
 
-        // Parse proxy.groups.
-        val order = (groupsJson?.get("order") as? JsonArray)
-            ?.mapNotNull { it.jsonPrimitive.content.takeIf(String::isNotBlank) }
-            .orEmpty()
+        // Parse proxy.groups (or fall back to YAML groups when runtime is still applying config).
+        val order: List<String>
+        val rawGroups: List<ProxyGroupItem>
+        if (groupsJson != null) {
+            order = (groupsJson["order"] as? JsonArray)
+                ?.mapNotNull { it.jsonPrimitive.content.takeIf(String::isNotBlank) }
+                .orEmpty()
 
-        val rawGroups = (groupsJson?.get("groups") as? JsonArray)?.mapNotNull { elem ->
-            val obj = elem as? JsonObject ?: return@mapNotNull null
-            val name = obj["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            ProxyGroupItem(
-                name = name,
-                type = obj["type"]?.jsonPrimitive?.contentOrNull ?: "select",
-                now = obj["now"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                all = (obj["all"] as? JsonArray)
-                    ?.mapNotNull { it.jsonPrimitive.content.takeIf(String::isNotBlank) }
-                    .orEmpty(),
-                testUrl = obj["testUrl"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                hidden = obj["hidden"]?.jsonPrimitive?.booleanOrNull ?: false,
-                icon = obj["icon"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-            )
-        }.orEmpty()
+            rawGroups = (groupsJson["groups"] as? JsonArray)?.mapNotNull { elem ->
+                val obj = elem as? JsonObject ?: return@mapNotNull null
+                val name = obj["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                ProxyGroupItem(
+                    name = name,
+                    type = obj["type"]?.jsonPrimitive?.contentOrNull ?: "select",
+                    now = obj["now"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    all = (obj["all"] as? JsonArray)
+                        ?.mapNotNull { it.jsonPrimitive.content.takeIf(String::isNotBlank) }
+                        .orEmpty(),
+                    testUrl = obj["testUrl"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    hidden = obj["hidden"]?.jsonPrimitive?.booleanOrNull ?: false,
+                    icon = obj["icon"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                )
+            }.orEmpty()
+        } else {
+            order = metadata.yamlGroups.map { it.name }
+            rawGroups = metadata.yamlGroups.map { g ->
+                ProxyGroupItem(
+                    name = g.name,
+                    type = g.type,
+                    now = savedSelections[g.name]?.takeIf { it in g.proxies }
+                        ?: g.proxies.firstOrNull().orEmpty(),
+                    all = g.proxies,
+                    testUrl = g.testUrl,
+                    hidden = g.hidden,
+                    icon = g.icon,
+                )
+            }
+        }
 
         // Order groups according to `order`, putting non-GLOBAL user groups first if GLOBAL exists.
         val groupByName = rawGroups.associateBy { it.name }
@@ -176,24 +202,26 @@ object ProxyRpcParser {
             groups = orderedGroups,
             nodes = mergedNodes,
             yamlGroupNames = yamlGroupNames,
-            yamlParseError = parsedNodes.exceptionOrNull()?.let { it.message ?: "配置 YAML 无法解析" },
+            yamlParseError = metadata.effectiveProxiesParseError,
         )
     }
 
     /** The rules in force are shown even when the profile's own list cannot be read. */
-    fun parseRulesOverview(ruleListJson: JsonObject?, activeYaml: String): RulesOverview {
+    fun parseRulesOverview(ruleListJson: JsonObject?, activeYaml: String): RulesOverview =
+        parseRulesOverview(ruleListJson, ProfileMetadataCache.parse(activeYaml))
+
+    fun parseRulesOverview(ruleListJson: JsonObject?, metadata: ParsedProfileMetadata): RulesOverview {
         val activeRules = parseActiveRules(ruleListJson)
-        return try {
-            val yamlRules = YamlRuleEditor.listRules(activeYaml)
-            RulesOverview(
-                activeRules = activeRules,
-                yamlRules = yamlRules,
-                availableTargets = (LosslessYamlNodeEditor.extractGroupNames(activeYaml) + RULE_TARGETS).distinct(),
-                rulesDigest = YamlRuleEditor.digest(yamlRules),
-            )
-        } catch (e: YamlParseException) {
-            RulesOverview(activeRules = activeRules, yamlParseError = e.message ?: "配置 YAML 无法解析")
+        val parseError = metadata.effectiveRulesParseError
+        if (parseError != null) {
+            return RulesOverview(activeRules = activeRules, yamlParseError = parseError)
         }
+        return RulesOverview(
+            activeRules = activeRules,
+            yamlRules = metadata.yamlRules,
+            availableTargets = (metadata.yamlGroupNames + RULE_TARGETS).distinct(),
+            rulesDigest = metadata.rulesDigest,
+        )
     }
 
     private val RULE_TARGETS = listOf("DIRECT", "REJECT", "REJECT-DROP")
