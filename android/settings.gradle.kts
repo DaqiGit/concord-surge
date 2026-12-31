@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "concord-surge"
-include(":shared", ":core", ":app")
+include(":shared", ":core", ":scripting", ":app")

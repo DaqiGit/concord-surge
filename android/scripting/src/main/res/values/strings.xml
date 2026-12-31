@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="concord_script_widget_label">Concord Script Widget</string>
+    <string name="concord_script_widget_config_title">配置脚本小部件</string>
+    <string name="concord_script_widget_description">原生运行 Scripting TSX / Egern JS 脚本并渲染桌面小部件</string>
+</resources>
