@@ -662,25 +662,14 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                                         onOpenProfilesManager = viewModel::openProfilesManager,
                                         onOpenEditor = viewModel::openYamlEditor,
                                         onImportYaml = ::pickYamlFile,
-                                        onSelectMode = viewModel::setMode,
-                                        onJumpToProxies = viewModel::openProxyConfig,
+                                        onOpenProxyConfig = viewModel::openProxyConfig,
                                         onOpenRulesManager = viewModel::openRulesManager,
-                                        onOpenDns = viewModel::openDnsManager,
-                                        onOpenDnsProbe = { viewModel.openDnsProbeDialog("") },
-                                        onOpenTailscale = viewModel::openTailscale,
-                                        onToggleTailscale = { enabled ->
-                                            val cur = state.tailscaleOverview?.config ?: io.concordsurge.shared.model.TailscaleConfig()
-                                            viewModel.saveTailscaleConfig(cur.copy(enable = enabled))
-                                        },
-                                        onToggleLocalProxy = viewModel::toggleLocalProxy,
-                                        onOpenSettings = viewModel::openSettings,
-                                        onToggleMitmCapture = viewModel::setMitmCapture,
-                                        onOpenRequests = viewModel::openRequests,
-                                        onOpenMitmManager = viewModel::openMitmManager,
-                                        onOpenModulesManager = viewModel::openModulesManager,
-                                        onOpenLogs = viewModel::openLogs,
                                         onOpenProviders = viewModel::openProviders,
                                         onOpenPerAppProxy = viewModel::openPerAppProxy,
+                                        onOpenMitmManager = viewModel::openMitmManager,
+                                        onOpenModulesManager = viewModel::openModulesManager,
+                                        onToggleLocalProxy = viewModel::toggleLocalProxy,
+                                        onSetLocalPort = viewModel::setLocalPort,
                                     )
 
                                     // Opens as pages of their own, see MainViewModel.selectTab.

@@ -147,10 +147,8 @@ fun DashboardScreen(
                 }
             }
 
-            state.tailscaleOverview?.takeIf { it.config.enable }?.let { ts ->
-                item(key = "tailscale_summary") {
-                    TailscaleCard(overview = ts, onClick = onOpenTailscale)
-                }
+            item(key = "tailscale_summary") {
+                TailscaleCard(overview = state.tailscaleOverview, onClick = onOpenTailscale)
             }
 
             item(key = "policy_stats_summary") {
@@ -404,13 +402,34 @@ private fun TileNote(text: String) = Text(
 )
 
 @Composable
-private fun TailscaleCard(overview: TailscaleOverview, onClick: () -> Unit) {
-    val st = overview.status
-    val tone = when (st.state) {
-        TailscaleState.RUNNING -> MaterialTheme.colorScheme.secondary
-        TailscaleState.STARTING, TailscaleState.STOPPED -> MaterialTheme.colorScheme.onSurfaceVariant
-        TailscaleState.NEEDS_LOGIN, TailscaleState.NEEDS_APPROVAL -> MaterialTheme.colorScheme.tertiary
-        TailscaleState.FAILED -> MaterialTheme.colorScheme.error
+private fun TailscaleCard(overview: TailscaleOverview?, onClick: () -> Unit) {
+    val enabled = overview?.config?.enable == true
+    val st = overview?.status
+    val (subtitle, badge, tone) = if (!enabled || st == null) {
+        Triple(
+            "内置组网，可与代理 VPN 共存",
+            "未开启",
+            MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    } else {
+        val summary = when (st.state) {
+            TailscaleState.RUNNING -> listOfNotNull(
+                st.ipv4,
+                st.tailnetName.takeIf { it.isNotBlank() },
+                if (st.peers.isNotEmpty()) "${st.onlinePeersCount}/${st.peers.size} 在线" else null,
+            ).joinToString("  ").ifBlank { "已连接" }
+            TailscaleState.NEEDS_LOGIN -> "需要浏览器登录授权"
+            TailscaleState.NEEDS_APPROVAL -> "等待管理员批准"
+            TailscaleState.FAILED -> st.error.ifBlank { "连接失败" }
+            else -> st.state.label
+        }
+        val stateTone = when (st.state) {
+            TailscaleState.RUNNING -> MaterialTheme.colorScheme.secondary
+            TailscaleState.STARTING, TailscaleState.STOPPED -> MaterialTheme.colorScheme.onSurfaceVariant
+            TailscaleState.NEEDS_LOGIN, TailscaleState.NEEDS_APPROVAL -> MaterialTheme.colorScheme.tertiary
+            TailscaleState.FAILED -> MaterialTheme.colorScheme.error
+        }
+        Triple(summary, st.state.label, stateTone)
     }
     HomeCard(onClick = onClick) {
         Row(
@@ -420,17 +439,7 @@ private fun TailscaleCard(overview: TailscaleOverview, onClick: () -> Unit) {
             Column(modifier = Modifier.weight(1f)) {
                 Text("Tailscale", style = MaterialTheme.typography.titleSmall)
                 Text(
-                    text = when (st.state) {
-                        TailscaleState.RUNNING -> listOfNotNull(
-                            st.ipv4,
-                            st.tailnetName.takeIf { it.isNotBlank() },
-                            if (st.peers.isNotEmpty()) "${st.onlinePeersCount}/${st.peers.size} 在线" else null,
-                        ).joinToString("  ").ifBlank { "已连接" }
-                        TailscaleState.NEEDS_LOGIN -> "需要浏览器登录授权"
-                        TailscaleState.NEEDS_APPROVAL -> "等待管理员批准"
-                        TailscaleState.FAILED -> st.error.ifBlank { "连接失败" }
-                        else -> st.state.label
-                    },
+                    text = subtitle,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -438,7 +447,7 @@ private fun TailscaleCard(overview: TailscaleOverview, onClick: () -> Unit) {
                 )
             }
             Spacer(Modifier.width(12.dp))
-            Text(st.state.label, style = MaterialTheme.typography.labelLarge, color = tone)
+            Text(badge, style = MaterialTheme.typography.labelLarge, color = tone)
             SurgeChevron()
         }
     }

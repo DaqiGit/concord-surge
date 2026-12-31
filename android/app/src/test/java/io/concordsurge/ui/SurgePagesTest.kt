@@ -7,6 +7,7 @@ import io.concordsurge.shared.model.CONTROLLER_LOOPBACK_ADDRESS
 import io.concordsurge.shared.model.ControllerConfig
 import io.concordsurge.shared.model.ControllerNetworkAddress
 import io.concordsurge.shared.model.ControllerStatus
+import io.concordsurge.shared.model.EngineListener
 import io.concordsurge.shared.model.ProxyGroupItem
 import io.concordsurge.shared.model.formatControllerHostForUrl
 import io.concordsurge.ui.mitm.caDisplayName
@@ -142,6 +143,33 @@ class SurgePagesTest {
         assertEquals(1, loopRes.candidates.size)
         assertEquals(CONTROLLER_LOOPBACK_ADDRESS, loopRes.active?.host)
         assertNull(loopRes.fallbackNotice)
+    }
+
+    @Test
+    fun configureMitmStatusDistinguishesAllFourStates() {
+        assertEquals(ConfigureMitmStatus.CAPTURING, resolveConfigureMitmStatus(capturing = true, mitmEnabled = false, mitmTrusted = false))
+        assertEquals(ConfigureMitmStatus.CAPTURING, resolveConfigureMitmStatus(capturing = true, mitmEnabled = true, mitmTrusted = true))
+        assertEquals(ConfigureMitmStatus.DISABLED, resolveConfigureMitmStatus(capturing = false, mitmEnabled = false, mitmTrusted = true))
+        assertEquals(ConfigureMitmStatus.UNTRUSTED, resolveConfigureMitmStatus(capturing = false, mitmEnabled = true, mitmTrusted = false))
+        assertEquals(ConfigureMitmStatus.ENABLED, resolveConfigureMitmStatus(capturing = false, mitmEnabled = true, mitmTrusted = true))
+    }
+
+    @Test
+    fun extractRunningLocalPortPrefersMixedAndIgnoresNonProxyOrStopped() {
+        assertEquals("", extractRunningLocalPort(emptyList()))
+        assertEquals("", extractRunningLocalPort(listOf(EngineListener("dns", "127.0.0.1:5353"))))
+        assertEquals(
+            "7890",
+            extractRunningLocalPort(
+                listOf(
+                    EngineListener("dns", "127.0.0.1:5353"),
+                    EngineListener("http", "127.0.0.1:8080"),
+                    EngineListener("mixed", "[::]:7890"),
+                ),
+            ),
+        )
+        assertEquals("1080", extractRunningLocalPort(listOf(EngineListener("socks", "127.0.0.1:1080"))))
+        assertEquals("", extractRunningLocalPort(listOf(EngineListener("mixed", "127.0.0.1:0"))))
     }
 
     private companion object {

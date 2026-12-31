@@ -696,8 +696,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             when (tab) {
                 // The memory figures are sampled by the loop that runs while this tab is shown.
-                AppTab.DASHBOARD -> inParallel(::refreshProfiles, ::refreshMitmState, ::refreshRules, ::refreshPolicyStatsSummary, ::refreshTailscale)
-                AppTab.CONFIGURE -> inParallel(::refreshProfiles, ::refreshSettings, ::refreshMitmState, ::refreshRules, ::refreshMitmModules, ::refreshTailscale)
+                AppTab.DASHBOARD -> inParallel(::refreshMitmState, ::refreshRules, ::refreshPolicyStatsSummary, ::refreshTailscale)
+                AppTab.CONFIGURE -> inParallel(::refreshProfiles, ::refreshSettings, ::refreshMitmState, ::refreshRules, ::refreshMitmModules)
 
                 AppTab.REQUESTS, AppTab.DNS -> Unit
                 AppTab.PROXIES -> inParallel(::refreshProxies, ::refreshPolicyStatsSummary)
@@ -2372,7 +2372,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     OverlayScreen.None -> when (cur.selectedTab) {
                         AppTab.DASHBOARD -> {
-                            add(::refreshProfiles)
+                            add(::refreshMitmState)
                             add(::refreshRules)
                             add(::refreshPolicyStatsSummary)
                         }
