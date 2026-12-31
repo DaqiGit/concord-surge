@@ -30,6 +30,7 @@ import io.concordsurge.core.jni.ConcordNative
 import io.concordsurge.core.jni.ConcordPlatformHost
 import io.concordsurge.core.logs.LogBuffer
 import io.concordsurge.core.mitm.MitmHostOptions
+import io.concordsurge.core.mitm.MitmModuleArguments
 import io.concordsurge.core.mitm.MitmModuleIconStore
 import io.concordsurge.core.mitm.MitmTrustChecker
 import io.concordsurge.core.mitm.MitmTrustStateTracker
@@ -51,6 +52,7 @@ import io.concordsurge.shared.model.Ipv6Mode
 import io.concordsurge.shared.model.MemoryBudget
 import io.concordsurge.shared.model.MemorySnapshot
 import io.concordsurge.shared.model.MitmConfigState
+import io.concordsurge.shared.model.MitmModuleArgumentsState
 import io.concordsurge.shared.model.MitmModuleHeaderMeta
 import io.concordsurge.shared.model.MitmModuleHeaderParser
 import io.concordsurge.shared.model.MitmModuleItem
@@ -1163,12 +1165,25 @@ object CoreRuntime {
                 prefetchModuleIcon(meta.iconUrl, forceRefresh = false)
             }
 
+            val previousArgs = existingModules.firstOrNull { it.name == resolvedName }?.arguments
+                ?.takeIf { it.isNotEmpty() }
+                ?: replacedLegacyNames.firstOrNull { it.arguments.isNotEmpty() }?.arguments
+                ?: emptyMap()
+            val reconciledArgs = if (previousArgs.isNotEmpty()) {
+                readModuleArgumentsSpecsOrNull(cleanText)
+                    ?.let { MitmModuleArguments.reconcileArguments(it.specs, previousArgs) }
+                    ?: previousArgs
+            } else {
+                emptyMap()
+            }
+
             editActiveProfile(source = source) { yaml ->
                 val current = YamlConfigEditor.parseMitmModules(yaml)
                 val updated = current.filterNot { it.name == resolvedName || it.name in replacedNamesSet } + MitmModuleItem(
                     name = resolvedName,
                     path = relPath,
                     enabled = true,
+                    arguments = reconciledArgs,
                 )
                 YamlConfigEditor.updateMitmModulesInYaml(yaml, updated)
             }
@@ -1238,8 +1253,23 @@ object CoreRuntime {
                     prefetchModuleIcon(meta.iconUrl, forceRefresh = true)
                 }
             }
-            // Re-apply active profile so Concord reloads the updated module text.
-            editActiveProfile(source = source) { it }
+            val reconciledArgs = if (item.arguments.isNotEmpty()) {
+                readModuleArgumentsSpecsOrNull(cleanText)
+                    ?.let { MitmModuleArguments.reconcileArguments(it.specs, item.arguments) }
+                    ?: item.arguments
+            } else {
+                item.arguments
+            }
+            // Re-apply active profile so Concord reloads the updated module text and reconciled arguments.
+            editActiveProfile(source = source) { yaml ->
+                if (reconciledArgs == item.arguments) {
+                    yaml
+                } else {
+                    val current = YamlConfigEditor.parseMitmModules(yaml)
+                    val updated = current.map { if (it.name == name) it.copy(arguments = reconciledArgs) else it }
+                    YamlConfigEditor.updateMitmModulesInYaml(yaml, updated)
+                }
+            }
         } else if (item.iconUrl.isNotBlank()) {
             prefetchModuleIcon(item.iconUrl, forceRefresh = true)
         }
@@ -1282,6 +1312,88 @@ object CoreRuntime {
         runCatching { pruneUnusedModuleIcons() }
         OperationResult(ok = true, message = "已删除模块「$label」")
     }
+
+    suspend fun readMitmModuleArguments(name: String): MitmModuleArgumentsState = withContext(Dispatchers.IO) {
+        val loaded = loadModuleEntryAndText(name)
+            ?: return@withContext MitmModuleArgumentsState(
+                moduleName = name,
+                error = "未找到模块或模块内容不可读",
+            )
+        val (item, rawText) = loaded
+        runCatching {
+            val view = ensureRpcInitialized().call(
+                "mitm.readModule",
+                buildJsonObject { put("text", rawText) },
+                READ_RPC_TIMEOUT_MS,
+            ).jsonObject
+            val parsed = MitmModuleArguments.parseReadModuleResponse(view)
+            MitmModuleArgumentsState(
+                moduleName = item.name,
+                specs = parsed.specs,
+                currentValues = item.arguments,
+                argumentsDesc = parsed.argumentsDesc,
+            )
+        }.getOrElse { err ->
+            MitmModuleArgumentsState(
+                moduleName = item.name,
+                currentValues = item.arguments,
+                error = err.message ?: "读取模块参数失败",
+            )
+        }
+    }
+
+    suspend fun saveMitmModuleArguments(
+        name: String,
+        arguments: Map<String, String>,
+        source: ProfileHistorySource = ProfileHistorySource.MANUAL,
+    ): OperationResult = withContext(Dispatchers.IO) {
+        val (item, rawText) = requireNotNull(loadModuleEntryAndText(name)) {
+            "未找到模块「$name」"
+        }
+        val view = ensureRpcInitialized().call(
+            "mitm.readModule",
+            buildJsonObject { put("text", rawText) },
+            READ_RPC_TIMEOUT_MS,
+        ).jsonObject
+        val parsed = MitmModuleArguments.parseReadModuleResponse(view)
+        val overrides = MitmModuleArguments.buildOverridesToSave(parsed.specs, arguments)
+        val label = runCatching {
+            listMitmModules().modules.firstOrNull { it.name == name }?.displayTitle
+        }.getOrNull().orEmpty().ifBlank { item.name }
+
+        editActiveProfile(source = source) { yaml ->
+            val current = YamlConfigEditor.parseMitmModules(yaml)
+            val updated = current.map { if (it.name == item.name) it.copy(arguments = overrides) else it }
+            YamlConfigEditor.updateMitmModulesInYaml(yaml, updated)
+        }
+        OperationResult(ok = true, message = "已保存「$label」的参数并生效")
+    }
+
+    private fun loadModuleEntryAndText(name: String): Pair<MitmModuleItem, String>? {
+        val store = requireProfileStore()
+        val yaml = runCatching { store.readYaml(store.activeProfile().id) }.getOrNull() ?: return null
+        val item = runCatching { YamlConfigEditor.parseMitmModules(yaml) }
+            .getOrDefault(emptyList())
+            .firstOrNull { it.name == name }
+            ?: return null
+        val rawText = if (item.path.isNotBlank()) {
+            val file = File(mitmDir(), item.path)
+            if (file.isFile) runCatching { file.readText() }.getOrNull() else null
+        } else {
+            runCatching { YamlConfigEditor.parseMitmModuleInlineTexts(yaml)[name] }.getOrNull()
+        }
+        return rawText?.takeIf { it.isNotBlank() }?.let { item to it }
+    }
+
+    private suspend fun readModuleArgumentsSpecsOrNull(rawText: String): MitmModuleArguments.ParsedModuleArguments? =
+        runCatching {
+            val view = ensureRpcInitialized().call(
+                "mitm.readModule",
+                buildJsonObject { put("text", rawText) },
+                READ_RPC_TIMEOUT_MS,
+            ).jsonObject
+            MitmModuleArguments.parseReadModuleResponse(view)
+        }.getOrNull()
 
     private fun chooseModuleRelPath(resolvedName: String, existing: List<MitmModuleItem>): String {
         existing.firstOrNull { it.name == resolvedName && it.path.startsWith("modules/") }

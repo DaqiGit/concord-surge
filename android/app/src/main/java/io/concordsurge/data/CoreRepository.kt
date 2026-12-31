@@ -32,6 +32,7 @@ import io.concordsurge.shared.model.MemorySnapshot
 import io.concordsurge.shared.model.MitmActionInfo
 import io.concordsurge.shared.model.MitmBodyPayload
 import io.concordsurge.shared.model.MitmConfigState
+import io.concordsurge.shared.model.MitmModuleArgumentsState
 import io.concordsurge.shared.model.MitmModulesOverview
 import io.concordsurge.shared.model.MitmExchangeDetail
 import io.concordsurge.shared.model.MitmExchangeSummary
@@ -820,6 +821,24 @@ class CoreRepository(private val appContext: Context) {
 
     suspend fun installMitmModuleFromUrl(url: String, customName: String = ""): OperationResult = withContext(Dispatchers.IO) {
         decodeOpResult(runCatching { service?.installMitmModuleFromUrlJson(url, customName) }.getOrNull())
+    }
+
+    suspend fun readMitmModuleArguments(moduleName: String): MitmModuleArgumentsState = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.readMitmModuleArgumentsJson(moduleName)?.value }.getOrNull()
+            ?: return@withContext MitmModuleArgumentsState(moduleName = moduleName, error = NOT_CONNECTED)
+        runCatching { codec.decodeFromString<MitmModuleArgumentsState>(raw) }
+            .getOrElse { MitmModuleArgumentsState(moduleName = moduleName, error = it.message ?: "解码失败") }
+    }
+
+    suspend fun saveMitmModuleArguments(
+        moduleName: String,
+        arguments: Map<String, String>,
+    ): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(
+            runCatching {
+                service?.saveMitmModuleArgumentsJson(moduleName, LargeText(codec.encodeToString(arguments)))
+            }.getOrNull(),
+        )
     }
 
     suspend fun installMitmModuleText(name: String, text: String, sourceUrl: String = ""): OperationResult = withContext(Dispatchers.IO) {
