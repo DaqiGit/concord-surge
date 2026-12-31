@@ -91,6 +91,7 @@ import io.concordsurge.ui.mitm.ModulesScreen
 import io.concordsurge.ui.profiles.ProfileHistoryDiffScreen
 import io.concordsurge.ui.profiles.ProfileHistoryScreen
 import io.concordsurge.ui.profiles.ProfilesScreen
+import io.concordsurge.ui.profiles.SubscriptionUpdateConfirmScreen
 import io.concordsurge.ui.providers.ProvidersScreen
 import io.concordsurge.ui.proxies.LinkImportDialog
 import io.concordsurge.ui.proxies.NodeEditorScreen
@@ -590,6 +591,20 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                         onConfirmRollback = { versionId ->
                             viewModel.rollbackProfileHistory(overlay.profileId, versionId)
                         },
+                    )
+                }
+
+                is OverlayScreen.SubscriptionUpdateConfirm -> {
+                    val preview = keepLast(
+                        state.pendingSubPreview?.takeIf { it.profileId == overlay.profileId },
+                        overlay.profileId,
+                    )
+                    SubscriptionUpdateConfirmScreen(
+                        preview = preview,
+                        loading = state.pendingSubLoading && preview == null,
+                        confirming = state.pendingSubConfirming,
+                        onCancel = { viewModel.cancelPendingSubscriptionUpdate(overlay.profileId) },
+                        onConfirm = { viewModel.confirmPendingSubscriptionUpdate(overlay.profileId) },
                     )
                 }
 

@@ -93,4 +93,13 @@ internal object YamlBlocks {
         }
         return join(lines)
     }
+
+    /** Removes the top-level [key] section when present, preserving surrounding lines and comments. */
+    fun removeTopLevel(yaml: String, key: String): String {
+        val lines = normalizeLines(yaml)
+        val header = findTopLevelKey(lines, key)
+        if (header == -1) return yaml
+        lines.subList(header, findBlockEnd(lines, header)).clear()
+        return if (lines.isEmpty()) "\n" else join(lines)
+    }
 }

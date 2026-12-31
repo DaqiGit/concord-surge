@@ -44,6 +44,7 @@ class ProfileStore(
     private val profilesDir: File,
     private val metadataCache: ProfileMetadataCache? = null,
     private val historyStore: ProfileHistoryStore? = null,
+    private val subscriptionBaseStore: SubscriptionBaseStore? = null,
 ) {
 
     private val lock = Any()
@@ -195,6 +196,23 @@ class ProfileStore(
         updated.toItem(active = idx.activeId == profileId)
     }
 
+    fun updateSubscriptionMetadata(
+        profileId: String,
+        subscription: SubscriptionUsage?,
+        updatedAtMs: Long = System.currentTimeMillis(),
+    ): ProfileItem = synchronized(lock) {
+        ensureInitialized()
+        val idx = readIndexLocked()
+        val existing = idx.profiles.firstOrNull { it.id == profileId }
+            ?: throw IllegalArgumentException("配置不存在: $profileId")
+        val updated = existing.copy(
+            updatedAtMs = updatedAtMs,
+            subscription = subscription ?: existing.subscription,
+        )
+        writeIndexLocked(idx.copy(profiles = idx.profiles.map { if (it.id == profileId) updated else it }))
+        updated.toItem(active = idx.activeId == profileId)
+    }
+
     fun updateInspectCounts(profileId: String, proxyCount: Int, groupCount: Int, ruleCount: Int) =
         synchronized(lock) {
             val idx = readIndexLocked()
@@ -250,12 +268,13 @@ class ProfileStore(
         profileFile(profileId).delete()
         val nextActive = if (idx.activeId == profileId) remaining.first().id else idx.activeId
         writeIndexLocked(ProfileStoreIndex(activeId = nextActive, profiles = remaining))
-        // Clean persisted selections and version history for deleted profile.
+        // Clean persisted selections, version history, and remote subscription baseline.
         val sel = readSelectionsLocked()
         if (profileId in sel.byProfile) {
             writeSelectionsLocked(SelectionsFile(sel.byProfile - profileId))
         }
         historyStore?.deleteProfileHistory(profileId)
+        subscriptionBaseStore?.deleteBase(profileId)
         nextActive
     }
 

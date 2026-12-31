@@ -59,6 +59,7 @@ import io.concordsurge.shared.model.NO_LOCAL_PORT
 import io.concordsurge.shared.model.NodeEditData
 import io.concordsurge.shared.model.NodeReferences
 import io.concordsurge.shared.model.OperationResult
+import io.concordsurge.shared.model.PendingSubscriptionUpdatePreview
 import io.concordsurge.shared.model.PerAppConfig
 import io.concordsurge.shared.model.PolicyStatsSnapshot
 import io.concordsurge.shared.model.ProfileHistoryDiff
@@ -74,6 +75,7 @@ import io.concordsurge.shared.model.RequestFilterMode
 import io.concordsurge.shared.model.RequestPage
 import io.concordsurge.shared.model.RequestRecord
 import io.concordsurge.shared.model.RulesOverview
+import io.concordsurge.shared.model.SUBSCRIPTION_NEEDS_CONFIRMATION
 import io.concordsurge.shared.model.SettingsState
 import io.concordsurge.shared.model.StormMatcherRules
 import io.concordsurge.shared.model.TailscaleConfig
@@ -163,6 +165,11 @@ sealed class OverlayScreen {
         val returnTo: OverlayScreen,
     ) : OverlayScreen()
 
+    data class SubscriptionUpdateConfirm(
+        val profileId: String,
+        val returnTo: OverlayScreen = ProfilesManager,
+    ) : OverlayScreen()
+
     data object Providers : OverlayScreen()
     data object PerAppProxy : OverlayScreen()
     data object Logs : OverlayScreen()
@@ -186,6 +193,7 @@ internal fun overlayDepth(overlay: OverlayScreen): Int = when (overlay) {
     is OverlayScreen.YamlEditor -> 1 + overlayDepth(overlay.returnTo)
     is OverlayScreen.ProfileHistory -> 1 + overlayDepth(overlay.returnTo)
     is OverlayScreen.ProfileHistoryDiff -> 1 + overlayDepth(overlay.returnTo)
+    is OverlayScreen.SubscriptionUpdateConfirm -> 1 + overlayDepth(overlay.returnTo)
     is OverlayScreen.ModuleArguments -> 1 + overlayDepth(overlay.returnTo)
     else -> 1
 }
@@ -336,6 +344,11 @@ data class MainUiState(
     val profileHistoryDiff: ProfileHistoryDiff? = null,
     val profileHistoryDiffLoading: Boolean = false,
     val profileHistoryRollingBack: Boolean = false,
+
+    // Legacy subscription first-time diff confirmation (loaded on-demand, cleared on confirm/cancel)
+    val pendingSubPreview: PendingSubscriptionUpdatePreview? = null,
+    val pendingSubLoading: Boolean = false,
+    val pendingSubConfirming: Boolean = false,
 
     // Settings, per-app proxy, core logs, remote controller
     val settings: SettingsState? = null,
@@ -761,6 +774,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 exchangeRequestBody = if (ov is OverlayScreen.ExchangeDetail) cur.exchangeRequestBody else null,
                 exchangeResponseBody = if (ov is OverlayScreen.ExchangeDetail) cur.exchangeResponseBody else null,
                 providers = if (ov == OverlayScreen.Providers) cur.providers else null,
+                pendingSubPreview = if (ov is OverlayScreen.SubscriptionUpdateConfirm) cur.pendingSubPreview else null,
             )
         }
     }
@@ -873,6 +887,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     profileHistoryDiffLoading = false,
                     profileHistoryRollingBack = false,
                 )
+            }
+
+            is OverlayScreen.SubscriptionUpdateConfirm -> {
+                _uiState.update {
+                    it.copy(
+                        overlay = current.returnTo,
+                        pendingSubPreview = null,
+                        pendingSubLoading = false,
+                        pendingSubConfirming = false,
+                    )
+                }
+                viewModelScope.launch { repository.cancelPendingSubscriptionUpdate(current.profileId) }
             }
 
             is OverlayScreen.ModuleArguments -> _uiState.update {
@@ -2202,6 +2228,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _uiState.update { it.copy(profilesBusy = true) }
             val res = repository.updateSubscription(profileId)
+            if (!res.ok && res.data == SUBSCRIPTION_NEEDS_CONFIRMATION) {
+                val returnTo = _uiState.value.overlay
+                _uiState.update {
+                    it.copy(
+                        profilesBusy = false,
+                        overlay = OverlayScreen.SubscriptionUpdateConfirm(
+                            profileId = profileId,
+                            returnTo = returnTo,
+                        ),
+                        pendingSubPreview = null,
+                        pendingSubLoading = true,
+                        pendingSubConfirming = false,
+                    )
+                }
+                val preview = repository.getPendingSubscriptionUpdatePreview(profileId)
+                _uiState.update { state ->
+                    val ov = state.overlay
+                    if (ov !is OverlayScreen.SubscriptionUpdateConfirm || ov.profileId != profileId) {
+                        return@update state
+                    }
+                    state.copy(
+                        pendingSubPreview = preview,
+                        pendingSubLoading = false,
+                    )
+                }
+                return@launch
+            }
             refreshAfterProfileChange()
             _uiState.update {
                 it.copy(
@@ -2209,6 +2262,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     snackbarMessage = res.message,
                 )
             }
+        }
+    }
+
+    fun confirmPendingSubscriptionUpdate(profileId: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(pendingSubConfirming = true) }
+            val res = repository.confirmSubscriptionUpdate(profileId)
+            refreshAfterProfileChange()
+            _uiState.update { state ->
+                val nextOverlay = (state.overlay as? OverlayScreen.SubscriptionUpdateConfirm)?.returnTo
+                    ?: state.overlay
+                state.copy(
+                    overlay = if (res.ok) nextOverlay else state.overlay,
+                    pendingSubPreview = if (res.ok) null else state.pendingSubPreview,
+                    pendingSubLoading = false,
+                    pendingSubConfirming = false,
+                    snackbarMessage = res.message,
+                )
+            }
+        }
+    }
+
+    fun cancelPendingSubscriptionUpdate(profileId: String) {
+        val current = _uiState.value.overlay
+        if (current is OverlayScreen.SubscriptionUpdateConfirm && current.profileId == profileId) {
+            navigateBack()
+        } else {
+            _uiState.update {
+                it.copy(
+                    pendingSubPreview = null,
+                    pendingSubLoading = false,
+                    pendingSubConfirming = false,
+                )
+            }
+            viewModelScope.launch { repository.cancelPendingSubscriptionUpdate(profileId) }
         }
     }
 

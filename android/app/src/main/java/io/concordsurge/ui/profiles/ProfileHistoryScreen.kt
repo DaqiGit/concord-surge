@@ -26,6 +26,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -42,8 +43,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.concordsurge.shared.model.DiffHunk
 import io.concordsurge.shared.model.DiffLine
 import io.concordsurge.shared.model.DiffLineKind
+import io.concordsurge.shared.model.PendingSubscriptionUpdatePreview
 import io.concordsurge.shared.model.ProfileHistoryDiff
 import io.concordsurge.shared.model.ProfileHistoryEntry
 import io.concordsurge.ui.ConcordCard
@@ -242,7 +245,7 @@ fun ProfileHistoryDiffScreen(
                     icon = Icons.Outlined.History,
                 )
                 else -> {
-                    val flatItems = remember(diff) { buildFlatDiffItems(diff) }
+                    val flatItems = remember(diff.hunks) { buildFlatDiffItems(diff.hunks) }
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(
@@ -399,8 +402,8 @@ private sealed class FlatDiffItem {
     data class Line(val line: DiffLine, val isLastInHunk: Boolean) : FlatDiffItem()
 }
 
-private fun buildFlatDiffItems(diff: ProfileHistoryDiff): List<FlatDiffItem> = buildList {
-    diff.hunks.forEachIndexed { hunkIdx, hunk ->
+private fun buildFlatDiffItems(hunks: List<DiffHunk>): List<FlatDiffItem> = buildList {
+    hunks.forEachIndexed { hunkIdx, hunk ->
         if (hunk.omittedBefore > 0) {
             add(FlatDiffItem.Omitted(hunk.omittedBefore))
         }
@@ -413,6 +416,181 @@ private fun buildFlatDiffItems(diff: ProfileHistoryDiff): List<FlatDiffItem> = b
         )
         hunk.lines.forEachIndexed { lineIdx, line ->
             add(FlatDiffItem.Line(line = line, isLastInHunk = lineIdx == hunk.lines.lastIndex))
+        }
+    }
+}
+
+@Composable
+fun SubscriptionUpdateConfirmScreen(
+    preview: PendingSubscriptionUpdatePreview?,
+    loading: Boolean,
+    confirming: Boolean,
+    onCancel: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    val canConfirm = !loading && !confirming && preview != null && preview.error.isNullOrBlank()
+    SurgeSecondaryPage(
+        title = "确认订阅更新",
+        subtitle = preview?.profileName?.takeIf { it.isNotBlank() },
+        onBack = onCancel,
+        bottomBar = {
+            if (!loading && preview != null && preview.error.isNullOrBlank()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.background,
+                    contentColor = MaterialTheme.colorScheme.onBackground,
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        ThinDivider()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .navigationBarsPadding()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            TextButton(
+                                onClick = onCancel,
+                                enabled = !confirming,
+                            ) {
+                                Text("取消")
+                            }
+                            Spacer(Modifier.weight(1f))
+                            SurgePillButton(
+                                text = if (confirming) "更新中…" else "确认更新",
+                                filled = true,
+                                enabled = canConfirm,
+                                onClick = onConfirm,
+                            )
+                        }
+                    }
+                }
+            }
+        },
+    ) { innerPadding ->
+        Column(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+            if (confirming) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            when {
+                loading -> EmptyState("正在生成订阅变更预览", loading = true)
+                preview == null || !preview.error.isNullOrBlank() -> EmptyState(
+                    title = "无法读取订阅变更预览",
+                    summary = preview?.error ?: "待确认的订阅更新已过期，请重新点击更新订阅",
+                    icon = Icons.Outlined.History,
+                )
+                else -> {
+                    val flatItems = remember(preview.hunks) { buildFlatDiffItems(preview.hunks) }
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(
+                            start = 16.dp,
+                            end = 16.dp,
+                            top = 8.dp,
+                            bottom = 24.dp,
+                        ),
+                    ) {
+                        item(key = "sub_confirm_summary") {
+                            ConcordCard(modifier = Modifier.padding(bottom = 12.dp)) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth().padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        text = "首次建立订阅合并基准",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    Text(
+                                        text = "此订阅首次启用智能保留更新，本次按远端同步并建立合并基准，之后更新将自动保留你的本地修改（当前配置会自动保存在历史版本中）。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = "+${preview.addedLines} 行",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Medium,
+                                            color = if (preview.addedLines > 0) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        Text(
+                                            text = "-${preview.removedLines} 行",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Medium,
+                                            color = if (preview.removedLines > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        Text(
+                                            text = "（本地配置 → 远端订阅）",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (preview.truncated || preview.fallbackUsed) {
+                                        Text(
+                                            text = buildString {
+                                                if (preview.fallbackUsed) append("差异规模较大，已自动切换为轻量对比模式。")
+                                                if (preview.truncated) {
+                                                    if (isNotEmpty()) append(" ")
+                                                    append("预览已截断以保持流畅，确认后将完整同步远端订阅。")
+                                                }
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        itemsIndexed(
+                            items = flatItems,
+                            key = { index, _ -> "sub_diff_$index" },
+                        ) { _, item ->
+                            when (item) {
+                                is FlatDiffItem.Omitted -> {
+                                    Text(
+                                        text = "省略 ${item.count} 行未变更内容",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 8.dp),
+                                    )
+                                }
+                                is FlatDiffItem.HunkHeader -> {
+                                    Surface(
+                                        shape = RoundedCornerShape(
+                                            topStart = SurgeRadius.compact,
+                                            topEnd = SurgeRadius.compact,
+                                        ),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(top = if (item.topGap) 8.dp else 0.dp),
+                                    ) {
+                                        Text(
+                                            text = "@@ 本地 L${item.oldStart} → 远端 L${item.newStart} @@",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontFamily = FontFamily.Monospace,
+                                            ),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                        )
+                                    }
+                                }
+                                is FlatDiffItem.Line -> {
+                                    DiffLineRow(line = item.line, isLastInHunk = item.isLastInHunk)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

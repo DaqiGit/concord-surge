@@ -16,6 +16,7 @@ import io.concordsurge.shared.model.PerAppMode
 import io.concordsurge.shared.model.ProfileHistorySource
 import io.concordsurge.shared.model.ProxyMode
 import io.concordsurge.shared.model.RequestRecord
+import io.concordsurge.shared.model.SUBSCRIPTION_NEEDS_CONFIRMATION
 import io.concordsurge.shared.model.TailscalePeer
 import io.concordsurge.shared.model.VpnRunState
 import kotlinx.coroutines.Dispatchers
@@ -697,13 +698,32 @@ internal class ControllerApi(
 
     suspend fun updateProfile(args: ControllerArgs): JsonObject {
         val id = resolveProfileId(args.text("id"))
+        val confirmBaseline = args.boolean("confirmBaseline") ?: false
         val targetName = CoreRuntime.listProfiles().profiles.firstOrNull { it.id == id }?.name.orEmpty()
-        val res = runProfileOp { CoreRuntime.updateSubscription(id, source = ProfileHistorySource.REMOTE) }
+        val rawResult = try {
+            CoreRuntime.updateSubscription(
+                profileId = id,
+                source = ProfileHistorySource.REMOTE,
+                forceBaselineOverwrite = confirmBaseline,
+            )
+        } catch (e: RpcException) {
+            throw mapRpcError(e)
+        } catch (e: IllegalArgumentException) {
+            throw invalidArgument(e.message ?: "Invalid argument")
+        }
+        if (!rawResult.ok && rawResult.data == SUBSCRIPTION_NEEDS_CONFIRMATION) {
+            throw ControllerException(
+                409,
+                "confirmation_required",
+                "此订阅首次启用智能保留更新且与远端存在差异；请在应用内确认差异后更新，或确认后传 confirm_baseline=true（当前配置会自动保存在历史版本中）",
+            )
+        }
+        if (!rawResult.ok) throw ControllerException(400, "operation_failed", rawResult.message)
         changeNotifier.notifyPersistentProfileChange(id, targetName.ifBlank { id }, "更新订阅")
         return jsonOf(
             "id" to id,
-            "message" to res.message,
-            "warnings" to warningsToJson(res.warnings),
+            "message" to rawResult.message,
+            "warnings" to warningsToJson(rawResult.warnings),
         )
     }
 

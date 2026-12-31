@@ -139,4 +139,7 @@ interface ICoreService {
     String rollbackProfileHistoryJson(String profileId, String versionId);
     LargeText readMitmModuleArgumentsJson(String moduleName);
     String saveMitmModuleArgumentsJson(String moduleName, in LargeText argumentsJson);
+    LargeText getPendingSubscriptionUpdatePreviewJson(String profileId);
+    String confirmSubscriptionUpdateJson(String profileId);
+    void cancelPendingSubscriptionUpdate(String profileId);
 }

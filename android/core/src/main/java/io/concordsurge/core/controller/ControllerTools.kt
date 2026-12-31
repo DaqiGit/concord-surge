@@ -342,9 +342,10 @@ internal val controllerTools = listOf(
         "POST",
         "/api/v1/profiles/update",
         FULL_CONTROL,
-        "Download a URL subscription again, and re-apply it if it is current.",
+        "Download a URL subscription again, merge local edits when a baseline exists, and re-apply it if it is current.",
         ControllerApi::updateProfile,
         Param("id", "string", "Profile id from list_profiles. Defaults to the current profile."),
+        Param("confirm_baseline", "boolean", "Confirm initial baseline sync for a legacy subscription without a saved remote baseline.", default = false),
     ),
     ControllerTool(
         "add_profile",

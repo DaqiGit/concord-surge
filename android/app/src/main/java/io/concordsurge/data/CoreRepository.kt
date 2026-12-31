@@ -42,6 +42,7 @@ import io.concordsurge.shared.model.MitmTrustStatus
 import io.concordsurge.shared.model.NodeEditData
 import io.concordsurge.shared.model.NodeReferences
 import io.concordsurge.shared.model.OperationResult
+import io.concordsurge.shared.model.PendingSubscriptionUpdatePreview
 import io.concordsurge.shared.model.PerAppConfig
 import io.concordsurge.shared.model.PolicyStatsSnapshot
 import io.concordsurge.shared.model.ProfileHistoryDiff
@@ -324,6 +325,24 @@ class CoreRepository(private val appContext: Context) {
         withContext(Dispatchers.IO) {
             decodeOpResult(runCatching { service?.updateSubscriptionJson(profileId) }.getOrNull())
         }
+
+    suspend fun getPendingSubscriptionUpdatePreview(profileId: String): PendingSubscriptionUpdatePreview =
+        withContext(Dispatchers.IO) {
+            val raw = runCatching { service?.getPendingSubscriptionUpdatePreviewJson(profileId)?.value }.getOrNull()
+                ?: return@withContext PendingSubscriptionUpdatePreview(profileId = profileId, error = NOT_CONNECTED)
+            runCatching { codec.decodeFromString<PendingSubscriptionUpdatePreview>(raw) }
+                .getOrElse { PendingSubscriptionUpdatePreview(profileId = profileId, error = it.message ?: "解码失败") }
+        }
+
+    suspend fun confirmSubscriptionUpdate(profileId: String): OperationResult =
+        withContext(Dispatchers.IO) {
+            decodeOpResult(runCatching { service?.confirmSubscriptionUpdateJson(profileId) }.getOrNull())
+        }
+
+    suspend fun cancelPendingSubscriptionUpdate(profileId: String) = withContext(Dispatchers.IO) {
+        runCatching { service?.cancelPendingSubscriptionUpdate(profileId) }
+        Unit
+    }
 
     suspend fun importLocalProfile(name: String, yamlContent: String): OperationResult =
         withContext(Dispatchers.IO) {
