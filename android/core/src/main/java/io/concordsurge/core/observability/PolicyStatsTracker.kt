@@ -80,10 +80,7 @@ internal class PolicyStatsTracker(
         exitBucket.recordHit(nowMs, nowSec, hostKey, appKey, rec.uid)
 
         // Concord chains are leaf-first: chains[0] is exit node, chains[1..] are policy groups.
-        val seenGroups = HashSet<String>(4)
-        for (i in 1 until rec.chains.size) {
-            val groupName = rec.chains[i].trim()
-            if (groupName.isEmpty() || !seenGroups.add(groupName)) continue
+        forEachDistinctGroup(rec.chains) { groupName ->
             val groupCategory = classifyPolicy(groupName)
             val bucket = groupBuckets.getOrPut(groupName) {
                 PolicyBucket(groupName, groupCategory, isGroup = true)
@@ -129,10 +126,7 @@ internal class PolicyStatsTracker(
         val exitBucket = exitBuckets.getOrPut(exitName) { PolicyBucket(exitName, exitCategory, isGroup = false) }
         exitBucket.recordTrafficDelta(bucketSec, up, down, elapsedMs)
 
-        val seenGroups = HashSet<String>(4)
-        for (i in 1 until rec.chains.size) {
-            val groupName = rec.chains[i].trim()
-            if (groupName.isEmpty() || !seenGroups.add(groupName)) continue
+        forEachDistinctGroup(rec.chains) { groupName ->
             val groupCategory = classifyPolicy(groupName)
             val bucket = groupBuckets.getOrPut(groupName) {
                 PolicyBucket(groupName, groupCategory, isGroup = true)
@@ -153,10 +147,7 @@ internal class PolicyStatsTracker(
         val exitName = rec.exitNode.ifBlank { "UNKNOWN" }
         exitBuckets[exitName]?.addClosedBytes(up, down)
 
-        val seenGroups = HashSet<String>(4)
-        for (i in 1 until rec.chains.size) {
-            val groupName = rec.chains[i].trim()
-            if (groupName.isEmpty() || !seenGroups.add(groupName)) continue
+        forEachDistinctGroup(rec.chains) { groupName ->
             groupBuckets[groupName]?.addClosedBytes(up, down)
         }
     }
@@ -217,10 +208,7 @@ internal class PolicyStatsTracker(
             activeExitUp[exitName] = (activeExitUp[exitName] ?: 0L) + rec.upload.coerceAtLeast(0L)
             activeExitDown[exitName] = (activeExitDown[exitName] ?: 0L) + rec.download.coerceAtLeast(0L)
 
-            val seenGroups = HashSet<String>(4)
-            for (i in 1 until rec.chains.size) {
-                val g = rec.chains[i].trim()
-                if (g.isEmpty() || !seenGroups.add(g)) continue
+            forEachDistinctGroup(rec.chains) { g ->
                 activeGroupCount[g] = (activeGroupCount[g] ?: 0) + 1
                 activeGroupUp[g] = (activeGroupUp[g] ?: 0L) + rec.upload.coerceAtLeast(0L)
                 activeGroupDown[g] = (activeGroupDown[g] ?: 0L) + rec.download.coerceAtLeast(0L)
@@ -499,7 +487,7 @@ internal class PolicyStatsTracker(
         fun recordHit(nowMs: Long, nowSec: Long) {
             hits++
             if (nowMs > lastHitMs) lastHitMs = nowMs
-            rate.increment(nowSec)
+            rate.incrementOnly(nowSec)
         }
 
         fun toModel(nowSec: Long): HitTargetItem = HitTargetItem(
@@ -526,7 +514,7 @@ internal class PolicyStatsTracker(
             if (failed) failedHits++
             if (cached) cachedHits++
             if (nowMs > lastHitMs) lastHitMs = nowMs
-            rate.increment(nowSec)
+            rate.incrementOnly(nowSec)
         }
 
         fun toModel(nowSec: Long): DnsStormTarget = DnsStormTarget(
@@ -540,18 +528,93 @@ internal class PolicyStatsTracker(
     }
 
     /** Zero-allocation 60-second sliding counter backed by 1-second buckets. */
-    private class SlidingMinuteCounter {
+    internal class SlidingMinuteCounter {
         private val counts = IntArray(WINDOW_SECONDS)
         private val secs = LongArray(WINDOW_SECONDS)
+        private var lastSec: Long = Long.MIN_VALUE
+        private var cachedSum: Int = 0
+        private var hasUnmaintainedIncrement: Boolean = false
 
-        fun increment(nowSec: Long): Int {
-            val slot = ((nowSec % WINDOW_SECONDS) + WINDOW_SECONDS).toInt() % WINDOW_SECONDS
+        private fun slotOf(sec: Long): Int =
+            ((sec % WINDOW_SECONDS) + WINDOW_SECONDS).toInt() % WINDOW_SECONDS
+
+        /** O(1) increment when the caller only reads [sum] later (e.g. during snapshot). */
+        fun incrementOnly(nowSec: Long) {
+            val slot = slotOf(nowSec)
             if (secs[slot] != nowSec) {
                 secs[slot] = nowSec
                 counts[slot] = 1
             } else {
                 counts[slot]++
             }
+            hasUnmaintainedIncrement = true
+        }
+
+        /** Increments and returns the sliding 60-second total in amortized O(1) time. */
+        fun increment(nowSec: Long): Int {
+            val slot = slotOf(nowSec)
+            if (hasUnmaintainedIncrement) {
+                if (secs[slot] != nowSec) {
+                    secs[slot] = nowSec
+                    counts[slot] = 1
+                } else {
+                    counts[slot]++
+                }
+                hasUnmaintainedIncrement = false
+                lastSec = maxOf(lastSec, nowSec)
+                cachedSum = sum(lastSec)
+                return if (nowSec == lastSec) cachedSum else sum(nowSec)
+            }
+            if (lastSec == Long.MIN_VALUE) {
+                secs[slot] = nowSec
+                counts[slot] = 1
+                lastSec = nowSec
+                cachedSum = 1
+                return 1
+            }
+            if (nowSec == lastSec) {
+                if (secs[slot] != nowSec) {
+                    secs[slot] = nowSec
+                    counts[slot] = 1
+                } else {
+                    counts[slot]++
+                }
+                cachedSum++
+                return cachedSum
+            }
+            if (nowSec > lastSec) {
+                val diff = nowSec - lastSec
+                if (diff >= WINDOW_SECONDS) {
+                    secs[slot] = nowSec
+                    counts[slot] = 1
+                    lastSec = nowSec
+                    cachedSum = 1
+                    return 1
+                }
+                val expireStart = lastSec - (WINDOW_SECONDS - 1)
+                val expireEnd = nowSec - WINDOW_SECONDS
+                var s = expireStart
+                while (s <= expireEnd) {
+                    val oldSlot = slotOf(s)
+                    if (secs[oldSlot] == s) {
+                        cachedSum -= counts[oldSlot]
+                    }
+                    s++
+                }
+                secs[slot] = nowSec
+                counts[slot] = 1
+                cachedSum++
+                lastSec = nowSec
+                return cachedSum
+            }
+            // Rare out-of-order timestamp earlier than lastSec: update slot and recompute exact sums.
+            if (secs[slot] != nowSec) {
+                secs[slot] = nowSec
+                counts[slot] = 1
+            } else {
+                counts[slot]++
+            }
+            cachedSum = sum(lastSec)
             return sum(nowSec)
         }
 
@@ -567,10 +630,34 @@ internal class PolicyStatsTracker(
         fun clear() {
             counts.fill(0)
             secs.fill(0L)
+            lastSec = Long.MIN_VALUE
+            cachedSum = 0
+            hasUnmaintainedIncrement = false
         }
     }
 
     companion object {
+        private inline fun forEachDistinctGroup(chains: List<String>, action: (String) -> Unit) {
+            val size = chains.size
+            if (size <= 1) return
+            if (size == 2) {
+                val g = chains[1].trim()
+                if (g.isNotEmpty()) action(g)
+                return
+            }
+            if (size == 3) {
+                val g1 = chains[1].trim()
+                if (g1.isNotEmpty()) action(g1)
+                val g2 = chains[2].trim()
+                if (g2.isNotEmpty() && g2 != g1) action(g2)
+                return
+            }
+            val seen = HashSet<String>(size)
+            for (i in 1 until size) {
+                val g = chains[i].trim()
+                if (g.isNotEmpty() && seen.add(g)) action(g)
+            }
+        }
         internal fun classifyPolicy(name: String): PolicyCategory = when {
             name.startsWith("REJECT", ignoreCase = true) -> PolicyCategory.REJECT
             name.equals("DIRECT", ignoreCase = true) -> PolicyCategory.DIRECT

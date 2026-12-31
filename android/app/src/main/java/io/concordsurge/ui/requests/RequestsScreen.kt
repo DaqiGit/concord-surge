@@ -245,7 +245,7 @@ fun RequestsScreen(
                     itemsIndexed(displayedItems, key = { _, it -> it.id }) { index, record ->
                         SurgeFlatRequestRow(
                             record = record,
-                            nowMs = snapshotNowMs,
+                            nowMs = if (record.active) snapshotNowMs else 0L,
                             appInfoCache = appInfoCache,
                             onClick = { onSelectRequest(record) },
                             onQuickRule = { openQuickRule(record) },
