@@ -19,7 +19,6 @@ import io.concordsurge.shared.model.CoreWarning
 import io.concordsurge.shared.model.DecodeLinksResult
 import io.concordsurge.shared.model.DnsConfigState
 import io.concordsurge.shared.model.DnsFilterMode
-import io.concordsurge.shared.model.DnsMode
 import io.concordsurge.shared.model.DnsPage
 import io.concordsurge.shared.model.DnsProbeRecord
 import io.concordsurge.shared.model.DnsProbeResult
@@ -1102,10 +1101,6 @@ class CoreRepository(private val appContext: Context) {
         decodeOpResult(
             runCatching { service?.setPerAppConfig(LargeText(codec.encodeToString(config))) }.getOrNull(),
         )
-    }
-
-    suspend fun setDnsMode(mode: DnsMode): OperationResult = withContext(Dispatchers.IO) {
-        decodeOpResult(runCatching { service?.setDnsMode(mode.wireValue) }.getOrNull())
     }
 
     suspend fun setIpv6Mode(mode: Ipv6Mode): OperationResult = withContext(Dispatchers.IO) {

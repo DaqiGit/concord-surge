@@ -67,7 +67,6 @@ internal object ObservabilityRefreshPolicy {
             OverlayScreen.None -> when (selectedTab) {
                 AppTab.DASHBOARD,
                 AppTab.PROXIES,
-                AppTab.TOOLS,
                 -> ObservabilityRefreshAction.RefreshPolicyStats(
                     detailed = false,
                     minIntervalMs = SUMMARY_TAB_INTERVAL_MS,

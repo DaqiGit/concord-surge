@@ -377,7 +377,7 @@ private fun Total(label: String, value: String, unit: String, modifier: Modifier
 /** The outbound mode, one tap away, and under it the two quiet facts about the local side. */
 @Composable
 private fun HomeOutbound(state: MainUiState, onSelectMode: (ProxyMode) -> Unit, modifier: Modifier = Modifier) {
-    val localPort = state.status.engine.listeners.firstOrNull()?.address
+    val localPort = extractRunningLocalAddress(state.status.engine.listeners).ifBlank { "未开启" }
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SurgePillSegments(
             options = ProxyMode.entries,
@@ -391,7 +391,7 @@ private fun HomeOutbound(state: MainUiState, onSelectMode: (ProxyMode) -> Unit, 
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
-                text = "本地端口 ${localPort ?: "未开启"}",
+                text = "本地端口 $localPort",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,

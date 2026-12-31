@@ -545,7 +545,7 @@ private fun PolicyGroupGrid(
     if (groups.isEmpty()) {
         EmptyState(
             title = "暂无策略组",
-            summary = "点右上角「…」添加节点或策略组，或在「工具 → 配置与订阅」中导入订阅",
+            summary = "点右上角「…」添加节点或策略组，或在配置页顶部点击配置名导入订阅",
             icon = Icons.Outlined.Hub,
         )
         return

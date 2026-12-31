@@ -6,8 +6,13 @@ import io.concordsurge.shared.model.CONTROLLER_ANY_ADDRESS
 import io.concordsurge.shared.model.CONTROLLER_LOOPBACK_ADDRESS
 import io.concordsurge.shared.model.ControllerConfig
 import io.concordsurge.shared.model.ControllerNetworkAddress
+import io.concordsurge.shared.model.ControllerState
 import io.concordsurge.shared.model.ControllerStatus
+import io.concordsurge.shared.model.CoreSettings
 import io.concordsurge.shared.model.EngineListener
+import io.concordsurge.shared.model.MemoryBudget
+import io.concordsurge.shared.model.PerAppConfig
+import io.concordsurge.shared.model.PerAppMode
 import io.concordsurge.shared.model.ProfileItem
 import io.concordsurge.shared.model.ProxyGroupItem
 import io.concordsurge.shared.model.ProxyNodeItem
@@ -227,6 +232,57 @@ class SurgePagesTest {
         )
         assertEquals("", empty.value)
         assertNull(empty.parseError)
+    }
+
+    @Test
+    fun perAppLabelHandlesNullAllAndSelectedModes() {
+        assertEquals("", perAppLabel(null))
+        assertEquals("全部应用", perAppLabel(PerAppConfig(mode = PerAppMode.ALL, packages = listOf("a"))))
+        assertEquals(
+            "绕过所选 2 个",
+            perAppLabel(PerAppConfig(mode = PerAppMode.BYPASS_SELECTED, packages = listOf("a", "b"))),
+        )
+        assertEquals("仅代理所选 0 个", perAppLabel(PerAppConfig(mode = PerAppMode.ONLY_SELECTED)))
+    }
+
+    @Test
+    fun moreScreenFormattersHandleNullAndLiveStatesSafely() {
+        assertEquals("", controllerStatusLabel(null))
+        assertEquals(
+            "未开启",
+            controllerStatusLabel(ControllerState(ControllerConfig(enabled = false, port = 19091), ControllerStatus(running = false))),
+        )
+        assertEquals(
+            "已开启",
+            controllerStatusLabel(ControllerState(ControllerConfig(enabled = true, port = 19091), ControllerStatus(running = false))),
+        )
+        assertEquals(
+            "运行中 :19091",
+            controllerStatusLabel(ControllerState(ControllerConfig(enabled = true, port = 19091), ControllerStatus(running = true))),
+        )
+
+        assertEquals("", memoryBudgetLabel(null))
+        assertEquals("抓包增强 128 MB", memoryBudgetLabel(CoreSettings(memoryBudget = MemoryBudget.CAPTURE)))
+
+        assertEquals("", historyLimitsLabel(null))
+        assertEquals("请求 1000 · DNS 200", historyLimitsLabel(CoreSettings(maxRequests = 1000, maxDns = 200)))
+
+        assertEquals("当前已开启，VPN 运行时修改会重建连接。", ipv6SheetFooter(ipv6Active = true))
+        assertEquals("当前已关闭，VPN 运行时修改会重建连接。", ipv6SheetFooter(ipv6Active = false))
+    }
+
+    @Test
+    fun overlayDepthTracksReturnStackAccurately() {
+        assertEquals(0, overlayDepth(OverlayScreen.None))
+        assertEquals(1, overlayDepth(OverlayScreen.Logs))
+        assertEquals(1, overlayDepth(OverlayScreen.ControllerSettings(returnTo = OverlayScreen.None)))
+        assertEquals(1, overlayDepth(OverlayScreen.AppUpdate(returnTo = OverlayScreen.None)))
+        assertEquals(1, overlayDepth(OverlayScreen.Tailscale(returnTo = OverlayScreen.None)))
+        assertEquals(2, overlayDepth(OverlayScreen.Tailscale(returnTo = OverlayScreen.ControllerSettings(OverlayScreen.None))))
+        assertEquals(2, overlayDepth(OverlayScreen.ControllerSettings(returnTo = OverlayScreen.Tailscale(OverlayScreen.None))))
+        assertEquals(2, overlayDepth(OverlayScreen.NodeEditor("hk", returnTo = OverlayScreen.ProxyConfig)))
+        assertEquals(2, overlayDepth(OverlayScreen.RequestDetail(1L, returnTo = OverlayScreen.Requests)))
+        assertEquals(3, overlayDepth(OverlayScreen.ExchangeDetail(9L, returnTo = OverlayScreen.RequestDetail(1L, OverlayScreen.Requests))))
     }
 
     private companion object {

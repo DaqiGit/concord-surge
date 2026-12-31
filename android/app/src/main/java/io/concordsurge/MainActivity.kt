@@ -32,16 +32,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Handyman
 import androidx.compose.material.icons.outlined.Home
-import androidx.compose.material.icons.outlined.Route
 import androidx.compose.material.icons.outlined.MoreHoriz
+import androidx.compose.material.icons.outlined.Route
 import androidx.compose.material.icons.outlined.Tune
-import androidx.compose.material.icons.rounded.Handyman
 import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.Route
 import androidx.compose.material.icons.rounded.MoreHoriz
-import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Route
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LocalContentColor
@@ -61,7 +58,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.concordsurge.core.tile.VpnConsent
@@ -80,7 +76,7 @@ import io.concordsurge.ui.OverlayScreen
 import io.concordsurge.ui.SurgeBottomBarPadding
 import io.concordsurge.ui.SurgeDock
 import io.concordsurge.ui.SurgeTab
-import io.concordsurge.ui.ToolsScreen
+import io.concordsurge.ui.overlayDepth
 import io.concordsurge.ui.dns.DnsProbeDialog
 import io.concordsurge.ui.dns.DnsScreen
 import io.concordsurge.ui.editor.YamlEditorScreen
@@ -101,7 +97,6 @@ import io.concordsurge.ui.rules.RulesScreen
 import io.concordsurge.ui.settings.AppUpdateScreen
 import io.concordsurge.ui.settings.ControllerSettingsScreen
 import io.concordsurge.ui.settings.PerAppProxyScreen
-import io.concordsurge.ui.settings.SettingsScreen
 import io.concordsurge.ui.stats.PolicyStatsScreen
 import io.concordsurge.ui.tailscale.TailscaleScreen
 import io.concordsurge.ui.theme.ConcordSurgeTheme
@@ -142,8 +137,6 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         viewModel.setUiVisible(true)
         viewModel.refreshInstallPermissionState()
-        // Either may have been changed in the system settings meanwhile.
-        viewModel.setNotificationsEnabled(NotificationManagerCompat.from(this).areNotificationsEnabled())
     }
 
     override fun onStop() {
@@ -540,30 +533,6 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                     )
                 }
 
-                OverlayScreen.Settings -> {
-                    SettingsScreen(
-                        state = state,
-                        onBack = viewModel::navigateBack,
-                        onSelectMemoryBudget = viewModel::setMemoryBudget,
-                        onSelectDnsMode = viewModel::setDnsMode,
-                        onSetHistoryLimits = viewModel::setHistoryLimits,
-                        onClearHistory = viewModel::clearHistory,
-                        onResetTraffic = viewModel::resetTraffic,
-                        onReleaseMemory = viewModel::releaseMemory,
-                        onOpenVpnSettings = ::openVpnSettings,
-                        onSelectIpv6Mode = viewModel::setIpv6Mode,
-                        onSelectTheme = viewModel::setThemeMode,
-                        onSelectPalette = viewModel::setThemePalette,
-                        onToggleLocalProxy = viewModel::toggleLocalProxy,
-                        onSetLocalPort = viewModel::setLocalPort,
-                        onOpenTailscale = viewModel::openTailscale,
-                        onOpenControllerSettings = viewModel::openControllerSettings,
-                        onOpenAppUpdate = viewModel::openAppUpdate,
-                        onDisableBatteryOptimization = ::disableBatteryOptimization,
-                        onOpenAppDetails = ::openAppDetails,
-                    )
-                }
-
                 is OverlayScreen.Tailscale -> {
                     TailscaleScreen(
                         state = state,
@@ -707,38 +676,23 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                                         onToast = viewModel::showToast,
                                     )
 
-                                    AppTab.TOOLS -> ToolsScreen(
-                                        state = state,
-                                        policyStats = viewModel.policyStats,
-                                        onOpenRequests = viewModel::openRequests,
-                                        onOpenPolicyStats = viewModel::openPolicyStats,
-                                        onOpenDns = viewModel::openDnsManager,
-                                        onOpenDnsProbe = { viewModel.openDnsProbeDialog("") },
-                                        onOpenTailscale = viewModel::openTailscale,
-                                        onOpenLogs = viewModel::openLogs,
-                                        onOpenMitmManager = viewModel::openMitmManager,
-                                        onOpenModulesManager = viewModel::openModulesManager,
-                                        onOpenProfilesManager = viewModel::openProfilesManager,
-                                        onOpenRulesManager = viewModel::openRulesManager,
-                                        onOpenProviders = viewModel::openProviders,
-                                        onOpenPerAppProxy = viewModel::openPerAppProxy,
-                                        onOpenEditor = viewModel::openYamlEditor,
-                                    )
-
                                     AppTab.MORE -> MoreScreen(
                                         state = state,
+                                        onOpenDnsProbe = { viewModel.openDnsProbeDialog("") },
+                                        onOpenLogs = viewModel::openLogs,
+                                        onSelectIpv6Mode = viewModel::setIpv6Mode,
+                                        onOpenControllerSettings = viewModel::openControllerSettings,
+                                        onOpenVpnSettings = ::openVpnSettings,
+                                        onSelectMemoryBudget = viewModel::setMemoryBudget,
+                                        onDisableBatteryOptimization = ::disableBatteryOptimization,
+                                        onOpenAppDetails = ::openAppDetails,
+                                        onSetHistoryLimits = viewModel::setHistoryLimits,
+                                        onResetTraffic = viewModel::resetTraffic,
+                                        onClearHistory = viewModel::clearHistory,
                                         onSelectTheme = viewModel::setThemeMode,
                                         onSelectPalette = viewModel::setThemePalette,
-                                        onOpenDns = viewModel::openDnsManager,
-                                        onOpenTailscale = viewModel::openTailscale,
-                                        onOpenSettings = viewModel::openSettings,
-                                        onOpenControllerSettings = viewModel::openControllerSettings,
-                                        onOpenAppUpdate = viewModel::openAppUpdate,
-                                        onOpenPerAppProxy = viewModel::openPerAppProxy,
-                                        onOpenVpnSettings = ::openVpnSettings,
-                                        onDisableBatteryOptimization = ::disableBatteryOptimization,
                                         onOpenNotificationSettings = ::openNotificationSettings,
-                                        onOpenAppDetails = ::openAppDetails,
+                                        onOpenAppUpdate = viewModel::openAppUpdate,
                                     )
                                 }
                             }
@@ -839,25 +793,9 @@ private fun <T : Any> keepLast(value: T?, key: Any?): T? {
     return value ?: last.value
 }
 
-private fun overlayDepth(overlay: OverlayScreen): Int = when (overlay) {
-    OverlayScreen.None -> 0
-    is OverlayScreen.RequestDetail,
-    is OverlayScreen.ExchangeDetail,
-    is OverlayScreen.NodeEditor,
-    is OverlayScreen.GroupEditor,
-    is OverlayScreen.ControllerSettings,
-    is OverlayScreen.Tailscale,
-    is OverlayScreen.AppUpdate,
-    is OverlayScreen.PolicyStats,
-    is OverlayScreen.YamlEditor,
-    -> 2
-    else -> 1
-}
-
 private val DockTabs: List<Pair<AppTab, SurgeTab>> = listOf(
     AppTab.DASHBOARD to SurgeTab(AppTab.DASHBOARD.label, Icons.Outlined.Home, Icons.Rounded.Home),
     AppTab.CONFIGURE to SurgeTab(AppTab.CONFIGURE.label, Icons.Outlined.Tune, Icons.Rounded.Tune),
     AppTab.PROXIES to SurgeTab(AppTab.PROXIES.label, Icons.Outlined.Route, Icons.Rounded.Route),
-    AppTab.TOOLS to SurgeTab(AppTab.TOOLS.label, Icons.Outlined.Handyman, Icons.Rounded.Handyman),
     AppTab.MORE to SurgeTab(AppTab.MORE.label, Icons.Outlined.MoreHoriz, Icons.Rounded.MoreHoriz),
 )

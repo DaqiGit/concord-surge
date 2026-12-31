@@ -20,7 +20,6 @@ import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.NotificationsOff
-import androidx.compose.material.icons.outlined.SettingsEthernet
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -41,14 +40,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import io.concordsurge.shared.model.CoreStatus
 import io.concordsurge.shared.model.CoreWarning
+import io.concordsurge.shared.model.SUGGESTED_LOCAL_PORT
+import io.concordsurge.shared.model.WarningLevel
 import io.concordsurge.ui.theme.ConcordShapes
 import io.concordsurge.ui.theme.SurgeIcon
 import io.concordsurge.ui.theme.surgeFloat
-import io.concordsurge.shared.model.SUGGESTED_LOCAL_PORT
-import io.concordsurge.shared.model.VpnRunState
-import io.concordsurge.shared.model.WarningLevel
 
 /** [color] is reserved for real problems (a 12% tint of the whole card). Without one, the card stays neutral. */
 @Composable
@@ -184,83 +181,6 @@ private fun WarningLine(warning: CoreWarning, full: Boolean) {
     }
 }
 
-/** The port-only mode, the addresses in service and the services that failed to start. */
-@Composable
-fun LocalProxySection(status: CoreStatus, connected: Boolean, onToggle: (Boolean) -> Unit) {
-    val running = status.localProxy == VpnRunState.RUNNING
-    val busy = status.localProxy == VpnRunState.STARTING || status.localProxy == VpnRunState.STOPPING
-    val engine = status.engine
-    Column(
-        modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            SurgeRowGlyph(Icons.Outlined.SettingsEthernet)
-            Spacer(Modifier.width(16.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text("本地代理端口", style = MaterialTheme.typography.bodyLarge)
-                Text(
-                    text = when {
-                        status.localProxy == VpnRunState.STARTING -> "正在启动…"
-                        status.localProxy == VpnRunState.STOPPING -> "正在停止…"
-                        running && status.state == VpnRunState.RUNNING -> "VPN 停止后端口继续可用"
-                        running -> "运行中，不占用系统 VPN"
-                        status.localProxy == VpnRunState.ERROR -> "启动失败"
-                        else -> "无需 VPN，供其他应用手动连接"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (status.localProxy == VpnRunState.ERROR) {
-                        MaterialTheme.colorScheme.error
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                )
-            }
-            Spacer(Modifier.width(12.dp))
-            SurgeIosSwitch(checked = running, onCheckedChange = onToggle, enabled = connected && !busy, label = "本地代理端口")
-        }
-        if (engine.running) {
-            if (engine.listeners.isEmpty() && engine.faults.isEmpty()) {
-                Text(
-                    text = "核心运行中，配置没有打开本地端口",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(start = 42.dp),
-                )
-            }
-            engine.listeners.forEach { listener ->
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .padding(start = 42.dp)
-                        .background(MaterialTheme.colorScheme.surfaceContainerHigh, SurgeInsetShape)
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                ) {
-                    MiniTag(listener.name.ifBlank { listener.service }, MaterialTheme.colorScheme.onSurfaceVariant)
-                    Spacer(Modifier.width(8.dp))
-                    MonoText(listener.address)
-                }
-            }
-        }
-        engine.faults.forEach { fault ->
-            Row(verticalAlignment = Alignment.Top, modifier = Modifier.padding(start = 42.dp)) {
-                Icon(
-                    Icons.Outlined.ErrorOutline,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.size(16.dp),
-                )
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = "${fault.title}：${fault.reasonText}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                )
-            }
-        }
-    }
-}
-
 @Composable
 fun NotificationsOffCard(onOpenSettings: () -> Unit) {
     NoticeCard(
@@ -288,7 +208,7 @@ fun BatteryHintCard(onAllow: () -> Unit, onOpenAppDetails: () -> Unit, onDismiss
         },
     ) {
         Text(
-            text = "关闭电池优化。小米等系统还要在应用详情里允许自启动。以后可以在「系统设置」里找到。",
+            text = "关闭电池优化。小米等系统还要在应用详情里允许自启动。以后可以在「更多」里找到。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

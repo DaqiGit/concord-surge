@@ -42,6 +42,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.concordsurge.shared.model.EngineListener
+import io.concordsurge.shared.model.PerAppConfig
+import io.concordsurge.shared.model.PerAppMode
 import io.concordsurge.shared.model.ProfileItem
 import io.concordsurge.shared.model.ProxyOverview
 import io.concordsurge.shared.model.VpnRunState
@@ -108,6 +110,12 @@ internal fun extractRunningLocalPort(listeners: List<EngineListener>): String {
     val preferred = selectRunningLocalProxyListener(listeners) ?: return ""
     val port = preferred.address.substringAfterLast(':', "")
     return port.takeIf { it.toIntOrNull() in 1..65535 }.orEmpty()
+}
+
+internal fun perAppLabel(config: PerAppConfig?): String = when (config?.mode) {
+    null -> ""
+    PerAppMode.ALL -> config.mode.label
+    else -> "${config.mode.label} ${config.packages.size} 个"
 }
 
 /**

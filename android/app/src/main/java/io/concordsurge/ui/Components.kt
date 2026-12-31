@@ -886,6 +886,7 @@ fun SurgeGroupedRow(
     title: String,
     onClick: (() -> Unit)?,
     modifier: Modifier = Modifier,
+    titleColor: Color = Color.Unspecified,
     icon: ImageVector? = null,
     iconColor: Color = Color.Unspecified,
     iconInContainer: Boolean = false,
@@ -895,6 +896,7 @@ fun SurgeGroupedRow(
     value: String = "",
     enabled: Boolean = true,
     divider: Boolean = true,
+    showChevron: Boolean = true,
     trailing: (@Composable () -> Unit)? = null,
 ) {
     val indent = when {
@@ -920,7 +922,7 @@ fun SurgeGroupedRow(
                 Spacer(Modifier.width(16.dp))
             }
             Column(Modifier.weight(1f)) {
-                Text(title, style = MaterialTheme.typography.bodyLarge)
+                Text(title, style = MaterialTheme.typography.bodyLarge, color = titleColor)
                 if (!subtitle.isNullOrEmpty()) {
                     Text(
                         text = subtitle,
@@ -944,7 +946,7 @@ fun SurgeGroupedRow(
             if (trailing != null) {
                 Spacer(Modifier.width(12.dp))
                 trailing()
-            } else if (onClick != null) {
+            } else if (onClick != null && showChevron) {
                 Spacer(Modifier.width(6.dp))
                 Icon(
                     Icons.AutoMirrored.Rounded.KeyboardArrowRight,
