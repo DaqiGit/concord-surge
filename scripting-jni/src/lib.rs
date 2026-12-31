@@ -382,4 +382,97 @@ Widget.present(<VStack><Text>Sum: {nums.reduce((a, b) => a + b, 0)}</Text></VSta
         assert_eq!(res.error_line, Some(2));
         assert!(res.error_column.unwrap_or(0) >= 10);
     }
+
+    #[test]
+    fn executes_egern_esm_default_export_widget_with_ctx_http_storage_env() {
+        let egern_esm = r##"
+export default async function (ctx) {
+  const phone = (ctx.env.CM_PHONENUMBER || "").trim();
+  const prev = ctx.storage.getJSON("cm_cache") || { hits: 0 };
+  ctx.storage.setJSON("cm_cache", { hits: prev.hits + 1 });
+
+  const resp = await ctx.http.get("https://api.example.com/sub");
+  const data = await resp.json();
+
+  return {
+    type: "widget",
+    padding: [10, 12],
+    gap: 6,
+    backgroundGradient: {
+      type: "linear",
+      colors: ["#003634", "#091111"],
+    },
+    refreshAfter: new Date(Date.now() + 1800_000).toISOString(),
+    children: [
+      {
+        type: "stack",
+        direction: "row",
+        alignItems: "center",
+        gap: 4,
+        backgroundColor: "rgba(255, 255, 255, 0.14)",
+        borderRadius: 12,
+        padding: [4, 8],
+        children: [
+          { type: "image", src: "sf-symbol:antenna.radiowaves.left.and.right", width: 12, height: 12, color: "#63D4C6" },
+          { type: "text", text: `${data.plan} · ${phone}`, font: { size: 13, weight: "semibold", family: "Menlo" }, textColor: "#ECF1F1", maxLines: 1 },
+          { type: "spacer" },
+          { type: "text", text: `${ctx.widgetFamily} #${prev.hits + 1}`, font: "caption1", textColor: "#A0ACAB" },
+        ],
+      },
+      { type: "progress", value: data.usedGb, total: data.totalGb, color: "#63D4C6" },
+    ],
+  };
+}
+"##;
+
+        let compiled = transpile(egern_esm, false);
+        assert!(compiled.ok, "transpile failed: {:?}", compiled.error);
+
+        let host = Arc::new(MockHost::new());
+        let ctx_json = json!({
+            "scriptId": "china-mobile-glass",
+            "scriptName": "中国移动",
+            "family": "systemMedium",
+            "env": {
+                "CM_PHONENUMBER": "13800138000",
+                "CM_WIDGET_STYLE": "glass"
+            }
+        })
+        .to_string();
+
+        let res = execute(
+            compiled.code.as_deref().unwrap(),
+            &ctx_json,
+            ExecuteOptions::default(),
+            host.clone(),
+        );
+        assert!(res.ok, "Egern ESM default export failed: {:?}", res.error);
+        let tree = res.widget_tree.expect("Expected normalized widgetTree");
+        assert_eq!(tree["type"], "vstack");
+        assert_eq!(tree["widgetBackground"], "#003634");
+        assert_eq!(tree["padding"]["top"], 10);
+        assert_eq!(tree["padding"]["leading"], 12);
+        let children = tree["children"].as_array().unwrap();
+        assert_eq!(children.len(), 2);
+        assert_eq!(children[0]["type"], "hstack");
+        assert_eq!(children[0]["cornerRadius"], 12);
+        assert_eq!(children[0]["backgroundColor"], "#24ffffff");
+        let row_children = children[0]["children"].as_array().unwrap();
+        assert_eq!(row_children[0]["systemName"], "antenna.radiowaves.left.and.right");
+        assert_eq!(row_children[1]["text"], "Pro 1TB · 13800138000");
+        assert_eq!(row_children[1]["font"]["design"], "monospaced");
+        assert_eq!(row_children[3]["text"], "systemMedium #1");
+        assert_eq!(children[1]["type"], "progress");
+        assert!(res.reload_policy.is_some());
+
+        // Second execution reads persisted JSON from ctx.storage.getJSON
+        let res2 = execute(
+            compiled.code.as_deref().unwrap(),
+            &ctx_json,
+            ExecuteOptions::default(),
+            host,
+        );
+        assert!(res2.ok);
+        assert!(res2.widget_tree.unwrap().to_string().contains("systemMedium #2"));
+    }
 }

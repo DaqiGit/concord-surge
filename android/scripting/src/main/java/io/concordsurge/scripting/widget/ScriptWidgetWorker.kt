@@ -77,6 +77,7 @@ class ScriptWidgetWorker(
             scriptId = script.id,
             parameter = instance.parameter.ifBlank { script.defaultParameter },
             family = family,
+            envOverrides = instance.envOverrides,
         )
 
         val tree = result.widgetTree

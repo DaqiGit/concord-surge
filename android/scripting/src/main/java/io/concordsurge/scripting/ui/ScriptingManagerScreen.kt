@@ -67,13 +67,13 @@ import io.concordsurge.scripting.host.DefaultConcordScriptingHost
 import io.concordsurge.scripting.host.ScriptingHostRegistry
 import io.concordsurge.scripting.model.ScriptRecord
 import io.concordsurge.scripting.model.ScriptType
+import io.concordsurge.scripting.net.ScriptingHttpClient
+import io.concordsurge.scripting.storage.EgernModuleImporter
 import io.concordsurge.scripting.storage.ScriptingPaths
 import io.concordsurge.scripting.widget.ScriptWidgetProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.Locale
 
 /**
@@ -117,22 +117,24 @@ fun ScriptingManagerScreen(
             val imported = withContext(Dispatchers.IO) {
                 runCatching {
                     val content = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                        ?: return@runCatching null
-                    val rawName = uri.lastPathSegment?.substringAfterLast('/')?.substringBeforeLast('.') ?: "Imported Script"
-                    val isJs = uri.lastPathSegment?.endsWith(".js", ignoreCase = true) == true
-                    repository.createScript(
-                        name = rawName,
-                        type = if (isJs) ScriptType.EGERN_JS else ScriptType.SCRIPTING_TSX,
-                        source = content,
-                        description = "从本地文件导入",
-                    )
-                }.getOrNull()
+                        ?: error("无法读取文件内容")
+                    val fileName = uri.lastPathSegment?.substringAfterLast('/')
+                    EgernModuleImporter.importContent(
+                        repository = repository,
+                        rawContent = content,
+                        fileNameHint = fileName,
+                        host = host,
+                    ).getOrThrow()
+                }
             }
-            if (imported != null) {
+            imported.onSuccess { list ->
                 reloadList()
-                selectedScript = imported
-            } else {
-                Toast.makeText(context, "读取脚本文件失败", Toast.LENGTH_SHORT).show()
+                selectedScript = list.firstOrNull()
+                if (list.size > 1) {
+                    Toast.makeText(context, "已导入 ${list.size} 个小部件脚本", Toast.LENGTH_SHORT).show()
+                }
+            }.onFailure { err ->
+                Toast.makeText(context, "导入失败：${err.message}", Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -316,16 +318,16 @@ fun ScriptingManagerScreen(
                 CreateOptionRow(
                     icon = Icons.Outlined.FolderOpen,
                     title = "从本地文件导入",
-                    subtitle = "读取 .tsx / .ts / .js 并固化到本地目录",
+                    subtitle = "支持 .tsx / .ts / .js 及 Egern Widget .yaml 模块",
                     onClick = {
                         showCreateSheet = false
-                        openFileLauncher.launch(arrayOf("text/*", "application/javascript", "*/*"))
+                        openFileLauncher.launch(arrayOf("text/*", "application/javascript", "application/x-yaml", "*/*"))
                     },
                 )
                 CreateOptionRow(
                     icon = Icons.Outlined.Link,
                     title = "从 URL 一次性下载导入",
-                    subtitle = "下载后本地固化保存，绝不未经确认后台自动更新",
+                    subtitle = "自动走 Concord 代理下载 .tsx/.js 或 Egern .yaml 并本地固化",
                     onClick = {
                         showCreateSheet = false
                         showUrlDialog = true
@@ -341,14 +343,35 @@ fun ScriptingManagerScreen(
             onDismiss = { showPasteDialog = false },
             onConfirm = { title, type, code ->
                 showPasteDialog = false
-                val created = repository.createScript(
-                    name = title,
-                    type = type,
-                    source = code,
-                    description = "粘贴导入",
-                )
-                reloadList()
-                selectedScript = created
+                scope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        if (io.concordsurge.scripting.storage.EgernWidgetYamlParser.looksLikeEgernYaml(code)) {
+                            EgernModuleImporter.importContent(
+                                repository = repository,
+                                rawContent = code,
+                                preferredName = title,
+                                host = host,
+                            )
+                        } else {
+                            Result.success(
+                                listOf(
+                                    repository.createScript(
+                                        name = title,
+                                        type = type,
+                                        source = code,
+                                        description = "粘贴导入",
+                                    ),
+                                ),
+                            )
+                        }
+                    }
+                    res.onSuccess { list ->
+                        reloadList()
+                        selectedScript = list.firstOrNull()
+                    }.onFailure { err ->
+                        Toast.makeText(context, "导入失败：${err.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
             },
         )
     }
@@ -360,24 +383,27 @@ fun ScriptingManagerScreen(
                 showUrlDialog = false
                 scope.launch {
                     val result = withContext(Dispatchers.IO) {
-                        downloadScriptOnce(url)
-                    }
-                    result.onSuccess { code ->
-                        val isJs = url.substringBefore('?').endsWith(".js", ignoreCase = true)
-                        val derivedName = title.ifBlank {
-                            url.substringBefore('?').substringAfterLast('/').substringBeforeLast('.').ifBlank { "URL Script" }
+                        runCatching {
+                            val resp = ScriptingHttpClient.downloadText(url = url, host = host)
+                            EgernModuleImporter.importContent(
+                                repository = repository,
+                                rawContent = resp.bodyText,
+                                preferredName = title,
+                                sourceUrl = resp.finalUrl,
+                                host = host,
+                            ).getOrThrow()
                         }
-                        val created = repository.createScript(
-                            name = derivedName,
-                            type = if (isJs) ScriptType.EGERN_JS else ScriptType.SCRIPTING_TSX,
-                            source = code,
-                            description = "固定导入自 URL（无自动更新）",
-                            sourceUrl = url,
-                        )
+                    }
+                    result.onSuccess { list ->
                         reloadList()
-                        selectedScript = created
+                        selectedScript = list.firstOrNull()
+                        Toast.makeText(
+                            context,
+                            if (list.size > 1) "已导入 ${list.size} 个小部件脚本" else "已导入「${list.first().name}」",
+                            Toast.LENGTH_SHORT,
+                        ).show()
                     }.onFailure { err ->
-                        Toast.makeText(context, "下载失败：${err.message}", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "下载失败：${err.message}", Toast.LENGTH_LONG).show()
                     }
                 }
             },
@@ -689,25 +715,6 @@ private fun UrlImportDialog(
             TextButton(onClick = onDismiss) { Text("取消") }
         },
     )
-}
-
-private fun downloadScriptOnce(urlStr: String): Result<String> = runCatching {
-    val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-        connectTimeout = 8000
-        readTimeout = 8000
-        instanceFollowRedirects = true
-        requestMethod = "GET"
-    }
-    try {
-        if (conn.responseCode !in 200..299) {
-            error("HTTP ${conn.responseCode}")
-        }
-        val bytes = conn.inputStream.use { it.readBytes() }
-        if (bytes.size > 1024 * 1024) error("Script exceeds 1 MiB limit")
-        bytes.toString(Charsets.UTF_8)
-    } finally {
-        conn.disconnect()
-    }
 }
 
 private val NEW_TSX_TEMPLATE = """
