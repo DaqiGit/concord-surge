@@ -13,6 +13,8 @@ import io.concordsurge.core.settings.SettingsStore
 import io.concordsurge.data.AppInfoCache
 import io.concordsurge.data.CaExporter
 import io.concordsurge.data.CoreRepository
+import io.concordsurge.data.HomeCardId
+import io.concordsurge.data.HomeCardLayout
 import io.concordsurge.data.InstalledApp
 import io.concordsurge.data.ModuleIconCache
 import io.concordsurge.data.UiPrefs
@@ -183,6 +185,7 @@ data class MainUiState(
     /** True until the system says otherwise, so that the hint does not flash up at every start. */
     val batteryUnrestricted: Boolean = true,
     val batteryHintDismissed: Boolean = false,
+    val homeCardLayout: HomeCardLayout = HomeCardLayout.Default,
     val localPortPrompt: Boolean = false,
     val localPortSaving: Boolean = false,
 
@@ -335,6 +338,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 themePalette = saved.themePalette,
                 batteryHintDismissed = prefs.batteryHintDismissed,
                 dnsHintDismissed = prefs.dnsHintDismissed,
+                homeCardLayout = prefs.homeCardLayout,
                 appUpdate = AppUpdateUiState(config = updatePrefs.load()),
             )
         },
@@ -1980,6 +1984,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun dismissDnsHint() {
         prefs.dnsHintDismissed = true
         _uiState.update { it.copy(dnsHintDismissed = true) }
+    }
+
+    fun setHomeCardVisible(card: HomeCardId, visible: Boolean) = updateHomeCardLayout {
+        it.setVisible(card, visible)
+    }
+
+    fun moveHomeCardUp(card: HomeCardId) = updateHomeCardLayout {
+        it.moveUp(card)
+    }
+
+    fun moveHomeCardDown(card: HomeCardId) = updateHomeCardLayout {
+        it.moveDown(card)
+    }
+
+    fun resetHomeCardLayout() = updateHomeCardLayout {
+        HomeCardLayout.Default
+    }
+
+    private fun updateHomeCardLayout(transform: (HomeCardLayout) -> HomeCardLayout) {
+        var updated: HomeCardLayout? = null
+        _uiState.update { cur ->
+            val next = transform(cur.homeCardLayout)
+            if (next == cur.homeCardLayout) {
+                cur
+            } else {
+                updated = next
+                cur.copy(homeCardLayout = next)
+            }
+        }
+        updated?.let { prefs.homeCardLayout = it }
     }
 
     fun setNotificationsEnabled(enabled: Boolean) {

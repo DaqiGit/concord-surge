@@ -20,22 +20,33 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ArrowDownward
+import androidx.compose.material.icons.outlined.ArrowUpward
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.rounded.UnfoldMore
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -43,6 +54,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.concordsurge.data.HomeCardId
+import io.concordsurge.data.HomeCardItem
+import io.concordsurge.data.HomeCardLayout
+import io.concordsurge.data.HomeCardRow
+import io.concordsurge.data.buildHomeCardRows
 import io.concordsurge.shared.model.PerAppConfig
 import io.concordsurge.shared.model.PolicyStatsSnapshot
 import io.concordsurge.shared.model.ProxyMode
@@ -53,6 +69,7 @@ import io.concordsurge.shared.model.TrafficSnapshot
 import io.concordsurge.ui.stats.StormRuleMatcher
 import io.concordsurge.ui.stats.formatCompactCount
 import io.concordsurge.ui.theme.ConcordShapes
+import io.concordsurge.ui.theme.SurgeHaptics.tick
 import io.concordsurge.ui.theme.SurgeInteraction
 import io.concordsurge.ui.theme.extraColors
 import io.concordsurge.ui.theme.surgeFloat
@@ -83,7 +100,60 @@ fun DashboardScreen(
     onOpenAppDetails: () -> Unit,
     onDismissBatteryHint: () -> Unit,
     onJumpToTab: (AppTab) -> Unit,
+    onSetHomeCardVisible: (HomeCardId, Boolean) -> Unit,
+    onMoveHomeCardUp: (HomeCardId) -> Unit,
+    onMoveHomeCardDown: (HomeCardId) -> Unit,
+    onResetHomeCardLayout: () -> Unit,
 ) {
+    var editSheetOpen by remember { mutableStateOf(false) }
+    val cardRows = remember(state.homeCardLayout) { buildHomeCardRows(state.homeCardLayout) }
+
+    @Composable
+    fun HomeCardSlot(card: HomeCardId, modifier: Modifier = Modifier) {
+        when (card) {
+            HomeCardId.TOTALS -> HomeTotals(
+                trafficFlow = traffic,
+                countsFlow = counts,
+                onOpenRequests = { onJumpToTab(AppTab.REQUESTS) },
+                modifier = modifier,
+            )
+
+            HomeCardId.OUTBOUND -> HomeOutbound(
+                state = state,
+                onSelectMode = onSelectMode,
+                modifier = modifier,
+            )
+
+            HomeCardId.MEMORY -> MemoryTile(
+                flow = memory,
+                onRelease = onReleaseMemory,
+                modifier = modifier,
+            )
+
+            HomeCardId.DNS -> DnsTile(
+                countsFlow = counts,
+                memoryFlow = memory,
+                onOpenDns = { onJumpToTab(AppTab.DNS) },
+                onClearDns = onClearDnsCache,
+                modifier = modifier,
+            )
+
+            HomeCardId.TAILSCALE -> TailscaleCard(
+                overview = state.tailscaleOverview,
+                onClick = onOpenTailscale,
+                modifier = modifier,
+            )
+
+            HomeCardId.POLICY_STATS -> PolicyShareCard(
+                policyStatsFlow = policyStats,
+                rulesOverview = state.rulesOverview,
+                perAppConfig = state.settings?.settings?.perApp ?: PerAppConfig(),
+                onClick = onOpenPolicyStats,
+                modifier = modifier,
+            )
+        }
+    }
+
     Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
@@ -117,47 +187,22 @@ fun DashboardScreen(
                 )
             }
 
-            item(key = "totals") {
-                HomeTotals(
-                    trafficFlow = traffic,
-                    countsFlow = counts,
-                    onOpenRequests = { onJumpToTab(AppTab.REQUESTS) },
-                )
-            }
+            cardRows.forEach { row ->
+                when (row) {
+                    is HomeCardRow.Pair -> item(key = "pair_${row.first.id}_${row.second.id}") {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            HomeCardSlot(row.first, Modifier.weight(1f).fillMaxHeight())
+                            HomeCardSlot(row.second, Modifier.weight(1f).fillMaxHeight())
+                        }
+                    }
 
-            item(key = "outbound") { HomeOutbound(state = state, onSelectMode = onSelectMode) }
-
-            item(key = "tiles") {
-                Row(
-                    modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    MemoryTile(
-                        flow = memory,
-                        onRelease = onReleaseMemory,
-                        modifier = Modifier.weight(1f).fillMaxHeight(),
-                    )
-                    DnsTile(
-                        countsFlow = counts,
-                        memoryFlow = memory,
-                        onOpenDns = { onJumpToTab(AppTab.DNS) },
-                        onClearDns = onClearDnsCache,
-                        modifier = Modifier.weight(1f).fillMaxHeight(),
-                    )
+                    is HomeCardRow.Full -> item(key = "card_${row.card.id}") {
+                        HomeCardSlot(row.card, Modifier.fillMaxWidth())
+                    }
                 }
-            }
-
-            item(key = "tailscale_summary") {
-                TailscaleCard(overview = state.tailscaleOverview, onClick = onOpenTailscale)
-            }
-
-            item(key = "policy_stats_summary") {
-                PolicyShareCard(
-                    policyStatsFlow = policyStats,
-                    rulesOverview = state.rulesOverview,
-                    perAppConfig = state.settings?.settings?.perApp ?: PerAppConfig(),
-                    onClick = onOpenPolicyStats,
-                )
             }
 
             val warnings = state.allWarnings ?: state.status.warnings
@@ -177,7 +222,32 @@ fun DashboardScreen(
                     BatteryHintCard(onDisableBatteryOptimization, onOpenAppDetails, onDismissBatteryHint)
                 }
             }
+
+            item(key = "edit_home") {
+                Box(
+                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    SurgeQuietAction(
+                        text = "编辑首页",
+                        icon = Icons.Outlined.Edit,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        onClick = { editSheetOpen = true },
+                    )
+                }
+            }
         }
+    }
+
+    if (editSheetOpen) {
+        HomeLayoutEditorSheet(
+            layout = state.homeCardLayout,
+            onMoveUp = onMoveHomeCardUp,
+            onMoveDown = onMoveHomeCardDown,
+            onToggleVisible = onSetHomeCardVisible,
+            onReset = onResetHomeCardLayout,
+            onDismiss = { editSheetOpen = false },
+        )
     }
 }
 
@@ -277,12 +347,13 @@ private fun HomeTotals(
     trafficFlow: StateFlow<TrafficSnapshot>,
     countsFlow: StateFlow<ActivityCounts>,
     onOpenRequests: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val traffic by trafficFlow.collectAsStateWithLifecycle()
     val counts by countsFlow.collectAsStateWithLifecycle()
     val (volume, volumeUnit) = Formatters.formatBytesParts(traffic.totalUp + traffic.totalDown)
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clip(ConcordShapes.tile)
             .clickable(onClickLabel = "查看请求", onClick = onOpenRequests)
@@ -305,9 +376,9 @@ private fun Total(label: String, value: String, unit: String, modifier: Modifier
 
 /** The outbound mode, one tap away, and under it the two quiet facts about the local side. */
 @Composable
-private fun HomeOutbound(state: MainUiState, onSelectMode: (ProxyMode) -> Unit) {
+private fun HomeOutbound(state: MainUiState, onSelectMode: (ProxyMode) -> Unit, modifier: Modifier = Modifier) {
     val localPort = state.status.engine.listeners.firstOrNull()?.address
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SurgePillSegments(
             options = ProxyMode.entries,
             selected = state.status.mode,
@@ -402,7 +473,7 @@ private fun TileNote(text: String) = Text(
 )
 
 @Composable
-private fun TailscaleCard(overview: TailscaleOverview?, onClick: () -> Unit) {
+private fun TailscaleCard(overview: TailscaleOverview?, onClick: () -> Unit, modifier: Modifier = Modifier) {
     val enabled = overview?.config?.enable == true
     val st = overview?.status
     val (subtitle, badge, tone) = if (!enabled || st == null) {
@@ -431,7 +502,7 @@ private fun TailscaleCard(overview: TailscaleOverview?, onClick: () -> Unit) {
         }
         Triple(summary, st.state.label, stateTone)
     }
-    HomeCard(onClick = onClick) {
+    HomeCard(modifier = modifier, onClick = onClick) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, top = 14.dp, bottom = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -460,6 +531,7 @@ private fun PolicyShareCard(
     rulesOverview: RulesOverview,
     perAppConfig: PerAppConfig,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val stats by policyStatsFlow.collectAsStateWithLifecycle()
     val stormMatcher = remember(rulesOverview.yamlRules, rulesOverview.temporaryRules, perAppConfig) {
@@ -473,7 +545,7 @@ private fun PolicyShareCard(
         Triple("拒绝", stats.rejectHits, MaterialTheme.colorScheme.error),
     )
 
-    HomeCard(onClick = onClick) {
+    HomeCard(modifier = modifier, onClick = onClick) {
         Column(
             modifier = Modifier.fillMaxWidth().padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -540,5 +612,151 @@ private fun EngineFaultsBanner(state: MainUiState) {
                 color = MaterialTheme.colorScheme.error,
             )
         }
+    }
+}
+
+@Composable
+private fun HomeLayoutEditorSheet(
+    layout: HomeCardLayout,
+    onMoveUp: (HomeCardId) -> Unit,
+    onMoveDown: (HomeCardId) -> Unit,
+    onToggleVisible: (HomeCardId, Boolean) -> Unit,
+    onReset: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val haptics = LocalHapticFeedback.current
+    // Bottom space stays inside the scroll so the last card's shadow is not clipped.
+    ConcordSheet(
+        title = "编辑首页",
+        onDismiss = onDismiss,
+        skipPartiallyExpanded = true,
+        bottomPadding = 0.dp,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            SurgeInsetGroup(
+                footer = "出站模式、DNS 与 Tailscale 仅在首页提供入口；隐藏后可随时在此重新显示。",
+            ) {
+                layout.items.forEachIndexed { index, item ->
+                    HomeCardEditRow(
+                        item = item,
+                        canMoveUp = index > 0,
+                        canMoveDown = index < layout.items.lastIndex,
+                        onMoveUp = {
+                            haptics.tick()
+                            onMoveUp(item.card)
+                        },
+                        onMoveDown = {
+                            haptics.tick()
+                            onMoveDown(item.card)
+                        },
+                        onToggleVisible = { visible -> onToggleVisible(item.card, visible) },
+                    )
+                    if (index < layout.items.lastIndex) {
+                        SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                    }
+                }
+            }
+
+            SurgeInsetGroup {
+                SurgeFormActionRow(
+                    label = "恢复默认",
+                    enabled = !layout.isDefault,
+                    onClick = {
+                        haptics.tick()
+                        onReset()
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeCardEditRow(
+    item: HomeCardItem,
+    canMoveUp: Boolean,
+    canMoveDown: Boolean,
+    onMoveUp: () -> Unit,
+    onMoveDown: () -> Unit,
+    onToggleVisible: (Boolean) -> Unit,
+) {
+    val titleColor = if (item.visible) {
+        MaterialTheme.colorScheme.onSurface
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .padding(start = 16.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 4.dp),
+        ) {
+            Text(
+                text = item.card.label,
+                style = MaterialTheme.typography.bodyLarge,
+                color = titleColor,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            item.card.subtitle?.let { subtitle ->
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        IconButton(
+            onClick = onMoveUp,
+            enabled = canMoveUp,
+            modifier = Modifier.size(48.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.ArrowUpward,
+                contentDescription = "上移",
+                tint = if (canMoveUp) {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.24f)
+                },
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        IconButton(
+            onClick = onMoveDown,
+            enabled = canMoveDown,
+            modifier = Modifier.size(48.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.ArrowDownward,
+                contentDescription = "下移",
+                tint = if (canMoveDown) {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.24f)
+                },
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        Spacer(Modifier.width(4.dp))
+        SurgeSwitch(
+            checked = item.visible,
+            onCheckedChange = onToggleVisible,
+            modifier = Modifier.semantics { contentDescription = "显示${item.card.label}" },
+        )
     }
 }

@@ -655,6 +655,10 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                                         onOpenAppDetails = ::openAppDetails,
                                         onDismissBatteryHint = viewModel::dismissBatteryHint,
                                         onJumpToTab = viewModel::selectTab,
+                                        onSetHomeCardVisible = viewModel::setHomeCardVisible,
+                                        onMoveHomeCardUp = viewModel::moveHomeCardUp,
+                                        onMoveHomeCardDown = viewModel::moveHomeCardDown,
+                                        onResetHomeCardLayout = viewModel::resetHomeCardLayout,
                                     )
 
                                     AppTab.CONFIGURE -> ConfigureScreen(

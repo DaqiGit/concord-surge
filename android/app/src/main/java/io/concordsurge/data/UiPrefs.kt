@@ -14,4 +14,12 @@ class UiPrefs(context: Context) {
     var dnsHintDismissed: Boolean
         get() = prefs.getBoolean("dns_hint_dismissed", false)
         set(value) = prefs.edit { putBoolean("dns_hint_dismissed", value) }
+
+    var homeCardLayout: HomeCardLayout
+        get() = HomeCardLayoutCodec.decode(prefs.getString(KEY_HOME_CARD_LAYOUT, null))
+        set(value) = prefs.edit { putString(KEY_HOME_CARD_LAYOUT, HomeCardLayoutCodec.encode(value)) }
+
+    private companion object {
+        const val KEY_HOME_CARD_LAYOUT = "home_card_layout"
+    }
 }
