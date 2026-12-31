@@ -558,21 +558,6 @@ fun SurgeCardHeader(title: String, icon: ImageVector, tint: Color = Color.Unspec
 
 // ---- Controls ----
 
-/** [label] names the switch for screen readers. Delegates to the canonical [SurgeSwitch]. */
-@Composable
-fun SurgeIosSwitch(
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-    label: String? = null,
-) = SurgeSwitch(
-    checked = checked,
-    onCheckedChange = onCheckedChange,
-    modifier = modifier.then(if (label != null) Modifier.semantics { contentDescription = label } else Modifier),
-    enabled = enabled,
-)
-
 @Composable
 fun SurgeCircleActionButton(
     icon: ImageVector,

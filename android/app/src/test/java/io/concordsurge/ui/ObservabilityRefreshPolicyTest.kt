@@ -78,7 +78,7 @@ class ObservabilityRefreshPolicyTest {
             ),
         )
 
-        for (tab in listOf(AppTab.DASHBOARD, AppTab.PROXIES, AppTab.TOOLS)) {
+        for (tab in listOf(AppTab.DASHBOARD, AppTab.PROXIES)) {
             assertEquals(
                 ObservabilityRefreshAction.RefreshPolicyStats(
                     detailed = false,
@@ -105,20 +105,22 @@ class ObservabilityRefreshPolicyTest {
         )
 
         // Unrelated tabs/overlays do not refresh policy stats.
-        assertEquals(
-            ObservabilityRefreshAction.None,
-            ObservabilityRefreshPolicy.decideStatsTick(
-                uiVisible = true,
-                overlay = OverlayScreen.None,
-                selectedTab = AppTab.CONFIGURE,
-            ),
-        )
+        for (tab in listOf(AppTab.CONFIGURE, AppTab.MORE)) {
+            assertEquals(
+                ObservabilityRefreshAction.None,
+                ObservabilityRefreshPolicy.decideStatsTick(
+                    uiVisible = true,
+                    overlay = OverlayScreen.None,
+                    selectedTab = tab,
+                ),
+            )
+        }
         assertEquals(
             ObservabilityRefreshAction.None,
             ObservabilityRefreshPolicy.decideStatsTick(
                 uiVisible = true,
                 overlay = OverlayScreen.Logs,
-                selectedTab = AppTab.TOOLS,
+                selectedTab = AppTab.MORE,
             ),
         )
     }

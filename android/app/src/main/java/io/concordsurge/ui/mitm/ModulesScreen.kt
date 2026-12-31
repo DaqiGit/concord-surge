@@ -203,7 +203,7 @@ fun ModulesScreen(
                     item(key = "modules_list") {
                         SurgeInsetGroup(
                             title = "已安装模块 (${shownModules.size})",
-                            footer = "模块可覆盖当前配置的 MITM 主机名、重写规则、脚本、分流规则与本地映射。确保已在「配置 → 捕获 → MitM」中启用并信任 CA 证书。",
+                            footer = "模块可覆盖当前配置的 MITM 主机名、重写规则、脚本、分流规则与本地映射。确保已在「配置 → MitM 与抓包」中启用并信任 CA 证书。",
                         ) {
                             shownModules.forEachIndexed { index, mod ->
                                 val summary = when {

@@ -6,6 +6,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.OpenableColumns
 import androidx.compose.runtime.Immutable
+import androidx.core.app.NotificationManagerCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.concordsurge.core.runtime.EngineParser
@@ -13,6 +14,8 @@ import io.concordsurge.core.settings.SettingsStore
 import io.concordsurge.data.AppInfoCache
 import io.concordsurge.data.CaExporter
 import io.concordsurge.data.CoreRepository
+import io.concordsurge.data.HomeCardId
+import io.concordsurge.data.HomeCardLayout
 import io.concordsurge.data.InstalledApp
 import io.concordsurge.data.ModuleIconCache
 import io.concordsurge.data.UiPrefs
@@ -32,7 +35,6 @@ import io.concordsurge.shared.model.CoreWarning
 import io.concordsurge.shared.model.DecodeLinksResult
 import io.concordsurge.shared.model.DnsConfigState
 import io.concordsurge.shared.model.DnsFilterMode
-import io.concordsurge.shared.model.DnsMode
 import io.concordsurge.shared.model.DnsPage
 import io.concordsurge.shared.model.DnsProbeResult
 import io.concordsurge.shared.model.DnsRecord
@@ -108,7 +110,6 @@ enum class AppTab(val label: String) {
     /** Not a tab: selecting it opens [OverlayScreen.DnsManager]. */
     DNS("DNS"),
     PROXIES("代理"),
-    TOOLS("工具"),
     MORE("更多"),
 }
 
@@ -137,12 +138,25 @@ sealed class OverlayScreen {
     data object Providers : OverlayScreen()
     data object PerAppProxy : OverlayScreen()
     data object Logs : OverlayScreen()
-    data object Settings : OverlayScreen()
     data class PolicyStats(val returnTo: OverlayScreen = None) : OverlayScreen()
     data class ControllerSettings(val returnTo: OverlayScreen = None) : OverlayScreen()
     data class Tailscale(val returnTo: OverlayScreen = None) : OverlayScreen()
     data class AppUpdate(val returnTo: OverlayScreen = None) : OverlayScreen()
     data class YamlEditor(val returnTo: OverlayScreen) : OverlayScreen()
+}
+
+internal fun overlayDepth(overlay: OverlayScreen): Int = when (overlay) {
+    OverlayScreen.None -> 0
+    is OverlayScreen.RequestDetail -> 1 + overlayDepth(overlay.returnTo)
+    is OverlayScreen.ExchangeDetail -> 1 + overlayDepth(overlay.returnTo)
+    is OverlayScreen.NodeEditor -> 1 + overlayDepth(overlay.returnTo)
+    is OverlayScreen.GroupEditor -> 1 + overlayDepth(overlay.returnTo)
+    is OverlayScreen.PolicyStats -> 1 + overlayDepth(overlay.returnTo)
+    is OverlayScreen.ControllerSettings -> 1 + overlayDepth(overlay.returnTo)
+    is OverlayScreen.Tailscale -> 1 + overlayDepth(overlay.returnTo)
+    is OverlayScreen.AppUpdate -> 1 + overlayDepth(overlay.returnTo)
+    is OverlayScreen.YamlEditor -> 1 + overlayDepth(overlay.returnTo)
+    else -> 1
 }
 
 /** The live counters of the core. They change all the time, so they are not part of [MainUiState]. */
@@ -183,6 +197,7 @@ data class MainUiState(
     /** True until the system says otherwise, so that the hint does not flash up at every start. */
     val batteryUnrestricted: Boolean = true,
     val batteryHintDismissed: Boolean = false,
+    val homeCardLayout: HomeCardLayout = HomeCardLayout.Default,
     val localPortPrompt: Boolean = false,
     val localPortSaving: Boolean = false,
 
@@ -335,6 +350,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 themePalette = saved.themePalette,
                 batteryHintDismissed = prefs.batteryHintDismissed,
                 dnsHintDismissed = prefs.dnsHintDismissed,
+                homeCardLayout = prefs.homeCardLayout,
                 appUpdate = AppUpdateUiState(config = updatePrefs.load()),
             )
         },
@@ -633,14 +649,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         uiVisible.value = visible
         repository.setUiVisible(visible)
         if (visible) {
-            val power = getApplication<Application>().getSystemService(PowerManager::class.java)
-            val unrestricted = power.isIgnoringBatteryOptimizations(getApplication<Application>().packageName)
-            _uiState.update { it.copy(batteryUnrestricted = unrestricted) }
+            refreshSystemStates()
             // Before the connection stands, the collector above does it.
             if (repository.connected.value) startRefresh()
         } else {
             // Drop off-screen UI caches promptly when backgrounded so the UI process stays lean.
             trimUiCaches(aggressive = false)
+        }
+    }
+
+    private fun refreshSystemStates() {
+        val app = getApplication<Application>()
+        val power = app.getSystemService(PowerManager::class.java)
+        val unrestricted = power?.isIgnoringBatteryOptimizations(app.packageName) ?: true
+        val notifications = NotificationManagerCompat.from(app).areNotificationsEnabled()
+        _uiState.update {
+            it.copy(
+                batteryUnrestricted = unrestricted,
+                notificationsEnabled = notifications,
+            )
         }
     }
 
@@ -693,15 +720,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         _uiState.update { it.copy(selectedTab = tab, overlay = OverlayScreen.None) }
+        if (tab == AppTab.MORE) {
+            refreshSystemStates()
+        }
         viewModelScope.launch {
             when (tab) {
                 // The memory figures are sampled by the loop that runs while this tab is shown.
-                AppTab.DASHBOARD -> inParallel(::refreshProfiles, ::refreshMitmState, ::refreshRules, ::refreshPolicyStatsSummary, ::refreshTailscale)
-                AppTab.CONFIGURE -> inParallel(::refreshProfiles, ::refreshSettings, ::refreshMitmState, ::refreshRules, ::refreshMitmModules, ::refreshTailscale)
+                AppTab.DASHBOARD -> inParallel(::refreshMitmState, ::refreshRules, ::refreshPolicyStatsSummary, ::refreshTailscale)
+                AppTab.CONFIGURE -> inParallel(
+                    ::refreshProfiles,
+                    ::refreshSettings,
+                    ::refreshMitmState,
+                    ::refreshRules,
+                    ::refreshMitmModules,
+                    ::refreshProviders,
+                )
 
                 AppTab.REQUESTS, AppTab.DNS -> Unit
                 AppTab.PROXIES -> inParallel(::refreshProxies, ::refreshPolicyStatsSummary)
-                AppTab.TOOLS, AppTab.MORE -> inParallel(::refreshSettings, ::refreshMitmState, ::refreshProfiles, ::refreshRules, ::refreshPolicyStatsSummary, ::refreshTailscale)
+                AppTab.MORE -> inParallel(::refreshSettings, ::refreshControllerState)
             }
         }
     }
@@ -769,7 +806,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             OverlayScreen.Providers,
             OverlayScreen.PerAppProxy,
             OverlayScreen.Logs,
-            OverlayScreen.Settings,
             -> _uiState.update {
                 it.copy(overlay = OverlayScreen.None)
             }
@@ -1034,11 +1070,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val all = repository.fetchWarnings()
             if (all == null) showToast("读取告警失败") else _uiState.update { it.copy(allWarnings = all) }
         }
-    }
-
-    fun openSettings() {
-        _uiState.update { it.copy(overlay = OverlayScreen.Settings) }
-        viewModelScope.launch { inParallel(::refreshSettings, ::refreshControllerState) }
     }
 
     fun openControllerSettings() {
@@ -1317,8 +1348,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setMemoryBudget(budget: MemoryBudget) = changeSetting { repository.setMemoryBudget(budget) }
-
-    fun setDnsMode(mode: DnsMode) = changeSetting { repository.setDnsMode(mode) }
 
     fun setIpv6Mode(mode: Ipv6Mode) = changeSetting { repository.setIpv6Mode(mode) }
 
@@ -1982,6 +2011,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(dnsHintDismissed = true) }
     }
 
+    fun setHomeCardVisible(card: HomeCardId, visible: Boolean) = updateHomeCardLayout {
+        it.setVisible(card, visible)
+    }
+
+    fun moveHomeCardUp(card: HomeCardId) = updateHomeCardLayout {
+        it.moveUp(card)
+    }
+
+    fun moveHomeCardDown(card: HomeCardId) = updateHomeCardLayout {
+        it.moveDown(card)
+    }
+
+    fun resetHomeCardLayout() = updateHomeCardLayout {
+        HomeCardLayout.Default
+    }
+
+    private fun updateHomeCardLayout(transform: (HomeCardLayout) -> HomeCardLayout) {
+        updateHomeCardLayoutState(_uiState, transform)?.let { prefs.homeCardLayout = it }
+    }
+
     fun setNotificationsEnabled(enabled: Boolean) {
         _uiState.update { it.copy(notificationsEnabled = enabled) }
     }
@@ -2196,11 +2245,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearHistory() {
         viewModelScope.launch {
-            repository.clearObservabilityHistory()
-            showToast("历史记录已清空")
-            refreshRequests()
-            refreshDns()
-            _uiState.update { it.copy(pausedRequestSnapshot = emptyList(), pausedNewRequests = 0) }
+            val res = repository.clearObservabilityHistory()
+            showToast(res.message)
+            if (res.ok) {
+                refreshRequests()
+                refreshDns()
+                _uiState.update { it.copy(pausedRequestSnapshot = emptyList(), pausedNewRequests = 0) }
+            }
         }
     }
 
@@ -2330,8 +2381,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         Unit
     }
 
-    private suspend fun refreshAfterProfileChange() =
-        inParallel(::refreshProfileMeta, ::refreshProfiles, ::refreshProxies, ::refreshRules, ::refreshMitmState)
+    private suspend fun refreshAfterProfileChange() {
+        _uiState.update { it.copy(providers = null) }
+        inParallel(
+            ::refreshProfileMeta,
+            ::refreshProfiles,
+            ::refreshProxies,
+            ::refreshRules,
+            ::refreshMitmState,
+            ::refreshProviders,
+        )
+    }
 
     /** Becoming visible and getting connected happen together at a start; fetch only what's needed on screen. */
     private fun startRefresh() {
@@ -2372,7 +2432,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     OverlayScreen.None -> when (cur.selectedTab) {
                         AppTab.DASHBOARD -> {
-                            add(::refreshProfiles)
+                            add(::refreshMitmState)
                             add(::refreshRules)
                             add(::refreshPolicyStatsSummary)
                         }
@@ -2381,19 +2441,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             add(::refreshMitmState)
                             add(::refreshRules)
                             add(::refreshMitmModules)
+                            add(::refreshProviders)
                         }
                         AppTab.PROXIES -> {
                             add(::refreshProxies)
                             add(::refreshPolicyStatsSummary)
                         }
-                        AppTab.TOOLS -> {
-                            add(::refreshMitmState)
-                            add(::refreshRules)
-                            add(::refreshMitmModules)
-                            add(::refreshPolicyStatsSummary)
-                        }
-                        AppTab.MORE -> add(::refreshProfiles)
-                        AppTab.REQUESTS, AppTab.DNS -> Unit
+                        AppTab.MORE, AppTab.REQUESTS, AppTab.DNS -> Unit
                     }
                     else -> Unit
                 }
@@ -2486,4 +2540,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
     }
+}
+
+internal inline fun updateHomeCardLayoutState(
+    stateFlow: MutableStateFlow<MainUiState>,
+    transform: (HomeCardLayout) -> HomeCardLayout,
+): HomeCardLayout? {
+    var updated: HomeCardLayout? = null
+    stateFlow.update { cur ->
+        updated = null
+        val next = transform(cur.homeCardLayout)
+        if (next == cur.homeCardLayout) {
+            cur
+        } else {
+            updated = next
+            cur.copy(homeCardLayout = next)
+        }
+    }
+    return updated
 }

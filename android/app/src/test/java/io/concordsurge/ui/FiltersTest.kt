@@ -11,7 +11,6 @@ import io.concordsurge.ui.logs.filterLogs
 import io.concordsurge.ui.proxies.sortByDelay
 import io.concordsurge.ui.settings.AppFilter
 import io.concordsurge.ui.settings.filterApps
-import io.concordsurge.ui.settings.versionLabel
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
