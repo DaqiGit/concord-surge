@@ -1,5 +1,7 @@
 package io.concordsurge.core.config
 
+import io.concordsurge.shared.model.MemoryBudget
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -69,5 +71,24 @@ class YamlMemoryGuardTest {
         assertTrue(result.contains("    certificate-cache: 256"))
         assertTrue(result.contains("    script-concurrency: 2"))
         assertTrue(result.contains("    script-memory: 25165824"))
+    }
+
+    @Test
+    fun watchdogLimitProvidesSixtyFourMibCodePageHeadroomAcrossAllBudgets() {
+        val mib = 1024L * 1024L
+        assertEquals(64L * mib, YamlMemoryGuard.CODE_PAGES_HEADROOM_BYTES)
+
+        val baselineRss = 120L * mib
+        val minimalLimit = YamlMemoryGuard.watchdogLimitBytes(MemoryBudget.MINIMAL, baselineRss)
+        val balancedLimit = YamlMemoryGuard.watchdogLimitBytes(MemoryBudget.BALANCED, baselineRss)
+        val captureLimit = YamlMemoryGuard.watchdogLimitBytes(MemoryBudget.CAPTURE, baselineRss)
+
+        assertEquals(baselineRss + 64L * mib + 32L * mib, minimalLimit)
+        assertEquals(baselineRss + 64L * mib + 64L * mib, balancedLimit)
+        assertEquals(baselineRss + 64L * mib + 128L * mib, captureLimit)
+
+        // Even on the 32 MB minimal preset, effective trigger (limit - margin) must exceed baseline + 42 MiB native .so.
+        val minimalTrigger = minimalLimit - YamlMemoryGuard.watchdogMarginBytes(MemoryBudget.MINIMAL)
+        assertTrue(minimalTrigger > baselineRss + 42L * mib)
     }
 }

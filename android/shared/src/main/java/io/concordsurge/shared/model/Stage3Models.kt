@@ -193,6 +193,17 @@ data class RulesOverview(
     val rulesDigest: String = "",
 )
 
+/**
+ * Lightweight subset of rules needed by `StormRuleMatcher` (`DOMAIN`, `DOMAIN-SUFFIX`,
+ * `PROCESS-NAME`, `IP-CIDR`, `IP-CIDR6` plus live `temporaryRules`), avoiding full rule-list
+ * IPC transfers on Dashboard refreshes.
+ */
+@Serializable
+data class StormMatcherRules(
+    val explicitYamlRules: List<String> = emptyList(),
+    val temporaryRules: List<String> = emptyList(),
+)
+
 @Serializable
 data class OperationResult(
     val ok: Boolean,

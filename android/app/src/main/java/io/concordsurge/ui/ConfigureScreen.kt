@@ -50,6 +50,7 @@ import io.concordsurge.shared.model.PerAppConfig
 import io.concordsurge.shared.model.PerAppMode
 import io.concordsurge.shared.model.ProfileItem
 import io.concordsurge.shared.model.ProxyOverview
+import io.concordsurge.shared.model.RulesOverview
 import io.concordsurge.shared.model.VpnRunState
 import io.concordsurge.ui.theme.ConcordShapes
 import io.concordsurge.ui.theme.LockSlash
@@ -97,6 +98,29 @@ internal fun resolveConfigureProxySummary(
         else -> ""
     }
     return ConfigureProxySummary(value = value, parseError = parseError)
+}
+
+internal data class ConfigureRulesSummary(
+    val value: String,
+    val parseError: String?,
+)
+
+internal fun resolveConfigureRulesSummary(
+    activeProfile: ProfileItem?,
+    rulesOverview: RulesOverview,
+): ConfigureRulesSummary {
+    val parseError = when {
+        activeProfile != null -> activeProfile.yamlParseError
+        else -> rulesOverview.yamlParseError
+    }
+    val value = when {
+        parseError != null -> ""
+        activeProfile != null -> "${activeProfile.ruleCount} 条"
+        rulesOverview.rulesDigest.isNotEmpty() || rulesOverview.yamlRules.isNotEmpty() ->
+            "${rulesOverview.yamlRules.size} 条"
+        else -> ""
+    }
+    return ConfigureRulesSummary(value = value, parseError = parseError)
 }
 
 private val LOCAL_PROXY_SERVICES = setOf("mixed", "http", "socks", "listener")
@@ -186,7 +210,12 @@ fun ConfigureScreen(
     val proxyParseError = proxySummary.parseError
     val proxyValue = proxySummary.value
 
-    val rulesParseError = state.rulesOverview.yamlParseError
+    val rulesSummary = resolveConfigureRulesSummary(
+        activeProfile = activeProfile,
+        rulesOverview = state.rulesOverview,
+    )
+    val rulesParseError = rulesSummary.parseError
+    val rulesValue = rulesSummary.value
     val providersValue = state.providers
         ?.takeIf { it.error == null }
         ?.let { "${it.providers.size} 个" }
@@ -266,7 +295,7 @@ fun ConfigureScreen(
                     SurgeGroupedRow(
                         title = "分流规则",
                         icon = Icons.Outlined.PushPin,
-                        value = if (rulesParseError == null) "${state.rulesOverview.yamlRules.size} 条" else "",
+                        value = rulesValue,
                         trailing = if (rulesParseError != null) {
                             { StatusTrailing("配置异常", MaterialTheme.colorScheme.error) }
                         } else {

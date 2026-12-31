@@ -38,7 +38,7 @@ internal object ProfileSections {
     fun listSections(yaml: String): Pair<String, List<SectionSummary>> {
         val revision = revisionOf(yaml)
         val lines = YamlBlocks.normalizeLines(yaml)
-        val parsedRoot = runCatching { LosslessYamlNodeEditor.parseRootMapStrict(yaml) }.getOrNull()
+        val parsedRoot = runCatching { LosslessYamlNodeEditor.parseRootMapReadOnly(yaml) }.getOrNull()
         val summaries = mutableListOf<SectionSummary>()
         var i = 0
         while (i < lines.size) {

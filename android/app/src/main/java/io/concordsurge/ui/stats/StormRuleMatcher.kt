@@ -8,6 +8,7 @@ import io.concordsurge.shared.model.PolicyStatsSnapshot
 import io.concordsurge.shared.model.RuleLine
 import io.concordsurge.shared.model.RulesOverview
 import io.concordsurge.shared.model.StormAlert
+import io.concordsurge.shared.model.StormMatcherRules
 import io.concordsurge.ui.rules.isIpLiteral
 
 /**
@@ -123,10 +124,29 @@ internal class StormRuleMatcher private constructor(
     companion object {
         private val SUPPORTED_TYPES = setOf("DOMAIN", "DOMAIN-SUFFIX", "PROCESS-NAME", "IP-CIDR", "IP-CIDR6")
 
-        fun from(rulesOverview: RulesOverview, perApp: PerAppConfig): StormRuleMatcher {
-            val combined = ArrayList<String>(rulesOverview.yamlRules.size + rulesOverview.temporaryRules.size)
-            combined.addAll(rulesOverview.yamlRules)
-            combined.addAll(rulesOverview.temporaryRules)
+        fun from(rulesOverview: RulesOverview, perApp: PerAppConfig): StormRuleMatcher =
+            fromRuleLines(rulesOverview.yamlRules, rulesOverview.temporaryRules, perApp)
+
+        fun from(stormRules: StormMatcherRules, perApp: PerAppConfig): StormRuleMatcher =
+            fromRuleLines(stormRules.explicitYamlRules, stormRules.temporaryRules, perApp)
+
+        fun toStormMatcherRules(rulesOverview: RulesOverview): StormMatcherRules = StormMatcherRules(
+            explicitYamlRules = rulesOverview.yamlRules.filter { raw ->
+                val trimmed = raw.trim()
+                val comma = trimmed.indexOf(',')
+                comma > 0 && trimmed.substring(0, comma).trim().uppercase() in SUPPORTED_TYPES
+            },
+            temporaryRules = rulesOverview.temporaryRules,
+        )
+
+        private fun fromRuleLines(
+            yamlRules: List<String>,
+            temporaryRules: List<String>,
+            perApp: PerAppConfig,
+        ): StormRuleMatcher {
+            val combined = ArrayList<String>(yamlRules.size + temporaryRules.size)
+            combined.addAll(yamlRules)
+            combined.addAll(temporaryRules)
             val parsed = combined.mapNotNull { raw ->
                 val line = RuleLine.parse(raw)
                 if (line.type !in SUPPORTED_TYPES) return@mapNotNull null

@@ -62,7 +62,7 @@ import io.concordsurge.data.buildHomeCardRows
 import io.concordsurge.shared.model.PerAppConfig
 import io.concordsurge.shared.model.PolicyStatsSnapshot
 import io.concordsurge.shared.model.ProxyMode
-import io.concordsurge.shared.model.RulesOverview
+import io.concordsurge.shared.model.StormMatcherRules
 import io.concordsurge.shared.model.TailscaleOverview
 import io.concordsurge.shared.model.TailscaleState
 import io.concordsurge.shared.model.TrafficSnapshot
@@ -146,7 +146,7 @@ fun DashboardScreen(
 
             HomeCardId.POLICY_STATS -> PolicyShareCard(
                 policyStatsFlow = policyStats,
-                rulesOverview = state.rulesOverview,
+                stormMatcherRules = state.stormMatcherRules,
                 perAppConfig = state.settings?.settings?.perApp ?: PerAppConfig(),
                 onClick = onOpenPolicyStats,
                 modifier = modifier,
@@ -528,14 +528,14 @@ private fun TailscaleCard(overview: TailscaleOverview?, onClick: () -> Unit, mod
 @Composable
 private fun PolicyShareCard(
     policyStatsFlow: StateFlow<PolicyStatsSnapshot>,
-    rulesOverview: RulesOverview,
+    stormMatcherRules: StormMatcherRules,
     perAppConfig: PerAppConfig,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val stats by policyStatsFlow.collectAsStateWithLifecycle()
-    val stormMatcher = remember(rulesOverview.yamlRules, rulesOverview.temporaryRules, perAppConfig) {
-        StormRuleMatcher.from(rulesOverview, perAppConfig)
+    val stormMatcher = remember(stormMatcherRules, perAppConfig) {
+        StormRuleMatcher.from(stormMatcherRules, perAppConfig)
     }
     val visibleStorms = remember(stats.storms, stormMatcher) { stormMatcher.visibleRejectStorms(stats) }
     val activeStorm = visibleStorms.firstOrNull { it.severity == "high" || it.severity == "medium" }

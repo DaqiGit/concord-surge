@@ -63,9 +63,9 @@ internal class ControllerApi(private val context: Context) {
         val settings = CoreRuntime.settings()
         val traffic = CoreRuntime.traffic.value
         val activeProfile = runCatching { CoreRuntime.listProfiles().profiles.firstOrNull { it.active } }.getOrNull()
-        val rootYaml = runCatching { LosslessYamlNodeEditor.parseRootMapStrict(CoreRuntime.readActiveProfileYaml()) }.getOrNull()
-        val dnsMode = (rootYaml?.get("dns") as? Map<*, *>)?.get("enhanced-mode")?.toString()
-        val mitm = runCatching { CoreRuntime.getMitmConfig() }.getOrNull()
+        val metadata = runCatching { CoreRuntime.activeProfileMetadata() }.getOrNull()
+        val dnsMode = metadata?.dnsMode?.wireValue
+        val mitm = metadata?.mitmConfig ?: runCatching { CoreRuntime.getMitmConfig() }.getOrNull()
         val statsObj = orNull { callRpc("core.stats", requireConfig = false) as? JsonObject }
         val tempCount = orNull { (callRpc("rule.temporary", requireConfig = false) as? JsonObject)?.arrayAt("rules")?.size } ?: 0
 

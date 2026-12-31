@@ -13,11 +13,11 @@ object YamlRuleEditor {
      * at the same indent as `rules:` all have to come out as the plain rule text. Throws on an
      * unreadable document, so that nobody takes it for one without rules.
      */
-    fun listRules(yaml: String): List<String> = rulesOf(LosslessYamlNodeEditor.parseRootMapStrict(yaml))
+    fun listRules(yaml: String): List<String> = rulesOf(LosslessYamlNodeEditor.parseRootMapReadOnly(yaml))
 
     private fun mutableRules(yaml: String): MutableList<String> = listRules(yaml).toMutableList()
 
-    internal fun rulesOf(root: Map<String, Any?>): List<String> {
+    internal fun rulesOf(root: Map<*, *>): List<String> {
         val list = when (val raw = root["rules"]) {
             null -> return emptyList()
             is List<*> -> raw

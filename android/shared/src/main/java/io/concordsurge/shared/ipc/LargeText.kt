@@ -4,7 +4,13 @@ import android.os.Parcel
 import android.os.ParcelFileDescriptor
 import android.os.Parcelable
 import java.io.IOException
-import kotlin.concurrent.thread
+import java.io.InputStream
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Text of any size as an AIDL argument or return value.
@@ -29,7 +35,7 @@ class LargeText(val value: String) : Parcelable {
         dest.writeInt(bytes.size)
         // The parcel keeps its own duplicate of the read end.
         readEnd.use { dest.writeFileDescriptor(it.fileDescriptor) }
-        thread(name = "ipc-large-text", isDaemon = true) {
+        pipeWriterPool.execute {
             try {
                 ParcelFileDescriptor.AutoCloseOutputStream(writeEnd).use { it.write(bytes) }
             } catch (_: IOException) {
@@ -43,6 +49,39 @@ class LargeText(val value: String) : Parcelable {
         private const val KIND_INLINE = 0
         private const val KIND_PIPE = 1
 
+        private val pipeWriterPool: ExecutorService = ThreadPoolExecutor(
+            0,
+            Int.MAX_VALUE,
+            30L,
+            TimeUnit.SECONDS,
+            SynchronousQueue(),
+            object : ThreadFactory {
+                private val seq = AtomicInteger(1)
+                override fun newThread(r: Runnable): Thread =
+                    Thread(r, "ipc-large-text-${seq.getAndIncrement()}").apply { isDaemon = true }
+            },
+        )
+
+        /**
+         * Reads exactly [expected] bytes into a single pre-sized buffer without intermediate
+         * resizing copies, failing cleanly if the stream hits EOF early or contains trailing data.
+         */
+        internal fun readExactly(input: InputStream, expected: Int): ByteArray {
+            require(expected >= 0) { "invalid IPC payload length: $expected" }
+            val buffer = ByteArray(expected)
+            var offset = 0
+            while (offset < expected) {
+                val n = input.read(buffer, offset, expected - offset)
+                if (n < 0) {
+                    throw IllegalStateException("truncated IPC payload: $offset/$expected")
+                }
+                offset += n
+            }
+            val extra = input.read()
+            check(extra < 0) { "oversized IPC payload: expected $expected bytes" }
+            return buffer
+        }
+
         @JvmField
         val CREATOR: Parcelable.Creator<LargeText> = object : Parcelable.Creator<LargeText> {
             override fun createFromParcel(source: Parcel): LargeText {
@@ -51,8 +90,7 @@ class LargeText(val value: String) : Parcelable {
                 }
                 val expected = source.readInt()
                 val pfd = checkNotNull(source.readFileDescriptor()) { "missing pipe" }
-                val bytes = ParcelFileDescriptor.AutoCloseInputStream(pfd).use { it.readBytes() }
-                check(bytes.size == expected) { "truncated IPC payload: ${bytes.size}/$expected" }
+                val bytes = ParcelFileDescriptor.AutoCloseInputStream(pfd).use { readExactly(it, expected) }
                 return LargeText(bytes.toString(Charsets.UTF_8))
             }
 

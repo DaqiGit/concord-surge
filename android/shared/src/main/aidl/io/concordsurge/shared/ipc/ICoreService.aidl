@@ -132,4 +132,6 @@ interface ICoreService {
 
     // Appended last so existing Binder transaction ids stay unchanged.
     String setThemePalette(String palette);
+    String getMitmTrustJson(boolean forceRefresh);
+    LargeText getStormMatcherRulesJson();
 }
