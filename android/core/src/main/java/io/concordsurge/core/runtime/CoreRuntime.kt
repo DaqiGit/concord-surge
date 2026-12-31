@@ -548,20 +548,56 @@ object CoreRuntime {
 
     suspend fun selectProxy(groupName: String, proxyName: String): OperationResult {
         return try {
-            val client = readyClient()
-            client.call(
-                "proxy.select",
-                buildJsonObject {
-                    put("group", groupName)
-                    put("proxy", proxyName)
-                },
-            )
-            val activeId = requireProfileStore().activeProfile().id
-            requireProfileStore().saveSelection(activeId, groupName, proxyName)
+            selectProxyChecked(groupName, proxyName)
             OperationResult(ok = true, message = "已选择 $proxyName")
         } catch (t: Throwable) {
             OperationResult(ok = false, message = t.message ?: "切换节点失败")
         }
+    }
+
+    /**
+     * Manual policy-group selection shared by the UI and remote controller.
+     * Closes stale active connections passing through [groupName] after a confirmed change so
+     * long-lived flows switch to the new outbound immediately.
+     */
+    internal suspend fun selectProxyChecked(groupName: String, proxyName: String): Boolean {
+        val client = readyClient()
+        val outcome = ProxySelectionCloser.selectAndCloseStale(
+            groupName = groupName,
+            proxyName = proxyName,
+            fetchGroups = {
+                val raw = client.call("proxy.groups", JsonObject(emptyMap()), 2_000L).jsonObject
+                ProxySelectionCloser.parseGroupSnapshots(raw)
+            },
+            performSelect = {
+                val reply = client.call(
+                    "proxy.select",
+                    buildJsonObject {
+                        put("group", groupName)
+                        put("proxy", proxyName)
+                    },
+                ).jsonObject
+                reply["changed"]?.jsonPrimitive?.booleanOrNull
+            },
+            persistSelection = {
+                val activeId = requireProfileStore().activeProfile().id
+                requireProfileStore().saveSelection(activeId, groupName, proxyName)
+            },
+            activeConnections = { observability.activeRecords() },
+            closeConnectionsBatch = { batch ->
+                client.call(
+                    "connection.close",
+                    buildJsonObject {
+                        put("ids", buildJsonArray { batch.forEach { add(JsonPrimitive(it)) } })
+                    },
+                    READ_RPC_TIMEOUT_MS,
+                )
+            },
+            onCloseFailure = { err ->
+                Log.w(TAG, "close stale connections after select failed: ${err.javaClass.simpleName}")
+            },
+        )
+        return outcome.changed
     }
 
     suspend fun testProxyDelay(proxyName: String, url: String?, timeoutMs: Int): OperationResult {

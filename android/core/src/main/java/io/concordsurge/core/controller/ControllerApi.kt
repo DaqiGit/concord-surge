@@ -241,12 +241,15 @@ internal class ControllerApi(
     suspend fun selectProxy(args: ControllerArgs): JsonObject {
         val group = args.required("group")
         val proxy = args.required("proxy")
-        val reply = callRpcObject("proxy.select", jsonOf("group" to group, "proxy" to proxy))
-        CoreRuntime.persistActiveSelection(group, proxy)
+        val changed = try {
+            CoreRuntime.selectProxyChecked(group, proxy)
+        } catch (e: RpcException) {
+            throw mapRpcError(e)
+        }
         return jsonOf(
             "group" to group,
             "proxy" to proxy,
-            "changed" to (reply.flag("changed") ?: true),
+            "changed" to changed,
         )
     }
 
