@@ -138,6 +138,63 @@ class ObservabilityStore(
      */
     fun applyConnectionDelta(deltaObj: JsonObject): Counts = rwLock.write {
         val now = System.currentTimeMillis()
+        val result = applyConnectionDeltaLocked(deltaObj, now)
+        if (result.anyClosed) {
+            evictClosedLocked()
+        }
+        if (result.mutated) {
+            changedLocked(requestsChanged = true, statsChanged = true)
+        } else {
+            countsLocked()
+        }
+    }
+
+    /**
+     * Applies a batch of `connection.watch` delta events under a single write lock, single clock
+     * sample, and single eviction pass. Only increments revisions if at least one active/closed
+     * record or traffic counter actually changed.
+     */
+    fun applyConnectionDeltas(events: List<JsonElement>): Counts {
+        if (events.isEmpty()) return counts()
+        return rwLock.write {
+            val now = System.currentTimeMillis()
+            var mutated = false
+            var anyClosed = false
+            var reusableEnded: HashMap<Long, ConnectionEndInfo>? = null
+            for (elem in events) {
+                val deltaObj = elem as? JsonObject ?: continue
+                if (deltaObj["ended"] is JsonArray) {
+                    if (reusableEnded == null) {
+                        reusableEnded = HashMap()
+                    } else {
+                        reusableEnded.clear()
+                    }
+                }
+                val r = applyConnectionDeltaLocked(deltaObj, now, reusableEnded)
+                if (r.mutated) mutated = true
+                if (r.anyClosed) anyClosed = true
+            }
+            if (anyClosed) {
+                evictClosedLocked()
+            }
+            if (mutated) {
+                changedLocked(requestsChanged = true, statsChanged = true)
+            } else {
+                countsLocked()
+            }
+        }
+    }
+
+    private data class DeltaApplyResult(val mutated: Boolean, val anyClosed: Boolean)
+
+    private fun applyConnectionDeltaLocked(
+        deltaObj: JsonObject,
+        now: Long,
+        reusableEnded: HashMap<Long, ConnectionEndInfo>? = null,
+    ): DeltaApplyResult {
+        var mutated = false
+        var anyClosed = false
+
         val opened = deltaObj["opened"] as? JsonArray
         if (opened != null) {
             for (elem in opened) {
@@ -152,6 +209,7 @@ class ObservabilityStore(
                     policyStats.recordTrafficDelta(rec, rec.upload, rec.download, elapsed, began)
                     lastCounterSampleMs[rec.id] = now
                 }
+                mutated = true
             }
         }
 
@@ -163,6 +221,7 @@ class ObservabilityStore(
                 val up = obj.long("upload") ?: 0L
                 val down = obj.long("download") ?: 0L
                 val existing = active[id] ?: continue
+                if (up == existing.upload && down == existing.download) continue
                 val deltaUp = (up - existing.upload).coerceAtLeast(0L)
                 val deltaDown = (down - existing.download).coerceAtLeast(0L)
                 val prevAt = lastCounterSampleMs[id] ?: existing.beganMs.takeIf { it > 0L } ?: now
@@ -173,21 +232,25 @@ class ObservabilityStore(
                     policyStats.recordTrafficDelta(updated, deltaUp, deltaDown, elapsedMs, prevAt)
                     lastCounterSampleMs[id] = now
                 }
+                mutated = true
             }
         }
 
-        val endedById = HashMap<Long, ConnectionEndInfo>()
         val ended = deltaObj["ended"] as? JsonArray
-        if (ended != null) {
-            for (elem in ended) {
-                val obj = elem as? JsonObject ?: continue
-                val id = obj.long("id") ?: continue
-                endedById[id] = ConnectionEndInfo(
-                    reason = obj.str("reason") ?: "finished",
-                    endedAt = obj.long("endedAt") ?: 0L,
-                    message = obj.str("message") ?: "",
-                )
+        val endedById: HashMap<Long, ConnectionEndInfo>? = if (ended != null && ended.isNotEmpty()) {
+            (reusableEnded ?: HashMap(ended.size)).also { map ->
+                for (elem in ended) {
+                    val obj = elem as? JsonObject ?: continue
+                    val id = obj.long("id") ?: continue
+                    map[id] = ConnectionEndInfo(
+                        reason = obj.str("reason") ?: "finished",
+                        endedAt = obj.long("endedAt") ?: 0L,
+                        message = obj.str("message") ?: "",
+                    )
+                }
             }
+        } else {
+            null
         }
 
         val closed = deltaObj["closed"] as? JsonArray
@@ -196,18 +259,19 @@ class ObservabilityStore(
                 val id = elem.jsonPrimitive.longOrNull ?: continue
                 val rec = active.remove(id) ?: continue
                 lastCounterSampleMs.remove(id)
-                val endInfo = endedById[id] ?: rec.end ?: ConnectionEndInfo(
+                val endInfo = endedById?.get(id) ?: rec.end ?: ConnectionEndInfo(
                     reason = if (rec.failure != null) "failed" else "finished",
                     endedAt = now,
                 )
                 val closedRecord = rec.copy(active = false, end = endInfo)
                 closedHistory.addLast(closedRecord)
                 policyStats.recordClosed(closedRecord)
+                mutated = true
+                anyClosed = true
             }
-            evictClosedLocked()
         }
 
-        changedLocked(requestsChanged = true, statsChanged = true)
+        return DeltaApplyResult(mutated = mutated, anyClosed = anyClosed)
     }
 
     fun appendDnsEntries(entries: List<JsonElement>): Counts = rwLock.write {

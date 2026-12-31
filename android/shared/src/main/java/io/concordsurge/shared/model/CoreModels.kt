@@ -199,7 +199,10 @@ data class RequestRecord(
             failure != null -> true
             // A UDP flow has no other end than going idle.
             end?.reason == "timeout" -> !network.equals("udp", ignoreCase = true)
-            else -> end?.reason in setOf("failed", "reset", "error")
+            else -> when (end?.reason) {
+                "failed", "reset", "error" -> true
+                else -> false
+            }
         }
 
     /** When the client connected. Concord sets `start` only once the dial is over. */

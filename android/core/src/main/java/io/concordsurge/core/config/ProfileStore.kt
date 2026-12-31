@@ -40,7 +40,10 @@ private data class SelectionsFile(
  * Multi-profile & subscription directory manager inside `concord/profiles/`.
  * Pure JVM (no Android Context dependency) for straightforward unit testing.
  */
-class ProfileStore(private val profilesDir: File) {
+class ProfileStore(
+    private val profilesDir: File,
+    private val metadataCache: ProfileMetadataCache? = null,
+) {
 
     private val lock = Any()
     private val json = Json {
@@ -53,6 +56,9 @@ class ProfileStore(private val profilesDir: File) {
     private val selectionsFile: File = File(profilesDir, "selections.json")
     private val legacyActiveYaml: File = File(profilesDir, "active.yaml")
     private val legacyActiveName: File = File(profilesDir, "active.name")
+
+    private var cachedIndex: ProfileStoreIndex? = null
+    private var cachedSelections: SelectionsFile? = null
 
     init {
         profilesDir.mkdirs()
@@ -273,20 +279,20 @@ class ProfileStore(private val profilesDir: File) {
         bytes: ByteArray,
         yaml: String,
     ): ProfileEntryRecord {
-        val nodes = runCatching { LosslessYamlNodeEditor.extractProxyNodes(yaml).size }.getOrDefault(0)
-        val groups = runCatching { LosslessYamlNodeEditor.extractGroupNames(yaml).size }.getOrDefault(0)
-        val rules = runCatching { YamlRuleEditor.listRules(yaml).size }.getOrDefault(0)
+        val sha256 = sha256Hex(bytes)
+        val metadata = metadataCache?.parseAndCache(yaml, sha256)
+            ?: ProfileMetadataCache.parse(yaml, sha256)
         return ProfileEntryRecord(
             id = id,
             name = name,
             sourceUrl = sourceUrl,
             updatedAtMs = System.currentTimeMillis(),
             sizeBytes = bytes.size.toLong(),
-            sha256 = sha256Hex(bytes),
-            proxyCount = nodes,
-            groupCount = groups,
-            ruleCount = rules,
-            yamlParseError = LosslessYamlNodeEditor.parseError(yaml),
+            sha256 = sha256,
+            proxyCount = metadata.proxyNodes.size,
+            groupCount = metadata.yamlGroupNames.size,
+            ruleCount = metadata.yamlRules.size,
+            yamlParseError = metadata.yamlParseError,
         )
     }
 
@@ -306,23 +312,35 @@ class ProfileStore(private val profilesDir: File) {
     )
 
     private fun readIndexLocked(): ProfileStoreIndex {
+        cachedIndex?.let { return it }
         if (!indexFile.exists()) return ProfileStoreIndex()
-        return runCatching { json.decodeFromString<ProfileStoreIndex>(indexFile.readText()) }
+        val parsed = runCatching { json.decodeFromString<ProfileStoreIndex>(indexFile.readText()) }
             .getOrDefault(ProfileStoreIndex())
+        if (parsed.profiles.isNotEmpty()) {
+            cachedIndex = parsed
+        }
+        return parsed
     }
 
     private fun writeIndexLocked(index: ProfileStoreIndex) {
         indexFile.writeAtomically(json.encodeToString(index).toByteArray())
+        cachedIndex = index
     }
 
     private fun readSelectionsLocked(): SelectionsFile {
-        if (!selectionsFile.exists()) return SelectionsFile()
-        return runCatching { json.decodeFromString<SelectionsFile>(selectionsFile.readText()) }
+        cachedSelections?.let { return it }
+        if (!selectionsFile.exists()) {
+            return SelectionsFile().also { cachedSelections = it }
+        }
+        val parsed = runCatching { json.decodeFromString<SelectionsFile>(selectionsFile.readText()) }
             .getOrDefault(SelectionsFile())
+        cachedSelections = parsed
+        return parsed
     }
 
     private fun writeSelectionsLocked(file: SelectionsFile) {
         selectionsFile.writeAtomically(json.encodeToString(file).toByteArray())
+        cachedSelections = file
     }
 
     private fun sha256Hex(bytes: ByteArray): String =

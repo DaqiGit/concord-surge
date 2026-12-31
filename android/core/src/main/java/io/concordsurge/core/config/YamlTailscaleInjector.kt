@@ -75,10 +75,10 @@ object YamlTailscaleInjector {
      * Injects `mesh.tailscale` into [yaml] for Concord's effective runtime config.
      * When [config.enable] is false, returns [yaml] unchanged so profiles with manual `mesh:` still work.
      */
-    fun applyOverlay(yaml: String, config: TailscaleConfig): String {
+    fun applyOverlay(yaml: String, config: TailscaleConfig, parsedRoot: Map<*, *>? = null): String {
         if (!config.enable) return yaml
-        val root = try {
-            LosslessYamlNodeEditor.parseRootMapStrict(yaml)
+        val root = parsedRoot ?: try {
+            LosslessYamlNodeEditor.parseRootMapReadOnly(yaml)
         } catch (_: YamlParseException) {
             return yaml
         }
@@ -110,7 +110,7 @@ object YamlTailscaleInjector {
     }
 
     /** Prevents switching to a profile that lacks the previously selected dialer-proxy from breaking config.apply. */
-    private fun isTargetDefinedInProfile(root: Map<String, Any?>, name: String): Boolean {
+    private fun isTargetDefinedInProfile(root: Map<*, *>, name: String): Boolean {
         val proxies = root["proxies"] as? List<*>
         if (proxies?.any { (it as? Map<*, *>)?.get("name")?.toString() == name } == true) return true
         val groups = root["proxy-groups"] as? List<*>

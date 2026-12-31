@@ -71,6 +71,7 @@ import io.concordsurge.shared.model.RequestPage
 import io.concordsurge.shared.model.RequestRecord
 import io.concordsurge.shared.model.RulesOverview
 import io.concordsurge.shared.model.SettingsState
+import io.concordsurge.shared.model.StormMatcherRules
 import io.concordsurge.shared.model.TailscaleConfig
 import io.concordsurge.shared.model.TailscaleOverview
 import io.concordsurge.shared.model.TailscalePingResult
@@ -79,6 +80,7 @@ import io.concordsurge.shared.model.ThemePalette
 import io.concordsurge.shared.model.TrafficSnapshot
 import io.concordsurge.shared.model.VpnConsentDenial
 import io.concordsurge.shared.model.VpnRunState
+import io.concordsurge.ui.stats.StormRuleMatcher
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -283,6 +285,7 @@ data class MainUiState(
 
     // Rules manager
     val rulesOverview: RulesOverview = RulesOverview(),
+    val stormMatcherRules: StormMatcherRules = StormMatcherRules(),
     val rulesSaving: Boolean = false,
 
     // Proxy and rule providers
@@ -392,6 +395,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var refreshJob: Job? = null
     private var updateCheckJob: Job? = null
     private var updateDownloadJob: Job? = null
+    private val requestSearchController = DebouncedSearchController(viewModelScope)
+    private val dnsSearchController = DebouncedSearchController(viewModelScope)
+    private val mitmSearchController = DebouncedSearchController(viewModelScope)
     private var pendingInstallAfterPerm: String? = null
     private var lastRequestsRefreshMs = 0L
     private var lastDnsRefreshMs = 0L
@@ -736,12 +742,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             when (tab) {
                 // The memory figures are sampled by the loop that runs while this tab is shown.
-                AppTab.DASHBOARD -> inParallel(::refreshMitmState, ::refreshRules, ::refreshPolicyStatsSummary, ::refreshTailscale)
+                AppTab.DASHBOARD -> inParallel(
+                    { refreshMitmState(forceTrustCheck = false) },
+                    ::refreshPolicyStatsSummary,
+                    ::refreshTailscale,
+                )
                 AppTab.CONFIGURE -> inParallel(
                     ::refreshProfiles,
                     ::refreshSettings,
-                    ::refreshMitmState,
-                    ::refreshRules,
+                    { refreshMitmState(forceTrustCheck = false) },
                     ::refreshMitmModules,
                     ::refreshProviders,
                 )
@@ -825,7 +834,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openMitmManager() {
         _uiState.update { it.copy(overlay = OverlayScreen.MitmManager) }
-        viewModelScope.launch { inParallel(::refreshMitmState, ::refreshMemory) }
+        viewModelScope.launch { inParallel({ refreshMitmState(forceTrustCheck = true) }, ::refreshMemory) }
     }
 
     fun openModulesManager() {
@@ -1306,7 +1315,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun refreshPolicyStats(detailed: Boolean = true) {
-        repository.fetchPolicyStats(includeDetails = detailed)?.let { _policyStats.value = it }
+        val snap = repository.fetchPolicyStats(includeDetails = detailed) ?: return
+        if (!detailed && snap.storms.isNotEmpty()) {
+            refreshStormMatcherRules()
+        }
+        _policyStats.value = snap
+    }
+
+    private suspend fun refreshStormMatcherRules() {
+        val rules = repository.fetchStormMatcherRules()
+        _uiState.update { it.copy(stormMatcherRules = rules) }
     }
 
     fun updateControllerConfig(
@@ -2174,14 +2192,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateRequestQuery(query: String) {
         _uiState.update { it.copy(requestQuery = query) }
-        if (!_uiState.value.requestsPaused) {
-            viewModelScope.launch { refreshRequests() }
+        if (_uiState.value.requestsPaused) {
+            requestSearchController.cancel()
+        } else {
+            requestSearchController.submit(immediate = query.isEmpty()) { refreshRequests() }
         }
     }
 
     fun updateRequestFilterMode(mode: RequestFilterMode) {
         _uiState.update { it.copy(requestFilterMode = mode) }
-        viewModelScope.launch {
+        requestSearchController.submit(immediate = true) {
             refreshRequests()
             if (_uiState.value.requestsPaused) {
                 _uiState.update { it.copy(pausedRequestSnapshot = it.requestsPage.items) }
@@ -2192,6 +2212,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleRequestsPaused() {
         val currentlyPaused = _uiState.value.requestsPaused
         if (!currentlyPaused) {
+            requestSearchController.cancel()
             _uiState.update {
                 it.copy(
                     requestsPaused = true,
@@ -2206,18 +2227,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     pausedNewRequests = 0,
                 )
             }
-            viewModelScope.launch { refreshRequests() }
+            requestSearchController.submit(immediate = true) { refreshRequests() }
         }
     }
 
     fun updateDnsQuery(query: String) {
         _uiState.update { it.copy(dnsQuery = query) }
-        viewModelScope.launch { refreshDns() }
+        dnsSearchController.submit(immediate = query.isEmpty()) { refreshDns() }
     }
 
     fun updateDnsFilterMode(mode: DnsFilterMode) {
         _uiState.update { it.copy(dnsFilterMode = mode) }
-        viewModelScope.launch { refreshDns() }
+        dnsSearchController.submit(immediate = true) { refreshDns() }
     }
 
     fun openDnsProbeDialog(initialDomain: String) {
@@ -2335,6 +2356,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun exportMitmCa() {
         viewModelScope.launch {
             val pem = _uiState.value.mitmTrust.pem
+                ?: repository.getMitmTrust(forceRefresh = false).also { t -> _uiState.update { it.copy(mitmTrust = t) } }.pem
                 ?: repository.syncMitmTrust().also { t -> _uiState.update { it.copy(mitmTrust = t) } }.pem
             if (pem.isNullOrBlank()) {
                 _uiState.update { it.copy(snackbarMessage = "请先生成 CA 证书") }
@@ -2359,6 +2381,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         kind: String?,
         before: Long?,
     ) {
+        val prevText = _uiState.value.mitmSearchText
+        val immediate = before != null || text.isEmpty() || text == prevText
         _uiState.update {
             it.copy(
                 mitmSearchText = text,
@@ -2367,7 +2391,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 mitmSearchKind = kind,
             )
         }
-        viewModelScope.launch {
+        mitmSearchController.submit(immediate = immediate) {
             val res = repository.queryMitmExchanges(
                 text = text,
                 methods = listOfNotNull(method),
@@ -2376,6 +2400,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 before = before,
                 limit = 64,
             )
+            val latest = _uiState.value
+            if (latest.mitmSearchText != text ||
+                latest.mitmSearchMethod != method ||
+                latest.mitmSearchStatus != status ||
+                latest.mitmSearchKind != kind
+            ) {
+                return@submit
+            }
             res.onSuccess { page ->
                 _uiState.update { cur ->
                     val merged = if (before == null) {
@@ -2408,12 +2440,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun refreshAfterProfileChange() {
         _uiState.update { it.copy(providers = null) }
+        val ov = _uiState.value.overlay
+        val needsFullRules = ov == OverlayScreen.RulesManager || ov is OverlayScreen.PolicyStats
         inParallel(
             ::refreshProfileMeta,
             ::refreshProfiles,
             ::refreshProxies,
-            ::refreshRules,
-            ::refreshMitmState,
+            if (needsFullRules) ::refreshRules else ::refreshStormMatcherRules,
+            { refreshMitmState(forceTrustCheck = false) },
             ::refreshProviders,
         )
     }
@@ -2442,7 +2476,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         add(::refreshDnsConfig)
                         add(::refreshRules)
                     }
-                    OverlayScreen.MitmManager -> add(::refreshMitmState)
+                    OverlayScreen.MitmManager -> add { refreshMitmState(forceTrustCheck = true) }
                     OverlayScreen.Modules -> add(::refreshMitmModules)
                     OverlayScreen.RulesManager -> add(::refreshRules)
                     OverlayScreen.ProfilesManager -> add(::refreshProfiles)
@@ -2457,14 +2491,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     OverlayScreen.None -> when (cur.selectedTab) {
                         AppTab.DASHBOARD -> {
-                            add(::refreshMitmState)
-                            add(::refreshRules)
+                            add { refreshMitmState(forceTrustCheck = false) }
                             add(::refreshPolicyStatsSummary)
                         }
                         AppTab.CONFIGURE -> {
                             add(::refreshProfiles)
-                            add(::refreshMitmState)
-                            add(::refreshRules)
+                            add { refreshMitmState(forceTrustCheck = false) }
                             add(::refreshMitmModules)
                             add(::refreshProviders)
                         }
@@ -2494,12 +2526,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun refreshRequests() {
         val state = _uiState.value
+        val expectedQuery = state.requestQuery
+        val expectedMode = state.requestFilterMode
         val page = repository.queryRequestsFiltered(
-            query = state.requestQuery,
-            filterMode = state.requestFilterMode,
+            query = expectedQuery,
+            filterMode = expectedMode,
             limit = 200,
         )
-        _uiState.update { it.copy(requestsPage = page) }
+        _uiState.update { cur ->
+            if (cur.requestQuery != expectedQuery || cur.requestFilterMode != expectedMode) {
+                cur
+            } else {
+                cur.copy(requestsPage = page)
+            }
+        }
     }
 
     private suspend fun refreshRequestDetail(requestId: Long, reloadExchanges: Boolean) {
@@ -2521,16 +2561,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun refreshDns() {
         val state = _uiState.value
+        val expectedQuery = state.dnsQuery
+        val expectedMode = state.dnsFilterMode
         val page = repository.queryDnsFiltered(
-            query = state.dnsQuery,
-            filterMode = state.dnsFilterMode,
+            query = expectedQuery,
+            filterMode = expectedMode,
             limit = 200,
         )
-        _uiState.update { it.copy(dnsPage = page) }
+        _uiState.update { cur ->
+            if (cur.dnsQuery != expectedQuery || cur.dnsFilterMode != expectedMode) {
+                cur
+            } else {
+                cur.copy(dnsPage = page)
+            }
+        }
     }
 
-    private suspend fun refreshMitmState() {
-        val trust = repository.syncMitmTrust()
+    private suspend fun refreshMitmState(forceTrustCheck: Boolean = false) {
+        val trust = repository.getMitmTrust(forceRefresh = forceTrustCheck)
         val cfg = repository.getMitmConfig()
         _uiState.update { it.copy(mitmTrust = trust, mitmConfig = cfg) }
     }
@@ -2551,7 +2599,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun refreshRules() {
         val overview = repository.fetchRulesOverview()
-        _uiState.update { it.copy(rulesOverview = overview) }
+        val stormRules = StormRuleMatcher.toStormMatcherRules(overview)
+        _uiState.update { it.copy(rulesOverview = overview, stormMatcherRules = stormRules) }
     }
 
     private suspend fun refreshProfiles() {

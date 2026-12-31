@@ -86,7 +86,7 @@ import io.concordsurge.ui.theme.SurgeSans
 
 private enum class RulesPage { EDIT, ACTIVE }
 
-private enum class RuleTargetFilter(val label: String) {
+internal enum class RuleTargetFilter(val label: String) {
     ALL("全部"),
     PROXY("代理/策略"),
     DIRECT("直连"),
@@ -174,6 +174,29 @@ private fun matchesTargetFilter(target: String, filter: RuleTargetFilter): Boole
         !target.startsWith("REJECT", ignoreCase = true)
 }
 
+internal fun filterDraftRules(
+    draftRules: List<String>,
+    needle: String,
+    targetFilter: RuleTargetFilter,
+    parsedCache: MutableMap<String, RuleLine>,
+    parser: (String) -> RuleLine = RuleLine::parse,
+): List<IndexedValue<String>> {
+    if (needle.isEmpty() && targetFilter == RuleTargetFilter.ALL) {
+        return List(draftRules.size) { idx -> IndexedValue(idx, draftRules[idx]) }
+    }
+    val result = ArrayList<IndexedValue<String>>(minOf(draftRules.size, 256))
+    for (idx in draftRules.indices) {
+        val raw = draftRules[idx]
+        if (needle.isNotEmpty() && !raw.contains(needle, ignoreCase = true)) continue
+        if (targetFilter != RuleTargetFilter.ALL) {
+            val parsed = parsedCache.getOrPut(raw) { parser(raw) }
+            if (!matchesTargetFilter(parsed.target, targetFilter)) continue
+        }
+        result.add(IndexedValue(idx, raw))
+    }
+    return result
+}
+
 @Composable
 fun RulesScreen(
     overview: RulesOverview,
@@ -189,6 +212,7 @@ fun RulesScreen(
     val editable = parseError == null && !saving
 
     val draftRules = remember { mutableStateListOf<String>().apply { addAll(overview.yamlRules) } }
+    val parsedRuleCache = remember(overview.rulesDigest) { HashMap<String, RuleLine>() }
     LaunchedEffect(overview.yamlRules, parseError) {
         if (parseError != null || draftRules.toList() == overview.yamlRules) return@LaunchedEffect
         draftRules.clear()
@@ -280,10 +304,15 @@ fun RulesScreen(
                         val needle = query.trim()
                         val isFiltered = needle.isNotEmpty() || targetFilter != RuleTargetFilter.ALL
                         if (page == RulesPage.EDIT) {
-                            val lines = draftRules.withIndex().filter { (_, raw) ->
-                                val parsed = RuleLine.parse(raw)
-                                matchesTargetFilter(parsed.target, targetFilter) &&
-                                    (needle.isEmpty() || raw.contains(needle, ignoreCase = true))
+                            val lines by remember(needle, targetFilter, parsedRuleCache) {
+                                derivedStateOf {
+                                    filterDraftRules(
+                                        draftRules = draftRules,
+                                        needle = needle,
+                                        targetFilter = targetFilter,
+                                        parsedCache = parsedRuleCache,
+                                    )
+                                }
                             }
                             if (lines.isEmpty()) {
                                 when {
@@ -297,7 +326,9 @@ fun RulesScreen(
                             } else {
                                 RuleList {
                                     itemsIndexed(lines, key = { _, it -> "${it.index}:${it.value}" }) { position, (index, line) ->
-                                        val rule = remember(line) { RuleLine.parse(line) }
+                                        val rule = remember(line, parsedRuleCache) {
+                                            parsedRuleCache.getOrPut(line) { RuleLine.parse(line) }
+                                        }
                                         RuleRow(
                                             position = position,
                                             count = lines.size,

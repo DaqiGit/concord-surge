@@ -56,6 +56,7 @@ import io.concordsurge.shared.model.RpcCallResult
 import io.concordsurge.shared.model.RulesOverview
 import io.concordsurge.shared.model.SettingsState
 import io.concordsurge.shared.model.SharedJson
+import io.concordsurge.shared.model.StormMatcherRules
 import io.concordsurge.shared.model.TailscaleConfig
 import io.concordsurge.shared.model.TailscaleOverview
 import io.concordsurge.shared.model.TailscalePingResult
@@ -711,6 +712,13 @@ class CoreRepository(private val appContext: Context) {
             .getOrElse { RulesOverview(yamlParseError = it.message ?: "解码失败") }
     }
 
+    suspend fun fetchStormMatcherRules(): StormMatcherRules = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.getStormMatcherRulesJson()?.value }.getOrNull()
+            ?: return@withContext StormMatcherRules()
+        runCatching { codec.decodeFromString<StormMatcherRules>(raw) }
+            .getOrDefault(StormMatcherRules())
+    }
+
     /** [baseDigest] is the `rulesDigest` of the overview the edit started from. */
     suspend fun saveRulesList(rules: List<String>, baseDigest: String): OperationResult = withContext(Dispatchers.IO) {
         decodeOpResult(
@@ -806,12 +814,14 @@ class CoreRepository(private val appContext: Context) {
         decodeOpResult(runCatching { service?.deleteMitmModuleJson(name) }.getOrNull())
     }
 
-    suspend fun syncMitmTrust(): MitmTrustStatus = withContext(Dispatchers.IO) {
-        val raw = runCatching { service?.syncMitmTrustJson() }.getOrNull()
+    suspend fun getMitmTrust(forceRefresh: Boolean = false): MitmTrustStatus = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.getMitmTrustJson(forceRefresh) }.getOrNull()
             ?: return@withContext MitmTrustStatus(error = "核心服务未连接")
         runCatching { codec.decodeFromString<MitmTrustStatus>(raw) }
             .getOrElse { MitmTrustStatus(error = it.message) }
     }
+
+    suspend fun syncMitmTrust(): MitmTrustStatus = getMitmTrust(forceRefresh = true)
 
     /** The status turns to starting at once: the answer takes a moment, and a second tap is quicker. */
     suspend fun startVpn(): CoreStatus? = withContext(Dispatchers.IO) {

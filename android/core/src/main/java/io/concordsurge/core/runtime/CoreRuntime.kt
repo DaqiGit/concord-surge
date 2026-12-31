@@ -8,6 +8,8 @@ import android.system.OsConstants
 import android.util.Log
 import io.concordsurge.core.config.LastGoodProfile
 import io.concordsurge.core.config.LosslessYamlNodeEditor
+import io.concordsurge.core.config.ParsedProfileMetadata
+import io.concordsurge.core.config.ProfileMetadataCache
 import io.concordsurge.core.config.ProfileStore
 import io.concordsurge.core.config.SubscriptionFetcher
 import io.concordsurge.core.config.YamlConfigEditor
@@ -29,6 +31,7 @@ import io.concordsurge.core.logs.LogBuffer
 import io.concordsurge.core.mitm.MitmHostOptions
 import io.concordsurge.core.mitm.MitmModuleIconStore
 import io.concordsurge.core.mitm.MitmTrustChecker
+import io.concordsurge.core.mitm.MitmTrustStateTracker
 import io.concordsurge.core.observability.ObservabilityStore
 import io.concordsurge.core.rpc.JsonRpcClient
 import io.concordsurge.core.rpc.RpcException
@@ -71,6 +74,7 @@ import io.concordsurge.shared.model.ProxyOverview
 import io.concordsurge.shared.model.RpcCallResult
 import io.concordsurge.shared.model.RulesOverview
 import io.concordsurge.shared.model.SettingsState
+import io.concordsurge.shared.model.StormMatcherRules
 import io.concordsurge.shared.model.SubscriptionUsage
 import io.concordsurge.shared.model.TailscaleConfig
 import io.concordsurge.shared.model.TailscaleOverview
@@ -126,23 +130,56 @@ object CoreRuntime {
     /** The first apply of a profile may have to download rule sets and geo databases. */
     private const val APPLY_TIMEOUT_MS = 90_000L
 
+    private const val READ_RPC_TIMEOUT_MS = 5_000L
+
     private const val PROVIDER_TIMEOUT_MS = 60_000L
 
     /** How long Android may take to deliver a requested start to the VPN service. */
     private const val SERVICE_START_TIMEOUT_MS = 15_000L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val lifecycleMutex = Mutex()
+    private val rpcGate = RpcLifecycleGate<JsonRpcClient>(JsonRpcClient::isOpen)
+    private val lifecycleMutex: Mutex
+        get() = rpcGate.lifecycleMutex
     private val json = Json { ignoreUnknownKeys = true }
 
     private val startedCore = AtomicBoolean(false)
-    private val initialized = AtomicBoolean(false)
+    private val profileMetadataCache = ProfileMetadataCache(maxEntries = 2)
+    private val mitmTrustTracker = MitmTrustStateTracker()
+    private val networkUpdateDispatcher = NetworkUpdateDispatcher(scope) { dnsServers, interfaceChanged ->
+        sendNetworkUpdate(dnsServers, interfaceChanged)
+    }
+    private val rpcReconnectCoordinator = RpcReconnectCoordinator(
+        scope = scope,
+        shouldReconnect = {
+            startedCore.get() && appContext != null && rpcGate.initializedOrNull() == null
+        },
+        reconnectAttempt = {
+            val client = ensureRpcInitialized()
+            lifecycleMutex.withLock {
+                if (rpc === client && client.isOpen()) {
+                    syncWatchesLocked(client)
+                }
+            }
+        },
+        logger = { msg -> Log.w(TAG, msg) },
+    )
 
     /** Whether the start-up apply of the active profile was tried, and whether a config is running. */
+    @Volatile
     private var applyAttempted = false
 
-    @Volatile
-    private var configRunning = false
+    private var configRunning: Boolean
+        get() = rpcGate.configRunning
+        set(value) {
+            rpcGate.configRunning = value
+        }
+
+    private val rpc: JsonRpcClient?
+        get() = rpcGate.client
+
+    private val initialized: Boolean
+        get() = rpcGate.initialized
 
     @Volatile
     private var internalHttpPort: Int = 0
@@ -158,9 +195,6 @@ object CoreRuntime {
 
     @Volatile
     private var profileStore: ProfileStore? = null
-
-    @Volatile
-    private var rpc: JsonRpcClient? = null
 
     @Volatile
     private var connectionStream: StreamHandle? = null
@@ -254,7 +288,7 @@ object CoreRuntime {
         val existing = profileStore
         if (existing != null) return existing
         return synchronized(this) {
-            profileStore ?: ProfileStore(profilesDir()).also { profileStore = it }
+            profileStore ?: ProfileStore(profilesDir(), profileMetadataCache).also { profileStore = it }
         }
     }
 
@@ -281,11 +315,15 @@ object CoreRuntime {
 
     fun readProfileYaml(profileId: String): String = requireProfileStore().readYaml(profileId)
 
-    fun getMitmConfig(): MitmConfigState {
-        val yaml = readActiveProfileYaml()
-        LosslessYamlNodeEditor.parseError(yaml)?.let { return MitmConfigState(yamlParseError = it) }
-        return YamlConfigEditor.readMitmConfigFromYaml(yaml)
+    internal fun activeProfileMetadata(): ParsedProfileMetadata {
+        val store = requireProfileStore()
+        val active = store.activeProfile()
+        return profileMetadataCache.getOrParse(active.sha256) {
+            store.readYaml(active.id)
+        }
     }
+
+    fun getMitmConfig(): MitmConfigState = activeProfileMetadata().mitmConfig
 
     fun getWarnings(): List<CoreWarning> = allWarnings
 
@@ -427,10 +465,18 @@ object CoreRuntime {
     // ---- Stage 3 Policy Groups, Delay Testing & Lossless Node CRUD ----
 
     suspend fun getProxyOverview(): ProxyOverview {
-        val client = readyClient()
-        val groupsObj = runCatching { client.call("proxy.groups", JsonObject(emptyMap())).jsonObject }.getOrNull()
-        val statesObj = runCatching { client.call("proxy.states", JsonObject(emptyMap())).jsonObject }.getOrNull()
-        return ProxyRpcParser.parseProxyOverview(groupsObj, statesObj, readActiveProfileYaml())
+        val store = requireProfileStore()
+        val active = store.activeProfile()
+        val metadata = profileMetadataCache.getOrParse(active.sha256) { store.readYaml(active.id) }
+        val client = runningRpcOrNull()
+        val groupsObj = client?.let {
+            runCatching { it.call("proxy.groups", JsonObject(emptyMap()), READ_RPC_TIMEOUT_MS).jsonObject }.getOrNull()
+        }
+        val statesObj = client?.let {
+            runCatching { it.call("proxy.states", JsonObject(emptyMap()), READ_RPC_TIMEOUT_MS).jsonObject }.getOrNull()
+        }
+        val savedSelections = if (groupsObj == null) store.getSelections(active.id) else emptyMap()
+        return ProxyRpcParser.parseProxyOverview(groupsObj, statesObj, metadata, savedSelections)
     }
 
     suspend fun selectProxy(groupName: String, proxyName: String): OperationResult {
@@ -660,7 +706,7 @@ object CoreRuntime {
             return DecodeLinksResult(ok = false, error = "请输入至少一条节点分享链接")
         }
         return try {
-            val client = readyClient()
+            val client = ensureRpcInitialized()
             val params = buildJsonObject {
                 put("lines", buildJsonArray { clean.forEach { add(JsonPrimitive(it)) } })
             }
@@ -703,11 +749,12 @@ object CoreRuntime {
 
     suspend fun encodeNodeLink(nodeName: String): OperationResult {
         return try {
-            val client = readyClient()
-            val yamlNode = LosslessYamlNodeEditor.extractProxyNodes(readActiveProfileYaml())
-                .firstOrNull { it.name == nodeName }
-            val proxyJson = if (yamlNode != null) {
-                LosslessYamlNodeEditor.toJsonElement(yamlNode.rawMap)
+            val yamlNodeMap = runCatching {
+                LosslessYamlNodeEditor.extractSingleProxyMap(readActiveProfileYaml(), nodeName)
+            }.getOrNull()
+            val client = if (yamlNodeMap != null) ensureRpcInitialized() else readyClient()
+            val proxyJson = if (yamlNodeMap != null) {
+                LosslessYamlNodeEditor.toJsonElement(yamlNodeMap)
             } else {
                 val def = client.call(
                     "proxy.definition",
@@ -733,19 +780,39 @@ object CoreRuntime {
     // ---- Stage 3 Rules Overview & CRUD ----
 
     suspend fun getRulesOverview(): RulesOverview {
-        val client = readyClient()
-        val ruleListObj = runCatching { client.call("rule.list", JsonObject(emptyMap())).jsonObject }.getOrNull()
-        val tempObj = runCatching { client.call("rule.temporary", JsonObject(emptyMap())).jsonObject }.getOrNull()
+        val metadata = activeProfileMetadata()
+        val client = runningRpcOrNull()
+        val ruleListObj = client?.let {
+            runCatching { it.call("rule.list", JsonObject(emptyMap()), READ_RPC_TIMEOUT_MS).jsonObject }.getOrNull()
+        }
+        val tempObj = client?.let {
+            runCatching { it.call("rule.temporary", JsonObject(emptyMap()), READ_RPC_TIMEOUT_MS).jsonObject }.getOrNull()
+        }
         val tempRules = (tempObj?.get("rules") as? JsonArray)
             ?.mapNotNull { it.jsonPrimitive.contentOrNull }
             .orEmpty()
-        val parsed = ProxyRpcParser.parseRulesOverview(ruleListObj, readActiveProfileYaml())
+        val parsed = ProxyRpcParser.parseRulesOverview(ruleListObj, metadata)
             .copy(temporaryRules = tempRules)
         return if (settings().tailscale.enable && YamlTailscaleInjector.BUILTIN_POLICY_NAME !in parsed.availableTargets) {
             parsed.copy(availableTargets = parsed.availableTargets + YamlTailscaleInjector.BUILTIN_POLICY_NAME)
         } else {
             parsed
         }
+    }
+
+    suspend fun getStormMatcherRules(): StormMatcherRules {
+        val metadata = activeProfileMetadata()
+        val client = runningRpcOrNull()
+        val tempObj = client?.let {
+            runCatching { it.call("rule.temporary", JsonObject(emptyMap()), READ_RPC_TIMEOUT_MS).jsonObject }.getOrNull()
+        }
+        val tempRules = (tempObj?.get("rules") as? JsonArray)
+            ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+            .orEmpty()
+        return StormMatcherRules(
+            explicitYamlRules = metadata.stormMatcherRules,
+            temporaryRules = tempRules,
+        )
     }
 
     /** [baseDigest] is the `rulesDigest` of the overview the edit started from. */
@@ -875,40 +942,39 @@ object CoreRuntime {
     // ---- Surge / Loon / QX / Stash MITM Modules ----
 
     suspend fun listMitmModules(): MitmModulesOverview = withContext(Dispatchers.IO) {
-        val store = requireProfileStore()
-        val yaml = store.readYaml(store.activeProfile().id)
-        val parsed = try {
-            YamlConfigEditor.parseMitmModules(yaml)
-        } catch (e: YamlParseException) {
-            return@withContext MitmModulesOverview(yamlParseError = e.message ?: "配置 YAML 无法解析")
+        val metadata = activeProfileMetadata()
+        metadata.yamlParseError?.let { err ->
+            return@withContext MitmModulesOverview(yamlParseError = err)
         }
+        val parsed = metadata.mitmModules
 
-        // Overlay live status from Concord RPC if core is ready.
+        // Overlay live status from Concord RPC if core has a running config (never block on config.apply).
         val liveByName = HashMap<String, Pair<Boolean, String?>>()
-        runCatching {
-            val client = readyClient()
-            val res = client.call("mitm.moduleStatus").jsonObject
-            val arr = res["modules"] as? JsonArray ?: return@runCatching
-            arr.forEach { el ->
-                val obj = el as? JsonObject ?: return@forEach
-                val modName = obj["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                if (modName.isEmpty()) return@forEach
-                val active = obj["in-force"]?.jsonPrimitive?.booleanOrNull
-                    ?: obj["inForce"]?.jsonPrimitive?.booleanOrNull
-                    ?: obj["enabled"]?.jsonPrimitive?.booleanOrNull
-                    ?: false
-                val problem = obj["problem"]?.let { p ->
-                    when (p) {
-                        is JsonPrimitive -> p.contentOrNull
-                        is JsonObject -> p["detail"]?.jsonPrimitive?.contentOrNull ?: p.toString()
-                        else -> null
-                    }
-                }?.takeIf { it.isNotBlank() && it != "null" }
-                liveByName[modName] = active to problem
+        runningRpcOrNull()?.let { client ->
+            runCatching {
+                val res = client.call("mitm.moduleStatus", timeoutMs = READ_RPC_TIMEOUT_MS).jsonObject
+                val arr = res["modules"] as? JsonArray ?: return@runCatching
+                arr.forEach { el ->
+                    val obj = el as? JsonObject ?: return@forEach
+                    val modName = obj["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    if (modName.isEmpty()) return@forEach
+                    val active = obj["in-force"]?.jsonPrimitive?.booleanOrNull
+                        ?: obj["inForce"]?.jsonPrimitive?.booleanOrNull
+                        ?: obj["enabled"]?.jsonPrimitive?.booleanOrNull
+                        ?: false
+                    val problem = obj["problem"]?.let { p ->
+                        when (p) {
+                            is JsonPrimitive -> p.contentOrNull
+                            is JsonObject -> p["detail"]?.jsonPrimitive?.contentOrNull ?: p.toString()
+                            else -> null
+                        }
+                    }?.takeIf { it.isNotBlank() && it != "null" }
+                    liveByName[modName] = active to problem
+                }
             }
         }
 
-        val inlineTexts = runCatching { YamlConfigEditor.parseMitmModuleInlineTexts(yaml) }.getOrDefault(emptyMap())
+        val inlineTexts = metadata.mitmModuleInlineTexts
         val iconsDir = mitmIconsDir()
         val enriched = parsed.map { item ->
             val file = if (item.path.isNotBlank()) File(mitmDir(), item.path) else null
@@ -1220,22 +1286,34 @@ object CoreRuntime {
         statusSnapshot()
     }
 
-    suspend fun syncMitmTrust(): MitmTrustStatus = lifecycleMutex.withLock {
-        val client = ensureReadyLocked()
-        val trust = MitmTrustChecker.probe(client)
-        trustedCa = if (trust.trusted) trust.fingerprint.orEmpty() else ""
-        runCatching {
-            client.call("config.patch", mitmOptions().toPatch())
-        }.onFailure { Log.w(TAG, "syncMitmTrust config.patch warning: ${it.message}") }
-        _status.update { it.copy(mitmTrusted = trust.trusted) }
-        trust
+    suspend fun syncMitmTrust(forceRefresh: Boolean = true): MitmTrustStatus {
+        val trust = mitmTrustTracker.sync(
+            forceRefresh = forceRefresh,
+            probe = {
+                val client = ensureRpcInitialized()
+                MitmTrustChecker.probe(client)
+            },
+            canPatch = { runningRpcOrNull() != null },
+            patchTrustedCa = { nextCa ->
+                val client = runningRpcOrNull() ?: return@sync
+                runCatching {
+                    client.call(
+                        "config.patch",
+                        MitmHostOptions(capture = _status.value.mitmCapture, trustedCa = nextCa).toPatch(),
+                    )
+                }.onFailure { Log.w(TAG, "syncMitmTrust config.patch warning: ${it.message}") }
+            },
+        )
+        if (_status.value.mitmTrusted != trust.trusted) {
+            _status.update { it.copy(mitmTrusted = trust.trusted) }
+        }
+        return trust
     }
 
-    /** The fingerprint of the current CA while the device trusts it, else empty. */
-    @Volatile
-    private var trustedCa = ""
-
-    private fun mitmOptions() = MitmHostOptions(capture = _status.value.mitmCapture, trustedCa = trustedCa)
+    private fun mitmOptions() = MitmHostOptions(
+        capture = _status.value.mitmCapture,
+        trustedCa = mitmTrustTracker.trustedCa,
+    )
 
     suspend fun closeConnection(id: Long): RpcCallResult {
         val params = buildJsonObject {
@@ -1305,13 +1383,13 @@ object CoreRuntime {
             OperationResult(ok = true, message = "本地代理已启动：${serving.joinToString("、") { it.address }}")
         } catch (t: Throwable) {
             _status.update { it.copy(localProxy = VpnRunState.ERROR) }
-            rpc?.takeIf { it.isOpen() && initialized.get() }?.let { runCatching { stopEngineLocked(it) } }
+            rpc?.takeIf { it.isOpen() && initialized }?.let { runCatching { stopEngineLocked(it) } }
             throw t
         }
     }
 
     suspend fun stopLocalProxy(): OperationResult = lifecycleMutex.withLock {
-        val client = rpc?.takeIf { it.isOpen() && initialized.get() }
+        val client = rpc?.takeIf { it.isOpen() && initialized }
         if (client != null) {
             _status.update { it.copy(localProxy = VpnRunState.STOPPING) }
             try {
@@ -1424,7 +1502,7 @@ object CoreRuntime {
     suspend fun detachTun(): CoreStatus = lifecycleMutex.withLock {
         if (_status.value.state == VpnRunState.STOPPED) return@withLock statusSnapshot()
         _status.update { it.copy(state = VpnRunState.STOPPING) }
-        val client = rpc?.takeIf { it.isOpen() && initialized.get() }
+        val client = rpc?.takeIf { it.isOpen() && initialized }
         try {
             if (client != null) {
                 // Stops the engine and its listeners too, so no port stays open after the VPN.
@@ -1477,14 +1555,15 @@ object CoreRuntime {
     // ---- Settings, logs and traffic ----
 
     suspend fun getSettingsState(): SettingsState {
-        val root = runCatching { LosslessYamlNodeEditor.parseRootMapStrict(readActiveProfileYaml()) }
-        val dns = root.getOrNull()?.get("dns") as? Map<*, *>
-        runCatching { readyClient() }
+        val metadata = activeProfileMetadata()
+        if (helloInfo == null) {
+            runCatching { ensureRpcInitialized() }
+        }
         val server = helloInfo?.get("server") as? JsonObject
         return SettingsState(
             settings = settings(),
-            dnsMode = DnsMode.fromWire(dns?.get("enhanced-mode")?.toString()),
-            yamlParseError = root.exceptionOrNull()?.message,
+            dnsMode = metadata.dnsMode,
+            yamlParseError = metadata.yamlParseError,
             coreVersion = server?.get("version")?.jsonPrimitive?.contentOrNull.orEmpty(),
             coreBuild = server?.get("build")?.jsonPrimitive?.contentOrNull.orEmpty(),
             coreImplementation = server?.get("implementation")?.jsonPrimitive?.contentOrNull.orEmpty(),
@@ -1558,10 +1637,10 @@ object CoreRuntime {
         val cfg = settings().tailscale
         val ctrlCfg = ControllerSettings.get(requireContext())
         val effective = YamlTailscaleInjector.effectiveInboundPorts(cfg, ctrlCfg)
-        val client = runCatching { readyClient() }.getOrNull()
+        val client = runningRpcOrNull()
         val goBytes = client?.let { c ->
             runCatching {
-                (c.call("core.stats", JsonObject(emptyMap())).jsonObject["tailscale"] as? JsonObject)
+                (c.call("core.stats", JsonObject(emptyMap()), READ_RPC_TIMEOUT_MS).jsonObject["tailscale"] as? JsonObject)
                     ?.get("goBytes")?.jsonPrimitive?.longOrNull
             }.getOrNull()
         }
@@ -1570,6 +1649,7 @@ object CoreRuntime {
                 val obj = client.call(
                     "mesh.status",
                     buildJsonObject { put("network", "tailscale") },
+                    timeoutMs = READ_RPC_TIMEOUT_MS,
                 ).jsonObject
                 MeshStatusParser.parseStatus(
                     obj = obj,
@@ -1590,16 +1670,7 @@ object CoreRuntime {
             )
         }
 
-        val dialerTargets = runCatching {
-            val root = LosslessYamlNodeEditor.parseRootMapStrict(readActiveProfileYaml())
-            val groups = (root["proxy-groups"] as? List<*>)
-                ?.mapNotNull { (it as? Map<*, *>)?.get("name")?.toString()?.trim()?.takeIf(String::isNotEmpty) }
-                .orEmpty()
-            val nodes = (root["proxies"] as? List<*>)
-                ?.mapNotNull { (it as? Map<*, *>)?.get("name")?.toString()?.trim()?.takeIf(String::isNotEmpty) }
-                .orEmpty()
-            (groups + nodes).distinct().filterNot { it.equals(YamlTailscaleInjector.BUILTIN_POLICY_NAME, ignoreCase = true) }
-        }.getOrDefault(emptyList())
+        val dialerTargets = activeProfileMetadata().dialerTargets
 
         return TailscaleOverview(
             config = cfg,
@@ -1694,7 +1765,7 @@ object CoreRuntime {
         if (!ts.enable || !ts.exposeControllerPort) return
         scope.launch {
             lifecycleMutex.withLock {
-                val client = rpc?.takeIf { it.isOpen() && initialized.get() && configRunning } ?: return@withLock
+                val client = runningRpcOrNull() ?: return@withLock
                 runCatching { reapplyActiveLocked(client) }
                     .onFailure { Log.w(TAG, "Re-applying tailscaleInbound after controller change failed: ${it.message}") }
                 runCatching { refreshTailscaleStatusLocked(client) }
@@ -1743,6 +1814,7 @@ object CoreRuntime {
     }
 
     suspend fun releaseMemory(): Boolean {
+        profileMetadataCache.clear()
         val client = rpc ?: return false
         if (!client.isOpen()) return false
         return runCatching {
@@ -1752,6 +1824,9 @@ object CoreRuntime {
     }
 
     fun setPressureAsync(level: Int) {
+        if (level >= 2) {
+            profileMetadataCache.clear()
+        }
         scope.launch {
             val client = rpc ?: return@launch
             if (!client.isOpen()) return@launch
@@ -1762,19 +1837,20 @@ object CoreRuntime {
     }
 
     fun updateNetworkAsync(dnsServers: List<String>?, interfaceChanged: Boolean) {
-        scope.launch {
-            val client = rpc ?: return@launch
-            if (!client.isOpen() || !configRunning) return@launch
-            runCatching {
-                val params = buildJsonObject {
-                    if (dnsServers != null) {
-                        put("dnsServers", buildJsonArray { dnsServers.forEach { add(JsonPrimitive(it)) } })
-                    }
-                    put("interfaceChanged", interfaceChanged)
+        networkUpdateDispatcher.enqueue(dnsServers, interfaceChanged)
+    }
+
+    private suspend fun sendNetworkUpdate(dnsServers: List<String>?, interfaceChanged: Boolean) {
+        val client = runningRpcOrNull() ?: return
+        runCatching {
+            val params = buildJsonObject {
+                if (!dnsServers.isNullOrEmpty()) {
+                    put("dnsServers", buildJsonArray { dnsServers.forEach { add(JsonPrimitive(it)) } })
                 }
-                client.call("network.update", params)
-            }.onFailure { Log.w(TAG, "network.update warning: ${it.message}") }
-        }
+                put("interfaceChanged", interfaceChanged)
+            }
+            client.call("network.update", params)
+        }.onFailure { Log.w(TAG, "network.update warning: ${it.message}") }
     }
 
     fun setUiVisible(visible: Boolean) {
@@ -1788,7 +1864,7 @@ object CoreRuntime {
 
     internal fun coreStateLabel(): String = when {
         configRunning -> "configured"
-        initialized.get() -> "initialized"
+        initialized -> "initialized"
         startedCore.get() -> "started"
         else -> "stopped"
     }
@@ -1875,7 +1951,7 @@ object CoreRuntime {
         scope.launch {
             lifecycleMutex.withLock {
                 val client = rpc ?: return@withLock
-                if (!client.isOpen() || !initialized.get()) return@withLock
+                if (!client.isOpen() || !initialized) return@withLock
                 runCatching { syncWatchesLocked(client) }
                     .onFailure { Log.w(TAG, "Updating subscriptions failed: ${it.message}") }
                 // Visibility may have changed again while this waited for the lock.
@@ -1932,9 +2008,9 @@ object CoreRuntime {
         val memInfo = Debug.MemoryInfo()
         Debug.getMemoryInfo(memInfo)
 
-        val statsObj = rpc?.takeIf { it.isOpen() && initialized.get() }?.let { client ->
+        val statsObj = rpcGate.initializedOrNull()?.let { client ->
             runCatching {
-                client.call("core.stats", JsonObject(emptyMap())).jsonObject
+                client.call("core.stats", JsonObject(emptyMap()), READ_RPC_TIMEOUT_MS).jsonObject
             }.getOrNull()
         }
 
@@ -1948,9 +2024,12 @@ object CoreRuntime {
 
     suspend fun invokeRawRpc(method: String, paramsJson: String?): RpcCallResult {
         return try {
-            val client = readyClient()
+            val client = if (method == "mitm.generateCertificate") ensureRpcInitialized() else readyClient()
             val paramsElem = paramsJson?.takeIf { it.isNotBlank() }?.let { json.parseToJsonElement(it) }
             val result = client.call(method, paramsElem)
+            if (method == "mitm.generateCertificate") {
+                mitmTrustTracker.invalidateCache()
+            }
             RpcCallResult(ok = true, resultJson = result.toString())
         } catch (e: RpcException) {
             RpcCallResult(ok = false, errorKind = e.kind, errorMessage = e.message)
@@ -2179,11 +2258,21 @@ object CoreRuntime {
         yaml: String,
         includeTailscale: Boolean = false,
         includeInternalProxy: Boolean = false,
+        parsedRoot: Map<*, *>? = null,
     ): String = try {
+        val root = parsedRoot ?: if (includeTailscale || includeInternalProxy) {
+            LosslessYamlNodeEditor.parseRootMapReadOnly(yaml)
+        } else {
+            null
+        }
         val memGuarded = YamlMemoryGuard.applyConservativeMitmLimits(yaml, YamlMemoryGuard.limitsFor(settings().memoryBudget))
-        val withTs = if (includeTailscale) YamlTailscaleInjector.applyOverlay(memGuarded, settings().tailscale) else memGuarded
+        val withTs = if (includeTailscale) {
+            YamlTailscaleInjector.applyOverlay(memGuarded, settings().tailscale, parsedRoot = root)
+        } else {
+            memGuarded
+        }
         if (includeInternalProxy) {
-            YamlInternalProxyInjector.applyOverlay(withTs, ensureInternalHttpPort())
+            YamlInternalProxyInjector.applyOverlay(withTs, ensureInternalHttpPort(), parsedRoot = root)
         } else {
             withTs
         }
@@ -2191,7 +2280,76 @@ object CoreRuntime {
         yaml
     }
 
-    private suspend fun readyClient(): JsonRpcClient = lifecycleMutex.withLock { ensureReadyLocked() }
+    private fun runningRpcOrNull(): JsonRpcClient? = rpcGate.runningOrNull()
+
+    private suspend fun ensureRpcInitialized(): JsonRpcClient = rpcGate.ensureRpcInitialized { existing ->
+        if (startedCore.compareAndSet(false, true)) {
+            val rc = ConcordNative.start()
+            if (rc != 0) {
+                startedCore.set(false)
+                error("concord_start failed with code $rc")
+            }
+        }
+        val client = if (existing != null && existing.isOpen()) {
+            existing
+        } else {
+            // Subscriptions and cached MITM patch state die with their session.
+            connectionStream = null
+            dnsStream = null
+            trafficStream = null
+            logStream = null
+            engineStream = null
+            meshStream = null
+            mitmTrustTracker.resetSession()
+            existing?.close()
+
+            lateinit var created: JsonRpcClient
+            created = JsonRpcClient(
+                transport = ConcordNative,
+                logger = { msg -> Log.w(TAG, msg) },
+                onSessionClosed = { onRpcSessionUnexpectedlyClosed(created) },
+            )
+            try {
+                helloInfo = created.openAndHello()
+            } catch (t: Throwable) {
+                created.close()
+                throw t
+            }
+            // Before anything else, so that the start itself is on record.
+            runCatching { ensureLogWatchLocked(created) }.onFailure { Log.w(TAG, "log.watch failed: ${it.message}") }
+            Log.i(TAG, "core.hello succeeded: ${helloInfo?.get("server")}")
+            created
+        }
+
+        baselineRssBytes = readRssBytes()
+        client.call(
+            "core.init",
+            buildJsonObject {
+                put("home", concordHomeDir().absolutePath)
+                put("sdkInt", Build.VERSION.SDK_INT)
+            },
+        )
+        Log.i(TAG, "core.init succeeded, baseline RSS ${baselineRssBytes / 1024} KiB")
+        client
+    }
+
+    private fun onRpcSessionUnexpectedlyClosed(lostClient: JsonRpcClient) {
+        if (!rpcGate.clearIfSame(lostClient)) return
+        Log.w(TAG, "Concord RPC session closed unexpectedly; scheduling reconnect")
+        connectionStream = null
+        dnsStream = null
+        trafficStream = null
+        logStream = null
+        engineStream = null
+        meshStream = null
+        mitmTrustTracker.resetSession()
+        rpcReconnectCoordinator.onUnexpectedDisconnect()
+    }
+
+    private suspend fun readyClient(): JsonRpcClient {
+        runningRpcOrNull()?.let { return it }
+        return lifecycleMutex.withLock { ensureReadyLocked() }
+    }
 
     /**
      * The single way to a usable client: core started, session open, `core.init` done and, once per
@@ -2200,19 +2358,7 @@ object CoreRuntime {
      * since that is where a broken profile gets fixed.
      */
     private suspend fun ensureReadyLocked(requireConfig: Boolean = false): JsonRpcClient {
-        val client = ensureRpcLocked()
-        if (!initialized.get()) {
-            baselineRssBytes = readRssBytes()
-            client.call(
-                "core.init",
-                buildJsonObject {
-                    put("home", concordHomeDir().absolutePath)
-                    put("sdkInt", Build.VERSION.SDK_INT)
-                },
-            )
-            initialized.set(true)
-            Log.i(TAG, "core.init succeeded, baseline RSS ${baselineRssBytes / 1024} KiB")
-        }
+        val client = ensureRpcInitialized()
         if (!configRunning && (requireConfig || !applyAttempted)) {
             applyAttempted = true
             try {
@@ -2324,57 +2470,32 @@ object CoreRuntime {
         pages * Os.sysconf(OsConstants._SC_PAGESIZE)
     }.getOrDefault(0L)
 
-    private suspend fun ensureRpcLocked(): JsonRpcClient {
-        if (startedCore.compareAndSet(false, true)) {
-            val rc = ConcordNative.start()
-            if (rc != 0) {
-                startedCore.set(false)
-                error("concord_start failed with code $rc")
-            }
-        }
-        val existing = rpc
-        if (existing != null && existing.isOpen()) {
-            return existing
-        }
-        val client = JsonRpcClient(
-            transport = ConcordNative,
-            logger = { msg -> Log.w(TAG, msg) },
-        )
-        // Subscriptions die with their session.
-        connectionStream = null
-        dnsStream = null
-        trafficStream = null
-        logStream = null
-        engineStream = null
-        meshStream = null
-        rpc?.close()
-        rpc = null
-        try {
-            helloInfo = client.openAndHello()
-        } catch (t: Throwable) {
-            client.close()
-            throw t
-        }
-        rpc = client
-        // Before anything else, so that the start itself is on record.
-        runCatching { ensureLogWatchLocked(client) }.onFailure { Log.w(TAG, "log.watch failed: ${it.message}") }
-        Log.i(TAG, "core.hello succeeded: ${helloInfo?.get("server")}")
-        return client
-    }
-
     private suspend fun applyOnceLocked(
         client: JsonRpcClient,
         profileId: String?,
         rawYaml: String,
         profileName: String,
     ): List<CoreWarning> {
+        val parsedRoot = runCatching { LosslessYamlNodeEditor.parseRootMapReadOnly(rawYaml) }.getOrNull()
+        val rawSha256 = sha256Hex(rawYaml.toByteArray(Charsets.UTF_8))
+        val metadata = if (parsedRoot != null) {
+            ProfileMetadataCache.fromRoot(parsedRoot, rawSha256).also(profileMetadataCache::put)
+        } else {
+            profileMetadataCache.parseAndCache(rawYaml, rawSha256)
+        }
+
         val effectiveFile = effectiveProfileFile()
-        val bytes = guardedYaml(rawYaml, includeTailscale = true, includeInternalProxy = true).toByteArray(Charsets.UTF_8)
+        val bytes = guardedYaml(
+            yaml = rawYaml,
+            includeTailscale = true,
+            includeInternalProxy = true,
+            parsedRoot = parsedRoot,
+        ).toByteArray(Charsets.UTF_8)
         effectiveFile.writeBytes(bytes)
         val sha256 = sha256Hex(bytes)
 
         val trust = MitmTrustChecker.probe(client)
-        trustedCa = if (trust.trusted) trust.fingerprint.orEmpty() else ""
+        mitmTrustTracker.recordAppliedTrust(trust, appliedToCore = false)
         val savedSelections = profileId?.let(requireProfileStore()::getSelections).orEmpty()
         val settings = settings()
         val effectiveInbound = YamlTailscaleInjector.effectiveInboundPorts(
@@ -2402,6 +2523,7 @@ object CoreRuntime {
                     put("options", buildJsonObject {
                         mitmOptions().toJson().forEach { (key, value) -> put(key, value) }
                         put("memoryWatchdog", true)
+                        put("memoryReportOnly", true)
                         put("memoryLimit", YamlMemoryGuard.watchdogLimitBytes(settings.memoryBudget, baselineRssBytes))
                         put("memorySafetyMargin", YamlMemoryGuard.watchdogMarginBytes(settings.memoryBudget))
                     })
@@ -2410,6 +2532,7 @@ object CoreRuntime {
         }
         val result = client.call("config.apply", applyParams, APPLY_TIMEOUT_MS).jsonObject
         configRunning = true
+        mitmTrustTracker.recordAppliedTrust(trust, appliedToCore = true)
         val warnings = EngineParser.parseWarnings(result["warnings"] as? JsonArray)
         Log.i(TAG, "config.apply succeeded with ${warnings.size} warnings")
 
@@ -2424,12 +2547,11 @@ object CoreRuntime {
         val ipv6 = settings.ipv6Mode.resolve(profileIpv6)
         if (ipv6 != profileIpv6) client.call("config.patch", buildJsonObject { put("ipv6", ipv6) })
 
-        val root = runCatching { LosslessYamlNodeEditor.parseRootMapStrict(rawYaml) }.getOrNull()
-        EngineParser.processModeOverride(root)?.let { processMode ->
+        metadata.processModeOverride?.let { processMode ->
             runCatching { client.call("config.patch", buildJsonObject { put("findProcessMode", processMode) }) }
                 .onFailure { Log.w(TAG, "findProcessMode failed: ${it.message}") }
         }
-        configuredListeners = EngineParser.configuredListeners(general, root)
+        configuredListeners = EngineParser.configuredListenersFromMetadata(general, metadata)
         publishWarnings(warnings)
         _status.update {
             it.copy(
@@ -2455,12 +2577,7 @@ object CoreRuntime {
                 updateCounts(observability.applyConnectionSnapshot(snapshot))
             },
             onEvents = { events, _ ->
-                var latest = observability.counts()
-                for (event in events) {
-                    val obj = event as? JsonObject ?: continue
-                    latest = observability.applyConnectionDelta(obj)
-                }
-                updateCounts(latest)
+                updateCounts(observability.applyConnectionDeltas(events))
             },
             onResync = {
                 Log.w(TAG, "connection.watch requested resync; resubscribing")

@@ -36,10 +36,11 @@ object YamlMemoryGuard {
     private const val MIB = 1024L * 1024L
 
     /**
-     * File-backed pages (`libconcord.so`, ART, fonts) keep getting touched after start-up. They are
-     * clean and reclaimable, but Concord's watchdog compares the limit with the whole RSS.
+     * File-backed pages (`libconcord.so` ~41.5 MiB, ART, fonts) keep getting touched after
+     * start-up. They are clean and reclaimable, but Concord's watchdog compares the limit with
+     * the whole RSS, so leave enough headroom to avoid false high-pressure triggers on cold start.
      */
-    private const val CODE_PAGES_HEADROOM_BYTES = 32L * MIB
+    internal const val CODE_PAGES_HEADROOM_BYTES = 64L * MIB
 
     fun limitsFor(budget: MemoryBudget): DefaultMitmLimits = when (budget) {
         MemoryBudget.MINIMAL -> DefaultMitmLimits(

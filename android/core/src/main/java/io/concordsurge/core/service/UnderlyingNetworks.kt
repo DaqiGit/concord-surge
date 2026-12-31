@@ -20,11 +20,19 @@ internal class UnderlyingNetworks<N : Any> {
     val best: N?
         get() = ranked.firstOrNull()
 
-    /** [exclusive]: the system only reports its own pick, so a new one replaces the old one. */
+    /**
+     * [exclusive]: the system only reports its own pick, so a new one replaces the old one.
+     * [initialInfo]: optional capabilities already known at `onAvailable` time to prevent transient
+     * mis-ranking before `onCapabilitiesChanged` arrives.
+     */
     @Synchronized
-    fun available(network: N, exclusive: Boolean) {
+    fun available(network: N, exclusive: Boolean = false, initialInfo: Info? = null) {
         if (exclusive) known.keys.retainAll { it == network }
-        known.getOrPut(network) { Info() }
+        if (initialInfo != null) {
+            known[network] = initialInfo
+        } else {
+            known.getOrPut(network) { Info() }
+        }
     }
 
     /** Returns whether the order changed. Late news about a network already lost is ignored. */

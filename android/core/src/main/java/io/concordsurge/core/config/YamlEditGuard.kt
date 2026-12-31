@@ -10,9 +10,9 @@ internal object YamlEditGuard {
      * anchor defined in the replaced section and used elsewhere, or a key written as `"rules":`.
      */
     fun verify(original: String, updated: String, changedKeys: Set<String>): String {
-        val before = LosslessYamlNodeEditor.parseRootMapStrict(original)
+        val before = LosslessYamlNodeEditor.parseRootMapReadOnly(original)
         val after = try {
-            LosslessYamlNodeEditor.parseRootMapStrict(updated)
+            LosslessYamlNodeEditor.parseRootMapReadOnly(updated)
         } catch (e: YamlParseException) {
             throw IllegalStateException("修改会破坏配置的 YAML 结构，已取消保存。请用文本编辑器修改。${e.message}", e)
         }
