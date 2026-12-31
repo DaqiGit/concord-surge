@@ -79,6 +79,7 @@ class ScriptWidgetProvider : AppWidgetProvider() {
             scriptId: String,
             parameter: String,
             intervalMinutes: Long,
+            envOverrides: Map<String, String> = emptyMap(),
         ) {
             val normalizedInterval = ScriptScheduleManager.normalizeIntervalMinutes(intervalMinutes)
             val store = ScriptingPaths.widgetInstances(context)
@@ -87,6 +88,7 @@ class ScriptWidgetProvider : AppWidgetProvider() {
                     appWidgetId = appWidgetId,
                     scriptId = scriptId,
                     parameter = parameter,
+                    envOverrides = envOverrides,
                     refreshIntervalMinutes = normalizedInterval,
                 ),
             )

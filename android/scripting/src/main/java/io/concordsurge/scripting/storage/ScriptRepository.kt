@@ -109,6 +109,8 @@ class ScriptRepository(
         description: String = "",
         sourceUrl: String? = null,
         defaultParameter: String = "",
+        envSchema: List<io.concordsurge.scripting.model.ScriptEnvField> = emptyList(),
+        envValues: Map<String, String> = emptyMap(),
     ): ScriptRecord {
         val baseId = name.lowercase()
             .replace(Regex("[^a-z0-9]+"), "-")
@@ -129,6 +131,8 @@ class ScriptRepository(
             builtIn = false,
             sourceUrl = sourceUrl,
             defaultParameter = defaultParameter,
+            envSchema = envSchema,
+            envValues = envValues,
         )
         return saveScript(record, source)
     }
@@ -142,6 +146,8 @@ class ScriptRepository(
             source = source,
             description = existing.description,
             defaultParameter = existing.defaultParameter,
+            envSchema = existing.envSchema,
+            envValues = existing.envValues,
         )
     }
 

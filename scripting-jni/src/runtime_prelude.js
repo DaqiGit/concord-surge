@@ -190,15 +190,39 @@
     return result;
   }
 
+  function cssRgbaToHex(str) {
+    const m = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/i.exec(str.trim());
+    if (!m) return null;
+    const clampByte = (v) => Math.max(0, Math.min(255, Math.round(v)));
+    const r = clampByte(Number(m[1]));
+    const g = clampByte(Number(m[2]));
+    const b = clampByte(Number(m[3]));
+    const a = m[4] !== undefined ? clampByte(Number(m[4]) * 255) : 255;
+    const hex = (n) => n.toString(16).padStart(2, "0");
+    return `#${hex(a)}${hex(r)}${hex(g)}${hex(b)}`;
+  }
+
   function normalizeColor(val) {
     if (val === undefined || val === null) return undefined;
-    if (typeof val === "string") return val;
+    if (typeof val === "string") {
+      const trimmed = val.trim();
+      if (trimmed.toLowerCase().startsWith("rgb")) {
+        return cssRgbaToHex(trimmed) || trimmed;
+      }
+      return trimmed;
+    }
     if (typeof val === "object") {
       if (typeof val.light === "string" || typeof val.dark === "string") {
-        return { light: val.light || null, dark: val.dark || null };
+        return {
+          light: val.light ? normalizeColor(val.light) : null,
+          dark: val.dark ? normalizeColor(val.dark) : null,
+        };
       }
-      if (typeof val.color === "string") return val.color;
-      if (typeof val.style === "string") return val.style;
+      if (Array.isArray(val.colors) && val.colors.length > 0) {
+        return normalizeColor(val.colors[0]);
+      }
+      if (typeof val.color === "string") return normalizeColor(val.color);
+      if (typeof val.style === "string") return normalizeColor(val.style);
     }
     return undefined;
   }
@@ -207,6 +231,26 @@
     if (val === undefined || val === null || val === false) return undefined;
     if (val === true) return { top: 12, bottom: 12, leading: 12, trailing: 12 };
     if (typeof val === "number") return { top: val, bottom: val, leading: val, trailing: val };
+    if (Array.isArray(val)) {
+      if (val.length === 1) {
+        const a = Number(val[0]) || 0;
+        return { top: a, bottom: a, leading: a, trailing: a };
+      }
+      if (val.length === 2) {
+        const v = Number(val[0]) || 0;
+        const h = Number(val[1]) || 0;
+        return { top: v, bottom: v, leading: h, trailing: h };
+      }
+      if (val.length >= 4) {
+        return {
+          top: Number(val[0]) || 0,
+          trailing: Number(val[1]) || 0,
+          bottom: Number(val[2]) || 0,
+          leading: Number(val[3]) || 0,
+        };
+      }
+      return undefined;
+    }
     if (typeof val === "object") {
       const h = typeof val.horizontal === "number" ? val.horizontal : undefined;
       const v = typeof val.vertical === "number" ? val.vertical : undefined;
@@ -226,11 +270,20 @@
     if (typeof val === "number") return { size: val };
     if (typeof val === "string") return { style: val };
     if (typeof val === "object") {
+      let design = val.design || undefined;
+      if (!design && typeof val.family === "string") {
+        const fam = val.family.toLowerCase();
+        if (fam.includes("mono") || fam.includes("menlo") || fam.includes("courier")) {
+          design = "monospaced";
+        } else if (fam.includes("serif")) {
+          design = "serif";
+        }
+      }
       return {
-        style: val.style || undefined,
+        style: typeof val.style === "string" ? val.style : typeof val.size === "string" ? val.size : undefined,
         size: typeof val.size === "number" ? val.size : undefined,
         weight: val.weight || undefined,
-        design: val.design || undefined,
+        design,
       };
     }
     return undefined;
@@ -456,6 +509,184 @@
     return null;
   }
 
+  function mapEgernAlignment(raw) {
+    if (!raw || typeof raw !== "string") return undefined;
+    switch (raw.toLowerCase()) {
+      case "start":
+      case "leading":
+      case "left":
+      case "flex-start":
+        return "leading";
+      case "end":
+      case "trailing":
+      case "right":
+      case "flex-end":
+        return "trailing";
+      case "center":
+        return "center";
+      case "top":
+        return "top";
+      case "bottom":
+        return "bottom";
+      default:
+        return raw;
+    }
+  }
+
+  // Recursively normalize Egern Widget DSL nodes (`widget`, `stack`, `text`, `image`, `spacer`, `date`, `progress`, `divider`)
+  // into canonical Concord `WidgetNode` trees.
+  function normalizeEgernWidgetTree(raw) {
+    if (raw === null || raw === undefined) return null;
+    if (typeof raw !== "object") return convertEgernResultToWidgetNode(raw);
+
+    const t = typeof raw.type === "string" ? raw.type.toLowerCase() : "";
+    if (!t) return convertEgernResultToWidgetNode(raw);
+
+    const normalizeChildren = (arr) => {
+      if (!Array.isArray(arr)) return [];
+      const out = [];
+      for (let i = 0; i < arr.length; i++) {
+        const c = arr[i];
+        if (c === null || c === undefined || typeof c === "boolean") continue;
+        if (Array.isArray(c)) {
+          out.push(...normalizeChildren(c));
+        } else if (typeof c === "string" || typeof c === "number") {
+          out.push({ type: "text", text: String(c) });
+        } else {
+          const n = normalizeEgernWidgetTree(c);
+          if (n) out.push(n);
+        }
+      }
+      return out;
+    };
+
+    const commonFrame = () => {
+      const f = {};
+      if (typeof raw.width === "number") f.width = raw.width;
+      if (typeof raw.height === "number") f.height = raw.height;
+      if (raw.frame && typeof raw.frame === "object") Object.assign(f, normalizeFrame(raw.frame));
+      return Object.keys(f).length > 0 ? f : undefined;
+    };
+
+    if (t === "widget") {
+      const node = {
+        type: "vstack",
+        alignment: mapEgernAlignment(raw.alignItems || raw.alignment) || "leading",
+        spacing: typeof raw.gap === "number" ? raw.gap : typeof raw.spacing === "number" ? raw.spacing : 6,
+        padding: normalizePadding(raw.padding) || { top: 12, bottom: 12, leading: 12, trailing: 12 },
+        children: normalizeChildren(raw.children),
+      };
+      const bg = normalizeColor(raw.backgroundColor ?? raw.backgroundGradient ?? raw.widgetBackground);
+      if (bg !== undefined) node.widgetBackground = bg;
+      if (typeof raw.borderRadius === "number") node.cornerRadius = raw.borderRadius;
+      if (typeof raw.url === "string") node.widgetUrl = raw.url;
+      return node;
+    }
+
+    if (t === "stack") {
+      const dir = typeof raw.direction === "string" ? raw.direction.toLowerCase() : "column";
+      const stackType = dir === "row" || dir === "horizontal" ? "hstack" : "vstack";
+      const node = {
+        type: stackType,
+        alignment: mapEgernAlignment(raw.alignItems || raw.alignment),
+        spacing: typeof raw.gap === "number" ? Math.max(0, raw.gap) : typeof raw.spacing === "number" ? raw.spacing : undefined,
+        padding: normalizePadding(raw.padding),
+        frame: commonFrame(),
+        children: normalizeChildren(raw.children),
+      };
+      const bg = normalizeColor(raw.backgroundColor ?? raw.backgroundGradient ?? raw.background);
+      if (bg !== undefined) node.backgroundColor = bg;
+      const rad = raw.borderRadius ?? raw.cornerRadius;
+      if (typeof rad === "number") node.cornerRadius = rad;
+      if (typeof raw.opacity === "number") node.opacity = raw.opacity;
+      if (typeof raw.url === "string") node.widgetUrl = raw.url;
+      return node;
+    }
+
+    if (t === "text") {
+      const font = normalizeFont(raw.font);
+      const node = {
+        type: "text",
+        text: raw.text !== undefined ? String(raw.text) : "",
+        font,
+        fontWeight: raw.fontWeight || (font && font.weight) || undefined,
+        foregroundColor: normalizeColor(raw.textColor ?? raw.color ?? raw.foregroundColor ?? raw.foregroundStyle),
+        backgroundColor: normalizeColor(raw.backgroundColor),
+        padding: normalizePadding(raw.padding),
+        cornerRadius: typeof raw.borderRadius === "number" ? raw.borderRadius : raw.cornerRadius,
+        lineLimit: typeof raw.maxLines === "number" ? raw.maxLines : raw.lineLimit,
+        multilineTextAlignment: mapEgernAlignment(raw.textAlign || raw.multilineTextAlignment),
+        opacity: typeof raw.opacity === "number" ? raw.opacity : undefined,
+      };
+      return node;
+    }
+
+    if (t === "image") {
+      const src = typeof raw.src === "string" ? raw.src : typeof raw.url === "string" ? raw.url : typeof raw.imageUrl === "string" ? raw.imageUrl : "";
+      const node = {
+        type: "image",
+        foregroundColor: normalizeColor(raw.color ?? raw.tintColor ?? raw.foregroundColor ?? raw.foregroundStyle),
+        frame: commonFrame(),
+        cornerRadius: typeof raw.borderRadius === "number" ? raw.borderRadius : raw.cornerRadius,
+        opacity: typeof raw.opacity === "number" ? raw.opacity : undefined,
+      };
+      if (typeof raw.systemName === "string" && raw.systemName.length > 0) {
+        node.systemName = raw.systemName;
+      } else if (src.startsWith("sf-symbol:")) {
+        node.systemName = src.slice("sf-symbol:".length);
+      } else if (src.length > 0) {
+        node.imageUrl = src;
+      }
+      return node;
+    }
+
+    if (t === "spacer") {
+      const node = { type: "spacer" };
+      const len = raw.length ?? raw.minLength;
+      if (typeof len === "number") node.minLength = len;
+      return node;
+    }
+
+    if (t === "divider") {
+      return {
+        type: "divider",
+        foregroundColor: normalizeColor(raw.color ?? raw.foregroundColor),
+        thickness: typeof raw.thickness === "number" ? raw.thickness : undefined,
+      };
+    }
+
+    if (t === "progress" || t === "gauge") {
+      return {
+        type: t,
+        value: typeof raw.value === "number" ? raw.value : 0,
+        total: typeof raw.total === "number" ? raw.total : typeof raw.max === "number" ? raw.max : 1,
+        min: typeof raw.min === "number" ? raw.min : undefined,
+        max: typeof raw.max === "number" ? raw.max : undefined,
+        foregroundColor: normalizeColor(raw.color ?? raw.tint ?? raw.foregroundColor),
+        title: typeof raw.title === "string" ? raw.title : typeof raw.label === "string" ? raw.label : undefined,
+        padding: normalizePadding(raw.padding),
+      };
+    }
+
+    if (t === "date") {
+      const d = raw.date ? new Date(raw.date) : new Date();
+      const text = isNaN(d.getTime()) ? String(raw.date || "") : d.toLocaleTimeString();
+      return {
+        type: "text",
+        text,
+        font: normalizeFont(raw.font),
+        foregroundColor: normalizeColor(raw.textColor ?? raw.color ?? raw.foregroundColor),
+      };
+    }
+
+    // Already a Concord WidgetNode (vstack/hstack/zstack/...)
+    if (Object.values(KNOWN_COMPONENTS).includes(t)) {
+      return raw;
+    }
+
+    return convertEgernResultToWidgetNode(raw);
+  }
+
   // Convert Egern-style widget return object into a canonical WidgetNode tree
   function convertEgernResultToWidgetNode(val) {
     if (val === null || val === undefined) return null;
@@ -561,7 +792,7 @@
     for (let i = 0; i < keys.length; i++) {
       lower[keys[i].toLowerCase()] = String(map[keys[i]]);
     }
-    return {
+    const base = {
       get(name) {
         const v = lower[String(name).toLowerCase()];
         return v === undefined ? null : v;
@@ -579,6 +810,11 @@
         return Object.assign({}, map || {});
       },
     };
+    // Expose header keys directly too so Egern scripts reading `resp.headers['set-cookie']` work seamlessly
+    for (const k of Object.keys(lower)) {
+      if (!(k in base)) base[k] = lower[k];
+    }
+    return base;
   }
 
   async function fetch(input, init) {
@@ -1018,6 +1254,127 @@
     systemVersion: Device.systemVersion,
   };
 
+  // CommonJS shim for scripts that assign `module.exports = async function(ctx) { ... }`
+  global.module = { exports: {} };
+  global.exports = global.module.exports;
+
+  // Build Egern Widget `export default async function(ctx)` context object
+  function createEgernContext() {
+    const envObj = Object.assign({}, ctxMeta.env && typeof ctxMeta.env === "object" ? ctxMeta.env : {});
+    const paramStr = Widget.parameter.trim();
+    if (paramStr.startsWith("{") && paramStr.endsWith("}")) {
+      try {
+        const parsed = JSON.parse(paramStr);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          for (const k of Object.keys(parsed)) {
+            if (envObj[k] === undefined || envObj[k] === "") envObj[k] = String(parsed[k]);
+          }
+        }
+      } catch (_e) {}
+    }
+
+    async function ctxHttpRequest(method, urlOrOpts, opts) {
+      const url = typeof urlOrOpts === "string" ? urlOrOpts : (urlOrOpts && urlOrOpts.url) || "";
+      const merged = Object.assign(
+        {},
+        typeof urlOrOpts === "object" && urlOrOpts !== null ? urlOrOpts : {},
+        opts || {},
+        { method }
+      );
+      const res = await fetch(url, merged);
+      return {
+        ok: res.ok,
+        status: res.status,
+        statusCode: res.status,
+        statusText: res.statusText,
+        url: res.url,
+        headers: res.headers,
+        text: () => res.text(),
+        json: () => res.json(),
+        arrayBuffer: () => res.arrayBuffer(),
+      };
+    }
+
+    const ctxStorage = {
+      get(key) {
+        const r = hostCall("storage.get", { key: String(key) });
+        return r.ok && r.data !== null && r.data !== undefined ? String(r.data) : null;
+      },
+      set(key, value) {
+        const serialized = value === null || value === undefined ? "" : typeof value === "string" ? value : JSON.stringify(value);
+        const r = hostCall("storage.set", { key: String(key), value: serialized });
+        return Boolean(r.ok);
+      },
+      remove(key) {
+        return Storage.remove(key);
+      },
+      delete(key) {
+        return Storage.remove(key);
+      },
+      getJSON(key) {
+        const raw = ctxStorage.get(key);
+        if (raw === null || raw === "") return null;
+        try {
+          return JSON.parse(raw);
+        } catch (_e) {
+          return null;
+        }
+      },
+      setJSON(key, value) {
+        return ctxStorage.set(key, JSON.stringify(value));
+      },
+      contains(key) {
+        return Storage.contains(key);
+      },
+      keys() {
+        return Storage.keys();
+      },
+      clear() {
+        return Storage.clear();
+      },
+    };
+
+    return {
+      env: envObj,
+      widgetFamily: Widget.family,
+      widget: {
+        family: Widget.family,
+        size: Widget.displaySize,
+        parameter: Widget.parameter,
+      },
+      http: {
+        request: (urlOrOpts, opts) => ctxHttpRequest((opts && opts.method) || (urlOrOpts && urlOrOpts.method) || "GET", urlOrOpts, opts),
+        get: (url, opts) => ctxHttpRequest("GET", url, opts),
+        post: (url, opts) => ctxHttpRequest("POST", url, opts),
+        put: (url, opts) => ctxHttpRequest("PUT", url, opts),
+        delete: (url, opts) => ctxHttpRequest("DELETE", url, opts),
+        head: (url, opts) => ctxHttpRequest("HEAD", url, opts),
+      },
+      storage: ctxStorage,
+      notify: (opts) => Notification.schedule(opts),
+      notification: Notification,
+      device: Device,
+      concord: Concord,
+    };
+  }
+
+  global.__concord_invoke_default_export = async function __concord_invoke_default_export(fn) {
+    if (typeof fn !== "function") return;
+    const result = await fn(createEgernContext());
+    if (result !== undefined && result !== null) {
+      state.output = result;
+      if (typeof result === "object" && result.refreshAfter !== undefined) {
+        state.reloadPolicy = normalizeReloadPolicy(result.refreshAfter);
+      }
+      if (!state.widgetTree) {
+        const normalized = normalizeEgernWidgetTree(result);
+        if (normalized) {
+          state.widgetTree = normalized;
+        }
+      }
+    }
+  };
+
   global.$done = function $done(value) {
     state.doneCalled = true;
     state.exited = true;
@@ -1027,7 +1384,7 @@
         state.reloadPolicy = normalizeReloadPolicy(value.refreshAfter);
       }
       if (!state.widgetTree) {
-        const widgetNode = convertEgernResultToWidgetNode(value);
+        const widgetNode = normalizeEgernWidgetTree(value);
         if (widgetNode) {
           state.widgetTree = widgetNode;
         }

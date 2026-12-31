@@ -449,7 +449,7 @@ pub fn execute(
                 (msg, line, col)
             })?;
 
-        let (_evaluated, promise): (Module<'_, _>, Promise<'_>) =
+        let (evaluated, promise): (Module<'_, _>, Promise<'_>) =
             module.eval().catch(&ctx).map_err(|e| {
                 let (is_exit, msg, line, col) = format_caught_error(
                     e,
@@ -463,87 +463,9 @@ pub fn execute(
                 (msg, line, col)
             })?;
 
-        // Drive microtasks & cooperative timers until settled or exited or timed out
-        loop {
-            if Instant::now() >= deadline {
-                timed_out.store(true, Ordering::SeqCst);
-                return Err((
-                    format!("Script execution timed out after {timeout_ms}ms"),
-                    None,
-                    None,
-                ));
-            }
-
-            // Drain all pending Promise microtasks
-            if let Err(job_err) = ctx.drain_jobs() {
-                let caught = match job_err.into_value(&ctx) {
-                    Ok(val) => match val.clone().into_exception() {
-                        Some(ex) => CaughtError::Exception(ex),
-                        None => CaughtError::Value(val),
-                    },
-                    Err(e) => CaughtError::Error(e),
-                };
-                let (is_exit, msg, line, col) = format_caught_error(
-                    caught,
-                    timed_out.load(Ordering::SeqCst),
-                    timeout_ms,
-                    options.max_memory_bytes,
-                );
-                if is_exit {
-                    return Ok(());
-                }
-                return Err((msg, line, col));
-            }
-
-            // Check if script exited cleanly via Script.exit() or $done()
-            let exited = ctx
-                .eval::<bool, _>("Boolean(globalThis.__concord_state && globalThis.__concord_state.exited)")
-                .unwrap_or(false);
-            if exited {
-                break;
-            }
-
-            // Drain any ready setTimeout callbacks
-            let drain_json = ctx
-                .eval::<String, _>("globalThis.__concord_drain_timers()")
-                .catch(&ctx)
-                .map_err(|e| {
-                    let (is_exit, msg, line, col) = format_caught_error(
-                        e,
-                        timed_out.load(Ordering::SeqCst),
-                        timeout_ms,
-                        options.max_memory_bytes,
-                    );
-                    if is_exit {
-                        return (String::new(), None, None);
-                    }
-                    (msg, line, col)
-                });
-
-            let drain_str = match drain_json {
-                Ok(s) => s,
-                Err((msg, _, _)) if msg.is_empty() => break,
-                Err(e) => return Err(e),
-            };
-
-            let info: TimerDrainInfo = serde_json::from_str(&drain_str).unwrap_or(TimerDrainInfo {
-                fired: 0,
-                next_due: -1,
-                pending: 0,
-            });
-
-            if info.fired > 0 {
-                continue;
-            }
-
-            if info.pending > 0 {
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0);
-                let wait_ms = (info.next_due - now_ms).clamp(1, 25) as u64;
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
+        let drain_event_loop = |ctx: &Ctx<'_>| -> Result<(), (String, Option<u32>, Option<u32>)> {
+            loop {
+                if Instant::now() >= deadline {
                     timed_out.store(true, Ordering::SeqCst);
                     return Err((
                         format!("Script execution timed out after {timeout_ms}ms"),
@@ -551,12 +473,92 @@ pub fn execute(
                         None,
                     ));
                 }
-                thread::sleep(Duration::from_millis(wait_ms).min(remaining));
-                continue;
-            }
 
-            break;
-        }
+                if let Err(job_err) = ctx.drain_jobs() {
+                    let caught = match job_err.into_value(ctx) {
+                        Ok(val) => match val.clone().into_exception() {
+                            Some(ex) => CaughtError::Exception(ex),
+                            None => CaughtError::Value(val),
+                        },
+                        Err(e) => CaughtError::Error(e),
+                    };
+                    let (is_exit, msg, line, col) = format_caught_error(
+                        caught,
+                        timed_out.load(Ordering::SeqCst),
+                        timeout_ms,
+                        options.max_memory_bytes,
+                    );
+                    if is_exit {
+                        return Ok(());
+                    }
+                    return Err((msg, line, col));
+                }
+
+                let exited = ctx
+                    .eval::<bool, _>("Boolean(globalThis.__concord_state && globalThis.__concord_state.exited)")
+                    .unwrap_or(false);
+                if exited {
+                    break;
+                }
+
+                let drain_json = ctx
+                    .eval::<String, _>("globalThis.__concord_drain_timers()")
+                    .catch(ctx)
+                    .map_err(|e| {
+                        let (is_exit, msg, line, col) = format_caught_error(
+                            e,
+                            timed_out.load(Ordering::SeqCst),
+                            timeout_ms,
+                            options.max_memory_bytes,
+                        );
+                        if is_exit {
+                            return (String::new(), None, None);
+                        }
+                        (msg, line, col)
+                    });
+
+                let drain_str = match drain_json {
+                    Ok(s) => s,
+                    Err((msg, _, _)) if msg.is_empty() => break,
+                    Err(e) => return Err(e),
+                };
+
+                let info: TimerDrainInfo = serde_json::from_str(&drain_str).unwrap_or(TimerDrainInfo {
+                    fired: 0,
+                    next_due: -1,
+                    pending: 0,
+                });
+
+                if info.fired > 0 {
+                    continue;
+                }
+
+                if info.pending > 0 {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    let wait_ms = (info.next_due - now_ms).clamp(1, 25) as u64;
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        timed_out.store(true, Ordering::SeqCst);
+                        return Err((
+                            format!("Script execution timed out after {timeout_ms}ms"),
+                            None,
+                            None,
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(wait_ms).min(remaining));
+                    continue;
+                }
+
+                break;
+            }
+            Ok(())
+        };
+
+        // Drive initial top-level microtasks & cooperative timers
+        drain_event_loop(&ctx)?;
 
         // Inspect top-level module promise rejection (e.g. rejected top-level await)
         if let Some(res) = promise.result::<Value<'_>>() {
@@ -569,6 +571,74 @@ pub fn execute(
                 );
                 if !is_exit {
                     return Err((msg, line, col));
+                }
+            }
+        }
+
+        // If the script did not already present a widget or exit, check for an Egern-style
+        // `export default async function(ctx)` (or `module.exports = function(ctx)`).
+        let already_done = ctx
+            .eval::<bool, _>(
+                "Boolean(globalThis.__concord_state && (globalThis.__concord_state.widgetTree != null || globalThis.__concord_state.exited))",
+            )
+            .unwrap_or(false);
+
+        if !already_done {
+            let default_fn: Option<Function<'_>> = evaluated
+                .get::<_, Value<'_>>("default")
+                .ok()
+                .and_then(|v| v.into_function())
+                .or_else(|| {
+                    ctx.eval::<Value<'_>, _>("globalThis.module && globalThis.module.exports")
+                        .ok()
+                        .and_then(|v| v.into_function())
+                });
+
+            if let Some(entry_fn) = default_fn {
+                let invoker: Function<'_> = ctx
+                    .globals()
+                    .get("__concord_invoke_default_export")
+                    .catch(&ctx)
+                    .map_err(|e| {
+                        let (_, msg, line, col) = format_caught_error(
+                            e,
+                            timed_out.load(Ordering::SeqCst),
+                            timeout_ms,
+                            options.max_memory_bytes,
+                        );
+                        (msg, line, col)
+                    })?;
+
+                let invoke_promise: Promise<'_> = invoker
+                    .call((entry_fn,))
+                    .catch(&ctx)
+                    .map_err(|e| {
+                        let (is_exit, msg, line, col) = format_caught_error(
+                            e,
+                            timed_out.load(Ordering::SeqCst),
+                            timeout_ms,
+                            options.max_memory_bytes,
+                        );
+                        if is_exit {
+                            return (String::new(), None, None);
+                        }
+                        (msg, line, col)
+                    })?;
+
+                drain_event_loop(&ctx)?;
+
+                if let Some(res) = invoke_promise.result::<Value<'_>>() {
+                    if let Err(e) = res.catch(&ctx) {
+                        let (is_exit, msg, line, col) = format_caught_error(
+                            e,
+                            timed_out.load(Ordering::SeqCst),
+                            timeout_ms,
+                            options.max_memory_bytes,
+                        );
+                        if !is_exit {
+                            return Err((msg, line, col));
+                        }
+                    }
                 }
             }
         }

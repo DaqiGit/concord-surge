@@ -8,6 +8,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -64,6 +66,7 @@ import io.concordsurge.scripting.widget.ScriptWidgetProvider
 import kotlinx.coroutines.launch
 import java.util.Locale
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ScriptDetailScreen(
     script: ScriptRecord,
@@ -80,6 +83,12 @@ internal fun ScriptDetailScreen(
     var name by remember(script.id) { mutableStateOf(script.name) }
     var source by remember(script.id) { mutableStateOf(repository.readSource(script.id)) }
     var parameter by remember(script.id) { mutableStateOf(script.defaultParameter) }
+    var envMap by remember(script.id) {
+        val merged = linkedMapOf<String, String>()
+        script.envSchema.forEach { f -> merged[f.key] = f.defaultValue }
+        merged.putAll(script.envValues)
+        mutableStateOf<Map<String, String>>(merged)
+    }
     var selectedFamily by remember(script.id) { mutableStateOf(WidgetFamily.MEDIUM) }
     var isRunning by remember(script.id) { mutableStateOf(false) }
     var lastResult by remember(script.id) { mutableStateOf<ScriptExecutionResult?>(null) }
@@ -103,6 +112,7 @@ internal fun ScriptDetailScreen(
                 source = source,
                 type = script.type,
                 parameter = parameter.trim(),
+                env = envMap,
                 family = family,
                 persistStats = true,
             )
@@ -154,7 +164,11 @@ internal fun ScriptDetailScreen(
             IconButton(
                 onClick = {
                     val saved = repository.saveScript(
-                        script.copy(name = name.trim().ifBlank { script.name }, defaultParameter = parameter.trim()),
+                        script.copy(
+                            name = name.trim().ifBlank { script.name },
+                            defaultParameter = parameter.trim(),
+                            envValues = envMap,
+                        ),
                         source,
                     )
                     dirty = false
@@ -356,6 +370,96 @@ internal fun ScriptDetailScreen(
                 ),
                 modifier = Modifier.fillMaxWidth(),
             )
+
+            // Editable Env Variables (Egern env_schema / env)
+            if (script.envSchema.isNotEmpty() || envMap.isNotEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = colors.surfaceContainer,
+                    shadowElevation = 3.dp,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = "环境变量 (ctx.env)",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.onSurface,
+                        )
+                        val schemaByKey = remember(script.envSchema) { script.envSchema.associateBy { it.key } }
+                        val orderedKeys = remember(script.envSchema, envMap.keys) {
+                            (script.envSchema.map { it.key } + envMap.keys).distinct()
+                        }
+                        for (key in orderedKeys) {
+                            val field = schemaByKey[key]
+                            val curVal = envMap[key].orEmpty()
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = field?.label?.takeIf { it.isNotBlank() && it != key }?.let { "$it ($key)" } ?: key,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = colors.onSurface,
+                                )
+                                if (!field?.description.isNullOrBlank()) {
+                                    Text(
+                                        text = field!!.description,
+                                        fontSize = 11.sp,
+                                        color = colors.onSurfaceVariant,
+                                    )
+                                }
+                                if (!field?.options.isNullOrEmpty()) {
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        for (opt in field!!.options) {
+                                            val selected = curVal.equals(opt, ignoreCase = true)
+                                            Surface(
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = if (selected) colors.primary else colors.surfaceContainerHigh,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .clickable {
+                                                        envMap = envMap.toMutableMap().apply { put(key, opt) }
+                                                        dirty = true
+                                                    },
+                                            ) {
+                                                Text(
+                                                    text = opt,
+                                                    fontSize = 12.sp,
+                                                    color = if (selected) colors.onPrimary else colors.onSurface,
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    TextField(
+                                        value = curVal,
+                                        onValueChange = { next ->
+                                            envMap = envMap.toMutableMap().apply { put(key, next) }
+                                            dirty = true
+                                        },
+                                        placeholder = { Text(field?.defaultValue?.ifBlank { "输入 $key" } ?: "输入 $key", fontSize = 12.sp) },
+                                        singleLine = true,
+                                        shape = RoundedCornerShape(10.dp),
+                                        colors = TextFieldDefaults.colors(
+                                            focusedContainerColor = colors.surfaceContainerHigh,
+                                            unfocusedContainerColor = colors.surfaceContainerHigh,
+                                            focusedIndicatorColor = Color.Transparent,
+                                            unfocusedIndicatorColor = Color.Transparent,
+                                        ),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             // Console logs
             val logs = lastResult?.logs.orEmpty()

@@ -14,6 +14,7 @@ import android.os.BatteryManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import io.concordsurge.scripting.host.ConcordScriptingHost
+import io.concordsurge.scripting.net.ScriptingHttpClient
 import io.concordsurge.scripting.storage.ScriptFileSandbox
 import io.concordsurge.scripting.storage.ScriptStorageStore
 import kotlinx.serialization.encodeToString
@@ -28,12 +29,6 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
-import java.io.ByteArrayOutputStream
-import java.net.HttpURLConnection
-import java.net.InetSocketAddress
-import java.net.Proxy
-import java.net.URI
-import java.net.URL
 import java.util.Locale
 
 /**
@@ -150,115 +145,33 @@ class ScriptHostDispatcher(
             v.jsonPrimitive.contentOrNull ?: ""
         } ?: emptyMap()
 
-        val selectedProxy = resolveProxy(proxySpec)
-
         return try {
-            executeHttp(urlStr, method, headers, body, effectiveTimeout, selectedProxy)
-        } catch (firstErr: Throwable) {
-            // If proxy == "auto" failed via local Concord proxy, gracefully fall back to direct.
-            if (proxySpec.equals("auto", ignoreCase = true) && selectedProxy != Proxy.NO_PROXY) {
-                try {
-                    executeHttp(urlStr, method, headers, body, effectiveTimeout, Proxy.NO_PROXY)
-                } catch (_: Throwable) {
-                    err(firstErr.message ?: "HTTP request failed")
-                }
-            } else {
-                err(firstErr.message ?: "HTTP request failed")
-            }
-        }
-    }
-
-    private fun resolveProxy(proxySpec: String): Proxy {
-        val trimmed = proxySpec.trim()
-        if (trimmed.equals("direct", ignoreCase = true)) return Proxy.NO_PROXY
-        if (trimmed.equals("auto", ignoreCase = true)) {
-            val snap = concordHost.getSnapshot()
-            if (snap.isRunning && !snap.httpProxyHost.isNullOrBlank() && snap.httpProxyPort > 0) {
-                return Proxy(Proxy.Type.HTTP, InetSocketAddress(snap.httpProxyHost, snap.httpProxyPort))
-            }
-            return Proxy.NO_PROXY
-        }
-        if (trimmed.startsWith("http://", ignoreCase = true)) {
-            val uri = runCatching { URI(trimmed) }.getOrNull()
-            if (uri != null && !uri.host.isNullOrBlank() && uri.port > 0) {
-                return Proxy(Proxy.Type.HTTP, InetSocketAddress(uri.host, uri.port))
-            }
-        }
-        return Proxy.NO_PROXY
-    }
-
-    private fun executeHttp(
-        urlStr: String,
-        method: String,
-        headers: Map<String, String>,
-        body: String?,
-        timeoutMs: Int,
-        proxy: Proxy,
-    ): String {
-        var conn: HttpURLConnection? = null
-        try {
-            val url = URL(urlStr)
-            conn = (url.openConnection(proxy) as HttpURLConnection).apply {
-                requestMethod = method
-                connectTimeout = timeoutMs
-                readTimeout = timeoutMs
-                instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "ConcordSurge-Scripting/1.0")
-                headers.forEach { (k, v) -> setRequestProperty(k, v) }
-                if (body != null && method in setOf("POST", "PUT", "PATCH", "DELETE")) {
-                    doOutput = true
-                    val bytes = body.toByteArray(Charsets.UTF_8)
-                    outputStream.use { it.write(bytes) }
-                }
-            }
-
-            val code = conn.responseCode
-            val statusText = conn.responseMessage ?: ""
-            val stream = if (code in 200..399) conn.inputStream else conn.errorStream
-            val bodyText = if (stream != null && method != "HEAD") {
-                readBoundedUtf8(stream, maxHttpBodyBytes)
-            } else {
-                ""
-            }
-
+            val resp = ScriptingHttpClient.request(
+                url = urlStr,
+                method = method,
+                headers = headers,
+                body = body?.toByteArray(Charsets.UTF_8),
+                proxySpec = proxySpec,
+                host = concordHost,
+                connectTimeoutMs = effectiveTimeout,
+                readTimeoutMs = effectiveTimeout,
+                maxBytes = maxHttpBodyBytes,
+                throwOnNon2xx = false,
+            )
             val respHeaders = buildJsonObject {
-                conn.headerFields?.forEach { (k, values) ->
-                    if (k != null && !values.isNullOrEmpty()) {
-                        put(k, values.joinToString(", "))
-                    }
-                }
+                resp.headers.forEach { (k, v) -> put(k, v) }
             }
-
-            return ok(
+            ok(
                 buildJsonObject {
-                    put("status", code)
-                    put("statusText", statusText)
-                    put("url", conn.url?.toString() ?: urlStr)
+                    put("status", resp.status)
+                    put("statusText", resp.statusText)
+                    put("url", resp.finalUrl)
                     put("headers", respHeaders)
-                    put("body", bodyText)
+                    put("body", resp.bodyText)
                 },
             )
-        } finally {
-            conn?.disconnect()
-        }
-    }
-
-    private fun readBoundedUtf8(input: java.io.InputStream, maxBytes: Int): String {
-        input.use { stream ->
-            val out = ByteArrayOutputStream()
-            val buf = ByteArray(8192)
-            var total = 0
-            while (true) {
-                val read = stream.read(buf)
-                if (read <= 0) break
-                val allowed = minOf(read, maxBytes - total)
-                if (allowed > 0) {
-                    out.write(buf, 0, allowed)
-                    total += allowed
-                }
-                if (total >= maxBytes) break
-            }
-            return out.toString(Charsets.UTF_8.name())
+        } catch (t: Throwable) {
+            err(t.message ?: "HTTP request failed")
         }
     }
 

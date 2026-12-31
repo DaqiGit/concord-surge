@@ -8,6 +8,7 @@ import androidx.compose.material.icons.outlined.AccessTime
 import androidx.compose.material.icons.outlined.Air
 import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.ArrowUpward
+import androidx.compose.material.icons.outlined.AttachMoney
 import androidx.compose.material.icons.outlined.BarChart
 import androidx.compose.material.icons.outlined.BatteryChargingFull
 import androidx.compose.material.icons.outlined.BatteryFull
@@ -20,6 +21,7 @@ import androidx.compose.material.icons.outlined.CloudDone
 import androidx.compose.material.icons.outlined.CloudQueue
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.CreditCard
+import androidx.compose.material.icons.outlined.CurrencyYen
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.DataUsage
 import androidx.compose.material.icons.outlined.Dns
@@ -40,6 +42,7 @@ import androidx.compose.material.icons.outlined.NetworkCheck
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.PauseCircle
 import androidx.compose.material.icons.outlined.Person
+import androidx.compose.material.icons.outlined.Phone
 import androidx.compose.material.icons.outlined.PlayCircle
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.Public
@@ -47,6 +50,7 @@ import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Router
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.SimCard
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material.icons.outlined.Storage
@@ -173,6 +177,14 @@ object SfSymbolMapper {
         "chevron.left.forwardslash.chevron.right" to SfSymbolMapping(Icons.Outlined.Code, "</>", "Code"),
         "icloud.fill" to SfSymbolMapping(Icons.Outlined.CloudDone, "☁", "Cloud"),
         "cloud.sun.fill" to SfSymbolMapping(Icons.Outlined.CloudQueue, "⛅", "Partly Cloudy"),
+        "yensign.circle.fill" to SfSymbolMapping(Icons.Outlined.CurrencyYen, "¥", "Balance"),
+        "yensign.circle" to SfSymbolMapping(Icons.Outlined.CurrencyYen, "¥", "Balance"),
+        "dollarsign.circle.fill" to SfSymbolMapping(Icons.Outlined.AttachMoney, "$", "Amount"),
+        "phone" to SfSymbolMapping(Icons.Outlined.Phone, "☎", "Voice"),
+        "phone.fill" to SfSymbolMapping(Icons.Outlined.Phone, "☎", "Voice"),
+        "simcard" to SfSymbolMapping(Icons.Outlined.SimCard, "▤", "SIM"),
+        "simcard.fill" to SfSymbolMapping(Icons.Outlined.SimCard, "▤", "SIM"),
+        "arrow.triangle.2.circlepath" to SfSymbolMapping(Icons.Outlined.Refresh, "↻", "Sync"),
     )
 
     private val defaultMapping = SfSymbolMapping(Icons.Outlined.Code, "◆", "Icon")

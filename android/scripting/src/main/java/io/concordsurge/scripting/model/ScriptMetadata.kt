@@ -9,6 +9,15 @@ enum class ScriptType(val label: String, val extension: String, val isTsx: Boole
 }
 
 @Serializable
+data class ScriptEnvField(
+    val key: String,
+    val label: String = "",
+    val description: String = "",
+    val defaultValue: String = "",
+    val options: List<String> = emptyList(),
+)
+
+@Serializable
 data class ScriptRunStats(
     val lastRunAtMs: Long = 0L,
     val lastCompileMs: Double = 0.0,
@@ -29,6 +38,8 @@ data class ScriptRecord(
     val builtIn: Boolean = false,
     val sourceUrl: String? = null,
     val defaultParameter: String = "",
+    val envSchema: List<ScriptEnvField> = emptyList(),
+    val envValues: Map<String, String> = emptyMap(),
     val createdAtMs: Long = 0L,
     val updatedAtMs: Long = 0L,
     val stats: ScriptRunStats = ScriptRunStats(),
@@ -39,6 +50,7 @@ data class WidgetInstanceConfig(
     val appWidgetId: Int,
     val scriptId: String,
     val parameter: String = "",
+    val envOverrides: Map<String, String> = emptyMap(),
     val refreshIntervalMinutes: Long = 30L,
     val lastRenderedJson: String? = null,
     val updatedAtMs: Long = 0L,

@@ -63,6 +63,9 @@ data class WidgetColor(
             if (trimmed.startsWith("#")) {
                 return parseHexArgb(trimmed)
             }
+            if (trimmed.startsWith("rgb", ignoreCase = true)) {
+                return parseRgbaArgb(trimmed)
+            }
             return when (trimmed.lowercase()) {
                 "clear", "transparent" -> 0x00000000
                 "label", "primary" -> if (isDark) 0xFFECF1F1.toInt() else 0xFF0F1C1D.toInt()
@@ -104,6 +107,21 @@ data class WidgetColor(
                 }
                 else -> null
             }
+        }
+
+        private val RGBA_REGEX = Regex("""^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$""", RegexOption.IGNORE_CASE)
+
+        fun parseRgbaArgb(raw: String): Int? {
+            val m = RGBA_REGEX.matchEntire(raw.trim()) ?: return null
+            val r = m.groupValues[1].toDoubleOrNull()?.toInt()?.coerceIn(0, 255) ?: return null
+            val g = m.groupValues[2].toDoubleOrNull()?.toInt()?.coerceIn(0, 255) ?: return null
+            val b = m.groupValues[3].toDoubleOrNull()?.toInt()?.coerceIn(0, 255) ?: return null
+            val a = if (m.groupValues[4].isNotEmpty()) {
+                ((m.groupValues[4].toDoubleOrNull() ?: 1.0) * 255.0).toInt().coerceIn(0, 255)
+            } else {
+                255
+            }
+            return (a shl 24) or (r shl 16) or (g shl 8) or b
         }
     }
 }
@@ -176,7 +194,7 @@ data class WidgetFont(
         if (size != null && size > 0f) return size.coerceIn(8f, 64f)
         return when (style?.lowercase()) {
             "largetitle" -> 28f
-            "title" -> 22f
+            "title", "title1" -> 22f
             "title2" -> 20f
             "title3" -> 18f
             "headline" -> 16f
@@ -184,7 +202,7 @@ data class WidgetFont(
             "body" -> 15f
             "callout" -> 14f
             "footnote" -> 12f
-            "caption" -> 12f
+            "caption", "caption1" -> 12f
             "caption2" -> 11f
             else -> 14f
         }

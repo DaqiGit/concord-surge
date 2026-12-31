@@ -32,6 +32,7 @@ class ScriptExecutionEngine(
         scriptId: String,
         parameter: String? = null,
         family: WidgetFamily = WidgetFamily.MEDIUM,
+        envOverrides: Map<String, String> = emptyMap(),
         maxMemoryBytes: Long = DEFAULT_MAX_MEMORY_BYTES,
         timeoutMs: Long = DEFAULT_TIMEOUT_MS,
     ): ScriptExecutionResult = withContext(Dispatchers.IO) {
@@ -42,12 +43,20 @@ class ScriptExecutionEngine(
             )
         val source = repository.readSource(scriptId)
         val effectiveParam = parameter ?: record.defaultParameter
+        val mergedEnv = linkedMapOf<String, String>().apply {
+            record.envSchema.forEach { field ->
+                if (field.defaultValue.isNotEmpty()) put(field.key, field.defaultValue)
+            }
+            putAll(record.envValues)
+            envOverrides.forEach { (k, v) -> if (v.isNotEmpty() || !containsKey(k)) put(k, v) }
+        }
         runSource(
             scriptId = record.id,
             scriptName = record.name,
             source = source,
             type = record.type,
             parameter = effectiveParam,
+            env = mergedEnv,
             family = family,
             maxMemoryBytes = maxMemoryBytes,
             timeoutMs = timeoutMs,
@@ -61,6 +70,7 @@ class ScriptExecutionEngine(
         source: String,
         type: ScriptType,
         parameter: String = "",
+        env: Map<String, String> = emptyMap(),
         family: WidgetFamily = WidgetFamily.MEDIUM,
         maxMemoryBytes: Long = DEFAULT_MAX_MEMORY_BYTES,
         timeoutMs: Long = DEFAULT_TIMEOUT_MS,
@@ -108,6 +118,12 @@ class ScriptExecutionEngine(
             put("scriptName", scriptName)
             put("scriptDirectory", sandbox.sandboxRoot.absolutePath)
             put("parameter", parameter)
+            put(
+                "env",
+                buildJsonObject {
+                    env.forEach { (k, v) -> put(k, v) }
+                },
+            )
             put("family", family.wireName)
             put(
                 "displaySize",

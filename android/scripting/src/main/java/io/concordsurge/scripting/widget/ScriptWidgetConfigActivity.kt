@@ -84,14 +84,16 @@ class ScriptWidgetConfigActivity : ComponentActivity() {
                     scripts = scripts,
                     initialScriptId = existing?.scriptId ?: scripts.firstOrNull()?.id.orEmpty(),
                     initialParameter = existing?.parameter ?: "",
+                    initialEnvOverrides = existing?.envOverrides ?: emptyMap(),
                     initialIntervalMinutes = existing?.refreshIntervalMinutes ?: 30L,
-                    onConfirm = { scriptId, param, interval ->
+                    onConfirm = { scriptId, param, envOverrides, interval ->
                         ScriptWidgetProvider.bindAndScheduleWidget(
                             context = this@ScriptWidgetConfigActivity,
                             appWidgetId = appWidgetId,
                             scriptId = scriptId,
                             parameter = param,
                             intervalMinutes = interval,
+                            envOverrides = envOverrides,
                         )
                         val resultIntent = Intent().putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId)
                         setResult(Activity.RESULT_OK, resultIntent)
@@ -110,13 +112,16 @@ private fun WidgetConfigScreen(
     scripts: List<ScriptRecord>,
     initialScriptId: String,
     initialParameter: String,
+    initialEnvOverrides: Map<String, String>,
     initialIntervalMinutes: Long,
-    onConfirm: (scriptId: String, parameter: String, intervalMinutes: Long) -> Unit,
+    onConfirm: (scriptId: String, parameter: String, envOverrides: Map<String, String>, intervalMinutes: Long) -> Unit,
     onCancel: () -> Unit,
 ) {
     var selectedId by remember { mutableStateOf(initialScriptId) }
     var parameter by remember { mutableStateOf(initialParameter) }
+    var envOverrides by remember { mutableStateOf(initialEnvOverrides) }
     var intervalMinutes by remember { mutableLongStateOf(initialIntervalMinutes) }
+    val selectedScript = remember(scripts, selectedId) { scripts.firstOrNull { it.id == selectedId } }
 
     val colors = MaterialTheme.colorScheme
 
@@ -224,6 +229,42 @@ private fun WidgetConfigScreen(
                 )
             }
 
+            if (selectedScript != null && (selectedScript.envSchema.isNotEmpty() || selectedScript.envValues.isNotEmpty())) {
+                item {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "模块环境变量（可选覆盖 ctx.env）",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.onSurfaceVariant,
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    val schemaKeys = selectedScript.envSchema.map { it.key }
+                    val keys = (schemaKeys + selectedScript.envValues.keys).distinct()
+                    val schemaMap = selectedScript.envSchema.associateBy { it.key }
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (k in keys) {
+                            val field = schemaMap[k]
+                            val currentVal = envOverrides[k] ?: selectedScript.envValues[k] ?: field?.defaultValue.orEmpty()
+                            TextField(
+                                value = currentVal,
+                                onValueChange = { v -> envOverrides = envOverrides.toMutableMap().apply { put(k, v) } },
+                                label = { Text(field?.label?.takeIf { it.isNotBlank() } ?: k, fontSize = 12.sp) },
+                                singleLine = true,
+                                shape = RoundedCornerShape(12.dp),
+                                colors = TextFieldDefaults.colors(
+                                    focusedContainerColor = colors.surfaceContainerHigh,
+                                    unfocusedContainerColor = colors.surfaceContainerHigh,
+                                    focusedIndicatorColor = Color.Transparent,
+                                    unfocusedIndicatorColor = Color.Transparent,
+                                ),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
+                }
+            }
+
             item {
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
@@ -283,7 +324,7 @@ private fun WidgetConfigScreen(
                 Text("取消")
             }
             Button(
-                onClick = { if (selectedId.isNotBlank()) onConfirm(selectedId, parameter.trim(), intervalMinutes) },
+                onClick = { if (selectedId.isNotBlank()) onConfirm(selectedId, parameter.trim(), envOverrides, intervalMinutes) },
                 enabled = selectedId.isNotBlank(),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = colors.primary,
