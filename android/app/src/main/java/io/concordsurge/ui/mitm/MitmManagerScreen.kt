@@ -6,16 +6,6 @@ import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -46,20 +36,19 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.outlined.AddCircle
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.GppBad
+import androidx.compose.material.icons.outlined.GppMaybe
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.RemoveCircle
 import androidx.compose.material.icons.outlined.SearchOff
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.rounded.AddCircle
+import androidx.compose.material.icons.outlined.Verified
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.GppBad
-import androidx.compose.material.icons.rounded.GppMaybe
-import androidx.compose.material.icons.rounded.RemoveCircle
-import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -76,19 +65,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.concordsurge.shared.model.MitmTrustStatus
 import io.concordsurge.ui.ChipRow
-import io.concordsurge.ui.ConcordChip
 import io.concordsurge.ui.ConfirmDialog
 import io.concordsurge.ui.DiscardChangesDialog
 import io.concordsurge.ui.EmptyState
@@ -97,7 +83,6 @@ import io.concordsurge.ui.ListBottomPadding
 import io.concordsurge.ui.MainUiState
 import io.concordsurge.ui.MemoryUsage
 import io.concordsurge.ui.MonoText
-import io.concordsurge.ui.SearchField
 import io.concordsurge.ui.SurgeCircleButton
 import io.concordsurge.ui.SurgeFilterPill
 import io.concordsurge.ui.SurgeGroupedRow
@@ -111,10 +96,12 @@ import io.concordsurge.ui.ThinDivider
 import io.concordsurge.ui.UsageBar
 import io.concordsurge.ui.YamlErrorBanner
 import io.concordsurge.ui.requests.MitmExchangeRowCard
+import io.concordsurge.ui.surgeHeaderScrim
 import io.concordsurge.ui.theme.ConcordShapes
 import io.concordsurge.ui.theme.LockSlash
 import io.concordsurge.ui.theme.SurgeMotion
 import io.concordsurge.ui.theme.extraColors
+import io.concordsurge.ui.theme.surgeFloat
 import java.security.cert.CertificateFactory
 import java.security.interfaces.ECPublicKey
 import java.security.interfaces.RSAPublicKey
@@ -388,13 +375,12 @@ private fun MitmConfigPage(
                             Text(
                                 text = host,
                                 style = MaterialTheme.typography.bodyMedium,
-                                fontFamily = FontFamily.Monospace,
                                 color = if (host.startsWith("-")) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.weight(1f),
                             )
                             IconButton(onClick = { hostDrafts.remove(host) }, enabled = editable) {
                                 Icon(
-                                    Icons.Rounded.RemoveCircle,
+                                    Icons.Outlined.RemoveCircle,
                                     contentDescription = "删除 $host",
                                     tint = MaterialTheme.colorScheme.error,
                                     modifier = Modifier.size(20.dp),
@@ -440,9 +426,9 @@ private fun MitmConfigPage(
                         )
                         IconButton(onClick = ::addTypedHost, enabled = editable && newHostInput.isNotBlank()) {
                             Icon(
-                                Icons.Rounded.AddCircle,
+                                Icons.Outlined.AddCircle,
                                 contentDescription = "添加",
-                                tint = MaterialTheme.extraColors.switchOn.copy(alpha = if (newHostInput.isBlank()) 0.4f else 1f),
+                                tint = MaterialTheme.colorScheme.primary.copy(alpha = if (newHostInput.isBlank()) 0.4f else 1f),
                                 modifier = Modifier.size(22.dp),
                             )
                         }
@@ -452,11 +438,10 @@ private fun MitmConfigPage(
         }
 
         // The list fades out below the two buttons instead of running into them.
-        val canvas = MaterialTheme.colorScheme.background
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(Brush.verticalGradient(0f to canvas, 0.72f to canvas.copy(alpha = 0.94f), 1f to canvas.copy(alpha = 0f)))
+                .surgeHeaderScrim()
                 .statusBarsPadding()
                 .padding(horizontal = 13.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -518,10 +503,10 @@ private fun ExpandIcon(expanded: Boolean) = Icon(
 private fun MitmHero(trust: MitmTrustStatus) {
     var details by rememberSaveable { mutableStateOf(false) }
     Surface(
-        shape = ConcordShapes.hero,
+        shape = ConcordShapes.card,
         color = MaterialTheme.colorScheme.surfaceContainer,
         contentColor = MaterialTheme.colorScheme.onSurface,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().surgeFloat(ConcordShapes.card),
     ) {
         Column {
             Column(Modifier.padding(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 14.dp)) {
@@ -531,7 +516,7 @@ private fun MitmHero(trust: MitmTrustStatus) {
                     shape = ConcordShapes.tile,
                 )
                 Spacer(Modifier.height(12.dp))
-                Text("MitM", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                Text("MitM", style = MaterialTheme.typography.titleLarge)
                 Spacer(Modifier.height(2.dp))
                 Text(
                     text = "用系统信任的 CA 证书解密 HTTPS 流量，以查看和重写其中的请求。",
@@ -549,9 +534,9 @@ private fun MitmHero(trust: MitmTrustStatus) {
             ) {
                 Icon(
                     imageVector = when {
-                        !trust.caExists -> Icons.Rounded.GppBad
-                        trust.trusted -> Icons.Rounded.Verified
-                        else -> Icons.Rounded.GppMaybe
+                        !trust.caExists -> Icons.Outlined.GppBad
+                        trust.trusted -> Icons.Outlined.Verified
+                        else -> Icons.Outlined.GppMaybe
                     },
                     contentDescription = null,
                     tint = when {
@@ -637,7 +622,7 @@ private fun MitmGlobalCaptureSubTab(
         // Method + Status + Kind filter chips
         ChipRow(Modifier.padding(top = 2.dp)) {
             statuses.forEach { st ->
-                SurgeFilterPill(st, state.mitmSearchStatus == st) {
+                SurgeFilterPill(if (st == "failed") "失败" else st, state.mitmSearchStatus == st) {
                     val next = if (state.mitmSearchStatus == st) null else st
                     onSearch(state.mitmSearchText, state.mitmSearchMethod, next, state.mitmSearchKind, null)
                 }
@@ -682,7 +667,11 @@ private fun MitmGlobalCaptureSubTab(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 items(state.mitmGlobalExchanges, key = { it.id }) { ex ->
-                    MitmExchangeRowCard(exchange = ex, onClick = { onOpenExchange(ex.id) })
+                    MitmExchangeRowCard(
+                        exchange = ex,
+                        onClick = { onOpenExchange(ex.id) },
+                        container = MaterialTheme.colorScheme.surfaceContainer,
+                    )
                 }
                 val nextCursor = state.mitmQueryPage.nextBefore
                 if (nextCursor != null) {
@@ -782,7 +771,6 @@ private fun BudgetUsageBar(
             Text(
                 text = "${Formatters.formatBytes(used)} / ${Formatters.formatBytes(limit)}",
                 style = MaterialTheme.typography.labelSmall,
-                fontFamily = FontFamily.Monospace,
             )
         }
         Spacer(Modifier.height(4.dp))

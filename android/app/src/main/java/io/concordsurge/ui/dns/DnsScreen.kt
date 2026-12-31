@@ -50,7 +50,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -85,13 +84,11 @@ import io.concordsurge.ui.SurgePillSegments
 import io.concordsurge.ui.SurgeSearchBar
 import io.concordsurge.ui.SurgeTabPage
 import io.concordsurge.ui.SurgeTextField
-import io.concordsurge.ui.SurgeTints
 import io.concordsurge.ui.rememberNewestFirstListState
 import io.concordsurge.ui.rules.QuickAddRuleSheet
 import io.concordsurge.ui.rules.QuickRuleTargetContext
 import io.concordsurge.ui.rules.firstProfileProxyGroup
 import io.concordsurge.ui.surgeGroupedRow
-import io.concordsurge.ui.theme.extraColors
 
 private enum class DnsSection(val label: String) {
     CONFIG("DNS 设置"),
@@ -365,12 +362,6 @@ private fun CompactDnsRow(
     rec: DnsRecord,
     onClick: () -> Unit,
 ) {
-    val qtypeColor = when (rec.qtype.uppercase()) {
-        "A" -> MaterialTheme.colorScheme.primary
-        "AAAA" -> MaterialTheme.extraColors.indigo
-        "HTTPS", "SVCB" -> MaterialTheme.colorScheme.secondary
-        else -> MaterialTheme.colorScheme.tertiary
-    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -381,7 +372,7 @@ private fun CompactDnsRow(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            MiniTag(text = rec.qtype.uppercase(), color = qtypeColor)
+            MiniTag(text = rec.qtype.uppercase(), color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.width(6.dp))
             Text(
                 text = rec.domain,
@@ -393,14 +384,13 @@ private fun CompactDnsRow(
             )
             if (rec.cached) {
                 Spacer(Modifier.width(6.dp))
-                MiniTag(text = "CACHE", color = MaterialTheme.colorScheme.secondary)
+                MiniTag(text = "缓存", color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Spacer(Modifier.width(6.dp))
             Text(
                 text = "${rec.delayMs} ms",
                 style = MaterialTheme.typography.labelSmall,
-                fontFamily = FontFamily.Monospace,
-                color = if (rec.isFailed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                color = if (rec.isFailed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
         Spacer(Modifier.height(4.dp))
@@ -413,7 +403,6 @@ private fun CompactDnsRow(
                     rec.answers.joinToString(", ").ifBlank { rec.rcode.ifBlank { "NOANSWER" } }
                 },
                 style = MaterialTheme.typography.bodySmall,
-                fontFamily = FontFamily.Monospace,
                 color = if (rec.isFailed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -423,7 +412,6 @@ private fun CompactDnsRow(
             Text(
                 text = Formatters.formatClock(rec.timeMs),
                 style = MaterialTheme.typography.labelSmall,
-                fontFamily = FontFamily.Monospace,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
@@ -492,7 +480,6 @@ private fun DnsRecordDetailDialog(
                 SurgePillButton("探测 TTL", onProbe, icon = Icons.Outlined.TravelExplore)
                 SurgePillButton(
                     text = "直连",
-                    tint = MaterialTheme.colorScheme.secondary,
                     onClick = { onAddQuickRule("DOMAIN,${rec.domain},DIRECT") },
                 )
                 if (firstProxyGroup != null) {
@@ -588,8 +575,7 @@ fun DnsProbeDialog(
                     Text(
                         text = "RCode: ${Formatters.rcodeLabel(res.rcode)} (${res.rcode}) · Flags: ${flags.ifBlank { "—" }}",
                         style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.primary,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     ProbeRecordSection("Answers", res.answers)
                     ProbeRecordSection("Authorities", res.authorities)
@@ -612,7 +598,6 @@ private fun ProbeRecordSection(title: String, records: List<DnsProbeRecord>) {
         Text(
             text = "${Formatters.rtypeLabel(r.rtype)}  TTL=${r.ttl}s  ${r.data}",
             style = MaterialTheme.typography.bodySmall,
-            fontFamily = FontFamily.Monospace,
         )
     }
 }

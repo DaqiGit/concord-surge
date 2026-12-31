@@ -2,12 +2,7 @@ package io.concordsurge.ui
 
 import android.os.Build
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -38,6 +33,7 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -55,9 +51,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Cancel
-import androidx.compose.material.icons.outlined.Clear
-import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -71,14 +64,12 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -86,7 +77,6 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -94,28 +84,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.TileMode
-import androidx.compose.ui.graphics.drawscope.translate
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.layer.GraphicsLayer
-import androidx.compose.ui.graphics.layer.drawLayer
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
@@ -129,23 +104,26 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
 import io.concordsurge.shared.model.SubscriptionUsage
 import io.concordsurge.ui.theme.ConcordShapes
+import io.concordsurge.ui.theme.SurgeElevation
 import io.concordsurge.ui.theme.SurgeHaptics.tick
 import io.concordsurge.ui.theme.SurgeInteraction
 import io.concordsurge.ui.theme.SurgeMotion
 import io.concordsurge.ui.theme.SurgeAlpha
 import io.concordsurge.ui.theme.SurgeIcon
 import io.concordsurge.ui.theme.SurgeRadius
+import io.concordsurge.ui.theme.SurgeSans
+import io.concordsurge.ui.theme.SurgeStroke
 import io.concordsurge.ui.theme.extraColors
+import io.concordsurge.ui.theme.surgeFloat
 import io.concordsurge.ui.theme.surgePressScale
 
 /** Room the floating tab bar needs below the last item of a tab, without the system's own bar. */
-val SurgeBottomBarPadding = 100.dp
+val SurgeBottomBarPadding = 104.dp
 
 /** Set by the shell of the tabs, whose pages scroll on behind the floating bar. */
 val LocalListBottomPadding = staticCompositionLocalOf { 28.dp }
@@ -154,48 +132,12 @@ val LocalListBottomPadding = staticCompositionLocalOf { 28.dp }
 val ListBottomPadding: Dp
     @Composable @ReadOnlyComposable get() = LocalListBottomPadding.current
 
-/** Tactile Apple-style scale feedback on pointer-down (delegates to [surgePressScale]). */
+/** Scale feedback on pointer-down (delegates to [surgePressScale]). */
 @Composable
 fun Modifier.pressScale(
     interactionSource: MutableInteractionSource,
     pressedScale: Float = SurgeInteraction.ScaleCard,
 ): Modifier = surgePressScale(interactionSource, pressedScale)
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun DetailTopBar(
-    title: String,
-    onBack: () -> Unit,
-    subtitle: String? = null,
-    actions: @Composable RowScope.() -> Unit = {},
-) {
-    TopAppBar(
-        title = {
-            Column {
-                Text(title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (subtitle != null) {
-                    Text(
-                        text = subtitle,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-        },
-        navigationIcon = {
-            SurgeCircleButton(
-                icon = Icons.Rounded.ChevronLeft,
-                contentDescription = "返回",
-                onClick = onBack,
-                iconSize = 24.dp,
-                modifier = Modifier.padding(start = 8.dp, end = 4.dp),
-            )
-        },
-        actions = actions,
-    )
-}
 
 // ---- Cards ----
 
@@ -213,9 +155,9 @@ fun ConcordCard(
             containerColor = MaterialTheme.colorScheme.surfaceContainer,
             contentColor = MaterialTheme.colorScheme.onSurface,
         ),
-        border = accent?.let { BorderStroke(1.5.dp, it) } ?: surgeCardRim(),
-        // Clipped first, so that the ripple keeps to the corners.
-        modifier = modifier.fillMaxWidth().clip(ConcordShapes.card)
+        border = accent?.let { BorderStroke(SurgeStroke.data, it) },
+        // Clipped first, so that the ripple keeps to the corners; the shadow goes before the clip.
+        modifier = modifier.fillMaxWidth().surgeFloat(ConcordShapes.card).clip(ConcordShapes.card)
             .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
         content = content,
     )
@@ -226,10 +168,9 @@ fun ConcordCard(
 fun SectionTitle(text: String, modifier: Modifier = Modifier) {
     Text(
         text = text,
-        fontSize = 15.sp,
-        fontWeight = FontWeight.Medium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = modifier.padding(start = 16.dp, bottom = 8.dp),
+        style = MaterialTheme.typography.titleSmall,
+        color = MaterialTheme.colorScheme.onSurface,
+        modifier = modifier.padding(start = 4.dp, bottom = 10.dp),
     )
 }
 
@@ -267,109 +208,23 @@ fun MiniTag(text: String, color: Color, modifier: Modifier = Modifier) {
             color = color,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
         )
     }
 }
 
 // ---- Choices ----
 
-@Composable
-fun OptionRow(
-    title: String,
-    summary: String,
-    selected: Boolean,
-    enabled: Boolean,
-    trailing: String? = null,
-    onClick: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .selectable(selected = selected, enabled = enabled, role = Role.RadioButton) { if (!selected) onClick() }
-            .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        RadioButton(selected = selected, onClick = null, enabled = enabled)
-        Spacer(Modifier.width(14.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge)
-            Text(
-                text = summary,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        if (trailing != null) {
-            Spacer(Modifier.width(12.dp))
-            Text(
-                text = trailing,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-    }
-}
-
-/** A switch between a few choices of equal weight. */
-@Composable
-fun <T> SegmentedControl(
-    options: List<T>,
-    selected: T?,
-    label: (T) -> String,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-    onSelect: (T) -> Unit,
-) {
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(ConcordShapes.chip)
-            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-            .padding(3.dp),
-        horizontalArrangement = Arrangement.spacedBy(3.dp),
-    ) {
-        options.forEach { option ->
-            val chosen = option == selected
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .weight(1f)
-                    .height(42.dp)
-                    .clip(ConcordShapes.chip)
-                    .background(if (chosen) MaterialTheme.extraColors.segmentThumb else Color.Transparent)
-                    .selectable(selected = chosen, enabled = enabled, role = Role.RadioButton) {
-                        if (!chosen) onSelect(option)
-                    }
-                    .padding(horizontal = 4.dp),
-            ) {
-                Text(
-                    text = label(option),
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Medium,
-                    color = when {
-                        !enabled -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.48f)
-                        chosen -> MaterialTheme.colorScheme.onSurface
-                        else -> MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-    }
-}
-
 /** Narrower than Material's chip, so that a whole filter row fits on a phone. */
 @Composable
 fun ConcordChip(text: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val bg by animateColorAsState(
-        if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+        if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
         label = "chipBg",
     )
     val fg by animateColorAsState(
-        if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+        if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
         label = "chipFg",
     )
     Box(
@@ -391,17 +246,11 @@ fun ConcordChip(text: String, selected: Boolean, modifier: Modifier = Modifier, 
             shape = ConcordShapes.chip,
             color = bg,
             contentColor = fg,
-            border = if (selected) {
-                BorderStroke(0.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.48f))
-            } else {
-                null
-            },
         ) {
             Box(Modifier.height(32.dp).padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
                 Text(
                     text = text,
                     style = MaterialTheme.typography.labelMedium,
-                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                     maxLines = 1,
                 )
             }
@@ -420,65 +269,6 @@ fun ChipRow(modifier: Modifier = Modifier, content: @Composable RowScope.() -> U
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
         content = content,
-    )
-}
-
-// ---- Search ----
-
-@Composable
-fun SearchField(query: String, placeholder: String, modifier: Modifier = Modifier, onChange: (String) -> Unit) {
-    val style = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface)
-    BasicTextField(
-        value = query,
-        onValueChange = onChange,
-        singleLine = true,
-        textStyle = style,
-        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-        modifier = modifier.fillMaxWidth(),
-        decorationBox = { field ->
-            Surface(
-                shape = ConcordShapes.tile,
-                color = MaterialTheme.colorScheme.surfaceContainer,
-                contentColor = MaterialTheme.colorScheme.onSurface,
-            ) {
-                Row(
-                    modifier = Modifier.height(46.dp).padding(start = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(
-                        Icons.Outlined.Search,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                        if (query.isEmpty()) {
-                            Text(
-                                text = placeholder,
-                                style = style,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        field()
-                    }
-                    if (query.isEmpty()) {
-                        Spacer(Modifier.width(12.dp))
-                    } else {
-                        IconButton(onClick = { onChange("") }) {
-                            Icon(
-                                Icons.Outlined.Clear,
-                                contentDescription = "清除搜索",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        }
-                    }
-                }
-            }
-        },
     )
 }
 
@@ -556,14 +346,14 @@ fun EmptyState(
 /** A plain bar: Material's own draws a dot at the far end even at 0 %. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun UsageBar(fraction: Float, modifier: Modifier = Modifier, color: Color = MaterialTheme.colorScheme.primary) {
+fun UsageBar(fraction: Float, modifier: Modifier = Modifier, color: Color = MaterialTheme.colorScheme.secondary) {
     LinearProgressIndicator(
         progress = { fraction.coerceIn(0f, 1f) },
         color = color,
         trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
         gapSize = 0.dp,
         drawStopIndicator = {},
-        modifier = modifier.fillMaxWidth().height(5.dp).clip(ConcordShapes.tag),
+        modifier = modifier.fillMaxWidth().height(4.dp).clip(ConcordShapes.chip),
     )
 }
 
@@ -580,7 +370,7 @@ fun SubscriptionUsageView(usage: SubscriptionUsage, modifier: Modifier = Modifie
                 color = when {
                     fraction >= 0.95f -> MaterialTheme.colorScheme.error
                     fraction >= 0.8f -> MaterialTheme.colorScheme.tertiary
-                    else -> MaterialTheme.colorScheme.primary
+                    else -> MaterialTheme.colorScheme.secondary
                 },
             )
         }
@@ -593,12 +383,12 @@ fun SubscriptionUsageView(usage: SubscriptionUsage, modifier: Modifier = Modifie
     }
 }
 
+/** An address, a host or another value to be read digit by digit: tabular figures in the app's face. */
 @Composable
 fun MonoText(text: String, modifier: Modifier = Modifier, color: Color = LocalContentColor.current, maxLines: Int = Int.MAX_VALUE) {
     Text(
         text = text,
         style = MaterialTheme.typography.bodySmall,
-        fontFamily = FontFamily.Monospace,
         color = color,
         maxLines = maxLines,
         overflow = TextOverflow.Ellipsis,
@@ -640,7 +430,7 @@ private fun InlineMessage() {
     }
 }
 
-/** Clean iOS inset-filled text field for dialogs & forms (replaces boxy Material OutlinedTextField). */
+/** The text field of dialogs and forms. */
 @Composable
 fun SurgeTextField(
     value: String,
@@ -668,7 +458,7 @@ fun SurgeTextField(
         label = "fieldBorder",
     )
     val textStyle = (if (monospace) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium).copy(
-        fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
+        fontFamily = if (monospace) FontFamily.Monospace else SurgeSans,
         color = MaterialTheme.colorScheme.onSurface,
     )
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -699,7 +489,7 @@ fun SurgeTextField(
                         .heightIn(min = if (singleLine) 44.dp else 96.dp)
                         .clip(ConcordShapes.tile)
                         .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                        .border(BorderStroke(if (focused || isError) 1.25.dp else 0.75.dp, borderColor), ConcordShapes.tile)
+                        .border(BorderStroke(if (focused || isError) SurgeStroke.data else SurgeStroke.hairline, borderColor), ConcordShapes.tile)
                         .padding(
                             start = 13.dp,
                             end = if (singleLine && value.isNotEmpty()) 4.dp else 13.dp,
@@ -761,11 +551,11 @@ fun ConcordDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(dismissOnClickOutside = dismissOnClickOutside),
-        shape = RoundedCornerShape(26.dp),
+        shape = ConcordShapes.sheet,
         containerColor = MaterialTheme.colorScheme.surfaceContainer,
         titleContentColor = MaterialTheme.colorScheme.onSurface,
         textContentColor = MaterialTheme.colorScheme.onSurface,
-        title = { Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold) },
+        title = { Text(title, style = MaterialTheme.typography.titleLarge) },
         text = {
             Column {
                 Column(
@@ -819,6 +609,11 @@ fun DiscardChangesDialog(onDismiss: () -> Unit, onDiscard: () -> Unit) = Confirm
     onConfirm = onDiscard,
 )
 
+/**
+ * [bottomPadding] is the space below the content. A sheet whose content scrolls passes 0 and puts the
+ * same space inside its scroll, where the shadow of its last card can use it instead of being cut flat
+ * at the scroll's edge.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ConcordSheet(
@@ -826,26 +621,29 @@ fun ConcordSheet(
     onDismiss: () -> Unit,
     skipPartiallyExpanded: Boolean = false,
     leading: (@Composable () -> Unit)? = null,
+    bottomPadding: Dp = 24.dp,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = skipPartiallyExpanded)
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        // A long sheet stops below the clock instead of sliding under it.
+        modifier = Modifier.statusBarsPadding(),
         sheetState = sheetState,
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        shape = RoundedCornerShape(topStart = SurgeRadius.sheet, topEnd = SurgeRadius.sheet),
         containerColor = MaterialTheme.extraColors.sheetBackground,
         dragHandle = {
             Box(
                 modifier = Modifier
                     .padding(top = 10.dp, bottom = 6.dp)
-                    .size(width = 38.dp, height = 4.5.dp)
+                    .size(width = 32.dp, height = 4.dp)
                     .clip(CircleShape)
                     .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.48f)),
             )
         },
     ) {
         SheetSystemBars()
-        Column(modifier = Modifier.padding(bottom = 24.dp)) {
+        Column(modifier = Modifier.padding(bottom = bottomPadding)) {
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -857,7 +655,6 @@ fun ConcordSheet(
                 Text(
                     text = title,
                     style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -873,10 +670,10 @@ fun ConcordSheet(
 fun ConcordMenu(expanded: Boolean, onDismissRequest: () -> Unit, content: @Composable ColumnScope.() -> Unit) = DropdownMenu(
     expanded = expanded,
     onDismissRequest = onDismissRequest,
-    shape = RoundedCornerShape(20.dp),
-    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+    shape = ConcordShapes.compact,
+    // It floats like the dock, so it is made of the same tone.
+    containerColor = MaterialTheme.extraColors.dock,
     shadowElevation = 12.dp,
-    border = BorderStroke(0.5.dp, MaterialTheme.extraColors.cardBorder),
     content = content,
 )
 
@@ -917,10 +714,10 @@ fun SheetRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 3.dp)
+            .padding(horizontal = 16.dp, vertical = 4.dp)
+            .surgeFloat(ConcordShapes.compact)
             .clip(ConcordShapes.compact)
             .background(MaterialTheme.colorScheme.surfaceContainer)
-            .border(surgeCardRim(), ConcordShapes.compact)
             .clickable(onClick = onClick)
             .heightIn(min = if (useContainer) 64.dp else 52.dp)
             .padding(horizontal = 14.dp, vertical = 12.dp),
@@ -949,29 +746,28 @@ fun SheetRow(
             Icon(
                 Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.outline.copy(alpha = SurgeAlpha.Disabled),
-                modifier = Modifier.size(16.dp),
+                tint = MaterialTheme.colorScheme.outline,
+                modifier = Modifier.size(18.dp),
             )
         }
     }
 }
 
-// ---- Surge style: large titles, grouped lists and glass ----
+// ---- Large titles, grouped lists and the dock ----
 
-/** The title of a tab, with generous iOS 26 top breathing room. */
+/** The title of a tab. */
 @Composable
 fun SurgeLargeHeader(title: String, modifier: Modifier = Modifier, actions: @Composable RowScope.() -> Unit = {}) {
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = 72.dp)
-            .padding(start = 20.dp, end = 16.dp, top = 20.dp, bottom = 10.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+            .heightIn(min = 64.dp)
+            .padding(start = 20.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             text = title,
-            style = MaterialTheme.typography.displaySmall,
+            style = MaterialTheme.typography.headlineMedium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f).semantics { heading() },
@@ -980,14 +776,10 @@ fun SurgeLargeHeader(title: String, modifier: Modifier = Modifier, actions: @Com
     }
 }
 
-@Composable
-private fun glassFill(): Brush = MaterialTheme.extraColors.run { Brush.verticalGradient(listOf(glassTop, glassBottom)) }
-
-@Composable
-private fun glassEdge(): BorderStroke =
-    MaterialTheme.extraColors.run { BorderStroke(0.5.dp, Brush.verticalGradient(listOf(glassEdgeTop, glassEdgeBottom))) }
-
-/** A crisp iOS nav-bar circular button (36 dp visual circle inside a 44 dp touch target). */
+/**
+ * An icon button. Plain by default: a glyph in a 48 dp target that shows its circle only while
+ * pressed. [isPrimary] fills the circle with ink for the one action that completes a page.
+ */
 @Composable
 fun SurgeCircleButton(
     icon: ImageVector,
@@ -996,33 +788,35 @@ fun SurgeCircleButton(
     modifier: Modifier = Modifier,
     isPrimary: Boolean = false,
     enabled: Boolean = true,
-    iconSize: Dp = 19.dp,
-    tint: Color = if (isPrimary) Color.White else MaterialTheme.colorScheme.onSurface,
+    iconSize: Dp = 23.dp,
+    tint: Color = if (isPrimary) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
 ) {
     val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val ink = MaterialTheme.colorScheme.primary
+    val fill by animateColorAsState(
+        when {
+            isPrimary -> ink
+            pressed -> ink.copy(alpha = SurgeAlpha.Tint)
+            else -> ink.copy(alpha = 0f)
+        },
+        label = "circleFill",
+    )
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
-            .minimumInteractiveComponentSize()
-            .pressScale(interaction, pressedScale = 0.90f)
-            .size(36.dp)
+            .size(48.dp)
+            .pressScale(interaction, pressedScale = SurgeInteraction.ScaleIcon)
             .alpha(if (enabled) 1f else SurgeAlpha.Disabled)
-            .clip(CircleShape)
-            .then(
-                if (isPrimary) {
-                    // Solid primaryFill, no sheen or bright rim: white glyph stays ≥ 4.5:1.
-                    Modifier.background(MaterialTheme.extraColors.primaryFill)
-                } else {
-                    Modifier.background(glassFill()).border(glassEdge(), CircleShape)
-                },
-            )
             .clickable(
                 enabled = enabled,
                 interactionSource = interaction,
                 indication = null,
                 role = Role.Button,
                 onClick = onClick,
-            ),
+            )
+            .padding(4.dp)
+            .background(fill, CircleShape),
     ) {
         Icon(
             icon,
@@ -1049,14 +843,14 @@ fun SurgeInsetGroup(
                 text = footer,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp),
+                modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 10.dp),
             )
         }
     }
 }
 
 /**
- * Neutral 34 dp / 10 dp container for **entity** icons (modules, profiles, devices) and two-line
+ * Neutral 34 dp container for **entity** icons (modules, profiles, devices) and two-line
  * creation choices only (`surfaceContainerHigh` + onSurface 72% glyph). Plain rows and card headers
  * use a bare [SurgeRowGlyph]. An explicit semantic status [color] renders a 12% tinted container.
  */
@@ -1070,15 +864,13 @@ fun SurgeIconTile(
 ) {
     val hasSemanticTint = color != Color.Unspecified
     val bg = if (hasSemanticTint) color.copy(alpha = SurgeAlpha.Tint) else MaterialTheme.colorScheme.surfaceContainerHigh
-    val rim = if (hasSemanticTint) color.copy(alpha = SurgeAlpha.Track) else MaterialTheme.extraColors.cardBorder
     val glyphTint = if (hasSemanticTint) color else MaterialTheme.colorScheme.onSurface.copy(alpha = SurgeAlpha.Secondary)
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
             .size(size)
             .clip(shape)
-            .background(bg)
-            .border(BorderStroke(0.5.dp, rim), shape),
+            .background(bg),
     ) {
         Icon(icon, contentDescription = null, tint = glyphTint, modifier = Modifier.size(size * 0.56f))
     }
@@ -1157,8 +949,8 @@ fun SurgeGroupedRow(
                 Icon(
                     Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.outline.copy(alpha = 0.48f),
-                    modifier = Modifier.size(16.dp),
+                    tint = MaterialTheme.colorScheme.outline,
+                    modifier = Modifier.size(18.dp),
                 )
             }
         }
@@ -1179,13 +971,14 @@ fun SurgeSwitch(
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val track by animateColorAsState(if (checked) colors.switchOn else colors.switchOff, label = "track")
+    val thumb by animateColorAsState(if (checked) colors.switchThumbOn else colors.switchThumbOff, label = "thumb")
     val thumbWidth by animateDpAsState(
-        targetValue = if (pressed && enabled) 31.dp else 27.dp,
+        targetValue = if (pressed && enabled) 26.dp else 22.dp,
         animationSpec = SurgeMotion.tactileSpring(),
         label = "thumbWidth",
     )
     val thumbX by animateDpAsState(
-        targetValue = if (checked) (49.dp - thumbWidth) else 2.dp,
+        targetValue = if (checked) (45.dp - thumbWidth) else 3.dp,
         animationSpec = SurgeMotion.tactileSpring(),
         label = "thumbX",
     )
@@ -1208,159 +1001,135 @@ fun SurgeSwitch(
                     Modifier
                 },
             )
-            .size(width = 51.dp, height = 31.dp)
-            .alpha(if (enabled) 1f else 0.48f)
+            .size(width = 48.dp, height = 28.dp)
+            .alpha(if (enabled) 1f else SurgeAlpha.Disabled)
             .background(track, CircleShape),
     ) {
         Box(
             Modifier
-                .offset { IntOffset(thumbX.roundToPx(), 2.dp.roundToPx()) }
-                .size(width = thumbWidth, height = 27.dp)
-                .shadow(2.dp, CircleShape)
-                .background(Color.White, CircleShape),
+                .offset { IntOffset(thumbX.roundToPx(), 3.dp.roundToPx()) }
+                .size(width = thumbWidth, height = 22.dp)
+                .background(thumb, CircleShape),
         )
     }
 }
 
+/** [icon] is the outline shown at rest, [selectedIcon] the solid one on the ink pill. */
 @Immutable
-data class SurgeTab(val label: String, val icon: ImageVector)
-
-/** Android 12+ supports hardware RenderEffect blur. */
-private val CanBlur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-
-/** Records page content into [layer] so the floating Liquid Glass tab bar can blur what scrolls behind it. */
-fun Modifier.recordBackdrop(layer: GraphicsLayer): Modifier = if (!CanBlur) this else drawWithContent {
-    layer.record { this@drawWithContent.drawContent() }
-    drawLayer(layer)
-}
+data class SurgeTab(val label: String, val icon: ImageVector, val selectedIcon: ImageVector)
 
 /**
- * Hardware-blurred backdrop with a cached [BlurEffect] instance (zero per-frame allocations).
+ * The navigation dock: a solid bar floating above the page, whose content sinks into the canvas
+ * behind it. An ink pill slides to the selected tab.
  */
 @Composable
-private fun Modifier.blurredBackdrop(backdrop: GraphicsLayer): Modifier {
-    if (!CanBlur) return this
-    val density = LocalDensity.current
-    val blurEffect = remember(density) {
-        val radius = with(density) { 22.dp.toPx() }
-        BlurEffect(radius, radius, TileMode.Clamp)
-    }
-    val blurred = rememberGraphicsLayer()
-    val canvas = MaterialTheme.colorScheme.background
-    var origin by remember { mutableStateOf(Offset.Zero) }
-    return onGloballyPositioned { origin = it.positionInRoot() }.drawBehind {
-        blurred.renderEffect = blurEffect
-        blurred.record {
-            drawRect(canvas)
-            translate(-origin.x, -origin.y) { drawLayer(backdrop) }
-        }
-        drawLayer(blurred)
-    }
-}
-
-/**
- * iOS 26 Liquid Glass floating capsule tab bar:
- * real frosted backdrop blur (cached BlurEffect), crisp specular top rim,
- * pure-white unselected icons and vivid blue selected icon inside a soft glass selection pill.
- */
-@Composable
-fun SurgeFloatingGlassTabBar(
+fun SurgeDock(
     tabs: List<SurgeTab>,
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
-    backdrop: GraphicsLayer? = null,
     modifier: Modifier = Modifier,
 ) {
-    BoxWithConstraints(
+    val canvas = MaterialTheme.colorScheme.background
+    Box(
+        contentAlignment = Alignment.BottomCenter,
         modifier = modifier
+            .fillMaxWidth()
+            .background(
+                Brush.verticalGradient(
+                    0f to canvas.copy(alpha = 0f),
+                    0.55f to canvas,
+                    1f to canvas,
+                ),
+            )
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
             .navigationBarsPadding()
-            .padding(start = 18.dp, end = 18.dp, bottom = 10.dp)
-            .widthIn(max = 460.dp)
-            .fillMaxWidth()
-            .height(64.dp)
-            .shadow(18.dp, CircleShape, ambientColor = Color.Black.copy(alpha = 0.48f), spotColor = Color.Black.copy(alpha = 0.48f))
-            .clip(CircleShape)
-            .then(if (backdrop != null) Modifier.blurredBackdrop(backdrop) else Modifier)
-            .background(glassFill(), alpha = if (CanBlur && backdrop != null) 0.72f else 0.96f)
-            .border(glassEdge(), CircleShape)
-            // Keeps taps between two tabs from reaching the page below.
-            .pointerInput(Unit) { detectTapGestures { } }
-            .padding(4.dp),
+            .padding(start = 16.dp, end = 16.dp, top = 28.dp, bottom = 8.dp),
     ) {
-        val tabWidth = maxWidth / tabs.size
-        val position by animateDpAsState(
-            targetValue = tabWidth * selectedIndex.coerceAtLeast(0),
-            animationSpec = SurgeMotion.tactileSpring(),
-            label = "tab",
-        )
-        if (selectedIndex >= 0) {
-            Box(
-                Modifier
-                    .offset { IntOffset(position.roundToPx(), 0) }
-                    .width(tabWidth)
-                    .fillMaxHeight()
-                    .clip(CircleShape)
-                    .background(MaterialTheme.extraColors.glassSelection)
-                    .border(
-                        BorderStroke(
-                            0.5.dp,
-                            Brush.verticalGradient(
-                                listOf(Color.White.copy(alpha = 0.24f), Color.Transparent),
-                            ),
-                        ),
-                        CircleShape,
-                    ),
+        BoxWithConstraints(
+            modifier = Modifier
+                .widthIn(max = 460.dp)
+                .fillMaxWidth()
+                .height(DockHeight)
+                .surgeFloat(ConcordShapes.sheet, SurgeElevation.dock, strength = 0.6f)
+                .clip(ConcordShapes.sheet)
+                .background(MaterialTheme.extraColors.dock)
+                .border(BorderStroke(surgeSeparatorThickness(), MaterialTheme.extraColors.dockEdge), ConcordShapes.sheet)
+                // Keeps taps between two tabs from reaching the page below.
+                .pointerInput(Unit) { detectTapGestures { } }
+                .padding(horizontal = 6.dp),
+        ) {
+            val tabWidth = maxWidth / tabs.size
+            val position by animateDpAsState(
+                targetValue = tabWidth * selectedIndex.coerceAtLeast(0) + (tabWidth - DockPillWidth) / 2,
+                animationSpec = SurgeMotion.tactileSpring(),
+                label = "tab",
             )
-        }
-        Row(Modifier.fillMaxSize().selectableGroup()) {
-            val haptics = LocalHapticFeedback.current
-            tabs.forEachIndexed { index, tab ->
-                val selected = index == selectedIndex
-                val interaction = remember { MutableInteractionSource() }
-                val iconColor by animateColorAsState(
-                    if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                    label = "tabIcon",
+            if (selectedIndex >= 0) {
+                Box(
+                    Modifier
+                        .offset { IntOffset(position.roundToPx(), DockPillTop.roundToPx()) }
+                        .size(DockPillWidth, DockPillHeight)
+                        .background(MaterialTheme.colorScheme.primary, CircleShape),
                 )
-                val textColor by animateColorAsState(
-                    if (selected) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f)
-                    },
-                    label = "tabText",
-                )
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .pressScale(interaction, pressedScale = 0.93f)
-                        .clip(CircleShape)
-                        .selectable(
-                            selected = selected,
-                            interactionSource = interaction,
-                            indication = null,
-                            role = Role.Tab,
-                        ) {
-                            if (!selected) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onSelect(index)
-                        },
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
-                ) {
-                    Icon(tab.icon, contentDescription = null, tint = iconColor, modifier = Modifier.size(25.dp))
-                    Spacer(Modifier.height(1.dp))
-                    Text(
-                        text = tab.label,
-                        // In dp, so that a large system font does not push it out of the bar.
-                        fontSize = with(LocalDensity.current) { 10.5.dp.toSp() },
-                        lineHeight = with(LocalDensity.current) { 13.dp.toSp() },
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                        color = textColor,
-                        maxLines = 1,
+            }
+            Row(Modifier.fillMaxSize().selectableGroup()) {
+                val haptics = LocalHapticFeedback.current
+                tabs.forEachIndexed { index, tab ->
+                    val selected = index == selectedIndex
+                    val interaction = remember { MutableInteractionSource() }
+                    val iconColor by animateColorAsState(
+                        if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        label = "tabIcon",
                     )
+                    val textColor by animateColorAsState(
+                        if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                        label = "tabText",
+                    )
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .pressScale(interaction, pressedScale = SurgeInteraction.ScaleTab)
+                            .selectable(
+                                selected = selected,
+                                interactionSource = interaction,
+                                indication = null,
+                                role = Role.Tab,
+                            ) {
+                                if (!selected) haptics.tick()
+                                onSelect(index)
+                            },
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(top = DockPillTop).height(DockPillHeight),
+                        ) {
+                            Icon(
+                                if (selected) tab.selectedIcon else tab.icon,
+                                contentDescription = null,
+                                tint = iconColor,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            text = tab.label,
+                            // In dp, so that a large system font does not push it out of the bar.
+                            fontSize = with(LocalDensity.current) { 12.dp.toSp() },
+                            lineHeight = with(LocalDensity.current) { 15.dp.toSp() },
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            color = textColor,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
         }
     }
 }
+
+private val DockHeight = 66.dp
+private val DockPillWidth = 52.dp
+private val DockPillHeight = 30.dp
+private val DockPillTop = 8.dp

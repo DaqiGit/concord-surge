@@ -1,163 +1,189 @@
-# Concord Surge — Design System, Motion & Interaction Specification
+# Concord Surge 设计规范：潮（Tide）
 
-> Single source of truth for Concord Surge's visual language, motion physics, interaction grammar, and Android UI architecture.
-> Runtime tokens live in [ConcordTheme.kt](android/app/src/main/java/io/concordsurge/ui/theme/ConcordTheme.kt) and [SurgeDesignSystem.kt](android/app/src/main/java/io/concordsurge/ui/theme/SurgeDesignSystem.kt).
+> 视觉、动效、交互的唯一依据。运行时的值在 [ConcordTheme.kt](android/app/src/main/java/io/concordsurge/ui/theme/ConcordTheme.kt) 和 [SurgeDesignSystem.kt](android/app/src/main/java/io/concordsurge/ui/theme/SurgeDesignSystem.kt)，共用组件在 `SurgeSurfaceKit.kt` 和 `Components.kt`。本文与代码不一致时，先确认哪边是对的，再两边一起改。
+
+Surge 是涌浪，流量是水。界面平时是墨色的，只有水在流的地方才有颜色。
 
 ---
 
-## 1. Visual Identity, Color Restraint & Surface Philosophy
+## 1. 视觉
 
-Concord Surge brings **iOS 26 Surge 6's calm, precision-engineered network instrument aesthetic** to native Android (Jetpack Compose) while honoring Android platform guarantees (edge-to-edge insets, system Back gesture, 48 dp touch targets, dynamic font scale, 120 Hz smoothness).
+### 1.1 三条颜色规则
 
-> **First-Class Principle — Color Restraint (色彩克制)**:
-> **默认无彩色，按需引入颜色。每一个彩色元素都必须能解释它传达了什么状态、数据或操作。仅用于装饰、区分功能类别或增加视觉丰富度的颜色一律移除。**
+每一个有颜色的像素都要能归到其中一条，归不进去就去掉颜色。
 
-> **Where premium comes from (高级感来源)** — never from colour volume. In order: (1) tabular numerals with small gray units; (2) one top light source shared by cards and glass; (3) hierarchy by size and air (one hero per screen, compact neighbours); (4) colour that appears only for live data and anomalies, so an idle screen is achromatic.
-
-### 1.1 Surface & Elevation Hierarchy (Never stack identical tones)
-Dark neutrals share one cool hue (OKLCH H ≈ 286°, C ≈ 0.005) with even ΔL ≈ 0.065 steps.
-
-| Layer | Dark (OLED) | Light (iOS Grouped) | Usage |
-| :--- | :--- | :--- | :--- |
-| **Canvas** (`background`) | `#000000` | `#F2F2F7` | Screen backdrop; no decorative wash |
-| **Sheet** (`surfaceContainerLow` / `extraColors.sheetBackground`) | `#0C0C0F` | `#F2F2F7` | Modal sheet backdrop, one clear step below cards |
-| **Card** (`surfaceContainer`) | `#19191C` + top-lit rim | `#FFFFFF` + top-lit rim | Primary grouped containers |
-| **Inset** (`surfaceContainerHigh`) | `#28282C` | `#E5E5EA` | Controls on cards, inputs, entity icon containers, chips, code plates, menus |
-| **Highlight / Track** (`surfaceContainerHighest`) | `#39393C` | `#D9D9DE` | Progress tracks, active pills |
-| **Liquid Glass Chrome** (`glassTop` → `glassBottom`) | `#CC2D2D31` → `#D619191C`, hardware blur (`22dp`) | `#E8FFFFFF` → `#E0F4F4F8` | Floating tab bar, circular nav buttons **only** |
-
-- **Glass vs. solid**: glass is reserved for chrome that floats above scrolling content (tab bar, round header buttons). Content is always solid. A "glass card" does not exist.
-- **Restraint Rule**: five layers do **not** mean every element needs a box. Context headers, form section labels and footnotes sit directly on Canvas/Sheet.
-
-### 1.2 One Light Source: Rims, Edges & Separators
-| Token | Dark | Light | Rule |
-| :--- | :--- | :--- | :--- |
-| `cardBorderTop` → `cardBorderBottom` | `0x1AFFFFFF` → `0x08FFFFFF` | `0x08000000` → `0x14000000` | Every card (`surgeCardRim()`): hairline vertical gradient, bright top in dark / shadowed bottom in light |
-| `glassEdgeTop` → `glassEdgeBottom` | `0x38FFFFFF` → `0x0FFFFFFF` | `#FFFFFF` → `0x24000000` | Glass hairline; never brighter than 22% white so chrome does not out-shine content |
-| `cardBorder` | `0x14FFFFFF` | `0x0D000000` | Flat hairline for small things on a card (inputs, chips, entity containers) |
-| `separator` | `0x24FFFFFF` | `0x293C3C43` | Row separators, physical-pixel-rounded `0.5dp`; chart axes |
-
-### 1.3 Semantic Accent Palette (Strictly 5 hues, OKLCH-calibrated)
-Dark accents sit at OKLCH L 0.68–0.80 / C 0.13–0.17 (≥ 5.8:1 on `#19191C`); light accents at L ≈ 0.52 (≥ 5:1 on white).
-
-| Role | Token | Dark | Light | Meaning |
-| :--- | :--- | :--- | :--- | :--- |
-| **Blue (foreground)** | `colorScheme.primary` | `#4D9AF5` | `#1463CC` | Links, selection strokes/checks, download telemetry, active glyphs |
-| **Blue (fill)** | `extraColors.primaryFill` | `#2A74DB` | `#1463CC` | Solid primary buttons / filled circles; **always white content (≥ 4.5:1)** |
-| **Green** | `colorScheme.secondary` (= `switchOn`) | `#56C57E` | `#1F7C4B` | Running VPN/Core, `DIRECT`, switch ON, success |
-| **Amber** | `colorScheme.tertiary` | `#EFB14E` | `#945F0E` | Warning, latency 150–400 ms, upload telemetry, unsaved |
-| **Red** | `colorScheme.error` | `#F16860` | `#BE2F2E` | Failure, `REJECT`, latency > 400 ms / timeout, destructive |
-| **Indigo** | `extraColors.indigo` | `#958AE4` | `#5D54AC` | Proxy chain, MITM / AAAA semantic tags |
-
-- **Never use the foreground blue as a solid fill** (white on `#4D9AF5` is only 2.9:1). Never use dark-theme hexes in light mode: pages resolve colour through `MaterialTheme.colorScheme` / `MaterialTheme.extraColors` / theme-aware `SurgeTints`. Raw `Color(0x…)` literals and palette constants are forbidden outside `ui/theme/`.
-- **Latency scale (single source)**: `< 150 ms` neutral `onSurfaceVariant` (healthy is the normal state, not an event) · `150–400 ms` amber · `> 400 ms`, timeout, failure red. Slow-but-working vs. dead is told by number vs. the words "超时 / 失败", never by a sixth hue.
-- Neon/candy accents (`magenta`, `berry`, `coral`, pink-violet gradients, cross-hue gradients, rainbow category tags) are forbidden.
-
-### 1.4 Hard Color Budget
-| Scope | Hard Limit |
-| :--- | :--- |
-| Settings / Tools / More / Configure screens | `1` primary accent + at most `1` status accent at rest |
-| Dashboard / Diagnostics / Policy Stats | At most `3` accents at rest (charts and real faults expand strictly for data meaning) |
-| Single ordinary card | At most `1` accent |
-| Categories (protocols, phases, feature groups) | **Zero colour**: neutral tags (`surfaceContainerHigh` + `onSurfaceVariant`) |
-| Large colored backgrounds, gradients & card `glow` | **Forbidden**. Real alerts use small dots/tags/text and at most a `12%` static tinted fill |
-| Content colour (emoji flags, module icons, app icons, avatars) | **Exempt** from the budget — it is user content, not UI colour |
-
-### 1.5 Icons: Bare Glyphs vs. Entity Containers
-- **Single-line rows, card headers and single-line sheet actions use bare glyphs**: `SurgeRowGlyph` — `22dp` in rows (text and separator start at **`54dp`** = 16 + 22 + 16), `20dp` in card headers (`SurgeCardHeader`), tint `onSurfaceVariant` unless the glyph itself carries state.
-- **The 34dp / 10dp neutral container (`SurgeIconTile` / `SurgeRowBadgeIcon`) is reserved for entities** (profiles, providers, Tailscale devices, modules, avatars) and **two-line creation choices** in action sheets (`SheetRow` with a summary, e.g. 添加节点 / 添加策略组 / 导入分享链接 / 粘贴 YAML). Text and separators start at **`66dp`**. Container = `surfaceContainerHigh` + `onSurface 72%` glyph, no rainbow fills, no sheen, no bright rim.
-- API: `SurgeListRow` / `SurgeGroupedRow(iconInContainer = true)` for entity rows; `SheetRow(useContainer = summary.isNotBlank())` by default. Same feature → same icon across screens.
-
-### 1.6 Action Hierarchy
-| Tier | Visual Form | Canonical Primitive | Usage |
-| :--- | :--- | :--- | :--- |
-| **Primary** | Solid `primaryFill` capsule, white label, no sheen/rim | `SurgePillButton(filled = true)`, `SurgeCircleButton(isPrimary = true)` | Add & apply, save, primary confirmation |
-| **Tonal** | Neutral `surfaceContainerHigh` tile + optional subtle semantic dot/tint | `SurgeTonalAction` | Equal-weight quick routing actions inside cards |
-| **Quiet** | Borderless, background-free tinted icon/label (≥48dp touch area) | `SurgeQuietAction` | Card header helpers (Copy, Probe DNS, Expand details) |
-| **Destructive** | Red text on a dedicated full-width action row (confirmed when irreversible) | `SurgeFormActionRow` | Disconnect active socket, regenerate token, delete |
-| **Selection** | Neutral inset container with clear highlight + checkmark/radio semantics | `SurgeChoiceChip` / `SurgeCheckRow` | Form dimensions, policy choices, endpoint selection |
-
-### 1.7 Trailing Symbol & Control Grammar
-- **Trailing symbols communicate exact consequence**:
-  - `›` (`SurgeChevron`): navigates to a deeper page or picker. Never put `›` on a copy-only or toggle row.
-  - `Copy` (`Icons.Outlined.ContentCopy`): copies value/config to clipboard without navigation.
-  - `✓` (`Icons.Rounded.Check`): marks current active selection.
-  - `⌄` (`Icons.Outlined.ExpandMore`): expands/collapses inline disclosure or menu.
-  - `SurgeSwitch`: toggles an immediate persistent setting.
-  - **None**: read-only informational rows.
-- **Control selection rules**:
-  - `SurgeFilterPill`: lightweight list-top filters only (transparent unselected state). Never use inside forms.
-  - `SurgePillSegments`: 2–3 short, mutually exclusive labels that never truncate; put detailed explanations in a footnote below.
-  - `SurgeChoiceChip`: form single-select options with variable count/width (solid neutral surface unselected, clear highlight selected, ≥48dp touch target).
-  - `SurgeCheckRow` / `SurgeFormCheckRow`: long labels or options requiring descriptions.
-  - `SurgeEndpointRow`: multi-line network endpoint rows (IPv4/IPv6/URL) with bare leading glyph, full-width non-truncating monospace value and independent copy hit-target; never stuff long addresses into `SurgeListRow.value`.
-
-### 1.8 Hard Visual Standards (tokens in `ConcordTheme.kt` / `SurgeDesignSystem.kt`)
-| Dimension | Scale | Rules |
+| 规则 | Token | 用在哪 |
 | :--- | :--- | :--- |
-| **Corner radii** (`SurgeRadius` / `ConcordShapes`) | `6` tag · `10` icon container · `14` inset/tile/input · `20` compact card/menu/sheet row · `26` card/hero · `28` sheet · `CircleShape` pill | **Concentric**: inner radius = outer radius − inset padding (26 − 12 = 14, 20 − 10 = 10). No other values. |
-| **Type ramp** (`MaterialTheme.typography`) | `34` large title · `28` hero numeral (`headlineMedium`) · `22` title (`headlineSmall`/`titleLarge`) · `17` row title / body (`titleMedium`/`bodyLarge`) · `15` secondary (`titleSmall`/`bodyMedium`/`labelLarge`) · `13` caption (`bodySmall`/`labelMedium`) · `11` micro (`labelSmall`) | No fractional or off-ramp sizes (emoji glyph sizing excepted). |
-| **Weight** | Bold = page titles + hero numerals only · SemiBold = card titles, key values · Regular/Medium = everything else | **Number + unit**: value in tabular numerals, unit one ramp step (or more) smaller in `onSurfaceVariant`, baseline-aligned (e.g. `12.4` 28sp SemiBold + `MB/s` 13sp Medium). All live figures use `tnum`. |
-| **Opacity** (`SurgeAlpha`) | `1.0` · `0.72` secondary glyph · `0.48` disabled/recessive · `0.24` track/idle · `0.12` tint fill · `0.08` subtle fill | Glass and scrim recipes (≥ 0.85) are materials, not content alphas. Data encodings (time-decay ramps) are the only continuous exception. |
-| **Strokes** (`SurgeStroke`) | `0.5dp` hairline (separators, rims, glass) · `1.5dp` data (chart lines, progress, accent outline) · `2dp` focus | Hairlines are physical-pixel-rounded (`surgeSeparatorThickness()`). |
-| **Spacing** (`SurgeSpacing`) | `4 · 8 · 12 · 16 · 20 · 24` | `16dp` page margin & card padding. Inside a card `8/12`; between sections `24`. Inside < between, always. |
-| **Row heights** | `44` compact · `52` standard single-line · `64` two-line / creation choice | Touch targets ≥ 48dp regardless of visual height. |
+| **控件是墨** | `primary` / `onPrimary` | 主按钮、选中的分段、筛选、节点、勾选、导航坞。选中就是墨色实底加反白字，不用淡色底加彩色描边。莫兰迪配色里，墨是染了主题色的墨（见 1.3） |
+| **活的是潮** | `secondary` | VPN 在跑、开关打开、流量、走代理的占比、进行中的连接 |
+| **出事是暖** | `tertiary` / `error` | 琥珀：慢、要留意。朱红：断了、被拒绝、不可撤销 |
 
-### 1.9 Data Visualization
-- **Idle is achromatic**: zero-traffic bars, empty tracks and no-data states use `onSurface` at `0.12`–`0.24`. Colour appears only when there is data.
-- **One scale per chart**: mirrored up/down series share one (square-root) scale and expose the peak with a hairline reference + tabular label. Never normalise series independently.
-- **Semantic ≠ categorical**: semantic hues may encode series that *are* semantic (download blue / upload amber). Categories (phases, protocols) are never colour-coded; use a neutral luminance step and highlight only the bottleneck (timing waterfall: phases neutral `0.48`, bottleneck `onSurface`, turning amber ≥ 150 ms / red ≥ 400 ms).
-- **Time has direction**: live traces fade from `0.35` (oldest) to `1.0` (now) and end in a hairline "now" cursor. Chart axes are solid `separator` hairlines, never dashed.
-- **Legends, not painted labels**: series labels stay gray with a `6dp` colour key; the hue lives in the data marks only.
-- Dashboard: exactly one hero card (Activity: full-bleed chart, 28sp rates); all other cards are compact.
+- **正常状态不上色。** 延迟健康、请求已完成、HTTP 2xx/3xx 都是中性。列表里每行都亮，等于都没亮。
+- **类别不上色。** 协议、记录类型、规则类型、MITM、REWRITE、来源都是中性标签。
+- **直连是中性灰**（`extraColors.direct`）：没有绕路的流量，不需要颜色。它只用于圆点和色条，不用于小字。
+- **延迟分级**（唯一来源）：`< 150 ms` 中性，`150–400 ms` 琥珀，`> 400 ms`、超时、失败朱红。慢和断靠数字与文字区分，不增加颜色。
+- 用户内容（旗帜 emoji、应用图标、模块图标）不受限制。
 
-### 1.10 Light / Dark Mapping Rules
-1. Every colour is a theme token resolved at composition time (`MaterialTheme.colorScheme`, `MaterialTheme.extraColors`, `SurgeTints.*` getters). Pages never branch on `isDark` to pick hexes.
-2. Dark accents: OKLCH L 0.68–0.80; light accents: L ≈ 0.52 with ≥ 4.5:1 on white. Tinted fills use `0.12` in both themes.
-3. Light mode replaces "glow from above" with "shadow below": rims darken toward the bottom; glass edges stay white on top.
-4. Neutrals carry the same cool hue in both themes; never introduce a private gray family in a screen.
+### 1.2 默认配色：潮汐
 
-## 2. Unified Motion Language (`SurgeMotion`)
+中性色统一带一点海水色相（OKLCH H ≈ 195）。深色不用纯黑，浅色不用纯白。
 
-Every motion in Concord Surge belongs to **one of four physical archetypes**. Magic durations or ad-hoc easings inside screens are forbidden; always reference `SurgeMotion`.
-
-| Archetype | Token | Physics / Curve | Purpose & Rules |
+| 层 | Token | 深 | 浅 |
 | :--- | :--- | :--- | :--- |
-| **1. Spatial Container Morph** | `SurgeMotion.ContainerMorphSpring` / `ContainerCollapseSpring` | Expand `dampingRatio = 0.92f, stiffness = 460f`; Collapse critically damped `dampingRatio = 1.0f, stiffness = 560f` (`visibilityThreshold = 0.0005f`) | **Policy group cards expanding in-place** at their grid row, wrapping their 2-column translucent sub-card grid over a single unified surface background while a stationary scrim dims the background. Zero-recomposition layout/draw morphing with pixel-identical collapsed crossfade for flicker-free handoff. |
-| **2. Hierarchical Push / Pop** | `SurgeMotion.pushPopTransition(push)` | `CubicBezier(0.28f, 0.85f, 0.22f, 1.0f)`, `270ms`, `-25%` underlying parallax + strict `zIndex` | All secondary screens (`SurgeSecondaryPage`: Node Editor, Group Editor, Rules, Profiles, Modules, MITM, Settings, Request Detail, etc.). |
-| **3. Tactile Micro-Response** | `SurgeMotion.PressDownMs (90ms)` / `PressUpMs (170ms)` / `TactileSpring` (`0.84f, 420f`) | GPU `graphicsLayer` scale only (`ScaleCard = 0.97f`, `ScalePill = 0.95f`, `ScaleIcon = 0.90f`) | Instant feedback on pointer-down (never wait for click release). Sliding spring thumb for `SurgePillSegments`, liquid stretch thumb for `SurgeSwitch`, glass pill slide for `SurgeFloatingGlassTabBar`. |
-| **4. Inline Disclosure & Crossfade** | `SurgeMotion.disclosureEnter()` / `sectionCrossfade()` | `180–200ms` ease-out expand/fade | Collapsible sections (Advanced options, CA details, Search bar reveal, Timing waterfall, Configure sub-tabs). |
+| 画布 | `background` | `#091111` | `#ECF1F1` |
+| 弹层底 | `sheetBackground` | `#101919` | `#ECF1F1` |
+| 卡片 | `surfaceContainer` | `#16201F` | `#FCFEFE` |
+| 内嵌 | `surfaceContainerHigh` | `#222D2C` | `#E4EBEB` |
+| 轨道 | `surfaceContainerHighest` | `#313D3D` | `#D2DBDA` |
+| 墨 | `onSurface` / `primary` | `#ECF1F1` | `#0F1C1D` |
+| 次墨 | `onSurfaceVariant` | `#A0ACAB` | `#556262` |
+| 潮 | `secondary` | `#63D4C6` | `#00736C` |
+| 琥珀 | `tertiary` | `#F0B758` | `#955B0E` |
+| 朱红 | `error` | `#F67A6E` | `#BA312A` |
+| 海 | `extraColors.sea` | `#003634` | `#004746` |
 
-### Non-Negotiable Motion Rules
-1. **Never animate from `scale(0)`**: Elements materialize from real bounds or `scale >= 0.94f`.
-2. **Spatial symmetry**: Whatever expands from a card collapses back into that exact card; whatever pushes from the right exits to the right.
-3. **Direct manipulation & velocity handoff**: Expandable cards support dragging downward on the header with 1:1 tracking and momentum projection on release.
-4. **Never choreograph high-frequency live data**: Real-time request rows, DNS rows, logs, and traffic counters update cleanly without entrance animations.
-5. **GPU-only transforms**: Press feedback and background recede animate `scaleX/scaleY/alpha/translationY` inside `graphicsLayer`, avoiding relayout.
+- 正文和标签与所在底色的对比度 ≥ 4.5:1，图形标记 ≥ 3:1。改色值要重新算。
+- `ui/theme/` 之外不写 `Color(0x…)`，不按 `isDark` 挑色。
+
+### 1.3 莫兰迪配色
+
+除了潮汐，还有四套低饱和配色：豆沙、苔绿、雾蓝、藕荷。深浅各一份，值在 [MorandiPalettes.kt](android/app/src/main/java/io/concordsurge/ui/theme/MorandiPalettes.kt)。下表是「浅 / 深」。
+
+| 用途 | Token | 豆沙 | 苔绿 | 雾蓝 | 藕荷 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 画布 | `background` | `#EEE5E4` / `#1A1514` | `#E5E8E2` / `#151713` | `#E2E8ED` / `#131719` | `#EBE5EA` / `#181517` |
+| 卡片 | `surfaceContainer` | `#FDF9F8` / `#292322` | `#F9FAF7` / `#232520` | `#F7FAFC` / `#202529` | `#FBF9FB` / `#272326` |
+| 墨 | `primary` | `#5F4545` / `#DEC3C2` | `#48513D` / `#C5CEBB` | `#3D505D` / `#BBCDDA` | `#584754` / `#D6C5D1` |
+| 活 | `secondary` | `#835757` / `#D2A6A5` | `#5C6B4A` / `#AAB999` | `#49697F` / `#98B8CD` | `#775A70` / `#C5A8BE` |
+| 水窗 | `sea` | `#CBAEAD` / `#533D3D` | `#B0BAA5` / `#3F4737` | `#A5B9C7` / `#374650` | `#C2AFBD` / `#4D3F49` |
+| 投影 | `cardShadow` | `#4E3636` / `#000000` | `#38402F` / `#000000` | `#2E404B` / `#000000` | `#473743` / `#000000` |
+
+- **一套只有一个色相**（OKLCH H：豆沙 20，苔绿 128，雾蓝 238，藕荷 335）。画布、卡片、控件、水窗都是它的不同明度。
+- **灰是底线。** 主题色的彩度不超过 0.06。看上去像糖果或马卡龙，就是彩度高了。
+- **含义不跟着主题变。** 活、慢、断、直连各用各的 token，三条颜色规则照旧。`error` 是全套最艳的一个，因为它要和豆沙自己的红区分开。
+- **水窗在浅色下是浅的**：一片灰彩底，配深色字和深色浪尖，和潮汐的深海相反。画在水上的东西只用 `onSea`、`onSeaVariant`、`seaCrest`，不要假定水是深的。
+- 新增一套配色：选一个色相，其余明度和彩度照抄，再跑 `PaletteContrastTest`。
+
+### 1.4 卡片是浮着的
+
+- 卡片下面有一层柔和的投影（`Modifier.surgeFloat`，`SurgeElevation.card`），浅色下带主题自己的色相，深色下是黑（`extraColors.cardShadow`）。没有描边、玻璃模糊和渐变。
+- **只有卡片浮。** 卡片上的内嵌块、分段轨道、按钮、筛选、标签都不投影；一层东西只浮一次。
+- 用一行行拼成的长列表（`surgeGroupedRow`）仍然是一张卡片，合起来只投一个影子，行与行之间不能有接缝。
+- 高度只有两级：卡片 6 dp，导航坞 10 dp。坞离屏幕底边近、又比卡片宽，同样的投影颜色会糊成一片，所以只用六成浓度（`strength = 0.6f`）。策略组卡片展开时，从 6 dp 连续升到浮层高度，收回时原路落下。
+- 投影要有地方落。滚动区域以卡片结尾时，在滚动内容里面留 24 dp 底边距；会裁切的展开动画用 `surgeDisclosureClip()`。影子被切平比没有影子更难看。
+- 不是每样东西都要盒子。首页的总量、出站模式，以及各处的分组标题和脚注，直接放在画布上。
+
+### 1.5 字
+
+- **Sofia Sans**（SIL OFL 1.1，许可在 `assets/licenses/`），只含拉丁字母和数字；中文落到系统字体。
+- 声明的字重比实际字形轻一档：`Medium` 用 SemiBold 字形，`SemiBold` 用 Bold 字形，这样和系统中文并排时浓淡一致。最重到 `SemiBold`。
+- 字号只有：`48` 首页实时速率，`28` 页标题与大数字，`22` 二级标题与卡片数字，`17` 行标题与正文，`15` 次级，`13` 说明，`12` 最小。emoji 除外。
+- 全局等宽数字（`tnum`），调用处不必再写。数值用大字，单位小两级、次墨、同基线。
+- 等宽字体只给代码：YAML、日志、HTTP 头与正文、规则预览、逐字符核对的输入框。地址、域名、时间、耗时用正文字体。
+
+### 1.6 尺寸
+
+| 项 | 值 |
+| :--- | :--- |
+| 圆角 `SurgeRadius` | `6` 标签，`10` 图标底，`12` 内嵌与输入框，`16` 小卡片与菜单，`20` 卡片，`24` 弹层与首页水窗，胶囊 |
+| 间距 `SurgeSpacing` | `4 8 12 16 20 24`。页边距与卡片内边距 16，组内小于组间 |
+| 线 `SurgeStroke` | `0.5` 分隔，`1.5` 数据，`2` 焦点与浪尖 |
+| 不透明度 `SurgeAlpha` | `1 / 0.72 / 0.48 / 0.24 / 0.12 / 0.08` |
+| 触控 | ≥ 48dp，与看上去多大无关；密集列表里的次要按钮不小于 34dp |
+
+### 1.7 图标
+
+- 线性图标（`Icons.Outlined`）。实心（`Rounded`）只用于导航坞的当前项，以及勾、加号、箭头这类几何符号。
+- 单行条目用裸图标，22dp，文字从 54dp 起。
+- 34dp 容器只给实体（配置、设备、订阅、模块）和带说明的创建选项，文字从 66dp 起。
+- 同一功能在各页用同一个图标。
+- 应用标志是两道浪。桌面图标、状态栏、首页标题用同一个形状；桌面图标上，两道浪正好是两层水的水面。
 
 ---
 
-## 3. Interaction & Surface Grammar (`SurgeInteraction`)
+## 2. 首页：水窗
 
-### Which Surface to Use?
-- **In-Place Expanding Card (`SurgeExpandableCardOverlay`)**: Switching selection inside a card visible on a grid (e.g. tapping a Policy Group card on `代理` tab). Keeps visual & spatial context without breaking flow with a detached bottom sheet.
-- **Secondary Page (`SurgeSecondaryPage`)**: Creating/editing structured objects or inspecting deep telemetry (Node Editor, **Policy Group Editor**, Proxy Config, Rules, Profiles, Modules, MITM, DNS, Requests, Settings, Logs, YAML Editor). Always uses the unified floating-scrim `SurgePageHeader` with iOS `ChevronLeft` glass button and respects system Back.
-- **Action Sheet (`ConcordSheet` + `SheetRow`)**: Choosing a creation method or quick structured action (Add Proxy/Group, Add Profile, Install Module, Appearance picker, Quick Add Rule, DNS record quick sheet). Sheet backdrop uses `extraColors.sheetBackground` so grouped cards (`surfaceContainer`) read cleanly; row trailing symbols match the actual action (`›` for navigation, Copy/Checkmark/none otherwise).
-- **Dialog (`ConcordDialog`)**: Short focused text entry (URL install, port number, rename) or irreversible destructive confirmation (`ConfirmDialog`, `DiscardChangesDialog`). Always uses `SurgeTextField` and `SurgePillButton` — **never raw Material `OutlinedTextField`, `Switch`, `RadioButton`, or `TopAppBar`**.
+`TideHero` 是全应用唯一的大面积彩色。隔着一臂远，看它就知道开没开。
 
-### Haptic Feedback Contract (`SurgeHaptics`)
-- `tick()` (`TextHandleMove`): Tab bar switch, `SurgeSwitch` toggle, `SurgePillSegments` change, policy node selection, outbound mode change.
-- `longPress()` (`LongPress`): Triggering single-node delay test or context gestures.
-- Never fire haptics on passive scrolls or background updates.
+- **开着**：整张卡片灌满水色（`sea`）。**关着**：退成普通卡片，一条静水线。**异常**：不灌水，状态字用朱红。
+- **涨潮**：启动后水从底部漫到顶（`SurgeMotion.TideMs`，1.1 s）。水面只在上涨时起伏，满了就不动。这是全应用唯一编排过的长动画。
+- **水位图**：最近 60 秒。下载在基准线以上，上传是它在水下的倒影。两者共用一个平方根比例尺，可以直接比高低。深浅按等深线分层，不用渐变。涓流不能画成洪水，比例尺下限为 8 KB/s。
+- 停止时电源键是墨色实底（该按的），运行时退成水里的淡圆（不该误按）。
+
+往下依次是：总量（无卡片）、出站模式、内存与 DNS、Tailscale、策略命中。告警按需出现。
 
 ---
 
-## 4. Proxy & Policy Group Architecture
+## 3. 组件
 
-Every place that manages outbound proxies treats **Nodes (`proxies:`)** and **Policy Groups (`proxy-groups:`)** as first-class citizens:
-- **代理 Tab (`ProxiesScreen`)**:
-  - Policy group 2-column grid uses calm neutral `surfaceContainer` compact cards (20dp, top-lit rim) with **at most one accent each**: `代理` is the normal state (gray text, no dot), only `直连` (green dot) and `拒绝` (red dot) are coloured; latency follows the single latency scale (healthy = neutral). Emoji and fallback glyphs share one 28dp slot → **tap card to expand in-place** on the same unified neutral surface (with speed test, sort-by-delay, node selection, and direct **"编辑"** entry to `ProxyGroupEditorScreen`).
-  - Top actions / `+` sheet → **添加节点**, **添加策略组**, **导入分享链接**, **粘贴节点 YAML**.
-- **配置 → 出站模式 → 代理 (`ProxyConfigScreen`)**:
-  - Hero card provides both **`添加代理…`** and **`添加策略组…`**.
-  - Tapping a node opens `NodeEditorScreen`; tapping a policy group opens `ProxyGroupEditorScreen` (with full lossless YAML editing & safe rename/delete propagation).
+### 操作
+
+| 级别 | 组件 | 样子 |
+| :--- | :--- | :--- |
+| 主要 | `SurgePillButton(filled = true)`、`SurgeCircleButton(isPrimary = true)` | 墨色实底，一屏一个 |
+| 并列 | `SurgeTonalAction` | 内嵌色块，可带一个语义圆点 |
+| 次要 | `SurgeQuietAction` | 小的内嵌色胶囊 |
+| 图标 | `SurgeCircleButton` | 裸图标，按下才显出圆底 |
+| 危险 | `SurgeFormActionRow` | 朱红文字独占一行；不可撤销的要确认 |
+
+### 选择
+
+- `SurgePillSegments`：2–3 个短标签，互斥，不截断。
+- `SurgeFilterPill`：只用于列表顶部筛选。
+- `SurgeChoiceChip`：表单里数量或长度不定的单选。
+- `SurgeCheckRow` / `SurgeFormCheckRow`：选项较长，或需要说明。
+- `SurgeSwitch`：立即生效的设置，打开是 `switchOn`。
+- `PalettePicker`：选配色。每一格是那套配色下的一张小首页，点了立即生效，不关弹层，方便来回比较。
+
+### 行尾符号
+
+`›` 进入下一层；复制图标只复制；`✓` 当前选中；`⌄` 就地展开；开关立即生效；只读的行什么都不放。密集的实时列表（请求）整行可点，省去 `›`。
+
+### 策略组卡片
+
+- 自上而下：组名，当前节点，速度。速度是这张卡片的主角，因为它是整个网格里唯一要横向比较的东西。
+- 走代理是常态，不标注；只标直连和拒绝。有延迟时不再显示路由标记，一张卡片最多一处颜色。
+- 点开在原位展开。使用中的节点是墨色实底。
+- 节点和策略组是同级对象：代理页与「配置 → 代理」两处都能新增、编辑、删除。
+
+### 数据
+
+- 一张图一个比例尺，不各自归一化。
+- 没有数据就是中性。
+- 占比条：代理潮色、直连中性、拒绝朱红，色块间留 2dp。
+- 建连耗时：各阶段中性，只突出最长的一段；超过 150 / 400 ms 才转琥珀 / 朱红。
+
+---
+
+## 4. 动效
+
+时长和曲线只从 `SurgeMotion` 取。
+
+| 类型 | 用途 |
+| :--- | :--- |
+| 容器变形 `ContainerMorphSpring` / `ContainerCollapseSpring` | 策略组卡片原位展开与收回，可拖拽，跟手并接续速度 |
+| 推入推出 `pushPopTransition` | 所有二级页面，270 ms，底层视差 25% |
+| 按压 `pressScale` | 按下即响应，只动 `graphicsLayer` |
+| 展开与淡变 `disclosureEnter` / `sectionCrossfade` | 折叠区、子页切换 |
+| 涨潮 `TideMs` / `TideCurve` | 只在首页水窗 |
+
+1. 从哪里展开就收回哪里，从右边进就从右边出。
+2. 实时数据（请求、DNS、日志、计数）直接更新，不做入场动画。
+3. 不从 `scale(0)` 开始，最小 0.94。
+4. 不做循环的装饰动画。
+
+---
+
+## 5. 用哪种界面
+
+- **原位展开**（`SurgeExpandableCardOverlay`）：在网格里切换选项。
+- **二级页面**（`SurgeSecondaryPage` + `SurgePageHeader`）：编辑对象，或查看详情。
+- **浮动标题栏**（`Modifier.surgeHeaderScrim()`）：内容从栏下滚过时，按钮和标题背后的画布完全不透明，只在最底下 8 dp 淡出。半透明会让列表文字从按钮之间透出来。
+- **弹层**（`ConcordSheet` + `SheetRow`）：选创建方式，或一步完成的操作。
+- **对话框**（`ConcordDialog` / `ConfirmDialog`）：一两个输入框，或不可撤销的确认。
+
+不直接用 Material 的 `OutlinedTextField`、`Switch`、`RadioButton`、`TopAppBar`。
+
+触感：`tick()` 用于切换标签、开关、分段、节点；`longPress()` 用于长按。滚动和后台更新不震动。
+
+系统保证：边到边、系统返回、动态字体（放大到 1.3 倍不裁切；首页大数字最多放大 1.15 倍，以免撑破水窗）。

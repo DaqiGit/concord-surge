@@ -5,8 +5,6 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -85,7 +83,7 @@ private val SS_CIPHERS = listOf(
 
 /**
  * Surge 6 iOS style lossless proxy editor supporting 11 protocols + `表单 ↔ YAML` escape hatch:
- * - Floating `×` / centered `代理` / `</>` + solid `primaryFill` `✓` top bar
+ * - Floating `×` / centered `代理` / `</>` + ink-filled `✓` top bar
  * - Borderless iOS inset-grouped inline form rows (zero nested boxes)
  * - Categorized `代理类型` drill-down picker (`标准代理协议` / `社区代理协议` / `VPN 协议`)
  * - Direct `从分享链接导入` entry inside the card & dedicated `高级` / `所属策略组` sub-pages
@@ -684,7 +682,7 @@ fun NodeEditorScreen(
                                         label = "通过另一代理连接",
                                         subtitle = "使用一个代理连接另一个代理（跳板代理）",
                                         value = fields["dialer-proxy"].orEmpty(),
-                                        placeholder = "节点或策略组名",
+                                        placeholder = "未设置",
                                         onValueChange = { setField("dialer-proxy", it) },
                                     )
                                     SurgeIndentedDivider(start = 16.dp, end = 16.dp)

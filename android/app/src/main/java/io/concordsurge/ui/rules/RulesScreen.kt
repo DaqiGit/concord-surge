@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -54,6 +53,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.concordsurge.shared.model.RuleLine
@@ -64,7 +64,6 @@ import io.concordsurge.ui.DiscardChangesDialog
 import io.concordsurge.ui.EmptyState
 import io.concordsurge.ui.ListBottomPadding
 import io.concordsurge.ui.MiniTag
-import io.concordsurge.ui.MonoText
 import io.concordsurge.ui.SurgeBottomBar
 import io.concordsurge.ui.SurgeCircleButton
 import io.concordsurge.ui.SurgeFilterPill
@@ -83,7 +82,7 @@ import io.concordsurge.ui.SurgeSecondaryPage
 import io.concordsurge.ui.YamlErrorBanner
 import io.concordsurge.ui.surgeGroupedRow
 import io.concordsurge.ui.theme.SurgeMotion
-import io.concordsurge.ui.theme.extraColors
+import io.concordsurge.ui.theme.SurgeSans
 
 private enum class RulesPage { EDIT, ACTIVE }
 
@@ -260,7 +259,7 @@ fun RulesScreen(
                             options = RulesPage.entries,
                             selected = page,
                             label = { if (it == RulesPage.EDIT) "可编辑 ${draftRules.size}" else "已生效 ${overview.activeRules.size}" },
-                            modifier = Modifier.padding(horizontal = 16.dp),
+                            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp),
                             onSelect = { page = it },
                         )
                         SurgeSearchBar(
@@ -446,13 +445,13 @@ private fun RuleRow(
                 if (payload.isBlank()) {
                     Text("其余全部流量", style = MaterialTheme.typography.bodyMedium)
                 } else {
-                    MonoText(payload, maxLines = 2)
+                    Text(payload, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    MiniTag(type, MaterialTheme.colorScheme.primary)
+                    MiniTag(type, MaterialTheme.colorScheme.onSurfaceVariant)
                     params.forEach { MiniTag(it, MaterialTheme.colorScheme.onSurfaceVariant) }
                 }
             }
@@ -469,9 +468,9 @@ private fun RuleRow(
 
 @Composable
 private fun targetColor(target: String): Color = when {
-    target.equals("DIRECT", ignoreCase = true) -> MaterialTheme.colorScheme.secondary
+    target.equals("DIRECT", ignoreCase = true) -> MaterialTheme.colorScheme.onSurfaceVariant
     target.startsWith("REJECT", ignoreCase = true) -> MaterialTheme.colorScheme.error
-    else -> MaterialTheme.extraColors.indigo
+    else -> MaterialTheme.colorScheme.onSurface
 }
 
 @Composable
@@ -516,7 +515,7 @@ private fun RuleMenu(
 
 /**
  * Full-screen Surge 6 iOS style Add / Edit Rule modal form page:
- * - Floating `×` / centered title / solid `primaryFill` `✓` top bar
+ * - Floating `×` / centered title / ink-filled `✓` top bar
  * - Borderless iOS inset-grouped rows with categorized `规则类型` & `目标策略` drill-down pickers
  * - Live generated rule line preview card
  */
@@ -714,7 +713,7 @@ private fun RuleEditorPage(
                                     Text(
                                         text = if (valid) line else "请填写${rulePayloadLabel(type)}并选择目标策略",
                                         style = MaterialTheme.typography.bodyMedium.copy(
-                                            fontFamily = if (valid) FontFamily.Monospace else FontFamily.Default,
+                                            fontFamily = if (valid) FontFamily.Monospace else SurgeSans,
                                             lineHeight = 20.sp,
                                         ),
                                         color = if (valid) {
@@ -847,7 +846,6 @@ private fun RuleTargetPickerSubPage(
                         customTargets.forEachIndexed { idx, tgt ->
                             SurgeFormCheckRow(
                                 title = tgt,
-                                leadingDotColor = MaterialTheme.extraColors.indigo,
                                 selected = selected == tgt,
                                 onClick = { onSelect(tgt) },
                             )

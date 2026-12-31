@@ -6,18 +6,18 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Apps
-import androidx.compose.material.icons.rounded.CloudSync
-import androidx.compose.material.icons.rounded.Dns
-import androidx.compose.material.icons.rounded.EditNote
-import androidx.compose.material.icons.rounded.Extension
-import androidx.compose.material.icons.rounded.FolderCopy
-import androidx.compose.material.icons.rounded.Hub
-import androidx.compose.material.icons.rounded.MonitorHeart
-import androidx.compose.material.icons.rounded.PushPin
-import androidx.compose.material.icons.rounded.QueryStats
-import androidx.compose.material.icons.rounded.SwapVert
-import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.outlined.Apps
+import androidx.compose.material.icons.outlined.CloudSync
+import androidx.compose.material.icons.outlined.Dns
+import androidx.compose.material.icons.outlined.EditNote
+import androidx.compose.material.icons.outlined.Extension
+import androidx.compose.material.icons.outlined.FolderCopy
+import androidx.compose.material.icons.outlined.Hub
+import androidx.compose.material.icons.outlined.MonitorHeart
+import androidx.compose.material.icons.outlined.PushPin
+import androidx.compose.material.icons.outlined.QueryStats
+import androidx.compose.material.icons.outlined.SwapVert
+import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
@@ -69,12 +69,12 @@ fun ToolsScreen(
             SurgeInsetGroup(title = "当前状态", modifier = Modifier.padding(horizontal = 16.dp)) {
                 SurgeGroupedRow(
                     title = "最近请求",
-                    icon = Icons.Rounded.SwapVert,
+                    icon = Icons.Outlined.SwapVert,
                     onClick = onOpenRequests,
                 )
                 SurgeGroupedRow(
                     title = "策略使用统计",
-                    icon = Icons.Rounded.QueryStats,
+                    icon = Icons.Outlined.QueryStats,
                     value = when {
                         hasActiveStorm -> "风暴 ${stats.rejectRecentMinute}/分"
                         stats.rejectHits > 0L -> "拒绝 ${formatCompactCount(stats.rejectHits)}"
@@ -85,23 +85,23 @@ fun ToolsScreen(
                 )
                 SurgeGroupedRow(
                     title = "DNS 设置与查询",
-                    icon = Icons.Rounded.Dns,
+                    icon = Icons.Outlined.Dns,
                     onClick = onOpenDns,
                 )
                 SurgeGroupedRow(
                     title = "Tailscale",
-                    icon = Icons.Rounded.Hub,
+                    icon = Icons.Outlined.Hub,
                     value = tailscaleBadge(state),
                     onClick = onOpenTailscale,
                 )
                 SurgeGroupedRow(
                     title = "实时探测",
-                    icon = Icons.Rounded.MonitorHeart,
+                    icon = Icons.Outlined.MonitorHeart,
                     onClick = onOpenDnsProbe,
                 )
                 SurgeGroupedRow(
                     title = "核心日志",
-                    icon = Icons.Rounded.Terminal,
+                    icon = Icons.Outlined.Terminal,
                     onClick = onOpenLogs,
                 )
                 SurgeGroupedRow(
@@ -122,19 +122,19 @@ fun ToolsScreen(
             SurgeInsetGroup(title = "配置与管理", modifier = Modifier.padding(horizontal = 16.dp)) {
                 SurgeGroupedRow(
                     title = "配置与订阅",
-                    icon = Icons.Rounded.FolderCopy,
+                    icon = Icons.Outlined.FolderCopy,
                     value = state.status.profileName,
                     onClick = onOpenProfilesManager,
                 )
                 SurgeGroupedRow(
                     title = "模块管理",
-                    icon = Icons.Rounded.Extension,
+                    icon = Icons.Outlined.Extension,
                     value = state.mitmModules.modules.size.takeIf { it > 0 }?.let { "$it 个" }.orEmpty(),
                     onClick = onOpenModulesManager,
                 )
                 SurgeGroupedRow(
                     title = "规则管理",
-                    icon = Icons.Rounded.PushPin,
+                    icon = Icons.Outlined.PushPin,
                     value = if (state.rulesOverview.yamlParseError != null) {
                         "无法读取"
                     } else {
@@ -144,18 +144,18 @@ fun ToolsScreen(
                 )
                 SurgeGroupedRow(
                     title = "Providers 订阅集",
-                    icon = Icons.Rounded.CloudSync,
+                    icon = Icons.Outlined.CloudSync,
                     onClick = onOpenProviders,
                 )
                 SurgeGroupedRow(
                     title = "分应用代理",
-                    icon = Icons.Rounded.Apps,
+                    icon = Icons.Outlined.Apps,
                     value = perAppLabel(state.settings?.settings?.perApp),
                     onClick = onOpenPerAppProxy,
                 )
                 SurgeGroupedRow(
                     title = "全屏 YAML 编辑",
-                    icon = Icons.Rounded.EditNote,
+                    icon = Icons.Outlined.EditNote,
                     divider = false,
                     onClick = onOpenEditor,
                 )

@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -16,6 +15,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ContentPaste
@@ -27,8 +27,6 @@ import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Cloud
-import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -67,7 +65,6 @@ import io.concordsurge.ui.SurgeRowBadgeIcon
 import io.concordsurge.ui.SurgeSecondaryPage
 import io.concordsurge.ui.SurgeSectionLabel
 import io.concordsurge.ui.SurgeTextField
-import io.concordsurge.ui.SurgeTints
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -349,7 +346,7 @@ private fun ProfileCard(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             SurgeRowBadgeIcon(
-                icon = if (remote) Icons.Rounded.Cloud else Icons.Rounded.Description,
+                icon = if (remote) Icons.Outlined.Cloud else Icons.Outlined.Description,
                 modifier = Modifier.align(Alignment.Top),
             )
             Spacer(Modifier.width(12.dp))
@@ -362,7 +359,7 @@ private fun ProfileCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    if (profile.active) MiniTag("当前启用", MaterialTheme.colorScheme.primary)
+                    if (profile.active) MiniTag("当前启用", MaterialTheme.colorScheme.secondary)
                     MiniTag(if (remote) "订阅" else "本地", MaterialTheme.colorScheme.onSurfaceVariant)
                     if (remote) {
                         // Scheme and host only: the rest of the address holds the access token.

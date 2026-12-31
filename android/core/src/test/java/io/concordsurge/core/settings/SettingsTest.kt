@@ -6,6 +6,7 @@ import io.concordsurge.shared.model.MemoryBudget
 import io.concordsurge.shared.model.PerAppConfig
 import io.concordsurge.shared.model.PerAppMode
 import io.concordsurge.shared.model.ThemeMode
+import io.concordsurge.shared.model.ThemePalette
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Rule
@@ -50,6 +51,25 @@ class SettingsTest {
         assertEquals(ThemeMode.SYSTEM, SettingsStore(file).get().themeMode)
         SettingsStore(file).update { it.copy(themeMode = ThemeMode.LIGHT) }
         assertEquals(ThemeMode.LIGHT, SettingsStore(SettingsStore.fileIn(folder.root)).get().themeMode)
+    }
+
+    @Test
+    fun thePaletteDefaultsToTidePersistsAndHandlesOldFiles() {
+        val file = SettingsStore.fileIn(folder.root)
+        assertEquals(ThemePalette.TIDE, SettingsStore(file).get().themePalette)
+        SettingsStore(file).update { it.copy(themePalette = ThemePalette.DOUSHA) }
+        assertEquals(ThemePalette.DOUSHA, SettingsStore(SettingsStore.fileIn(folder.root)).get().themePalette)
+
+        val oldFile = File(folder.root, "legacy/settings.json").apply {
+            parentFile?.mkdirs()
+            writeText("""{"memoryBudget":"CAPTURE","maxRequests":1000,"mitmCapture":true,"themeMode":"DARK"}""")
+        }
+        val loaded = SettingsStore(oldFile).get()
+        assertEquals(ThemePalette.TIDE, loaded.themePalette)
+        assertEquals(MemoryBudget.CAPTURE, loaded.memoryBudget)
+        assertEquals(1000, loaded.maxRequests)
+        assertEquals(true, loaded.mitmCapture)
+        assertEquals(ThemeMode.DARK, loaded.themeMode)
     }
 
     @Test

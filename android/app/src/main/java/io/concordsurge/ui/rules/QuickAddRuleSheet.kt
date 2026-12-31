@@ -4,27 +4,22 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -46,7 +41,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
@@ -70,6 +64,7 @@ import io.concordsurge.ui.SurgeQuietAction
 import io.concordsurge.ui.SurgeSearchBar
 import io.concordsurge.ui.pressScale
 import io.concordsurge.ui.surgeSeparatorThickness
+import io.concordsurge.ui.theme.ConcordShapes
 import io.concordsurge.ui.theme.SurgeHaptics.tick
 import io.concordsurge.ui.theme.SurgeMotion
 import io.concordsurge.ui.theme.extraColors
@@ -291,16 +286,18 @@ fun QuickAddRuleSheet(
         cleanIp?.takeIf { it != primaryTargetText },
     ).joinToString(" · ")
 
+    // The sheet's bottom space lies inside the scroll, so the last card's shadow is not cut flat.
     ConcordSheet(
         title = "快捷添加规则",
         onDismiss = onDismiss,
         skipPartiallyExpanded = true,
+        bottomPadding = 0.dp,
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp),
+                .padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             // Target context directly on the sheet canvas (no extra wrapper card)
@@ -312,7 +309,6 @@ fun QuickAddRuleSheet(
                     Text(
                         text = primaryTargetText,
                         style = MaterialTheme.typography.bodyMedium.copy(
-                            fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Medium,
                         ),
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.90f),
@@ -383,7 +379,6 @@ fun QuickAddRuleSheet(
                     CorePolicyOptionCard(
                         label = "静默拒绝",
                         selected = isRejectDropSelected,
-                        accent = MaterialTheme.colorScheme.error,
                         modifier = Modifier.weight(1f),
                         onClick = {
                             haptics.tick()
@@ -393,7 +388,6 @@ fun QuickAddRuleSheet(
                     CorePolicyOptionCard(
                         label = "直连",
                         selected = isDirectSelected,
-                        accent = MaterialTheme.colorScheme.secondary,
                         modifier = Modifier.weight(1f),
                         onClick = {
                             haptics.tick()
@@ -404,7 +398,6 @@ fun QuickAddRuleSheet(
                         CorePolicyOptionCard(
                             label = "代理",
                             selected = isProxyGroupSelected,
-                            accent = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.weight(1f),
                             onClick = {
                                 haptics.tick()
@@ -473,7 +466,7 @@ fun QuickAddRuleSheet(
                                 modifier = Modifier.weight(1f),
                             )
                             if (isProxyGroupSelected) {
-                                MiniTag(text = selectedPolicy, color = MaterialTheme.colorScheme.primary)
+                                MiniTag(text = selectedPolicy, color = MaterialTheme.colorScheme.secondary)
                                 Spacer(Modifier.width(8.dp))
                             } else {
                                 Text(
@@ -507,6 +500,7 @@ fun QuickAddRuleSheet(
                                     SurgeSearchBar(
                                         query = proxyGroupQuery,
                                         placeholder = "搜索策略组",
+                                        onCard = true,
                                         onChange = { proxyGroupQuery = it },
                                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                                     )
@@ -630,7 +624,6 @@ fun QuickAddRuleSheet(
                                         SurgeChoiceChip(
                                             text = policy,
                                             selected = selectedPolicy.equals(policy, ignoreCase = true),
-                                            accent = MaterialTheme.colorScheme.error,
                                             onClick = {
                                                 haptics.tick()
                                                 selectedPolicy = policy
@@ -702,7 +695,6 @@ fun QuickAddRuleSheet(
                         SurgeQuietAction(
                             text = if (copiedPreview) "已复制" else "复制",
                             icon = if (copiedPreview) Icons.Rounded.Check else Icons.Outlined.ContentCopy,
-                            tint = if (copiedPreview) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
                             onClick = {
                                 haptics.tick()
                                 clipboard.setText(AnnotatedString(ruleLine))
@@ -712,9 +704,8 @@ fun QuickAddRuleSheet(
                     }
                 }
                 Surface(
-                    shape = RoundedCornerShape(14.dp),
+                    shape = ConcordShapes.tile,
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    border = BorderStroke(0.5.dp, MaterialTheme.extraColors.cardBorder),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
@@ -801,7 +792,7 @@ fun QuickAddRuleSheet(
                                 )
                                 Text(
                                     text = bypassablePackage,
-                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                    style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -813,8 +804,6 @@ fun QuickAddRuleSheet(
                     }
                 }
             }
-
-            Spacer(Modifier.height(6.dp))
         }
     }
 
@@ -839,22 +828,17 @@ fun QuickAddRuleSheet(
 private fun CorePolicyOptionCard(
     label: String,
     selected: Boolean,
-    accent: Color,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val bg by animateColorAsState(
-        if (selected) accent.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surfaceContainerHigh,
+        if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
         label = "corePolicyBg",
     )
     val fg by animateColorAsState(
-        if (selected) accent else MaterialTheme.colorScheme.onSurface,
+        if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
         label = "corePolicyFg",
-    )
-    val border by animateColorAsState(
-        if (selected) accent.copy(alpha = 0.48f) else MaterialTheme.extraColors.cardBorder,
-        label = "corePolicyBorder",
     )
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -862,9 +846,8 @@ private fun CorePolicyOptionCard(
         modifier = modifier
             .heightIn(min = 48.dp)
             .pressScale(interaction, pressedScale = 0.96f)
-            .clip(RoundedCornerShape(14.dp))
+            .clip(ConcordShapes.tile)
             .background(bg)
-            .border(BorderStroke(if (selected) 1.5.dp else 0.5.dp, border), RoundedCornerShape(14.dp))
             .selectable(
                 selected = selected,
                 interactionSource = interaction,

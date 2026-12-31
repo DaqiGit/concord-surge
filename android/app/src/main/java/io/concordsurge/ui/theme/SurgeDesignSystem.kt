@@ -3,7 +3,6 @@ package io.concordsurge.ui.theme
 import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Easing
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -21,11 +20,16 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -48,23 +52,73 @@ object SurgeSpacing {
     val cardPadding: Dp = 16.dp
 }
 
-/** 7 radii (DESIGN.md §1). Nested corners are concentric: inner = outer − inset padding. */
+/** Corner radii (DESIGN.md §1). Nested corners are concentric: inner = outer − inset padding. */
 object SurgeRadius {
     val tag: Dp = 6.dp
     val icon: Dp = 10.dp
-    val inset: Dp = 14.dp
+    val inset: Dp = 12.dp
     /** Compact grid cards (policy groups), menus and popovers. */
-    val compact: Dp = 20.dp
-    val menu: Dp = compact
+    val compact: Dp = 16.dp
     val policyCard: Dp = compact
-    val card: Dp = 26.dp
-    val hero: Dp = card
-    val sheet: Dp = 28.dp
+    val card: Dp = 20.dp
+    val sheet: Dp = 24.dp
+}
+
+/**
+ * How far cards rise off what they lie on. Elevation is a platform shadow tinted with `cardShadow`:
+ * the render thread draws it from the outline, which costs next to nothing, where a blur would not.
+ */
+object SurgeElevation {
+    /** Every card on the canvas or on a sheet: ~24/255 darker right below it, ~9/255 at the sides. */
+    val card: Dp = 6.dp
+    /**
+     * The navigation dock, above everything that scrolls under it. Higher than a card, so its shadow
+     * reaches a little further, but drawn at strength 0.6 ([surgeFloat]): ~20/255 right below it, lighter
+     * than a card's, and nearly gone by the screen edge 31 dp below.
+     */
+    val dock: Dp = 10.dp
+}
+
+/**
+ * How far from a card at [SurgeElevation.card] its shadow can still be seen; below the card, where the
+ * light throws it furthest, it fades out within ~16 dp. A clip that must keep the shadow leaves this.
+ */
+val SurgeShadowRoom: Dp = 32.dp
+
+/**
+ * Lets a card float on a soft shadow in the theme's own hue, with no border.
+ *
+ * Goes BEFORE `clip` and `background` in the chain, and after any `pressScale`, so that the shadow
+ * scales with the card. What it is put on must be opaque: the shadow lies under the whole outline and
+ * would show through a translucent card. An `alpha` belongs before it, outside, so that card and
+ * shadow fade as one layer.
+ *
+ * [strength] scales the alpha of the tint. A platform shadow grows darker as well as wider with
+ * elevation, so something that must sit clearly above the cards (the dock) would at full strength be
+ * darker below it than any card and still visible at the screen edge; it rises higher at less strength.
+ */
+@Composable
+fun Modifier.surgeFloat(shape: Shape, elevation: Dp = SurgeElevation.card, strength: Float = 1f): Modifier {
+    val base = MaterialTheme.extraColors.cardShadow
+    val tint = if (strength == 1f) base else base.copy(alpha = base.alpha * strength)
+    return shadow(elevation, shape, clip = false, ambientColor = tint, spotColor = tint)
+}
+
+/**
+ * The clip of a disclosure that holds a floating card. Like the clip of an expanding
+ * `AnimatedVisibility`, nothing shows above its top edge, but the card's shadow keeps [SurgeShadowRoom]
+ * at the sides and below. Put it on the `AnimatedVisibility` and make its transitions with `clip = false`.
+ */
+fun Modifier.surgeDisclosureClip(): Modifier = drawWithContent {
+    val room = SurgeShadowRoom.toPx()
+    clipRect(left = -room, top = 0f, right = size.width + room, bottom = size.height + room) {
+        this@drawWithContent.drawContent()
+    }
 }
 
 /** 3 stroke weights (DESIGN.md §1). Hairlines are physical-pixel-rounded via `surgeSeparatorThickness()`. */
 object SurgeStroke {
-    /** Separators and card rims. */
+    /** Separators and input outlines. */
     val hairline: Dp = 0.5.dp
     /** Chart strokes, progress, accent outlines. */
     val data: Dp = 1.5.dp
@@ -91,8 +145,8 @@ object SurgeIcon {
  * Screens should never hardcode easing curves or durations; use these canonical specs.
  */
 object SurgeMotion {
-    /** Apple UINavigationController-like crisp deceleration curve. */
-    val IosNavigationCurve: Easing = CubicBezierEasing(0.28f, 0.85f, 0.22f, 1.0f)
+    /** Crisp deceleration for pages that slide in and out. */
+    val NavigationCurve: Easing = CubicBezierEasing(0.28f, 0.85f, 0.22f, 1.0f)
 
     /** Snappy ease-out for micro UI state transitions. */
     val SnappyOutCurve: Easing = CubicBezierEasing(0.23f, 1.0f, 0.32f, 1.0f)
@@ -102,6 +156,9 @@ object SurgeMotion {
     const val MicroMs = 150
     const val StandardMs = 200
     const val NavigationMs = 270
+    /** The tide rising through the home hero: the one long, authored moment of the app. */
+    const val TideMs = 1100
+    val TideCurve: Easing = CubicBezierEasing(0.33f, 0f, 0.15f, 1f)
 
     /** Crisp, nearly critically-damped spring for spatial card expansion (~250ms settle). */
     val ContainerMorphSpring: SpringSpec<Float> = spring(
@@ -131,14 +188,14 @@ object SurgeMotion {
 
     /** Hierarchical push/pop parallax transition with strict zIndex ordering. */
     fun pushPopTransition(push: Boolean): ContentTransform {
-        val slideSpec = tween<IntOffset>(durationMillis = NavigationMs, easing = IosNavigationCurve)
+        val slideSpec = tween<IntOffset>(durationMillis = NavigationMs, easing = NavigationCurve)
         return if (push) {
-            (slideInHorizontally(slideSpec) { it } + fadeIn(tween(MicroMs, easing = IosNavigationCurve)))
-                .togetherWith(slideOutHorizontally(slideSpec) { -it / 4 } + fadeOut(tween(220, easing = IosNavigationCurve)))
+            (slideInHorizontally(slideSpec) { it } + fadeIn(tween(MicroMs, easing = NavigationCurve)))
+                .togetherWith(slideOutHorizontally(slideSpec) { -it / 4 } + fadeOut(tween(220, easing = NavigationCurve)))
                 .apply { targetContentZIndex = 2f }
         } else {
-            (slideInHorizontally(slideSpec) { -it / 4 } + fadeIn(tween(StandardMs, easing = IosNavigationCurve)))
-                .togetherWith(slideOutHorizontally(slideSpec) { it } + fadeOut(tween(220, easing = IosNavigationCurve)))
+            (slideInHorizontally(slideSpec) { -it / 4 } + fadeIn(tween(StandardMs, easing = NavigationCurve)))
+                .togetherWith(slideOutHorizontally(slideSpec) { it } + fadeOut(tween(220, easing = NavigationCurve)))
                 .apply { targetContentZIndex = 0f }
         }
     }
@@ -148,11 +205,14 @@ object SurgeMotion {
         fadeIn(tween(180, easing = SnappyOutCurve))
             .togetherWith(fadeOut(tween(130, easing = SnappyOutCurve)))
 
-    fun disclosureEnter(): EnterTransition =
-        expandVertically(tween(StandardMs, easing = SnappyOutCurve)) + fadeIn(tween(160, easing = SnappyOutCurve))
+    /** [clip] = false for a disclosure that holds a floating card; see [surgeDisclosureClip]. */
+    fun disclosureEnter(clip: Boolean = true): EnterTransition =
+        expandVertically(tween(StandardMs, easing = SnappyOutCurve), clip = clip) +
+            fadeIn(tween(160, easing = SnappyOutCurve))
 
-    fun disclosureExit(): ExitTransition =
-        shrinkVertically(tween(160, easing = SnappyOutCurve)) + fadeOut(tween(120, easing = SnappyOutCurve))
+    fun disclosureExit(clip: Boolean = true): ExitTransition =
+        shrinkVertically(tween(160, easing = SnappyOutCurve), clip = clip) +
+            fadeOut(tween(120, easing = SnappyOutCurve))
 
     /** Apple exponential-decay momentum projection (WWDC Designing Fluid Interfaces). */
     fun projectDrag(velocityPxPerSec: Float, decelerationRate: Float = 0.996f): Float =
@@ -162,7 +222,7 @@ object SurgeMotion {
 /** Standardized tactile feedback & press-scale tokens. */
 object SurgeInteraction {
     const val ScaleCard = 0.97f
-    const val ScaleGlassCard = 0.985f
+    const val ScaleWideCard = 0.985f
     const val ScalePill = 0.945f
     const val ScaleTab = 0.93f
     const val ScaleIcon = 0.90f

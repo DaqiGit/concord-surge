@@ -32,11 +32,17 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.outlined.Handyman
+import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.Route
+import androidx.compose.material.icons.outlined.MoreHoriz
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.rounded.Handyman
 import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.HomeRepairService
+import androidx.compose.material.icons.rounded.Route
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
@@ -52,7 +58,6 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -73,7 +78,7 @@ import io.concordsurge.ui.MainViewModel
 import io.concordsurge.ui.MoreScreen
 import io.concordsurge.ui.OverlayScreen
 import io.concordsurge.ui.SurgeBottomBarPadding
-import io.concordsurge.ui.SurgeFloatingGlassTabBar
+import io.concordsurge.ui.SurgeDock
 import io.concordsurge.ui.SurgeTab
 import io.concordsurge.ui.ToolsScreen
 import io.concordsurge.ui.dns.DnsProbeDialog
@@ -90,7 +95,6 @@ import io.concordsurge.ui.proxies.NodeEditorScreen
 import io.concordsurge.ui.proxies.ProxiesScreen
 import io.concordsurge.ui.proxies.ProxyConfigScreen
 import io.concordsurge.ui.proxies.ProxyGroupEditorScreen
-import io.concordsurge.ui.recordBackdrop
 import io.concordsurge.ui.requests.RequestDetailScreen
 import io.concordsurge.ui.requests.RequestsScreen
 import io.concordsurge.ui.rules.RulesScreen
@@ -115,8 +119,10 @@ class MainActivity : ComponentActivity() {
         setContent {
             val themeMode by remember { viewModel.uiState.map { it.themeMode }.distinctUntilChanged() }
                 .collectAsStateWithLifecycle(viewModel.uiState.value.themeMode)
+            val themePalette by remember { viewModel.uiState.map { it.themePalette }.distinctUntilChanged() }
+                .collectAsStateWithLifecycle(viewModel.uiState.value.themePalette)
             val dark = themeMode.isDark()
-            ConcordSurgeTheme(dark = dark) {
+            ConcordSurgeTheme(dark = dark, palette = themePalette) {
                 val canvas = MaterialTheme.colorScheme.background.toArgb()
                 SideEffect {
                     val bars = if (dark) {
@@ -305,7 +311,7 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                     }
 
                     is OverlayScreen.RequestDetail -> {
-                    val detail = state.detailRequest
+                    val detail = keepLast(state.detailRequest, overlay.requestId)
                     if (detail != null) {
                         RequestDetailScreen(
                             record = detail,
@@ -416,10 +422,10 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                 is OverlayScreen.ExchangeDetail -> {
                     HttpExchangeDetailScreen(
                         exchangeId = overlay.exchangeId,
-                        detail = state.exchangeDetail,
+                        detail = keepLast(state.exchangeDetail, overlay.exchangeId),
                         loading = state.exchangeDetailLoading,
-                        requestBody = state.exchangeRequestBody,
-                        responseBody = state.exchangeResponseBody,
+                        requestBody = keepLast(state.exchangeRequestBody, overlay.exchangeId),
+                        responseBody = keepLast(state.exchangeResponseBody, overlay.exchangeId),
                         bodyLoading = state.exchangeBodyLoading,
                         onBack = viewModel::navigateBack,
                         onLoadBody = viewModel::loadExchangeBody,
@@ -495,7 +501,7 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                 }
 
                 is OverlayScreen.YamlEditor -> {
-                    val source = state.editor
+                    val source = keepLast(state.editor, overlay)
                     if (source != null) {
                         YamlEditorScreen(
                             source = source,
@@ -547,6 +553,7 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                         onOpenVpnSettings = ::openVpnSettings,
                         onSelectIpv6Mode = viewModel::setIpv6Mode,
                         onSelectTheme = viewModel::setThemeMode,
+                        onSelectPalette = viewModel::setThemePalette,
                         onToggleLocalProxy = viewModel::toggleLocalProxy,
                         onSetLocalPort = viewModel::setLocalPort,
                         onOpenTailscale = viewModel::openTailscale,
@@ -617,13 +624,11 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                 }
 
                 OverlayScreen.None -> Box(Modifier.fillMaxSize()) {
-                    val backdrop = rememberGraphicsLayer()
                     val systemBar = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
                     CompositionLocalProvider(LocalListBottomPadding provides SurgeBottomBarPadding + systemBar) {
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .recordBackdrop(backdrop)
                                 .windowInsetsPadding(
                                     WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
                                 ),
@@ -730,6 +735,7 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                                     AppTab.MORE -> MoreScreen(
                                         state = state,
                                         onSelectTheme = viewModel::setThemeMode,
+                                        onSelectPalette = viewModel::setThemePalette,
                                         onOpenDns = viewModel::openDnsManager,
                                         onOpenTailscale = viewModel::openTailscale,
                                         onOpenSettings = viewModel::openSettings,
@@ -745,18 +751,17 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                             }
                         }
                     }
-                    SurgeFloatingGlassTabBar(
-                        tabs = BottomTabs.map { (tab, icon) -> SurgeTab(tab.label, icon) },
-                        selectedIndex = BottomTabs.indexOfFirst { it.first == state.selectedTab },
-                        onSelect = { viewModel.selectTab(BottomTabs[it].first) },
-                        backdrop = backdrop,
+                    SurgeDock(
+                        tabs = DockTabs.map { it.second },
+                        selectedIndex = DockTabs.indexOfFirst { it.first == state.selectedTab },
+                        onSelect = { viewModel.selectTab(DockTabs[it].first) },
                         modifier = Modifier.align(Alignment.BottomCenter),
                     )
                     ConcordSnackbarHost(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .navigationBarsPadding()
-                            .padding(bottom = 76.dp),
+                            .padding(bottom = 84.dp),
                     )
                 }
             }
@@ -829,6 +834,18 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
     }
 }
 
+/**
+ * [value], or the last one there was for the same [key]. Going back clears a page's data at once while
+ * the page is still sliding out: without this it would blank mid-transition, and a page that leaves
+ * when it has no data would go back a second time.
+ */
+@Composable
+private fun <T : Any> keepLast(value: T?, key: Any?): T? {
+    val last = remember(key) { mutableStateOf(value) }
+    if (value != null) SideEffect { last.value = value }
+    return value ?: last.value
+}
+
 private fun overlayDepth(overlay: OverlayScreen): Int = when (overlay) {
     OverlayScreen.None -> 0
     is OverlayScreen.RequestDetail,
@@ -844,10 +861,10 @@ private fun overlayDepth(overlay: OverlayScreen): Int = when (overlay) {
     else -> 1
 }
 
-private val BottomTabs = listOf(
-    AppTab.DASHBOARD to Icons.Rounded.Home,
-    AppTab.CONFIGURE to Icons.Rounded.Settings,
-    AppTab.PROXIES to Icons.Rounded.GridView,
-    AppTab.TOOLS to Icons.Rounded.HomeRepairService,
-    AppTab.MORE to Icons.Rounded.MoreHoriz,
+private val DockTabs: List<Pair<AppTab, SurgeTab>> = listOf(
+    AppTab.DASHBOARD to SurgeTab(AppTab.DASHBOARD.label, Icons.Outlined.Home, Icons.Rounded.Home),
+    AppTab.CONFIGURE to SurgeTab(AppTab.CONFIGURE.label, Icons.Outlined.Tune, Icons.Rounded.Tune),
+    AppTab.PROXIES to SurgeTab(AppTab.PROXIES.label, Icons.Outlined.Route, Icons.Rounded.Route),
+    AppTab.TOOLS to SurgeTab(AppTab.TOOLS.label, Icons.Outlined.Handyman, Icons.Rounded.Handyman),
+    AppTab.MORE to SurgeTab(AppTab.MORE.label, Icons.Outlined.MoreHoriz, Icons.Rounded.MoreHoriz),
 )

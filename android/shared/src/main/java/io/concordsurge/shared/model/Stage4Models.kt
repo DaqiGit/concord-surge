@@ -60,6 +60,10 @@ enum class Ipv6Mode(val label: String, val summary: String) {
 @Serializable
 enum class ThemeMode(val label: String) { SYSTEM("跟随系统"), DARK("深色"), LIGHT("浅色") }
 
+/** Colour scheme paired with [ThemeMode]; the theme layer resolves each entry to light and dark tokens. */
+@Serializable
+enum class ThemePalette(val label: String) { TIDE("潮汐"), DOUSHA("豆沙"), MOSS("苔绿"), MIST("雾蓝"), LOTUS("藕荷") }
+
 /** Preferences owned and persisted by the `:core` process. */
 @Serializable
 data class CoreSettings(
@@ -74,6 +78,7 @@ data class CoreSettings(
     /** Kept so that capturing goes on after the system killed and restarted `:core`. */
     val mitmCapture: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val themePalette: ThemePalette = ThemePalette.TIDE,
     val tailscale: TailscaleConfig = TailscaleConfig(),
 ) {
     companion object {

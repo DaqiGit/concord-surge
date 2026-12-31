@@ -1,27 +1,31 @@
 package io.concordsurge.ui
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Apps
-import androidx.compose.material.icons.rounded.BatteryChargingFull
-import androidx.compose.material.icons.rounded.Contrast
-import androidx.compose.material.icons.rounded.Dns
-import androidx.compose.material.icons.rounded.History
-import androidx.compose.material.icons.rounded.Hub
-import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.Lan
-import androidx.compose.material.icons.rounded.Language
-import androidx.compose.material.icons.rounded.Memory
-import androidx.compose.material.icons.rounded.Notifications
-import androidx.compose.material.icons.rounded.RocketLaunch
-import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.SystemUpdate
-import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material.icons.rounded.VpnKey
+import androidx.compose.material.icons.outlined.Apps
+import androidx.compose.material.icons.outlined.BatteryChargingFull
+import androidx.compose.material.icons.outlined.Contrast
+import androidx.compose.material.icons.outlined.Dns
+import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.Hub
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Lan
+import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.Memory
+import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material.icons.outlined.RocketLaunch
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.SystemUpdate
+import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material.icons.outlined.VpnKey
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -31,13 +35,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import io.concordsurge.BuildConfig
 import io.concordsurge.shared.model.ThemeMode
+import io.concordsurge.shared.model.ThemePalette
 import io.concordsurge.shared.model.VpnRunState
 import io.concordsurge.ui.settings.versionLabel
+import io.concordsurge.ui.theme.SurgeSpacing
+import io.concordsurge.ui.theme.isDark
 
 @Composable
 fun MoreScreen(
     state: MainUiState,
     onSelectTheme: (ThemeMode) -> Unit,
+    onSelectPalette: (ThemePalette) -> Unit,
     onOpenDns: () -> Unit,
     onOpenTailscale: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -61,11 +69,11 @@ fun MoreScreen(
     ) {
         item {
             SurgeLargeHeader(AppTab.MORE.label)
-            SurgeInsetGroup(title = "外观", modifier = group) {
+            SurgeInsetGroup(title = "个性化", modifier = group) {
                 SurgeGroupedRow(
-                    title = "深色外观",
-                    icon = Icons.Rounded.Contrast,
-                    value = state.themeMode.label,
+                    title = "外观",
+                    icon = Icons.Outlined.Contrast,
+                    value = "${state.themePalette.label} · ${state.themeMode.label}",
                     divider = false,
                     onClick = { themeSheet = true },
                 )
@@ -75,7 +83,7 @@ fun MoreScreen(
             SurgeInsetGroup(title = "网络与代理", modifier = group) {
                 SurgeGroupedRow(
                     title = "DNS 设置",
-                    icon = Icons.Rounded.Dns,
+                    icon = Icons.Outlined.Dns,
                     value = when {
                         loaded == null -> ""
                         loaded.yamlParseError != null -> "无法读取"
@@ -85,19 +93,19 @@ fun MoreScreen(
                 )
                 SurgeGroupedRow(
                     title = "Tailscale",
-                    icon = Icons.Rounded.Hub,
+                    icon = Icons.Outlined.Hub,
                     value = tailscaleBadge(state),
                     onClick = onOpenTailscale,
                 )
                 SurgeGroupedRow(
                     title = "IPv6",
-                    icon = Icons.Rounded.Language,
+                    icon = Icons.Outlined.Language,
                     value = settings?.ipv6Mode?.label.orEmpty(),
                     onClick = onOpenSettings,
                 )
                 SurgeGroupedRow(
                     title = "本地代理端口",
-                    icon = Icons.Rounded.Lan,
+                    icon = Icons.Outlined.Lan,
                     value = when (state.status.localProxy) {
                         VpnRunState.RUNNING -> "运行中"
                         VpnRunState.STARTING -> "启动中"
@@ -109,13 +117,13 @@ fun MoreScreen(
                 )
                 SurgeGroupedRow(
                     title = "分应用代理",
-                    icon = Icons.Rounded.Apps,
+                    icon = Icons.Outlined.Apps,
                     value = perAppLabel(settings?.perApp),
                     onClick = onOpenPerAppProxy,
                 )
                 SurgeGroupedRow(
                     title = "远程控制 (MCP / CLI)",
-                    icon = Icons.Rounded.Terminal,
+                    icon = Icons.Outlined.Terminal,
                     value = when {
                         state.controllerState?.status?.running == true -> "运行中 :${state.controllerState.config.port}"
                         state.controllerState?.config?.enabled == true -> "已开启"
@@ -125,7 +133,7 @@ fun MoreScreen(
                 )
                 SurgeGroupedRow(
                     title = "始终开启的 VPN",
-                    icon = Icons.Rounded.VpnKey,
+                    icon = Icons.Outlined.VpnKey,
                     value = "系统设置",
                     divider = false,
                     onClick = onOpenVpnSettings,
@@ -140,25 +148,25 @@ fun MoreScreen(
             ) {
                 SurgeGroupedRow(
                     title = "内存预设",
-                    icon = Icons.Rounded.Memory,
+                    icon = Icons.Outlined.Memory,
                     value = settings?.memoryBudget?.let { "${it.label} ${it.megabytes} MB" }.orEmpty(),
                     onClick = onOpenSettings,
                 )
                 SurgeGroupedRow(
                     title = "历史记录上限",
-                    icon = Icons.Rounded.History,
+                    icon = Icons.Outlined.History,
                     value = settings?.let { "请求 ${it.maxRequests} · DNS ${it.maxDns}" }.orEmpty(),
                     onClick = onOpenSettings,
                 )
                 SurgeGroupedRow(
                     title = "忽略电池优化",
-                    icon = Icons.Rounded.BatteryChargingFull,
+                    icon = Icons.Outlined.BatteryChargingFull,
                     value = if (state.batteryUnrestricted) "已允许" else "去设置",
                     onClick = onDisableBatteryOptimization,
                 )
                 SurgeGroupedRow(
                     title = "自启动与省电策略",
-                    icon = Icons.Rounded.RocketLaunch,
+                    icon = Icons.Outlined.RocketLaunch,
                     divider = false,
                     onClick = onOpenAppDetails,
                 )
@@ -168,26 +176,26 @@ fun MoreScreen(
             SurgeInsetGroup(title = "关于与系统", modifier = group) {
                 SurgeGroupedRow(
                     title = "通知",
-                    icon = Icons.Rounded.Notifications,
+                    icon = Icons.Outlined.Notifications,
                     value = if (state.notificationsEnabled) "已开启" else "已关闭",
                     onClick = onOpenNotificationSettings,
                 )
                 SurgeGroupedRow(
                     title = "全部设置",
-                    icon = Icons.Rounded.Settings,
+                    icon = Icons.Outlined.Settings,
                     onClick = onOpenSettings,
                 )
                 val avail = state.appUpdate.availableRelease
                 SurgeGroupedRow(
                     title = "应用更新",
-                    icon = Icons.Rounded.SystemUpdate,
+                    icon = Icons.Outlined.SystemUpdate,
                     subtitle = avail?.let { "发现新版本 v${it.versionName}，点击下载安装" },
                     value = if (avail != null) "新版本 v${avail.versionName}" else versionLabel(BuildConfig.VERSION_NAME),
                     onClick = onOpenAppUpdate,
                 )
                 SurgeGroupedRow(
                     title = "关于 Concord Surge",
-                    icon = Icons.Rounded.Info,
+                    icon = Icons.Outlined.Info,
                     subtitle = loaded?.let { "Concord Rust 核心 ${versionLabel(it.coreVersion)}" },
                     value = versionLabel(BuildConfig.VERSION_NAME),
                     divider = false,
@@ -198,24 +206,45 @@ fun MoreScreen(
     }
 
     if (themeSheet) {
-        ConcordSheet(title = "深色外观", onDismiss = { themeSheet = false }) {
-            SurgeInsetGroup(modifier = Modifier.padding(horizontal = 16.dp)) {
-                ThemeMode.entries.forEachIndexed { index, mode ->
-                    SurgeCheckRow(
-                        title = mode.label,
-                        summary = when (mode) {
-                            ThemeMode.SYSTEM -> "跟随系统深色模式自动切换"
-                            ThemeMode.DARK -> "纯黑画布，OLED 屏幕更省电"
-                            ThemeMode.LIGHT -> "浅灰分组画布与洁净白色卡片"
-                        },
-                        selected = mode == state.themeMode,
-                        enabled = true,
-                    ) {
-                        themeSheet = false
-                        onSelectTheme(mode)
-                    }
-                    if (index < ThemeMode.entries.lastIndex) {
-                        SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+        // The sheet's bottom space lies inside the scroll, so the last card's shadow is not cut flat.
+        ConcordSheet(
+            title = "外观",
+            onDismiss = { themeSheet = false },
+            skipPartiallyExpanded = true,
+            bottomPadding = 0.dp,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(SurgeSpacing.lg),
+            ) {
+                SurgeInsetGroup(title = "配色") {
+                    PalettePicker(
+                        selected = state.themePalette,
+                        dark = state.themeMode.isDark(),
+                        onSelect = onSelectPalette,
+                        modifier = Modifier.padding(SurgeSpacing.cardPadding),
+                    )
+                }
+                SurgeInsetGroup(title = "深浅") {
+                    ThemeMode.entries.forEachIndexed { index, mode ->
+                        SurgeCheckRow(
+                            title = mode.label,
+                            summary = when (mode) {
+                                ThemeMode.SYSTEM -> "跟随系统深色模式自动切换"
+                                ThemeMode.DARK -> "始终使用深色"
+                                ThemeMode.LIGHT -> "始终使用浅色"
+                            },
+                            selected = mode == state.themeMode,
+                            enabled = true,
+                        ) {
+                            onSelectTheme(mode)
+                        }
+                        if (index < ThemeMode.entries.lastIndex) {
+                            SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                        }
                     }
                 }
             }

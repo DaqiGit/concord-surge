@@ -21,9 +21,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ArrowDownward
-import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material.icons.rounded.Remove
+import androidx.compose.material.icons.outlined.ArrowDownward
+import androidx.compose.material.icons.outlined.ArrowUpward
+import androidx.compose.material.icons.outlined.Remove
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -38,7 +38,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -65,6 +64,7 @@ import io.concordsurge.ui.theme.ConcordShapes
 import io.concordsurge.ui.theme.extraColors
 import io.concordsurge.ui.theme.SurgeHaptics.tick
 import io.concordsurge.ui.theme.SurgeMotion
+import io.concordsurge.ui.theme.surgeDisclosureClip
 
 private enum class GroupTypeOption(
     val wire: String,
@@ -92,7 +92,7 @@ private val LB_STRATEGIES = listOf("consistent-hashing" to "一致性哈希", "r
 
 /**
  * Surge 6 iOS style Policy Group creator & lossless editor (`proxy-groups:`):
- * - Floating `×` / centered `策略组` / solid `primaryFill` `✓` top bar
+ * - Floating `×` / centered `策略组` / ink-filled `✓` top bar
  * - Borderless `组名称` + `组类型 ↕` card
  * - `策略` member list with red `-` remove buttons, reorder arrows, and green `+ 添加策略…` drill-down
  * - `同时包含` toggles (`包含所有代理策略`, `在策略组页隐藏`, `使用外部代理列表`)
@@ -288,7 +288,7 @@ fun ProxyGroupEditorScreen(
                             }
                         }
 
-                        // 2. 策略成员列表 (exact Surge 6 iOS red minus + green "+ 添加策略…")
+                        // 2. 策略成员列表
                         item(key = "members") {
                             SurgeInsetGroup(
                                 title = "策略",
@@ -311,7 +311,7 @@ fun ProxyGroupEditorScreen(
                                 }
                                 SurgeFormActionRow(
                                     label = "添加策略…",
-                                    plusBadgeColor = MaterialTheme.colorScheme.secondary,
+                                    plusBadgeColor = MaterialTheme.colorScheme.primary,
                                     onClick = { subPage = GroupEditorSubPage.ADD_MEMBERS },
                                 )
                             }
@@ -319,10 +319,12 @@ fun ProxyGroupEditorScreen(
 
                         // 3. 测速与调度 (visible when url-test / fallback / load-balance)
                         item(key = "health") {
+                            // The card floats: its shadow needs room below, which the disclosure's own clip would cut.
                             AnimatedVisibility(
                                 visible = needsHealthCheck,
-                                enter = SurgeMotion.disclosureEnter(),
-                                exit = SurgeMotion.disclosureExit(),
+                                modifier = Modifier.surgeDisclosureClip(),
+                                enter = SurgeMotion.disclosureEnter(clip = false),
+                                exit = SurgeMotion.disclosureExit(clip = false),
                             ) {
                                 SurgeInsetGroup(title = "测速与调度") {
                                     SurgeFormTextRow(
@@ -466,9 +468,9 @@ private fun GroupSelectedMemberRow(
                 .clickable(onClickLabel = "移除 $name", onClick = onRemove),
         ) {
             Icon(
-                imageVector = Icons.Rounded.Remove,
+                imageVector = Icons.Outlined.Remove,
                 contentDescription = "移除",
-                tint = Color.White,
+                tint = MaterialTheme.colorScheme.onError,
                 modifier = Modifier.size(15.dp),
             )
         }
@@ -483,7 +485,7 @@ private fun GroupSelectedMemberRow(
         if (canMoveUp || canMoveDown) {
             IconButton(onClick = onMoveUp, enabled = canMoveUp, modifier = Modifier.size(34.dp)) {
                 Icon(
-                    imageVector = Icons.Rounded.ArrowUpward,
+                    imageVector = Icons.Outlined.ArrowUpward,
                     contentDescription = "上移",
                     tint = if (canMoveUp) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.24f),
                     modifier = Modifier.size(16.dp),
@@ -491,7 +493,7 @@ private fun GroupSelectedMemberRow(
             }
             IconButton(onClick = onMoveDown, enabled = canMoveDown, modifier = Modifier.size(34.dp)) {
                 Icon(
-                    imageVector = Icons.Rounded.ArrowDownward,
+                    imageVector = Icons.Outlined.ArrowDownward,
                     contentDescription = "下移",
                     tint = if (canMoveDown) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.24f),
                     modifier = Modifier.size(16.dp),
@@ -543,7 +545,7 @@ private fun GroupMembersPickerSubPage(
                 item(key = "builtins") {
                     SurgeInsetGroup(title = "内置策略") {
                         BUILTIN_POLICIES.forEachIndexed { idx, builtin ->
-                            val dot = if (builtin == "DIRECT") MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error
+                            val dot = if (builtin == "DIRECT") MaterialTheme.extraColors.direct else MaterialTheme.colorScheme.error
                             SurgeFormCheckRow(
                                 title = builtin,
                                 leadingDotColor = dot,
@@ -563,7 +565,6 @@ private fun GroupMembersPickerSubPage(
                         filteredGroups.forEachIndexed { idx, g ->
                             SurgeFormCheckRow(
                                 title = g,
-                                leadingDotColor = MaterialTheme.extraColors.indigo,
                                 selected = g in selectedMembers,
                                 onClick = { onToggle(g) },
                             )
@@ -586,7 +587,6 @@ private fun GroupMembersPickerSubPage(
                         filteredNodes.forEachIndexed { idx, n ->
                             SurgeFormCheckRow(
                                 title = n,
-                                leadingDotColor = MaterialTheme.colorScheme.primary,
                                 selected = n in selectedMembers,
                                 onClick = { onToggle(n) },
                             )
@@ -621,7 +621,6 @@ private fun GroupProvidersPickerSubPage(
                     availableProviders.forEachIndexed { idx, provider ->
                         SurgeFormCheckRow(
                             title = provider,
-                            leadingDotColor = MaterialTheme.colorScheme.secondary,
                             selected = provider in selectedProviders,
                             onClick = { onToggle(provider) },
                         )

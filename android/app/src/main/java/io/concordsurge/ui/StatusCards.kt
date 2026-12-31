@@ -1,9 +1,7 @@
 package io.concordsurge.ui
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -39,19 +37,20 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.concordsurge.shared.model.CoreStatus
 import io.concordsurge.shared.model.CoreWarning
+import io.concordsurge.ui.theme.ConcordShapes
 import io.concordsurge.ui.theme.SurgeIcon
+import io.concordsurge.ui.theme.surgeFloat
 import io.concordsurge.shared.model.SUGGESTED_LOCAL_PORT
 import io.concordsurge.shared.model.VpnRunState
 import io.concordsurge.shared.model.WarningLevel
 
-/** [color] is reserved for real problems (≤8% static tint). Without one, the card stays neutral. */
+/** [color] is reserved for real problems (a 12% tint of the whole card). Without one, the card stays neutral. */
 @Composable
 fun NoticeCard(
     icon: ImageVector,
@@ -62,20 +61,16 @@ fun NoticeCard(
     trailing: @Composable () -> Unit = {},
     content: (@Composable () -> Unit)? = null,
 ) {
-    val cardShape = RoundedCornerShape(26.dp)
+    val cardShape = ConcordShapes.card
     Surface(
         shape = cardShape,
         color = MaterialTheme.colorScheme.surfaceContainer,
         contentColor = MaterialTheme.colorScheme.onSurface,
-        border = BorderStroke(
-            0.75.dp,
-            color?.copy(alpha = 0.24f) ?: MaterialTheme.colorScheme.outlineVariant,
-        ),
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().surgeFloat(cardShape),
     ) {
         Column(
             modifier = Modifier
-                .then(if (color != null) Modifier.background(color.copy(alpha = 0.08f)) else Modifier)
+                .then(if (color != null) Modifier.background(color.copy(alpha = 0.12f)) else Modifier)
                 .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -176,7 +171,6 @@ private fun WarningLine(warning: CoreWarning, full: Boolean) {
             Text(
                 text = warning.location,
                 style = MaterialTheme.typography.bodySmall,
-                fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.SemiBold,
             )
         }
@@ -242,7 +236,7 @@ fun LocalProxySection(status: CoreStatus, connected: Boolean, onToggle: (Boolean
                         .background(MaterialTheme.colorScheme.surfaceContainerHigh, SurgeInsetShape)
                         .padding(horizontal = 10.dp, vertical = 6.dp),
                 ) {
-                    MiniTag(listener.name.ifBlank { listener.service }, MaterialTheme.colorScheme.secondary)
+                    MiniTag(listener.name.ifBlank { listener.service }, MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.width(8.dp))
                     MonoText(listener.address)
                 }

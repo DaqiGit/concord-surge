@@ -7,7 +7,6 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -26,12 +25,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Power
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Power
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -46,7 +44,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -54,7 +51,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.concordsurge.data.ProxyDnsLookupResult
 import io.concordsurge.data.ProxyHttpProbeResult
@@ -76,6 +72,8 @@ import io.concordsurge.ui.SurgeSearchBar
 import io.concordsurge.ui.SurgeSectionLabel
 import io.concordsurge.ui.YamlErrorBanner
 import io.concordsurge.ui.surgeGroupedRow
+import io.concordsurge.ui.surgeHeaderScrim
+import io.concordsurge.ui.theme.ConcordShapes
 import io.concordsurge.ui.theme.SurgeHaptics.longPress
 import kotlinx.coroutines.flow.StateFlow
 
@@ -119,7 +117,7 @@ fun ProxyConfigScreen(
     val editable = overview.yamlParseError == null
     val nodesByName = remember(overview.nodes) { overview.nodes.associateBy { it.name } }
     val groupsByName = remember(overview.groups) { overview.groups.associateBy { it.name } }
-    val protocolBlue = MaterialTheme.colorScheme.primary
+    val protocolTone = MaterialTheme.colorScheme.onSurfaceVariant
     val visibleGroups = remember(overview.groups, search) {
         val needle = search.trim()
         overview.groups.filterNot { it.hidden }.filter {
@@ -153,15 +151,14 @@ fun ProxyConfigScreen(
                 }
             }
 
-            // Calm neutral Hero card
             item(key = "hero") {
                 SurgeCardSurface(modifier = Modifier.padding(bottom = 18.dp)) {
                     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 18.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             SurgeIconTile(
-                                icon = Icons.Rounded.Power,
+                                icon = Icons.Outlined.Power,
                                 size = 48.dp,
-                                shape = RoundedCornerShape(14.dp),
+                                shape = ConcordShapes.tile,
                             )
                             Spacer(Modifier.weight(1f))
                             MiniTag("${overview.nodes.size} 节点", MaterialTheme.colorScheme.onSurfaceVariant)
@@ -171,8 +168,7 @@ fun ProxyConfigScreen(
                         Spacer(Modifier.height(14.dp))
                         Text(
                             text = "代理",
-                            fontSize = 22.sp,
-                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.titleLarge,
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
@@ -184,21 +180,18 @@ fun ProxyConfigScreen(
                     SurgeIndentedDivider(start = 18.dp, end = 18.dp)
                     HeroActionRow(
                         label = "添加代理…",
-                        badgeColor = MaterialTheme.colorScheme.primary,
                         enabled = editable,
                         onClick = onAddNodeManual,
                     )
                     SurgeIndentedDivider(start = 52.dp, end = 18.dp)
                     HeroActionRow(
                         label = "新的策略组…",
-                        badgeColor = MaterialTheme.colorScheme.primary,
                         enabled = editable,
                         onClick = onAddGroup,
                     )
                     SurgeIndentedDivider(start = 52.dp, end = 18.dp)
                     HeroActionRow(
                         label = "Providers 订阅集…",
-                        badgeColor = MaterialTheme.colorScheme.primary,
                         enabled = true,
                         onClick = onOpenProviders,
                     )
@@ -225,7 +218,7 @@ fun ProxyConfigScreen(
                     Column(Modifier.surgeGroupedRow(index, visibleNodes.size)) {
                         SurgeProxyNodeRow(
                             node = node,
-                            protocolColor = protocolBlue,
+                            protocolColor = protocolTone,
                             onClick = if (node.editable) ({ onEditNode(node.name) }) else ({ inspectTarget = ProxyInspectTarget(node.name) }),
                             onLongClick = {
                                 haptics.longPress()
@@ -249,7 +242,7 @@ fun ProxyConfigScreen(
                     Column(Modifier.surgeGroupedRow(index, visibleGroups.size)) {
                         SurgePolicyGroupListRow(
                             group = group,
-                            typeColor = protocolBlue,
+                            typeColor = protocolTone,
                             onClick = if (editable) ({ onEditGroup(group.name) }) else onOpenEditor,
                         )
                         if (index < visibleGroups.lastIndex) {
@@ -260,17 +253,11 @@ fun ProxyConfigScreen(
             }
         }
 
-        // Translucent floating iOS 26 header scrim
+        // Header on a scrim of the canvas; the list scrolls below it.
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(
-                    Brush.verticalGradient(
-                        0f to canvas,
-                        0.72f to canvas.copy(alpha = 0.94f),
-                        1f to canvas.copy(alpha = 0f),
-                    ),
-                )
+                .surgeHeaderScrim()
                 .statusBarsPadding()
                 .padding(horizontal = 14.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -394,7 +381,7 @@ fun ProxyConfigScreen(
 }
 
 @Composable
-private fun HeroActionRow(label: String, badgeColor: Color = MaterialTheme.colorScheme.secondary, enabled: Boolean, onClick: () -> Unit) {
+private fun HeroActionRow(label: String, enabled: Boolean, onClick: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -406,9 +393,9 @@ private fun HeroActionRow(label: String, badgeColor: Color = MaterialTheme.color
             contentAlignment = Alignment.Center,
             modifier = Modifier
                 .size(22.dp)
-                .background(badgeColor, CircleShape),
+                .background(MaterialTheme.colorScheme.primary, CircleShape),
         ) {
-            Icon(Icons.Rounded.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+            Icon(Icons.Rounded.Add, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(16.dp))
         }
         Spacer(Modifier.width(12.dp))
         Text(

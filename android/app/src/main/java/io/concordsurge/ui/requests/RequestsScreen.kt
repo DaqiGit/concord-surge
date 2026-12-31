@@ -8,7 +8,6 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -16,10 +15,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
@@ -27,7 +26,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Rule
 import androidx.compose.material.icons.outlined.Apps
@@ -37,7 +35,6 @@ import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.SearchOff
 import androidx.compose.material.icons.outlined.SwapVert
-import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -54,11 +51,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import io.concordsurge.data.AppInfoCache
 import io.concordsurge.shared.model.RequestFilterMode
 import io.concordsurge.shared.model.RequestRecord
@@ -68,11 +63,12 @@ import io.concordsurge.ui.Formatters
 import io.concordsurge.ui.ListBottomPadding
 import io.concordsurge.ui.MainUiState
 import io.concordsurge.ui.MiniTag
-import io.concordsurge.ui.SurgeChevron
 import io.concordsurge.ui.SurgeCircleButton
 import io.concordsurge.ui.SurgeFilterPill
 import io.concordsurge.ui.SurgeIndentedDivider
 import io.concordsurge.ui.SurgeInsetShape
+import io.concordsurge.ui.SurgeLargeHeader
+import io.concordsurge.ui.SurgePageHeader
 import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgeSearchBar
 import io.concordsurge.ui.SurgeTabPage
@@ -82,12 +78,11 @@ import io.concordsurge.ui.rules.QuickRuleTargetContext
 import io.concordsurge.ui.theme.ConcordShapes
 import io.concordsurge.ui.theme.SurgeHaptics.longPress
 import io.concordsurge.ui.theme.SurgeHaptics.tick
-import io.concordsurge.ui.theme.extraColors
+import io.concordsurge.ui.theme.surgeDisclosureClip
 
 /**
- * Surge 6 for iOS Recent Requests screen:
- * pure-black flat high-density 3-line rows with status dot, traffic/policy line,
- * bold host, solid color protocol pill + request # & clock, and trailing chevron.
+ * Recent requests as a dense flat list on the canvas: host and time, then route and traffic, then
+ * protocol and duration. A finished request has no colour; one in flight or broken says so.
  */
 @Composable
 fun RequestsScreen(
@@ -130,26 +125,14 @@ fun RequestsScreen(
 
     SurgeTabPage(if (onBack != null) Modifier.systemBarsPadding() else Modifier) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Top bar: < back on left; pause, clear, search circles on right (matching Surge 6 iOS)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (onBack != null) {
-                    SurgeCircleButton(Icons.Rounded.ChevronLeft, "返回", onBack, iconSize = 24.dp)
-                }
-                Spacer(Modifier.weight(1f))
+            val actions: @Composable RowScope.() -> Unit = {
                 SurgeCircleButton(
                     icon = if (state.requestsPaused) Icons.Outlined.PlayArrow else Icons.Outlined.Pause,
                     contentDescription = if (state.requestsPaused) "恢复滚动" else "暂停滚动",
                     onClick = onTogglePause,
                     tint = if (state.requestsPaused) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurface,
                 )
-                Spacer(Modifier.width(4.dp))
                 SurgeCircleButton(Icons.Outlined.DeleteSweep, "清空历史", onClearHistory)
-                Spacer(Modifier.width(4.dp))
                 SurgeCircleButton(
                     icon = Icons.Outlined.Search,
                     contentDescription = "搜索",
@@ -160,17 +143,18 @@ fun RequestsScreen(
                     },
                 )
             }
+            if (onBack != null) {
+                SurgePageHeader(title = "最近请求", onBack = onBack, actions = actions)
+            } else {
+                SurgeLargeHeader("最近请求", actions = actions)
+            }
 
-            Text(
-                text = "最近请求",
-                style = MaterialTheme.typography.displaySmall,
-                modifier = Modifier.padding(start = 18.dp, end = 18.dp, top = 2.dp, bottom = 6.dp),
-            )
-
+            // The bar floats: its shadow needs room below, which the disclosure's own clip would cut.
             AnimatedVisibility(
                 visible = searchOpen || state.requestQuery.isNotEmpty(),
-                enter = expandVertically(tween(180)) + fadeIn(tween(150)),
-                exit = shrinkVertically(tween(150)) + fadeOut(tween(120)),
+                modifier = Modifier.surgeDisclosureClip(),
+                enter = expandVertically(tween(180), clip = false) + fadeIn(tween(150)),
+                exit = shrinkVertically(tween(150), clip = false) + fadeOut(tween(120)),
             ) {
                 SurgeSearchBar(
                     query = state.requestQuery,
@@ -223,7 +207,7 @@ fun RequestsScreen(
                             text = "恢复",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.primary,
-                            fontWeight = FontWeight.Bold,
+                            fontWeight = FontWeight.SemiBold,
                         )
                     }
                 }
@@ -307,11 +291,11 @@ fun AppIconBadge(
             contentDescription = visual?.label,
             modifier = Modifier
                 .size(sizeDp.dp)
-                .clip(RoundedCornerShape(10.dp)),
+                .clip(ConcordShapes.icon),
         )
     } else {
         Surface(
-            shape = RoundedCornerShape(10.dp),
+            shape = ConcordShapes.icon,
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
             modifier = Modifier.size(sizeDp.dp),
         ) {
@@ -337,16 +321,12 @@ private fun SurgeFlatRequestRow(
     onQuickRule: () -> Unit,
 ) {
     val haptics = LocalHapticFeedback.current
-    val statusDotColor = when {
-        record.isFailed || record.isReject -> MaterialTheme.colorScheme.error
-        record.active -> MaterialTheme.colorScheme.tertiary
-        else -> MaterialTheme.colorScheme.secondary
-    }
-    val statusText = when {
-        record.isFailed -> "失败"
-        record.isReject -> "拒绝"
-        record.active -> "活跃"
-        else -> "已完成"
+    // Only what is not the normal course of things gets a word and a colour: in flight, or broken.
+    val state: Pair<String, Color>? = when {
+        record.isFailed -> "失败" to MaterialTheme.colorScheme.error
+        record.isReject -> "拒绝" to MaterialTheme.colorScheme.error
+        record.active -> "活跃" to MaterialTheme.colorScheme.secondary
+        else -> null
     }
     val duration = record.durationMs(nowMs)?.let(Formatters::formatElapsedMs)
 
@@ -360,86 +340,66 @@ private fun SurgeFlatRequestRow(
                     onQuickRule()
                 },
             )
-            .padding(start = 14.dp, end = 10.dp, top = 9.dp, bottom = 9.dp),
+            .padding(start = 16.dp, end = 8.dp, top = 11.dp, bottom = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         AppIconBadge(packageName = record.process, appInfoCache = appInfoCache, sizeDp = 32)
         Spacer(Modifier.width(12.dp))
 
-        Column(modifier = Modifier.weight(1f)) {
-            // Line 1: ● 状态 · ↓ download ↑ upload · policy
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(Modifier.size(7.dp).background(statusDotColor, CircleShape))
-                Spacer(Modifier.width(4.dp))
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row {
                 Text(
-                    text = statusText,
-                    fontSize = 11.sp,
-                    lineHeight = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = statusDotColor,
+                    text = record.displayHost,
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).alignByBaseline(),
                 )
-                Spacer(Modifier.width(6.dp))
+                Spacer(Modifier.width(8.dp))
                 Text(
-                    text = "↓${Formatters.formatBytes(record.download)} ↑${Formatters.formatBytes(record.upload)}",
-                    fontSize = 11.sp,
-                    lineHeight = 14.sp,
-                    fontFamily = FontFamily.Monospace,
+                    text = Formatters.formatClock(record.beganMs),
+                    style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
+                    modifier = Modifier.alignByBaseline(),
                 )
-                Spacer(Modifier.width(6.dp))
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (state != null) {
+                    Text(state.first, style = MaterialTheme.typography.labelMedium, color = state.second)
+                    Spacer(Modifier.width(6.dp))
+                }
                 Text(
                     text = record.exitNode.ifBlank { "—" },
-                    fontSize = 11.sp,
-                    lineHeight = 14.sp,
+                    style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-            }
-
-            Spacer(Modifier.height(2.dp))
-
-            // Line 2: Bold host:port
-            Text(
-                text = record.displayHost,
-                fontSize = 15.sp,
-                lineHeight = 20.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-
-            Spacer(Modifier.height(4.dp))
-
-            // Line 3: Solid colored protocol pill + #id HH:mm:ss + duration + MITM/Fake-IP
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                ProtocolSolidPill(record.displayProtocol)
+                Spacer(Modifier.width(8.dp))
                 Text(
-                    text = "#${record.id} ${Formatters.formatClock(record.beganMs)}" +
-                        (duration?.let { " · $it" } ?: ""),
-                    fontSize = 11.sp,
-                    lineHeight = 14.sp,
-                    fontFamily = FontFamily.Monospace,
+                    text = "↓ ${Formatters.formatBytes(record.download)}  ↑ ${Formatters.formatBytes(record.upload)}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+            }
+            Row(
+                modifier = Modifier.padding(top = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                MiniTag(record.displayProtocol.uppercase(), MaterialTheme.colorScheme.onSurfaceVariant)
+                if (record.mitm) MiniTag("MITM", MaterialTheme.colorScheme.onSurfaceVariant)
+                if (record.isFakeIp) MiniTag("Fake-IP", MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    text = listOfNotNull("#${record.id}", duration).joinToString("  "),
+                    style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (record.mitm) {
-                    MiniTag(text = "MITM", color = MaterialTheme.extraColors.indigo)
-                }
-                if (record.isFakeIp) {
-                    MiniTag(text = "Fake-IP", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
             }
         }
 
@@ -461,35 +421,5 @@ private fun SurgeFlatRequestRow(
                 modifier = Modifier.size(18.dp),
             )
         }
-        SurgeChevron()
     }
 }
-
-/** Neutral protocol tag: protocol is a category, so it never gets a colour (DESIGN.md §1). */
-@Composable
-private fun ProtocolSolidPill(protocol: String) {
-    val upper = protocol.uppercase()
-    Box(
-        modifier = Modifier
-            .clip(RoundedCornerShape(6.dp))
-            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-            .padding(horizontal = 5.dp, vertical = 1.dp),
-    ) {
-        Text(
-            text = upper,
-            style = MaterialTheme.typography.labelSmall,
-            fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-        )
-    }
-}
-
-@Composable
-fun strategyColor(record: RequestRecord): Color =
-    when {
-        record.isFailed -> MaterialTheme.colorScheme.error
-        record.isDirect -> MaterialTheme.colorScheme.secondary
-        record.isReject -> MaterialTheme.colorScheme.tertiary
-        else -> MaterialTheme.colorScheme.primary
-    }

@@ -2,7 +2,7 @@
 <resources>
     <!-- Only what shows before the first Compose frame; the rest follows ConcordTheme.kt. -->
     <style name="Theme.ConcordSurge" parent="android:Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#FF0F1216</item>
+        <item name="android:windowBackground">#FF091111</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:windowLightStatusBar">false</item>

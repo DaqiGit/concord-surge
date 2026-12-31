@@ -1,9 +1,7 @@
 package io.concordsurge.ui.dns
 
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -24,7 +22,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -54,12 +51,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.concordsurge.ui.theme.ConcordShapes
 import java.util.Locale
 import io.concordsurge.data.dns.DnsUpstreamTestController
 import io.concordsurge.data.dns.DnsUpstreamTestState
@@ -85,7 +82,6 @@ import io.concordsurge.ui.YamlErrorBanner
 import io.concordsurge.ui.pressScale
 import io.concordsurge.ui.theme.SurgeAlpha
 import io.concordsurge.ui.theme.SurgeHaptics.tick
-import io.concordsurge.ui.theme.extraColors
 
 private val ENHANCED_MODE_OPTIONS = listOf(
     "fake-ip" to "Fake-IP",
@@ -794,7 +790,7 @@ private fun DnsListEditorSheet(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(start = 16.dp, end = 4.dp, bottom = 4.dp),
+                                .padding(start = 4.dp, end = 4.dp, bottom = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
@@ -856,7 +852,6 @@ private fun DnsListEditorSheet(
                                 Text(
                                     text = value,
                                     style = MaterialTheme.typography.bodyMedium,
-                                    fontFamily = FontFamily.Monospace,
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f),
@@ -883,8 +878,10 @@ private fun DnsListEditorSheet(
                 if (field.presets.isNotEmpty()) {
                     Text(
                         text = "常用预设",
-                        style = MaterialTheme.typography.labelMedium,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Medium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 4.dp),
                     )
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -895,7 +892,6 @@ private fun DnsListEditorSheet(
                             DnsPresetChip(
                                 text = preset.label,
                                 selected = active,
-                                monospace = !field.isUpstream,
                                 onClick = {
                                     haptics.tick()
                                     updateItems(
@@ -979,7 +975,6 @@ private fun DnsUpstreamConfiguredRow(
             Text(
                 text = value,
                 style = MaterialTheme.typography.bodyMedium,
-                fontFamily = FontFamily.Monospace,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1019,8 +1014,8 @@ private fun DnsUpstreamTestBadge(
     val testing = state is DnsUpstreamTestState.Testing
     val (bg, fg, label) = when (state) {
         null -> Triple(
-            MaterialTheme.colorScheme.primary.copy(alpha = SurgeAlpha.Tint),
-            MaterialTheme.colorScheme.primary,
+            MaterialTheme.colorScheme.surfaceContainerHighest,
+            MaterialTheme.colorScheme.onSurface,
             "测试",
         )
         DnsUpstreamTestState.Testing -> Triple(
@@ -1107,29 +1102,20 @@ private fun DnsUpstreamTestBadge(
 private fun DnsPresetChip(
     text: String,
     selected: Boolean,
-    monospace: Boolean = false,
     onClick: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
-    val shape = RoundedCornerShape(10.dp)
+    val shape = ConcordShapes.icon
     val bg by animateColorAsState(
         if (selected) {
-            MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+            MaterialTheme.colorScheme.primary
         } else {
             MaterialTheme.colorScheme.surfaceContainerHigh
         },
         label = "dnsPresetBg",
     )
-    val borderColor by animateColorAsState(
-        if (selected) {
-            MaterialTheme.colorScheme.primary.copy(alpha = 0.48f)
-        } else {
-            MaterialTheme.extraColors.cardBorder
-        },
-        label = "dnsPresetBorder",
-    )
     val fg by animateColorAsState(
-        if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+        if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
         label = "dnsPresetFg",
     )
 
@@ -1140,7 +1126,6 @@ private fun DnsPresetChip(
             .pressScale(interaction, pressedScale = 0.96f)
             .clip(shape)
             .background(bg)
-            .border(BorderStroke(0.5.dp, borderColor), shape)
             .clickable(
                 interactionSource = interaction,
                 indication = null,
@@ -1152,13 +1137,12 @@ private fun DnsPresetChip(
         Icon(
             imageVector = if (selected) Icons.Rounded.Check else Icons.Rounded.Add,
             contentDescription = null,
-            tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+            tint = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.size(15.dp),
         )
         Text(
             text = text,
             style = MaterialTheme.typography.labelMedium,
-            fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
             color = fg,
             maxLines = 1,
@@ -1210,7 +1194,6 @@ private fun DnsPolicyEditorSheet(
                                         text = entry.match,
                                         style = MaterialTheme.typography.bodyMedium,
                                         fontWeight = FontWeight.Medium,
-                                        fontFamily = FontFamily.Monospace,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
@@ -1218,7 +1201,6 @@ private fun DnsPolicyEditorSheet(
                                     Text(
                                         text = entry.servers.joinToString(", "),
                                         style = MaterialTheme.typography.bodySmall,
-                                        fontFamily = FontFamily.Monospace,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
@@ -1238,7 +1220,7 @@ private fun DnsPolicyEditorSheet(
                     }
                     SurgeFormActionRow(
                         label = "添加分流策略…",
-                        plusBadgeColor = MaterialTheme.colorScheme.secondary,
+                        plusBadgeColor = MaterialTheme.colorScheme.primary,
                         onClick = { addDialogOpen = true },
                     )
                 }

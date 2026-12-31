@@ -129,4 +129,7 @@ interface ICoreService {
     String tailscaleLoginJson();
     String tailscaleLogoutJson();
     String tailscalePingJson(String addr, int timeoutMs);
+
+    // Appended last so existing Binder transaction ids stay unchanged.
+    String setThemePalette(String palette);
 }

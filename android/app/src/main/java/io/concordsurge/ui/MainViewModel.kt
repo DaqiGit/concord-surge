@@ -70,6 +70,7 @@ import io.concordsurge.shared.model.TailscaleConfig
 import io.concordsurge.shared.model.TailscaleOverview
 import io.concordsurge.shared.model.TailscalePingResult
 import io.concordsurge.shared.model.ThemeMode
+import io.concordsurge.shared.model.ThemePalette
 import io.concordsurge.shared.model.TrafficSnapshot
 import io.concordsurge.shared.model.VpnConsentDenial
 import io.concordsurge.shared.model.VpnRunState
@@ -171,6 +172,7 @@ data class MainUiState(
     /** Its counters stay at zero here: see [MainViewModel.counts]. */
     val status: CoreStatus = CoreStatus(),
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val themePalette: ThemePalette = ThemePalette.TIDE,
     val profileMeta: ProfileMeta = ProfileMeta(),
     /** Every warning, once asked for; the status carries only the first ones. */
     val allWarnings: List<CoreWarning>? = null,
@@ -326,13 +328,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val updatePrefs = UpdatePrefs(application)
 
     private val _uiState = MutableStateFlow(
-        MainUiState(
-            // Asking `:core` would take until after the first frame.
-            themeMode = SettingsStore(SettingsStore.fileIn(application.filesDir)).get().themeMode,
-            batteryHintDismissed = prefs.batteryHintDismissed,
-            dnsHintDismissed = prefs.dnsHintDismissed,
-            appUpdate = AppUpdateUiState(config = updatePrefs.load()),
-        ),
+        SettingsStore(SettingsStore.fileIn(application.filesDir)).get().let { saved ->
+            MainUiState(
+                // Asking `:core` would take until after the first frame.
+                themeMode = saved.themeMode,
+                themePalette = saved.themePalette,
+                batteryHintDismissed = prefs.batteryHintDismissed,
+                dnsHintDismissed = prefs.dnsHintDismissed,
+                appUpdate = AppUpdateUiState(config = updatePrefs.load()),
+            )
+        },
     )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
@@ -1327,6 +1332,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setThemePalette(palette: ThemePalette) {
+        // At once: waiting for `:core` would make the picker feel stuck.
+        _uiState.update { it.copy(themePalette = palette) }
+        viewModelScope.launch {
+            val res = repository.setThemePalette(palette)
+            if (!res.ok) showToast(res.message.ifBlank { "配色设置没有保存" })
+            refreshSettings()
+        }
+    }
+
     fun setLocalPort(port: Int) = changeSetting { repository.setMixedPort(port) }
 
     fun setHistoryLimits(maxRequests: Int, maxDns: Int) =
@@ -1366,7 +1381,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun refreshSettings() {
         val loaded = repository.fetchSettings() ?: return
-        _uiState.update { it.copy(settings = loaded, themeMode = loaded.settings.themeMode) }
+        _uiState.update {
+            it.copy(
+                settings = loaded,
+                themeMode = loaded.settings.themeMode,
+                themePalette = loaded.settings.themePalette,
+            )
+        }
     }
 
     fun openNodeEditor(originalName: String?, initialYamlMode: Boolean = false) {

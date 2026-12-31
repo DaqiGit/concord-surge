@@ -48,7 +48,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -71,7 +70,6 @@ import io.concordsurge.ui.SurgeInsetShape
 import io.concordsurge.ui.SurgeKeyValueRow
 import io.concordsurge.ui.SurgeQuietAction
 import io.concordsurge.ui.SurgeSecondaryPage
-import io.concordsurge.ui.SurgeTints
 import io.concordsurge.ui.SurgeTonalAction
 import io.concordsurge.ui.rules.QuickAddRuleSheet
 import io.concordsurge.ui.rules.QuickRuleTargetContext
@@ -80,6 +78,7 @@ import io.concordsurge.ui.rules.isIpLiteral
 import io.concordsurge.ui.theme.SurgeHaptics.tick
 import io.concordsurge.ui.theme.SurgeMotion
 import io.concordsurge.ui.theme.extraColors
+import io.concordsurge.ui.theme.surgeFloat
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -144,7 +143,12 @@ fun RequestDetailScreen(
         ) {
             // 1. Summary Header Card (Connection outcome, app identity, traffic metrics, endpoints, disconnect)
             item {
-                val statusColor = strategyColor(record)
+                // Finished is the normal end of a request and stays neutral; only live and failed are coloured.
+                val statusColor = when {
+                    record.isFailed || record.isReject -> MaterialTheme.colorScheme.error
+                    record.active -> MaterialTheme.colorScheme.secondary
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
                 SurgeCardSurface {
                     Row(
                         modifier = Modifier
@@ -194,8 +198,8 @@ fun RequestDetailScreen(
                             .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        RequestMetricTile("下载", Formatters.formatBytes(record.download), MaterialTheme.colorScheme.primary, Modifier.weight(1f))
-                        RequestMetricTile("上传", Formatters.formatBytes(record.upload), MaterialTheme.colorScheme.tertiary, Modifier.weight(1f))
+                        RequestMetricTile("下载", Formatters.formatBytes(record.download), MaterialTheme.colorScheme.onSurface, Modifier.weight(1f))
+                        RequestMetricTile("上传", Formatters.formatBytes(record.upload), MaterialTheme.colorScheme.onSurface, Modifier.weight(1f))
                         RequestMetricTile("耗时", totalDurationText, MaterialTheme.colorScheme.onSurface, Modifier.weight(1f))
                     }
 
@@ -326,7 +330,7 @@ fun RequestDetailScreen(
                         ) {
                             SurgeTonalAction(
                                 text = "直连",
-                                accentDot = MaterialTheme.colorScheme.secondary,
+                                accentDot = MaterialTheme.extraColors.direct,
                                 modifier = Modifier.weight(1f),
                                 onClick = {
                                     haptics.tick()
@@ -345,7 +349,7 @@ fun RequestDetailScreen(
                             if (firstProxyGroup != null && proxyButtonLabel != null) {
                                 SurgeTonalAction(
                                     text = proxyButtonLabel,
-                                    accentDot = MaterialTheme.colorScheme.primary,
+                                    accentDot = MaterialTheme.colorScheme.secondary,
                                     modifier = Modifier.weight(1f),
                                     onClick = {
                                         haptics.tick()
@@ -557,17 +561,13 @@ fun RequestDetailScreen(
                                                 Spacer(Modifier.width(8.dp))
                                                 Text(
                                                     text = "${dns.delayMs} ms" + if (dns.cached) " · 缓存" else "",
-                                                    style = MaterialTheme.typography.labelSmall.copy(
-                                                        fontFamily = FontFamily.Monospace,
-                                                        fontFeatureSettings = "tnum",
-                                                    ),
-                                                    color = MaterialTheme.colorScheme.primary,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 )
                                             }
                                             Text(
                                                 text = dns.error.ifBlank { dns.answers.joinToString(", ").ifBlank { dns.rcode } },
                                                 style = MaterialTheme.typography.labelSmall,
-                                                fontFamily = FontFamily.Monospace,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             )
                                             if (dns.upstream.isNotBlank()) {
@@ -658,7 +658,6 @@ private fun CopyableKeyValueRow(
         Text(
             text = value,
             style = MaterialTheme.typography.bodySmall.copy(lineHeight = 20.sp),
-            fontFamily = FontFamily.Monospace,
             textAlign = TextAlign.End,
             modifier = Modifier.weight(1f),
         )
@@ -686,9 +685,9 @@ private fun PolicyChainRow(
     val largeFont = LocalDensity.current.fontScale >= 1.3f
     val exitHop = hops.last()
     val exitColor = when {
-        exitHop.equals("DIRECT", true) -> MaterialTheme.colorScheme.secondary
+        exitHop.equals("DIRECT", true) -> MaterialTheme.colorScheme.onSurfaceVariant
         exitHop.startsWith("REJECT", true) -> MaterialTheme.colorScheme.error
-        else -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.secondary
     }
 
     val fitsInline = !largeFont && (
@@ -788,27 +787,30 @@ private fun PolicyChainRow(
 fun MitmExchangeRowCard(
     exchange: MitmExchangeSummary,
     onClick: () -> Unit,
+    // Sunken by default, for a row nested in a card; on the bare canvas pass the card colour instead,
+    // and it floats like every card there.
+    container: Color = MaterialTheme.colorScheme.surfaceContainerHigh,
 ) {
     val statusColor = when {
         exchange.error.isNotBlank() || exchange.statusClass == "failed" -> MaterialTheme.colorScheme.error
-        exchange.status in 200..299 -> MaterialTheme.colorScheme.secondary
-        exchange.status in 300..399 -> MaterialTheme.colorScheme.primary
+        exchange.status in 200..399 -> MaterialTheme.colorScheme.onSurface
         exchange.status in 400..499 -> MaterialTheme.colorScheme.tertiary
         exchange.status >= 500 -> MaterialTheme.colorScheme.error
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
+    val floats = container == MaterialTheme.colorScheme.surfaceContainer
     Surface(
         onClick = onClick,
         shape = SurgeInsetShape,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        modifier = Modifier.fillMaxWidth(),
+        color = container,
+        modifier = Modifier.fillMaxWidth().then(if (floats) Modifier.surgeFloat(SurgeInsetShape) else Modifier),
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                MiniTag(text = exchange.method.ifBlank { "HTTP" }, color = MaterialTheme.colorScheme.primary)
+                MiniTag(text = exchange.method.ifBlank { "HTTP" }, color = MaterialTheme.colorScheme.onSurface)
                 Spacer(Modifier.width(6.dp))
                 MiniTag(
                     text = if (exchange.status > 0) exchange.status.toString() else exchange.statusClass.uppercase(),
@@ -816,15 +818,12 @@ fun MitmExchangeRowCard(
                 )
                 if (exchange.rewritten) {
                     Spacer(Modifier.width(6.dp))
-                    MiniTag(text = "REWRITE", color = MaterialTheme.extraColors.indigo)
+                    MiniTag(text = "REWRITE", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Spacer(Modifier.weight(1f))
                 Text(
                     text = "${exchange.durationMs} ms · ${Formatters.formatBytes(exchange.responseSize)}",
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontFeatureSettings = "tnum",
-                    ),
+                    style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
@@ -832,7 +831,6 @@ fun MitmExchangeRowCard(
             Text(
                 text = exchange.path.ifBlank { exchange.url },
                 style = MaterialTheme.typography.bodySmall,
-                fontFamily = FontFamily.Monospace,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -864,8 +862,8 @@ private fun RequestMetricTile(label: String, value: String, accent: Color, modif
             Spacer(Modifier.height(2.dp))
             Text(
                 text = value,
-                style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"),
-                fontWeight = FontWeight.Bold,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
                 color = accent,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,

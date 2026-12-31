@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.outlined.Apps
@@ -38,7 +37,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.concordsurge.data.AppInfoCache
@@ -51,12 +49,12 @@ import io.concordsurge.ui.EmptyState
 import io.concordsurge.ui.SurgeBottomBar
 import io.concordsurge.ui.SurgeFilterPill
 import io.concordsurge.ui.SurgeIndentedDivider
-import io.concordsurge.ui.SurgeInsetShape
 import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgePillSegments
 import io.concordsurge.ui.SurgeSearchBar
 import io.concordsurge.ui.SurgeSecondaryPage
 import io.concordsurge.ui.surgeGroupedRow
+import io.concordsurge.ui.theme.ConcordShapes
 
 enum class AppFilter(val label: String) { USER("用户应用"), SYSTEM("系统应用"), SELECTED("已选") }
 
@@ -233,13 +231,13 @@ private fun AppRow(app: InstalledApp, checked: Boolean, cache: AppInfoCache, onT
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Box(modifier = Modifier.size(38.dp).clip(RoundedCornerShape(10.dp))) {
+        Box(modifier = Modifier.size(38.dp).clip(ConcordShapes.icon)) {
             val icon = info?.icon
             if (icon != null) {
                 Image(bitmap = icon, contentDescription = null, modifier = Modifier.fillMaxSize())
             } else {
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
+                    shape = ConcordShapes.icon,
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     modifier = Modifier.fillMaxSize(),
                 ) {}
@@ -250,7 +248,6 @@ private fun AppRow(app: InstalledApp, checked: Boolean, cache: AppInfoCache, onT
             Text(
                 text = app.packageName,
                 style = MaterialTheme.typography.labelSmall,
-                fontFamily = FontFamily.Monospace,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,

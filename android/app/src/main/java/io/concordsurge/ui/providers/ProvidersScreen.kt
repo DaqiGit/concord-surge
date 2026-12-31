@@ -14,12 +14,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Rule
+import androidx.compose.material.icons.automirrored.outlined.Rule
+import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.CloudQueue
 import androidx.compose.material.icons.outlined.MonitorHeart
 import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -46,7 +46,6 @@ import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgeRowBadgeIcon
 import io.concordsurge.ui.SurgeSecondaryPage
 import io.concordsurge.ui.SurgeSectionLabel
-import io.concordsurge.ui.SurgeTints
 import io.concordsurge.ui.surgeGroupedRow
 
 @Composable
@@ -127,7 +126,7 @@ private fun ProviderRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         SurgeRowBadgeIcon(
-            icon = if (rules) Icons.AutoMirrored.Rounded.Rule else Icons.Rounded.Cloud,
+            icon = if (rules) Icons.AutoMirrored.Outlined.Rule else Icons.Outlined.Cloud,
             modifier = Modifier.align(Alignment.Top),
         )
         Spacer(Modifier.width(12.dp))
@@ -142,7 +141,7 @@ private fun ProviderRow(
             Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 MiniTag(
                     text = "${provider.count} ${if (rules) "条规则" else "个节点"}",
-                    color = if (provider.count == 0) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
+                    color = if (provider.count == 0) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 listOf(provider.vehicleType, provider.behavior, provider.format).filter { it.isNotBlank() }.forEach {
                     MiniTag(it, MaterialTheme.colorScheme.onSurfaceVariant)

@@ -25,13 +25,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.OpenInBrowser
 import androidx.compose.material.icons.outlined.Radar
-import androidx.compose.material.icons.rounded.Computer
-import androidx.compose.material.icons.rounded.Hub
-import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -45,8 +45,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -80,7 +80,6 @@ import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgePillSegments
 import io.concordsurge.ui.SurgeSecondaryPage
 import io.concordsurge.ui.SurgeTextField
-import io.concordsurge.ui.SurgeTints
 import java.net.URI
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -279,12 +278,12 @@ private fun TailscaleStatusTab(
     val status = overview.status
 
     val dotColor = when {
-        !config.enable -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.48f)
+        !config.enable -> MaterialTheme.colorScheme.onSurfaceVariant
         status.state == TailscaleState.RUNNING -> MaterialTheme.colorScheme.secondary
         status.state == TailscaleState.NEEDS_LOGIN || status.state == TailscaleState.NEEDS_APPROVAL -> MaterialTheme.colorScheme.tertiary
         status.state == TailscaleState.FAILED -> MaterialTheme.colorScheme.error
-        status.state == TailscaleState.STARTING -> MaterialTheme.colorScheme.primary
-        else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.48f)
+        status.state == TailscaleState.STARTING -> MaterialTheme.colorScheme.onSurfaceVariant
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 
     LazyColumn(
@@ -341,9 +340,8 @@ private fun TailscaleStatusTab(
         if (config.enable && !engineRunning && status.state == TailscaleState.STOPPED) {
             item(key = "start_hint") {
                 NoticeCard(
-                    icon = Icons.Rounded.Hub,
+                    icon = Icons.Outlined.Hub,
                     title = "等待代理服务启动",
-                    color = MaterialTheme.colorScheme.primary,
                 ) {
                     Text(
                         text = "Concord Surge 的 VPN 或本地代理启动后，内置 Tailscale 会自动连接。",
@@ -404,7 +402,6 @@ private fun TailscaleStatusTab(
                         Text(
                             text = status.loginUrl,
                             style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
                             color = MaterialTheme.colorScheme.primary,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
@@ -438,7 +435,7 @@ private fun TailscaleStatusTab(
         if (config.enable && status.state == TailscaleState.NEEDS_APPROVAL) {
             item(key = "approval") {
                 NoticeCard(
-                    icon = Icons.Rounded.Hub,
+                    icon = Icons.Outlined.Hub,
                     title = "等待管理员批准",
                     color = MaterialTheme.colorScheme.tertiary,
                 ) {
@@ -490,7 +487,7 @@ private fun TailscaleStatusTab(
                         SurgeListRow(
                             title = "MCP 控制器入口",
                             summary = "已自动放行入站 TCP ${overview.controllerPort}",
-                            icon = Icons.Rounded.Terminal,
+                            icon = Icons.Outlined.Terminal,
                             value = mcpAddr,
                             onClick = onOpenControllerSettings,
                         )
@@ -609,8 +606,8 @@ private fun TailscalePeerRow(
         summary = listOfNotNull(ip.takeIf { it.isNotBlank() }, peer.os.takeIf { it.isNotBlank() && badge != it })
             .joinToString(" · ")
             .ifBlank { null },
-        icon = Icons.Rounded.Computer,
-        tint = if (peer.online) SurgeTints.Green else SurgeTints.Neutral,
+        icon = Icons.Outlined.Computer,
+        tint = if (peer.online) MaterialTheme.colorScheme.secondary else Color.Unspecified,
         iconInContainer = true,
         value = badge,
         onClick = onClick,
@@ -789,12 +786,13 @@ private fun TailscalePeerDetailSheet(
     val dnsName = peer.dnsName.trimEnd('.')
     val primaryAddr = peer.addrs.firstOrNull()
 
-    ConcordSheet(title = name, onDismiss = onDismiss) {
+    // The sheet's bottom space lies inside the scroll, so the last card's shadow is not cut flat.
+    ConcordSheet(title = name, onDismiss = onDismiss, bottomPadding = 0.dp) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp),
+                .padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             SurgeInsetGroup {
@@ -874,7 +872,6 @@ private fun TailscalePeerDetailSheet(
                             Text(
                                 text = detail,
                                 style = MaterialTheme.typography.bodySmall,
-                                fontFamily = FontFamily.Monospace,
                                 color = when {
                                     pingResult != null && !pingResult.ok -> MaterialTheme.colorScheme.error
                                     pingResult != null && pingResult.ok -> MaterialTheme.colorScheme.secondary

@@ -203,7 +203,7 @@ private fun LogLine(record: LogRecord) {
 @Composable
 private fun levelColor(level: LogLevel): Color = when (level) {
     LogLevel.DEBUG -> MaterialTheme.colorScheme.onSurfaceVariant
-    LogLevel.INFO -> MaterialTheme.colorScheme.primary
+    LogLevel.INFO -> MaterialTheme.colorScheme.onSurface
     LogLevel.WARNING -> MaterialTheme.colorScheme.tertiary
     LogLevel.ERROR -> MaterialTheme.colorScheme.error
 }

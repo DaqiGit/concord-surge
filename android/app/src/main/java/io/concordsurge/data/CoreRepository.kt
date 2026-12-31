@@ -61,6 +61,7 @@ import io.concordsurge.shared.model.TailscaleConfig
 import io.concordsurge.shared.model.TailscaleOverview
 import io.concordsurge.shared.model.TailscalePingResult
 import io.concordsurge.shared.model.ThemeMode
+import io.concordsurge.shared.model.ThemePalette
 import io.concordsurge.shared.model.TrafficSnapshot
 import io.concordsurge.shared.model.VpnRunState
 import kotlinx.coroutines.CoroutineScope
@@ -1113,6 +1114,10 @@ class CoreRepository(private val appContext: Context) {
 
     suspend fun setThemeMode(mode: ThemeMode): OperationResult = withContext(Dispatchers.IO) {
         decodeOpResult(runCatching { service?.setThemeMode(mode.name) }.getOrNull())
+    }
+
+    suspend fun setThemePalette(palette: ThemePalette): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.setThemePalette(palette.name) }.getOrNull())
     }
 
     suspend fun resetTraffic(): OperationResult = withContext(Dispatchers.IO) {

@@ -43,6 +43,7 @@ import io.concordsurge.shared.model.TailscaleConfig
 import io.concordsurge.shared.model.TailscaleOverview
 import io.concordsurge.shared.model.TailscalePingResult
 import io.concordsurge.shared.model.ThemeMode
+import io.concordsurge.shared.model.ThemePalette
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -443,6 +444,9 @@ class CoreIpcService : Service() {
 
         override fun setThemeMode(mode: String): String =
             operation { CoreRuntime.setThemeMode(ThemeMode.valueOf(mode)) }
+
+        override fun setThemePalette(palette: String): String =
+            operation { CoreRuntime.setThemePalette(ThemePalette.valueOf(palette)) }
 
         override fun resetTraffic(): String = operation { CoreRuntime.resetTraffic() }
 

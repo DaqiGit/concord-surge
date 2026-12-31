@@ -77,6 +77,7 @@ import io.concordsurge.shared.model.TailscaleOverview
 import io.concordsurge.shared.model.TailscalePingResult
 import io.concordsurge.shared.model.TailscaleStatus
 import io.concordsurge.shared.model.ThemeMode
+import io.concordsurge.shared.model.ThemePalette
 import io.concordsurge.shared.model.TrafficSnapshot
 import io.concordsurge.shared.model.VpnRunState
 import io.concordsurge.shared.model.WarningLevel
@@ -1524,6 +1525,11 @@ object CoreRuntime {
     fun setThemeMode(mode: ThemeMode): OperationResult {
         requireSettingsStore().update { it.copy(themeMode = mode) }
         return OperationResult(ok = true, message = "外观已设为「${mode.label}」")
+    }
+
+    fun setThemePalette(palette: ThemePalette): OperationResult {
+        requireSettingsStore().update { it.copy(themePalette = palette) }
+        return OperationResult(ok = true, message = "配色已设为「${palette.label}」")
     }
 
     fun savePerAppConfig(config: PerAppConfig): CoreSettings =

@@ -2,10 +2,8 @@ package io.concordsurge.ui.mitm
 
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,15 +19,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Extension
 import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -54,7 +51,6 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import io.concordsurge.data.ModuleIconCache
 import io.concordsurge.shared.model.MitmModuleItem
 import io.concordsurge.shared.model.MitmModulesOverview
@@ -79,7 +75,6 @@ import io.concordsurge.ui.SurgeSwitch
 import io.concordsurge.ui.SurgeTextField
 import io.concordsurge.ui.YamlErrorBanner
 import io.concordsurge.ui.theme.ConcordShapes
-import io.concordsurge.ui.theme.extraColors
 
 @Composable
 fun ModulesScreen(
@@ -151,15 +146,15 @@ fun ModulesScreen(
                         Column(modifier = Modifier.fillMaxWidth().padding(18.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 SurgeIconTile(
-                                    icon = Icons.Rounded.Extension,
+                                    icon = Icons.Outlined.Extension,
                                     size = 48.dp,
-                                    shape = RoundedCornerShape(14.dp),
+                                    shape = ConcordShapes.tile,
                                 )
                                 Spacer(Modifier.weight(1f))
                                 MiniTag("已启用 $activeCount / ${overview.modules.size}", MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             Spacer(Modifier.height(14.dp))
-                            Text("模块", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                            Text("模块", style = MaterialTheme.typography.titleLarge)
                             Spacer(Modifier.height(4.dp))
                             Text(
                                 text = "用可复用的设置集合覆盖当前配置的部分设定，兼容 Surge .sgmodule、Loon 插件、QX 片段和 Stash 覆写。",
@@ -179,7 +174,7 @@ fun ModulesScreen(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier.size(22.dp).background(MaterialTheme.colorScheme.primary, CircleShape),
                             ) {
-                                Icon(Icons.Rounded.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Rounded.Add, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(16.dp))
                             }
                             Spacer(Modifier.width(12.dp))
                             Text(
@@ -361,7 +356,7 @@ fun ModulesScreen(
                     iconCache = iconCache,
                     proxyActive = proxyActive,
                     size = 38.dp,
-                    shape = RoundedCornerShape(10.dp),
+                    shape = ConcordShapes.icon,
                 )
             },
         ) {
@@ -475,8 +470,7 @@ private fun ModuleIconBadge(
                     modifier = Modifier
                         .fillMaxSize()
                         .clip(shape)
-                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                        .border(BorderStroke(0.5.dp, MaterialTheme.extraColors.cardBorder), shape),
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh),
                 ) {
                     Image(
                         bitmap = img,
@@ -490,7 +484,7 @@ private fun ModuleIconBadge(
                 }
             } else {
                 SurgeIconTile(
-                    icon = Icons.Rounded.Extension,
+                    icon = Icons.Outlined.Extension,
                     color = fallbackColor,
                     size = size,
                     shape = shape,

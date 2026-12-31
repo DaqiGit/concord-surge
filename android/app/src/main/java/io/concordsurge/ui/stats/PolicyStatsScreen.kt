@@ -1,9 +1,7 @@
 package io.concordsurge.ui.stats
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -21,21 +19,20 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Rule
 import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.BarChart
+import androidx.compose.material.icons.outlined.Block
+import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.Dns
+import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.NearMe
 import androidx.compose.material.icons.outlined.RestartAlt
-import androidx.compose.material.icons.rounded.Block
-import androidx.compose.material.icons.rounded.Bolt
-import androidx.compose.material.icons.rounded.Hub
-import androidx.compose.material.icons.rounded.Language
-import androidx.compose.material.icons.rounded.NearMe
-import androidx.compose.material.icons.rounded.Shield
-import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -51,12 +48,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.concordsurge.data.AppInfoCache
 import io.concordsurge.data.AppVisualInfo
@@ -87,8 +83,10 @@ import io.concordsurge.ui.SurgeTonalAction
 import io.concordsurge.ui.pressScale
 import io.concordsurge.ui.rules.QuickAddRuleSheet
 import io.concordsurge.ui.rules.QuickRuleTargetContext
+import io.concordsurge.ui.theme.ConcordShapes
 import io.concordsurge.ui.theme.SurgeHaptics.tick
 import io.concordsurge.ui.theme.extraColors
+import io.concordsurge.ui.theme.surgeFloat
 import kotlinx.coroutines.flow.StateFlow
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -380,7 +378,7 @@ fun PolicyStatsScreen(
                                 EmptyState(
                                     title = if (stormScope == StormScope.REJECT_ONLY) "暂无被 REJECT 的高频目标" else "暂无高频请求目标",
                                     summary = "当某个域名或 App 反复触发拦截并快速重试时，会按近 1 分钟频率置顶显示在这里。",
-                                    icon = Icons.Rounded.Shield,
+                                    icon = Icons.Outlined.Shield,
                                 )
                             }
                         } else {
@@ -538,22 +536,22 @@ private fun StormAlertCard(
 ) {
     val active = alert.severity == "high" || alert.severity == "medium"
     val accent = if (alert.severity == "high") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary
-    val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
     val appInfo = rememberAppVisual(alert.topApp, appInfoCache)
-    val shape = RoundedCornerShape(20.dp)
+    val shape = ConcordShapes.compact
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .surgeFloat(shape)
             .clip(shape)
-            .background(accent.copy(alpha = if (dark) 0.08f else 0.07f))
-            .border(BorderStroke(0.5.dp, accent.copy(alpha = 0.24f)), shape)
+            // The wash laid over the canvas once, so the card is opaque and can float like the others.
+            .background(accent.copy(alpha = 0.12f).compositeOver(MaterialTheme.colorScheme.background))
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Icon(
-                imageVector = if (active) Icons.Rounded.Bolt else Icons.Rounded.WarningAmber,
+                imageVector = if (active) Icons.Outlined.Bolt else Icons.Outlined.WarningAmber,
                 contentDescription = null,
                 tint = accent,
                 modifier = Modifier.size(20.dp),
@@ -565,14 +563,14 @@ private fun StormAlertCard(
                     "近期出现过 ${alert.policy} 高频风暴"
                 },
                 style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold,
+                fontWeight = FontWeight.SemiBold,
                 color = accent,
                 modifier = Modifier.weight(1f),
             )
             Text(
                 text = if (active) "${alert.recentMinuteHits} 次/分" else "峰值 ${alert.peakPerMinute}/分",
-                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                fontWeight = FontWeight.Bold,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
                 color = accent,
             )
         }
@@ -596,7 +594,7 @@ private fun StormAlertCard(
         if (summary.isNotEmpty()) {
             Text(
                 text = summary,
-                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurface,
             )
         }
@@ -625,15 +623,15 @@ private fun DnsStormAlertCard(
     } else {
         MaterialTheme.colorScheme.tertiary
     }
-    val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
-    val shape = RoundedCornerShape(20.dp)
+    val shape = ConcordShapes.compact
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .surgeFloat(shape)
             .clip(shape)
-            .background(accent.copy(alpha = if (dark) 0.08f else 0.07f))
-            .border(BorderStroke(0.5.dp, accent.copy(alpha = 0.24f)), shape)
+            // The wash laid over the canvas once, so the card is opaque and can float like the others.
+            .background(accent.copy(alpha = 0.12f).compositeOver(MaterialTheme.colorScheme.background))
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -647,14 +645,14 @@ private fun DnsStormAlertCard(
             Text(
                 text = "检测到 DNS 高频查询风暴",
                 style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold,
+                fontWeight = FontWeight.SemiBold,
                 color = accent,
                 modifier = Modifier.weight(1f),
             )
             Text(
                 text = "${stats.dnsRecentMinute} 次/分",
-                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                fontWeight = FontWeight.Bold,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
                 color = accent,
             )
         }
@@ -673,7 +671,7 @@ private fun DnsStormAlertCard(
         if (summary.isNotEmpty()) {
             Text(
                 text = summary,
-                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurface,
             )
         }
@@ -722,8 +720,7 @@ private fun OverviewDistributionCard(
                     Text(
                         text = formatFullCount(stats.totalHits),
                         style = MaterialTheme.typography.headlineMedium.copy(
-                            fontWeight = FontWeight.Bold,
-                            fontFeatureSettings = "tnum",
+                            fontWeight = FontWeight.SemiBold,
                         ),
                     )
                 }
@@ -751,7 +748,7 @@ private fun OverviewDistributionCard(
                             } else {
                                 "REJECT ${stats.rejectRecentMinute}/分"
                             },
-                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                            style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = pillColor,
                         )
@@ -774,7 +771,7 @@ private fun OverviewDistributionCard(
                             Modifier
                                 .weight(proxyRatio.coerceAtLeast(0.015f))
                                 .fillMaxHeight()
-                                .background(MaterialTheme.extraColors.indigo),
+                                .background(MaterialTheme.colorScheme.secondary),
                         )
                     }
                     if (directRatio > 0f) {
@@ -782,7 +779,7 @@ private fun OverviewDistributionCard(
                             Modifier
                                 .weight(directRatio.coerceAtLeast(0.015f))
                                 .fillMaxHeight()
-                                .background(MaterialTheme.colorScheme.secondary),
+                                .background(MaterialTheme.extraColors.direct),
                         )
                     }
                     if (rejectRatio > 0f) {
@@ -801,14 +798,14 @@ private fun OverviewDistributionCard(
                     label = "代理",
                     count = stats.proxyHits,
                     pct = if (stats.totalHits > 0L) proxyRatio * 100f else 0f,
-                    color = MaterialTheme.extraColors.indigo,
+                    color = MaterialTheme.colorScheme.secondary,
                     modifier = Modifier.weight(1f),
                 )
                 CategoryStatTile(
                     label = "直连",
                     count = stats.directHits,
                     pct = if (stats.totalHits > 0L) directRatio * 100f else 0f,
-                    color = MaterialTheme.colorScheme.secondary,
+                    color = MaterialTheme.extraColors.direct,
                     modifier = Modifier.weight(1f),
                 )
                 CategoryStatTile(
@@ -839,14 +836,13 @@ private fun CategoryStatTile(
         Text(
             text = formatCompactCount(count),
             style = MaterialTheme.typography.titleMedium.copy(
-                fontWeight = FontWeight.Bold,
-                fontFeatureSettings = "tnum",
+                fontWeight = FontWeight.SemiBold,
             ),
             maxLines = 1,
         )
         Text(
             text = String.format(Locale.US, "%.1f%%", pct),
-            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+            style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
@@ -861,10 +857,10 @@ private fun PolicyHitRow(
 ) {
     val accent = categoryColor(item.category)
     val icon = when {
-        item.category == PolicyCategory.REJECT -> Icons.Rounded.Block
-        item.category == PolicyCategory.DIRECT -> Icons.Rounded.NearMe
-        item.isGroup -> Icons.Rounded.Hub
-        else -> Icons.Rounded.Language
+        item.category == PolicyCategory.REJECT -> Icons.Outlined.Block
+        item.category == PolicyCategory.DIRECT -> Icons.Outlined.NearMe
+        item.isGroup -> Icons.Outlined.Hub
+        else -> Icons.Outlined.Language
     }
     val pct = item.hits.toFloat() / totalHits.toFloat() * 100f
     val barFraction = (item.hits.toFloat() / maxHits.toFloat()).coerceIn(0.03f, 1f)
@@ -883,11 +879,11 @@ private fun PolicyHitRow(
             Box(
                 modifier = Modifier
                     .size(30.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(accent.copy(alpha = 0.12f)),
+                    .clip(ConcordShapes.icon)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(17.dp))
+                Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(17.dp))
             }
             Spacer(Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
@@ -903,14 +899,14 @@ private fun PolicyHitRow(
                     if (isStorm) {
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
+                                .clip(ConcordShapes.tag)
                                 .background(MaterialTheme.colorScheme.error.copy(alpha = 0.24f))
                                 .padding(horizontal = 6.dp, vertical = 1.dp),
                         ) {
                             Text(
                                 text = "风暴",
                                 style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
+                                fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.error,
                             )
                         }
@@ -930,7 +926,7 @@ private fun PolicyHitRow(
                 }
                 Text(
                     text = meta,
-                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                    style = MaterialTheme.typography.bodySmall,
                     color = if (isStorm) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -941,15 +937,14 @@ private fun PolicyHitRow(
                 Text(
                     text = "${formatCompactCount(item.hits)} 次",
                     style = MaterialTheme.typography.titleSmall.copy(
-                        fontWeight = FontWeight.Bold,
-                        fontFeatureSettings = "tnum",
+                        fontWeight = FontWeight.SemiBold,
                     ),
                     color = if (item.category == PolicyCategory.REJECT && item.hits > 0L) accent else MaterialTheme.colorScheme.onSurface,
                 )
                 if (item.activeCount > 0) {
                     Text(
                         text = "${item.activeCount} 活跃",
-                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                        style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.secondary,
                     )
                 }
@@ -972,7 +967,7 @@ private fun PolicyHitRow(
                     .fillMaxWidth(barFraction)
                     .fillMaxHeight()
                     .clip(CircleShape)
-                    .background(accent.copy(alpha = 0.85f)),
+                    .background(accent),
             )
         }
     }
@@ -1009,13 +1004,13 @@ private fun TargetHitRow(
                     contentDescription = visual.label,
                     modifier = Modifier
                         .size(28.dp)
-                        .clip(RoundedCornerShape(6.dp)),
+                        .clip(ConcordShapes.tag),
                 )
             } else {
                 Box(
                     modifier = Modifier
                         .size(28.dp)
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(ConcordShapes.tag)
                         .background(MaterialTheme.colorScheme.surfaceContainerHigh),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -1064,15 +1059,13 @@ private fun TargetHitRow(
                 text = "${formatCompactCount(target.hits)} 次",
                 style = MaterialTheme.typography.bodyMedium.copy(
                     fontWeight = FontWeight.SemiBold,
-                    fontFeatureSettings = "tnum",
                 ),
             )
             if (target.recentMinuteHits > 0) {
                 Text(
                     text = "${target.recentMinuteHits}/分",
                     style = MaterialTheme.typography.labelSmall.copy(
-                        fontWeight = if (hot) FontWeight.Bold else FontWeight.Normal,
-                        fontFeatureSettings = "tnum",
+                        fontWeight = if (hot) FontWeight.SemiBold else FontWeight.Normal,
                     ),
                     color = rateColor,
                 )
@@ -1142,7 +1135,7 @@ private fun DnsStormRow(
             }
             Text(
                 text = meta,
-                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                style = MaterialTheme.typography.labelSmall,
                 color = if (target.failedHits > 0L) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -1155,15 +1148,13 @@ private fun DnsStormRow(
                 text = "${formatCompactCount(target.hits)} 次",
                 style = MaterialTheme.typography.bodyMedium.copy(
                     fontWeight = FontWeight.SemiBold,
-                    fontFeatureSettings = "tnum",
                 ),
             )
             if (target.recentMinuteHits > 0) {
                 Text(
                     text = "${target.recentMinuteHits}/分",
                     style = MaterialTheme.typography.labelSmall.copy(
-                        fontWeight = if (hot) FontWeight.Bold else FontWeight.Normal,
-                        fontFeatureSettings = "tnum",
+                        fontWeight = if (hot) FontWeight.SemiBold else FontWeight.Normal,
                     ),
                     color = rateColor,
                 )
@@ -1279,7 +1270,7 @@ private fun PolicyDetailSheet(
 private fun MetricBox(label: String, value: String, modifier: Modifier = Modifier) {
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
+            .clip(ConcordShapes.tile)
             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -1288,8 +1279,7 @@ private fun MetricBox(label: String, value: String, modifier: Modifier = Modifie
         Text(
             text = value,
             style = MaterialTheme.typography.titleSmall.copy(
-                fontWeight = FontWeight.Bold,
-                fontFeatureSettings = "tnum",
+                fontWeight = FontWeight.SemiBold,
             ),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -1360,8 +1350,8 @@ private fun rememberAppVisual(key: String?, appInfoCache: AppInfoCache): AppVisu
 @Composable
 private fun categoryColor(category: PolicyCategory): Color = when (category) {
     PolicyCategory.REJECT -> MaterialTheme.colorScheme.error
-    PolicyCategory.DIRECT -> MaterialTheme.colorScheme.secondary
-    PolicyCategory.PROXY -> MaterialTheme.extraColors.indigo
+    PolicyCategory.DIRECT -> MaterialTheme.extraColors.direct
+    PolicyCategory.PROXY -> MaterialTheme.colorScheme.secondary
 }
 
 private fun aggregateTargets(items: List<HitTargetItem>): List<HitTargetItem> {

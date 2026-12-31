@@ -20,17 +20,17 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Cable
+import androidx.compose.material.icons.outlined.CellTower
+import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Hub
+import androidx.compose.material.icons.outlined.Lan
+import androidx.compose.material.icons.outlined.PhoneAndroid
+import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
-import androidx.compose.material.icons.rounded.Cable
-import androidx.compose.material.icons.rounded.CellTower
-import androidx.compose.material.icons.rounded.Code
-import androidx.compose.material.icons.rounded.Hub
-import androidx.compose.material.icons.rounded.Lan
-import androidx.compose.material.icons.rounded.PhoneAndroid
-import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material.icons.outlined.Wifi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -45,12 +45,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -79,7 +77,6 @@ import io.concordsurge.ui.SurgeListRow
 import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgeSecondaryPage
 import io.concordsurge.ui.SurgeTextField
-import io.concordsurge.ui.SurgeTints
 import io.concordsurge.ui.theme.SurgeHaptics.tick
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
@@ -200,12 +197,12 @@ internal fun resolveControllerEndpoints(
 }
 
 private fun endpointIcon(kind: String): ImageVector = when (kind) {
-    "tailscale" -> Icons.Rounded.Hub
-    "wifi" -> Icons.Rounded.Wifi
-    "ethernet" -> Icons.Rounded.Cable
-    "cellular" -> Icons.Rounded.CellTower
-    "loopback" -> Icons.Rounded.PhoneAndroid
-    else -> Icons.Rounded.Lan
+    "tailscale" -> Icons.Outlined.Hub
+    "wifi" -> Icons.Outlined.Wifi
+    "ethernet" -> Icons.Outlined.Cable
+    "cellular" -> Icons.Outlined.CellTower
+    "loopback" -> Icons.Outlined.PhoneAndroid
+    else -> Icons.Outlined.Lan
 }
 
 @Composable
@@ -451,7 +448,7 @@ fun ControllerSettingsScreen(
                         SurgeListRow(
                             title = "配置 Tailscale 远程接入",
                             summary = "开启内置 Tailscale 后可跨网远程访问 MCP / CLI",
-                            icon = Icons.Rounded.Hub,
+                            icon = Icons.Outlined.Hub,
                             value = "去配置",
                             onClick = onOpenTailscale,
                         )
@@ -499,7 +496,7 @@ fun ControllerSettingsScreen(
                     SurgeListRow(
                         title = "复制 MCP 配置 JSON",
                         summary = "直接粘贴到 Alma / Claude Code / Cursor（Streamable HTTP）",
-                        icon = Icons.Rounded.Code,
+                        icon = Icons.Outlined.Code,
                         trailing = {
                             Icon(
                                 imageVector = Icons.Outlined.ContentCopy,
@@ -517,7 +514,7 @@ fun ControllerSettingsScreen(
                     SurgeListRow(
                         title = "复制 CLI 配置命令",
                         summary = "保存 concord-cli 连接信息与令牌",
-                        icon = Icons.Rounded.Terminal,
+                        icon = Icons.Outlined.Terminal,
                         trailing = {
                             Icon(
                                 imageVector = Icons.Outlined.ContentCopy,

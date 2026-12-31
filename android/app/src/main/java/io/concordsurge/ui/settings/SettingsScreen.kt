@@ -10,20 +10,21 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.BatterySaver
-import androidx.compose.material.icons.rounded.Contrast
-import androidx.compose.material.icons.rounded.DeleteSweep
-import androidx.compose.material.icons.rounded.Dns
-import androidx.compose.material.icons.rounded.Hub
-import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.Language
-import androidx.compose.material.icons.rounded.Memory
-import androidx.compose.material.icons.rounded.Numbers
-import androidx.compose.material.icons.rounded.RestartAlt
-import androidx.compose.material.icons.rounded.SwapVert
-import androidx.compose.material.icons.rounded.SystemUpdate
-import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material.icons.rounded.VpnKey
+import androidx.compose.material.icons.outlined.BatterySaver
+import androidx.compose.material.icons.outlined.Contrast
+import androidx.compose.material.icons.outlined.DeleteSweep
+import androidx.compose.material.icons.outlined.Dns
+import androidx.compose.material.icons.outlined.Hub
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.Memory
+import androidx.compose.material.icons.outlined.Numbers
+import androidx.compose.material.icons.outlined.Palette
+import androidx.compose.material.icons.outlined.RestartAlt
+import androidx.compose.material.icons.outlined.SwapVert
+import androidx.compose.material.icons.outlined.SystemUpdate
+import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material.icons.outlined.VpnKey
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
@@ -39,12 +40,14 @@ import io.concordsurge.shared.model.DnsMode
 import io.concordsurge.shared.model.Ipv6Mode
 import io.concordsurge.shared.model.MemoryBudget
 import io.concordsurge.shared.model.ThemeMode
+import io.concordsurge.shared.model.ThemePalette
 import io.concordsurge.ui.ConfirmDialog
 import io.concordsurge.ui.EmptyState
 import io.concordsurge.ui.ListBottomPadding
 import io.concordsurge.ui.LocalPortDialog
 import io.concordsurge.ui.LocalProxySection
 import io.concordsurge.ui.MainUiState
+import io.concordsurge.ui.PalettePicker
 import io.concordsurge.ui.SurgeCardSurface
 import io.concordsurge.ui.SurgeCheckRow
 import io.concordsurge.ui.SurgeFootnote
@@ -54,8 +57,8 @@ import io.concordsurge.ui.SurgeListRow
 import io.concordsurge.ui.SurgePillSegments
 import io.concordsurge.ui.SurgeSecondaryPage
 import io.concordsurge.ui.SurgeSectionLabel
-import io.concordsurge.ui.SurgeTints
 import io.concordsurge.ui.tailscaleBadge
+import io.concordsurge.ui.theme.isDark
 
 @Composable
 fun SettingsScreen(
@@ -70,6 +73,7 @@ fun SettingsScreen(
     onOpenVpnSettings: () -> Unit,
     onSelectIpv6Mode: (Ipv6Mode) -> Unit,
     onSelectTheme: (ThemeMode) -> Unit,
+    onSelectPalette: (ThemePalette) -> Unit,
     onToggleLocalProxy: (Boolean) -> Unit,
     onSetLocalPort: (Int) -> Unit,
     onOpenTailscale: () -> Unit,
@@ -97,8 +101,16 @@ fun SettingsScreen(
             ) {
                 item {
                     Section("外观") {
-                        SurgeListRow("主题", icon = Icons.Rounded.Contrast)
+                        SurgeListRow("深浅", icon = Icons.Outlined.Contrast)
                         CardSegments(ThemeMode.entries, state.themeMode, ThemeMode::label, onSelect = onSelectTheme)
+                        SurgeIndentedDivider(start = 16.dp)
+                        SurgeListRow("配色", icon = Icons.Outlined.Palette)
+                        PalettePicker(
+                            selected = state.themePalette,
+                            dark = state.themeMode.isDark(),
+                            onSelect = onSelectPalette,
+                            modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
+                        )
                     }
                 }
                 item {
@@ -135,14 +147,14 @@ fun SettingsScreen(
                         note = "IPv6：${settings.ipv6Mode.summary}。当前${if (state.status.ipv6) "已开启" else "已关闭"}，" +
                             "VPN 运行时修改会重建连接。",
                     ) {
-                        SurgeListRow("IPv6", icon = Icons.Rounded.Language)
+                        SurgeListRow("IPv6", icon = Icons.Outlined.Language)
                         CardSegments(Ipv6Mode.entries, settings.ipv6Mode, Ipv6Mode::label, enabled, onSelectIpv6Mode)
                         SurgeIndentedDivider(start = 16.dp)
                         LocalProxySection(state.status, state.ipcConnected, onToggleLocalProxy)
                         SurgeIndentedDivider()
                         SurgeListRow(
                             title = "设置代理端口",
-                            icon = Icons.Rounded.Numbers,
+                            icon = Icons.Outlined.Numbers,
                             summary = "写入当前配置的 mixed-port",
                             enabled = enabled,
                             onClick = { portDialogOpen = true },
@@ -150,7 +162,7 @@ fun SettingsScreen(
                         SurgeIndentedDivider()
                         SurgeListRow(
                             title = "Tailscale",
-                            icon = Icons.Rounded.Hub,
+                            icon = Icons.Outlined.Hub,
                             summary = "内置 Tailscale 组网、出口节点与入站端口转发",
                             value = tailscaleBadge(state).ifBlank { "未开启" },
                             onClick = onOpenTailscale,
@@ -158,7 +170,7 @@ fun SettingsScreen(
                         SurgeIndentedDivider()
                         SurgeListRow(
                             title = "远程控制 (MCP / CLI)",
-                            icon = Icons.Rounded.Terminal,
+                            icon = Icons.Outlined.Terminal,
                             summary = "HTTP REST API 与 Streamable HTTP /mcp 控制器",
                             value = if (state.controllerState?.status?.running == true) {
                                 "运行中 :${state.controllerState.config.port}"
@@ -190,19 +202,19 @@ fun SettingsScreen(
                 }
                 item {
                     Section("历史与维护") {
-                        SurgeListRow("请求保留条数", icon = Icons.Rounded.SwapVert)
+                        SurgeListRow("请求保留条数", icon = Icons.Outlined.SwapVert)
                         CardSegments(CoreSettings.HISTORY_CHOICES, settings.maxRequests, Int::toString, enabled) {
                             onSetHistoryLimits(it, settings.maxDns)
                         }
                         SurgeIndentedDivider(start = 16.dp)
-                        SurgeListRow("DNS 保留条数", icon = Icons.Rounded.Dns)
+                        SurgeListRow("DNS 保留条数", icon = Icons.Outlined.Dns)
                         CardSegments(CoreSettings.HISTORY_CHOICES, settings.maxDns, Int::toString, enabled) {
                             onSetHistoryLimits(settings.maxRequests, it)
                         }
                         SurgeIndentedDivider(start = 16.dp)
                         SurgeListRow(
                             title = "释放核心内存",
-                            icon = Icons.Rounded.Memory,
+                            icon = Icons.Outlined.Memory,
                             summary = "清理缓存，不影响现有连接",
                             enabled = enabled,
                             onClick = onReleaseMemory,
@@ -210,7 +222,7 @@ fun SettingsScreen(
                         SurgeIndentedDivider()
                         SurgeListRow(
                             title = "重置流量统计",
-                            icon = Icons.Rounded.RestartAlt,
+                            icon = Icons.Outlined.RestartAlt,
                             summary = "累计上传和下载从零开始",
                             enabled = enabled,
                             onClick = onResetTraffic,
@@ -218,7 +230,7 @@ fun SettingsScreen(
                         SurgeIndentedDivider()
                         SurgeListRow(
                             title = "清空历史记录",
-                            icon = Icons.Rounded.DeleteSweep,
+                            icon = Icons.Outlined.DeleteSweep,
                             tint = MaterialTheme.colorScheme.error,
                             summary = "删除已结束的请求和 DNS 记录",
                             enabled = enabled,
@@ -234,7 +246,7 @@ fun SettingsScreen(
                     ) {
                         SurgeListRow(
                             title = "忽略电池优化",
-                            icon = Icons.Rounded.BatterySaver,
+                            icon = Icons.Outlined.BatterySaver,
                             summary = if (state.batteryUnrestricted) "已允许在后台持续运行" else "未允许，系统可能在后台结束代理",
                             value = if (state.batteryUnrestricted) "已允许" else "去设置",
                             onClick = onDisableBatteryOptimization,
@@ -242,14 +254,14 @@ fun SettingsScreen(
                         SurgeIndentedDivider()
                         SurgeListRow(
                             title = "应用详情",
-                            icon = Icons.Rounded.Info,
+                            icon = Icons.Outlined.Info,
                             summary = "小米等系统要在这里允许自启动，并把省电策略设为无限制",
                             onClick = onOpenAppDetails,
                         )
                         SurgeIndentedDivider()
                         SurgeListRow(
                             title = "始终开启的 VPN",
-                            icon = Icons.Rounded.VpnKey,
+                            icon = Icons.Outlined.VpnKey,
                             summary = "在系统 VPN 设置中打开后，开机自动启动代理",
                             onClick = onOpenVpnSettings,
                         )
@@ -260,7 +272,7 @@ fun SettingsScreen(
                         val avail = state.appUpdate.availableRelease
                         SurgeListRow(
                             title = "检查应用更新",
-                            icon = Icons.Rounded.SystemUpdate,
+                            icon = Icons.Outlined.SystemUpdate,
                             summary = avail?.let { "发现新版本 v${it.versionName}，支持软件内下载与覆盖安装" }
                                 ?: "支持 GitHub Releases 与自定义更新源",
                             value = avail?.let { "v${it.versionName}" } ?: versionLabel(BuildConfig.VERSION_NAME),

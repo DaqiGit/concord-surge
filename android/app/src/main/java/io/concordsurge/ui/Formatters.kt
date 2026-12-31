@@ -42,6 +42,32 @@ object Formatters {
     /** [formatRate] split into its number and unit, for a large value with a small unit beside it. */
     fun formatRateParts(bps: Long): Pair<String, String> = splitValueUnit(formatRate(bps))
 
+    /**
+     * The rate of the home hero in at most four digits, so that the large figure keeps its width:
+     * `9.42 MB/s`, `94.2 MB/s`, `942 KB/s`.
+     */
+    fun formatHeroRateParts(bps: Long): Pair<String, String> {
+        val safe = bps.coerceAtLeast(0L)
+        if (safe < 1000L) return safe.toString() to "B/s"
+        var value = safe / 1024.0
+        var unit = "KB/s"
+        // Moves on before a value would be rounded to 1000.
+        if (value >= 999.5) {
+            value /= 1024.0
+            unit = "MB/s"
+        }
+        if (value >= 999.5) {
+            value /= 1024.0
+            unit = "GB/s"
+        }
+        val digits = when {
+            value >= 99.95 -> 0
+            value >= 9.995 -> 1
+            else -> 2
+        }
+        return String.format(Locale.US, "%.${digits}f", value) to unit
+    }
+
     /** [formatBytes] split into its number and unit. */
     fun formatBytesParts(bytes: Long): Pair<String, String> = splitValueUnit(formatBytes(bytes))
 
@@ -92,6 +118,24 @@ object Formatters {
 
     /** For times measured in whole milliseconds, where 0 only means "less than one". */
     fun formatElapsedMs(ms: Long): String = if (ms <= 0L) "<1 ms" else formatDurationMs(ms)
+
+    /**
+     * Release notes as plain text: GitHub sends Markdown, and the notes card shows no markup. Drops
+     * heading marks, bold and code quotes, turns list dashes into bullets and closes up blank runs.
+     */
+    fun plainReleaseNotes(markdown: String): String =
+        markdown.replace("\r\n", "\n")
+            .lineSequence()
+            .map { line ->
+                line.trimEnd()
+                    .replace(Regex("^#{1,6}\\s+"), "")
+                    .replace(Regex("^(\\s*)[-*]\\s+"), "$1• ")
+                    .replace("**", "")
+                    .replace("`", "")
+            }
+            .joinToString("\n")
+            .replace(Regex("\n{3,}"), "\n\n")
+            .trim()
 
     fun rcodeLabel(rcode: Int): String =
         when (rcode) {

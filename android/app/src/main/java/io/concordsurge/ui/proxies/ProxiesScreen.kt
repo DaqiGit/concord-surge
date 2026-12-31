@@ -3,10 +3,8 @@ package io.concordsurge.ui.proxies
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -32,12 +30,14 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.automirrored.outlined.Sort
-import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Balance
+import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.ContentPaste
@@ -45,25 +45,19 @@ import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.MusicNote
+import androidx.compose.material.icons.outlined.NearMe
+import androidx.compose.material.icons.outlined.PlayCircle
+import androidx.compose.material.icons.outlined.Public
+import androidx.compose.material.icons.outlined.QueryStats
 import androidx.compose.material.icons.outlined.SearchOff
 import androidx.compose.material.icons.outlined.Speed
+import androidx.compose.material.icons.outlined.SportsEsports
 import androidx.compose.material.icons.outlined.Stop
+import androidx.compose.material.icons.outlined.SwapHoriz
 import androidx.compose.material.icons.outlined.Tune
-import androidx.compose.material.icons.rounded.AccountTree
-import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.Balance
-import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.MoreHoriz
-import androidx.compose.material.icons.rounded.MusicNote
-import androidx.compose.material.icons.rounded.NearMe
-import androidx.compose.material.icons.rounded.PlayCircle
-import androidx.compose.material.icons.rounded.Public
-import androidx.compose.material.icons.rounded.QueryStats
-import androidx.compose.material.icons.rounded.Speed
-import androidx.compose.material.icons.rounded.SportsEsports
-import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
@@ -86,10 +80,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -99,7 +91,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -115,7 +106,10 @@ import io.concordsurge.shared.model.NodeReferences
 import io.concordsurge.shared.model.PolicyStatsSnapshot
 import io.concordsurge.shared.model.ProxyGroupItem
 import io.concordsurge.shared.model.ProxyNodeItem
+import io.concordsurge.ui.AppTab
+import io.concordsurge.ui.Formatters
 import io.concordsurge.ui.stats.formatCompactCount
+import io.concordsurge.ui.theme.SurgeStroke
 import kotlinx.coroutines.flow.StateFlow
 import io.concordsurge.ui.ChipRow
 import io.concordsurge.ui.ConcordCard
@@ -147,6 +141,7 @@ import io.concordsurge.ui.theme.SurgeHaptics.tick
 import io.concordsurge.ui.theme.SurgeInteraction
 import io.concordsurge.ui.theme.SurgeRadius
 import io.concordsurge.ui.theme.extraColors
+import io.concordsurge.ui.theme.surgeFloat
 
 private enum class ProxyPage(val label: String) { GROUPS("策略组"), NODES("全部节点") }
 
@@ -201,8 +196,8 @@ fun ProxiesScreen(
             .onGloballyPositioned { containerPosInRoot = it.positionInRoot() },
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            SurgeLargeHeader("策略组") {
-                SurgeCircleButton(Icons.Rounded.QueryStats, "策略使用统计", onOpenPolicyStats)
+            SurgeLargeHeader(AppTab.PROXIES.label) {
+                SurgeCircleButton(Icons.Outlined.QueryStats, "策略使用统计", onOpenPolicyStats)
                 SurgeCircleButton(Icons.Outlined.CloudSync, "Providers 订阅集", onOpenProviders)
                 ProxiesMenu(
                     state = state,
@@ -263,7 +258,7 @@ fun ProxiesScreen(
             }
         }
 
-        // In-place Surge iOS expanding card overlay (unified gradient, 2-column member grid, flicker-free handoff)
+        // The open card lies over the page and hands its pixels back to the grid when it closes.
         if (page == ProxyPage.GROUPS) overview.groups.firstOrNull { it.name == openGroupName }?.let { group ->
             key(group.name) {
                 val statsSnap by policyStats.collectAsStateWithLifecycle()
@@ -522,13 +517,10 @@ private fun ProxiesMenu(
     }
 }
 
-private val PolicyCardShape = RoundedCornerShape(SurgeRadius.policyCard)
-private val PolicyMemberShape = RoundedCornerShape(SurgeRadius.inset)
-/**
- * 12+12 vertical padding + 26 top row + 22 title + 2 + 18 subtitle + 2 + (2 + 14) route row = 110dp minimum;
- * 116dp leaves breathing room so the 17/13/11sp ramp never clips.
- */
-private val PolicyCardHeight = 116.dp
+private val PolicyCardShape = ConcordShapes.compact
+private val PolicyMemberShape = ConcordShapes.tile
+/** 14 + 14 padding, 22 title, 18 node, and at least 14 of air above the 28 figure. */
+private val PolicyCardHeight = 112.dp
 private val PolicyGlyphBox = 28.dp
 
 @Composable
@@ -587,6 +579,7 @@ private fun PolicyGroupGrid(
                     .graphicsLayer {
                         // Keep slot strictly hidden while the morph overlay owns its exact pixels;
                         // switches atomically back to 1f on the single frame the overlay unmounts.
+                        // Outside the card's shadow layer, so the shadow hides with it.
                         alpha = if (isOrigin) 0f else 1f
                     },
                 onClick = { onOpenGroup(group.name) },
@@ -600,10 +593,6 @@ private fun policyCardBackground(): Modifier =
     Modifier.background(MaterialTheme.colorScheme.surfaceContainer)
 
 @Composable
-private fun policyCardBorderBrush(): Brush =
-    Brush.verticalGradient(listOf(MaterialTheme.extraColors.cardBorderTop, MaterialTheme.extraColors.cardBorderBottom))
-
-@Composable
 private fun PolicyGroupCard(
     group: ProxyGroupItem,
     proxied: Boolean,
@@ -614,15 +603,16 @@ private fun PolicyGroupCard(
     onClick: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
-    val borderBrush = policyCardBorderBrush()
+    // Grows with a large system font, though less than the text: the air above the figure gives way first.
+    val growth = 1f + (LocalDensity.current.fontScale - 1f).coerceIn(0f, 1f) * 0.6f
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(PolicyCardHeight)
+            .height(PolicyCardHeight * growth)
             .pressScale(interaction, pressedScale = SurgeInteraction.ScaleCard)
+            .surgeFloat(PolicyCardShape)
             .clip(PolicyCardShape)
             .then(policyCardBackground())
-            .border(BorderStroke(0.5.dp, borderBrush), PolicyCardShape)
             .clickable(
                 interactionSource = interaction,
                 indication = null,
@@ -649,107 +639,108 @@ private fun PolicyGroupCardCollapsedContent(
     hitCount: Long,
     testing: Boolean,
 ) {
-    val titleColor = MaterialTheme.colorScheme.onSurface
-    val subColor = MaterialTheme.colorScheme.onSurfaceVariant
+    val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     val (emoji, title) = remember(group.name) { splitLeadingEmoji(group.name) }
     val isReject = group.now.startsWith("REJECT", ignoreCase = true)
-    val latencyInfo = if (!testing && delayMs != null) latency(delayMs) else null
-    // ≤ 1 accent per card: a flagged (non-neutral) latency wins over the route dot.
-    val latencyFlagged = latencyInfo != null && latencyInfo.second != subColor
-    // "代理" is the normal state: no dot. Only 直连 (green) / 拒绝 (red) get one.
-    val routeDotColor: Color? = when {
-        latencyFlagged -> null
-        isReject -> MaterialTheme.colorScheme.error
+    // The proxied route is the normal one and goes without saying.
+    val route: Pair<String, Color>? = when {
+        isReject -> "拒绝" to MaterialTheme.colorScheme.error
         proxied -> null
-        else -> MaterialTheme.colorScheme.secondary
+        else -> "直连" to MaterialTheme.extraColors.direct
     }
-    val routeLabel = when {
-        isReject -> "拒绝"
-        proxied -> "代理"
-        else -> "直连"
-    }
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Row(modifier = Modifier.fillMaxWidth().height(26.dp), verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(PolicyGlyphBox), contentAlignment = Alignment.Center) {
-                if (emoji != null) {
-                    Text(emoji, fontSize = 20.sp, maxLines = 1)
-                } else {
-                    Icon(
-                        groupIcon(group),
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(21.dp),
-                    )
-                }
-            }
-            Spacer(Modifier.weight(1f))
-            if (testing) {
-                CircularProgressIndicator(Modifier.size(13.dp), color = MaterialTheme.colorScheme.primary, strokeWidth = 1.8.dp)
-            } else if (latencyInfo != null) {
-                val (label, color) = latencyInfo
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                    fontWeight = FontWeight.Medium,
-                    color = color,
-                    maxLines = 1,
-                )
-            }
-        }
-        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    Column(modifier = Modifier.fillMaxSize().padding(start = 16.dp, end = 14.dp, top = 14.dp, bottom = 12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 text = title,
                 style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = titleColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
             )
-            Text(
-                text = group.now.ifBlank { groupTypeLabel(group.type) },
-                style = MaterialTheme.typography.bodySmall,
-                color = subColor,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                if (routeDotColor != null) {
-                    Box(Modifier.size(6.dp).background(routeDotColor, CircleShape))
-                }
-                Text(
-                    text = routeLabel,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = subColor,
-                    maxLines = 1,
-                )
-                Spacer(Modifier.weight(1f))
-                if (hitCount > 0L) {
-                    Text(
-                        text = "${formatCompactCount(hitCount)}次",
-                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                        color = subColor,
-                        maxLines = 1,
+            Spacer(Modifier.width(8.dp))
+            if (emoji != null) {
+                Text(emoji, fontSize = 17.sp, lineHeight = 22.sp, maxLines = 1)
+            } else {
+                Icon(groupIcon(group), contentDescription = null, tint = quiet, modifier = Modifier.size(18.dp))
+            }
+        }
+        Text(
+            text = group.now.ifBlank { groupTypeLabel(group.type) },
+            style = MaterialTheme.typography.bodySmall,
+            color = quiet,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(Modifier.weight(1f))
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
+            Box(Modifier.weight(1f).height(28.dp), contentAlignment = Alignment.BottomStart) {
+                when {
+                    testing -> CircularProgressIndicator(
+                        modifier = Modifier.padding(bottom = 4.dp).size(18.dp),
+                        color = quiet,
+                        strokeWidth = SurgeStroke.focus,
                     )
+                    delayMs != null -> LatencyFigure(delayMs)
+                    route != null -> RouteMark(route.first, route.second)
+                    else -> Text("未测速", style = MaterialTheme.typography.labelMedium, color = quiet, maxLines = 1)
                 }
+            }
+            if (hitCount > 0L) {
+                Text(
+                    text = "${formatCompactCount(hitCount)} 次",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = quiet,
+                    maxLines = 1,
+                    modifier = Modifier.padding(start = 6.dp, bottom = 2.dp),
+                )
             }
         }
     }
 }
 
+/** The speed of a group is what one compares across the grid, so it is the figure of the card. */
+@Composable
+private fun LatencyFigure(delayMs: Int) {
+    val (label, color) = latency(delayMs)
+    val (value, unit) = Formatters.splitValueUnit(label)
+    val healthy = color == MaterialTheme.colorScheme.onSurfaceVariant
+    Row {
+        Text(
+            text = value,
+            style = if (unit.isEmpty()) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleLarge,
+            color = if (healthy) MaterialTheme.colorScheme.onSurface else color,
+            maxLines = 1,
+            modifier = Modifier.alignByBaseline(),
+        )
+        if (unit.isNotEmpty()) {
+            Text(
+                text = unit,
+                style = MaterialTheme.typography.labelSmall,
+                color = color,
+                maxLines = 1,
+                modifier = Modifier.padding(start = 3.dp).alignByBaseline(),
+            )
+        }
+    }
+}
+
+@Composable
+private fun RouteMark(label: String, color: Color) = Row(
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(6.dp),
+) {
+    Box(Modifier.size(8.dp).background(color, CircleShape))
+    Text(
+        text = label,
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = 1,
+    )
+}
+
 /**
- * Surge iOS faithful in-place expanding Policy Group card:
- * - Expands directly at the card's row and wraps its 2-column member grid height.
- * - Preserves a single unified gradient/dark background across the whole expanded card.
- * - Clean single-row header with circular speedometer action (tap header, tap scrim, drag down, or Back to collapse).
+ * The same card, opened in place: it grows from its slot in the grid to the height of its members.
+ * Tapping the header or the scrim, dragging down, or Back closes it.
  */
 @Composable
 private fun PolicyGroupExpandedOverlay(
@@ -803,7 +794,6 @@ private fun PolicyGroupExpandedOverlay(
         onDismissRequest = onDismissRequest,
         onCollapsed = onCollapsed,
         cardBackground = policyCardBackground(),
-        borderBrush = policyCardBorderBrush(),
         collapsedCorner = SurgeRadius.policyCard,
         expandedCorner = SurgeRadius.card,
         horizontalMargin = 16.dp,
@@ -818,7 +808,6 @@ private fun PolicyGroupExpandedOverlay(
         },
         expandedContent = { dragModifier, onClose ->
             Column(modifier = Modifier.fillMaxSize()) {
-                // Single-row compact Surge header: tap header or swipe down to collapse
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -831,7 +820,7 @@ private fun PolicyGroupExpandedOverlay(
                             onClickLabel = "收起策略组",
                             onClick = onClose,
                         )
-                        .padding(start = 14.dp, end = 12.dp),
+                        .padding(start = 16.dp, end = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Box(Modifier.size(PolicyGlyphBox), contentAlignment = Alignment.Center) {
@@ -851,7 +840,7 @@ private fun PolicyGroupExpandedOverlay(
                         Text(
                             text = title,
                             style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
+                            fontWeight = FontWeight.SemiBold,
                             color = titleColor,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -871,7 +860,6 @@ private fun PolicyGroupExpandedOverlay(
                     ) {
                         Box {
                             PolicyHeaderCircleButton(
-                                visualSize = 32.dp,
                                 enabled = expanded,
                                 contentDescription = "策略组操作",
                                 onClick = { moreMenuOpen = true },
@@ -879,8 +867,8 @@ private fun PolicyGroupExpandedOverlay(
                                 Icon(
                                     imageVector = Icons.Rounded.MoreHoriz,
                                     contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(17.dp),
+                                    tint = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(22.dp),
                                 )
                             }
                             ConcordMenu(expanded = moreMenuOpen, onDismissRequest = { moreMenuOpen = false }) {
@@ -911,9 +899,7 @@ private fun PolicyGroupExpandedOverlay(
                             }
                         }
 
-                        // Iconic Surge circular speedometer button
                         PolicyHeaderCircleButton(
-                            visualSize = 34.dp,
                             enabled = expanded,
                             contentDescription = if (testing) "停止测速" else "整组测速",
                             onClick = {
@@ -938,14 +924,13 @@ private fun PolicyGroupExpandedOverlay(
                                     imageVector = Icons.Outlined.Speed,
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.size(18.dp),
+                                    modifier = Modifier.size(22.dp),
                                 )
                             }
                         }
                     }
                 }
 
-                // 2-column translucent sub-card grid (matches original Surge iOS)
                 if (members.isEmpty()) {
                     Box(
                         modifier = Modifier
@@ -991,7 +976,6 @@ private fun PolicyGroupExpandedOverlay(
                                 delayMs = memberDelay,
                                 testing = nodeTesting,
                                 selected = selected,
-                                proxied = proxied,
                                 height = tileHeight,
                                 enabled = expanded,
                                 onClick = {
@@ -1013,19 +997,17 @@ private fun PolicyGroupExpandedOverlay(
 
 @Composable
 private fun PolicyHeaderCircleButton(
-    visualSize: Dp,
     enabled: Boolean,
     contentDescription: String,
     onClick: () -> Unit,
     content: @Composable () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
-    val fill = MaterialTheme.colorScheme.surfaceContainerHigh
-    val rim = MaterialTheme.extraColors.cardBorder
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .size(42.dp)
+            .size(44.dp)
+            .pressScale(interaction, pressedScale = SurgeInteraction.ScaleIcon)
             .clip(CircleShape)
             .clickable(
                 interactionSource = interaction,
@@ -1036,17 +1018,7 @@ private fun PolicyHeaderCircleButton(
                 onClick = onClick,
             ),
     ) {
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .size(visualSize)
-                .pressScale(interaction, pressedScale = SurgeInteraction.ScaleIcon)
-                .clip(CircleShape)
-                .background(fill)
-                .border(BorderStroke(0.5.dp, rim), CircleShape),
-        ) {
-            content()
-        }
+        content()
     }
 }
 
@@ -1058,22 +1030,15 @@ private fun PolicyMemberTile(
     delayMs: Int?,
     testing: Boolean,
     selected: Boolean,
-    proxied: Boolean,
     height: Dp,
     enabled: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
-    // Selected = one blue accent only: check glyph + subtle primary tint fill. Border stays a neutral hairline.
-    val tileBg = if (selected) {
-        MaterialTheme.colorScheme.primary.copy(alpha = SurgeAlpha.Tint)
-    } else {
-        MaterialTheme.colorScheme.surfaceContainerHigh
-    }
-    val tileBorder = BorderStroke(0.5.dp, MaterialTheme.extraColors.cardBorder)
-    val titleColor = MaterialTheme.colorScheme.onSurface
-    val subColor = MaterialTheme.colorScheme.onSurfaceVariant
+    // The node in use is filled with ink, like every other choice in the app.
+    val ink = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
+    val quiet = if (selected) ink.copy(alpha = SurgeAlpha.Secondary) else MaterialTheme.colorScheme.onSurfaceVariant
 
     Box(
         modifier = Modifier
@@ -1081,8 +1046,7 @@ private fun PolicyMemberTile(
             .height(height)
             .pressScale(interaction, pressedScale = 0.965f)
             .clip(PolicyMemberShape)
-            .background(tileBg)
-            .border(tileBorder, PolicyMemberShape)
+            .background(if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh)
             .combinedClickable(
                 interactionSource = interaction,
                 indication = null,
@@ -1092,7 +1056,7 @@ private fun PolicyMemberTile(
                 onLongClick = onLongClick,
                 onClick = onClick,
             )
-            .padding(horizontal = 11.dp, vertical = 10.dp),
+            .padding(horizontal = 12.dp, vertical = 10.dp),
     ) {
         Column(
             modifier = Modifier.fillMaxSize(),
@@ -1107,7 +1071,7 @@ private fun PolicyMemberTile(
                     text = name,
                     style = MaterialTheme.typography.titleSmall.copy(lineHeight = 18.sp),
                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                    color = titleColor,
+                    color = ink,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
@@ -1116,7 +1080,7 @@ private fun PolicyMemberTile(
                     Icon(
                         imageVector = Icons.Rounded.Check,
                         contentDescription = "当前选中",
-                        tint = MaterialTheme.colorScheme.primary,
+                        tint = ink,
                         modifier = Modifier.padding(top = 1.dp).size(16.dp),
                     )
                 }
@@ -1129,7 +1093,7 @@ private fun PolicyMemberTile(
                 Text(
                     text = subtitle,
                     style = MaterialTheme.typography.labelMedium,
-                    color = subColor,
+                    color = quiet,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
@@ -1138,35 +1102,20 @@ private fun PolicyMemberTile(
                     CircularProgressIndicator(
                         modifier = Modifier.size(13.dp),
                         strokeWidth = 1.8.dp,
-                        color = MaterialTheme.colorScheme.primary,
+                        color = quiet,
                     )
                 } else if (delayMs != null) {
-                    PolicyLatencyPill(delayMs = delayMs)
+                    val (label, color) = latency(delayMs)
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (selected) ink else color,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
             }
         }
-    }
-}
-
-/** Restrained semantic latency tag inside expanded member tiles (≤12% tinted background). */
-@Composable
-private fun PolicyLatencyPill(delayMs: Int) {
-    val (label, color) = latency(delayMs)
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = Modifier
-            .clip(ConcordShapes.tag)
-            .background(color.copy(alpha = SurgeAlpha.Tint))
-            .padding(horizontal = 6.dp, vertical = 2.dp),
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-            fontWeight = FontWeight.SemiBold,
-            color = color,
-            maxLines = 1,
-            softWrap = false,
-        )
     }
 }
 
@@ -1305,9 +1254,9 @@ private fun NodeCard(
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    MiniTag(node.protocolBadge, MaterialTheme.colorScheme.primary)
+                    MiniTag(node.protocolBadge, MaterialTheme.colorScheme.onSurface)
                     node.provider?.takeIf { it.isNotBlank() }?.let {
-                        MiniTag("Provider · $it", MaterialTheme.colorScheme.tertiary)
+                        MiniTag("订阅 $it", MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     node.groups.take(4).forEach { MiniTag(it, MaterialTheme.colorScheme.onSurfaceVariant) }
                     if (node.groups.size > 4) {
@@ -1481,7 +1430,6 @@ fun LinkImportDialog(
                                 Text(
                                     "${p.type.uppercase()} · ${p.server}:${p.port}",
                                     style = MaterialTheme.typography.labelSmall,
-                                    fontFamily = FontFamily.Monospace,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
@@ -1572,20 +1520,20 @@ private fun groupIcon(group: ProxyGroupItem): ImageVector {
     val name = group.name.lowercase()
     fun has(vararg words: String) = words.any { it in name }
     return when {
-        has("telegram", "电报") -> Icons.AutoMirrored.Rounded.Send
-        AiName.containsMatchIn(name) -> Icons.Rounded.AutoAwesome
-        AdName.containsMatchIn(name) -> Icons.Rounded.Block
-        has("youtube", "netflix", "disney", "媒体", "视频", "tiktok", "bilibili", "stream") -> Icons.Rounded.PlayCircle
-        has("spotify", "音乐", "music") -> Icons.Rounded.MusicNote
-        has("steam", "game", "游戏") -> Icons.Rounded.SportsEsports
-        has("direct", "直连", "国内") -> Icons.Rounded.NearMe
-        has("global", "全球", "国外", "漏网", "final") -> Icons.Rounded.Public
+        has("telegram", "电报") -> Icons.AutoMirrored.Outlined.Send
+        AiName.containsMatchIn(name) -> Icons.Outlined.AutoAwesome
+        AdName.containsMatchIn(name) -> Icons.Outlined.Block
+        has("youtube", "netflix", "disney", "媒体", "视频", "tiktok", "bilibili", "stream") -> Icons.Outlined.PlayCircle
+        has("spotify", "音乐", "music") -> Icons.Outlined.MusicNote
+        has("steam", "game", "游戏") -> Icons.Outlined.SportsEsports
+        has("direct", "直连", "国内") -> Icons.Outlined.NearMe
+        has("global", "全球", "国外", "漏网", "final") -> Icons.Outlined.Public
         else -> when (group.type.lowercase().replace("-", "")) {
-            "urltest" -> Icons.Rounded.Speed
-            "fallback" -> Icons.Rounded.SwapHoriz
-            "loadbalance" -> Icons.Rounded.Balance
-            "relay" -> Icons.Rounded.Link
-            else -> Icons.Rounded.AccountTree
+            "urltest" -> Icons.Outlined.Speed
+            "fallback" -> Icons.Outlined.SwapHoriz
+            "loadbalance" -> Icons.Outlined.Balance
+            "relay" -> Icons.Outlined.Link
+            else -> Icons.Outlined.AccountTree
         }
     }
 }

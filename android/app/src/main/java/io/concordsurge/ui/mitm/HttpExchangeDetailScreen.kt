@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
@@ -53,8 +52,6 @@ import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgePillSegments
 import io.concordsurge.ui.SurgeQuietAction
 import io.concordsurge.ui.SurgeSecondaryPage
-import io.concordsurge.ui.SurgeTints
-import io.concordsurge.ui.theme.extraColors
 import kotlinx.serialization.json.Json
 
 private const val MAX_BODY_PREVIEW_BYTES = 256 * 1024 // 256 KB preview cap to protect :app PSS
@@ -143,8 +140,7 @@ private fun OverviewTab(
 
     val statusColor = when {
         s.error.isNotBlank() || s.statusClass == "failed" -> MaterialTheme.colorScheme.error
-        s.status in 200..299 -> MaterialTheme.colorScheme.secondary
-        s.status in 300..399 -> MaterialTheme.colorScheme.primary
+        s.status in 200..399 -> MaterialTheme.colorScheme.onSurface
         s.status in 400..499 -> MaterialTheme.colorScheme.tertiary
         s.status >= 500 -> MaterialTheme.colorScheme.error
         else -> MaterialTheme.colorScheme.onSurfaceVariant
@@ -159,12 +155,12 @@ private fun OverviewTab(
             SurgeCardSurface {
                 Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        MiniTag(s.method.ifBlank { "HTTP" }, MaterialTheme.colorScheme.primary)
+                        MiniTag(s.method.ifBlank { "HTTP" }, MaterialTheme.colorScheme.onSurface)
                         MiniTag(
                             text = if (s.status > 0) "${s.status} ${detail.reason}".trim() else s.statusClass.uppercase(),
                             color = statusColor,
                         )
-                        if (s.rewritten) MiniTag("REWRITE", MaterialTheme.extraColors.indigo)
+                        if (s.rewritten) MiniTag("REWRITE", MaterialTheme.colorScheme.onSurfaceVariant)
                         Spacer(Modifier.weight(1f))
                         Text(detail.proto, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
@@ -252,7 +248,7 @@ private fun HeadersAndBodyTab(
                                         text = name,
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.primary,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                     Text(
                                         text = values.joinToString(", "),
@@ -396,7 +392,7 @@ private fun ExchangeMetricTile(label: String, value: String, modifier: Modifier 
             Text(
                 text = value,
                 style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"),
-                fontWeight = FontWeight.Bold,
+                fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )

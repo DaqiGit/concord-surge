@@ -16,13 +16,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -36,10 +34,8 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -52,11 +48,9 @@ import io.concordsurge.ui.SurgeCardSurface
 import io.concordsurge.ui.SurgeIndentedDivider
 import io.concordsurge.ui.MiniTag
 import io.concordsurge.ui.SurgeRowGlyph
-import io.concordsurge.ui.SurgeTints
 import io.concordsurge.ui.theme.SurgeAlpha
 import io.concordsurge.ui.theme.SurgeIcon
 import io.concordsurge.ui.theme.SurgeMotion
-import io.concordsurge.ui.theme.extraColors
 
 /** Severity of the slowest phase, on the same 150 / 400 ms scale as proxy latency (DESIGN.md §1). */
 internal enum class WaterfallSeverity { NORMAL, SLOW, CRITICAL }
@@ -87,12 +81,12 @@ private fun phaseColor(isBottleneck: Boolean, severity: WaterfallSeverity): Colo
     else -> MaterialTheme.colorScheme.onSurface
 }
 
-/** Phase label; MITM keeps the indigo semantic tag instead of a coloured bar. */
+/** Phase label; decryption by MITM is named by a tag instead of a coloured bar. */
 @Composable
 private fun PhaseLabel(phase: TimingPhaseKey, modifier: Modifier = Modifier) {
     Row(modifier = modifier, verticalAlignment = Alignment.CenterVertically) {
         if (phase == TimingPhaseKey.MITM_DECRYPT) {
-            MiniTag("MITM", MaterialTheme.extraColors.indigo)
+            MiniTag("MITM", MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.width(4.dp))
         }
         Text(
@@ -107,7 +101,7 @@ private fun PhaseLabel(phase: TimingPhaseKey, modifier: Modifier = Modifier) {
 
 /**
  * Self-contained timing card: puts total setup duration directly in the tappable card header
- * alongside the disclosure chevron, keeps durations right-aligned in tabular monospace, and
+ * alongside the disclosure chevron, keeps durations right-aligned in tabular figures, and
  * adapts automatically to two-line rows at large system font scales (>= 1.3x).
  */
 @Composable
@@ -152,8 +146,6 @@ fun TimingWaterfallCard(
                 Text(
                     text = TimingWaterfall.formatDurationUs(waterfall.totalSetupUs),
                     style = MaterialTheme.typography.titleSmall.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontFeatureSettings = "tnum",
                         fontWeight = FontWeight.SemiBold,
                     ),
                     color = MaterialTheme.colorScheme.onSurface,
@@ -218,10 +210,7 @@ fun TimingWaterfallSection(
         ) {
             Text(
                 text = "合计 ${TimingWaterfall.formatDurationUs(waterfall.totalSetupUs)}",
-                style = MaterialTheme.typography.titleSmall.copy(
-                    fontFamily = FontFamily.Monospace,
-                    fontFeatureSettings = "tnum",
-                ),
+                style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
             )
             if (waterfall.milestones.isNotEmpty()) {
@@ -278,10 +267,7 @@ private fun TimingWaterfallBody(
                         Spacer(Modifier.width(8.dp))
                         Text(
                             text = durationText,
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontFamily = FontFamily.Monospace,
-                                fontFeatureSettings = "tnum",
-                            ),
+                            style = MaterialTheme.typography.labelSmall,
                             fontWeight = durationWeight,
                             color = MaterialTheme.colorScheme.onSurface,
                             textAlign = TextAlign.End,
@@ -318,10 +304,7 @@ private fun TimingWaterfallBody(
                     Spacer(Modifier.width(8.dp))
                     Text(
                         text = durationText,
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontFamily = FontFamily.Monospace,
-                            fontFeatureSettings = "tnum",
-                        ),
+                        style = MaterialTheme.typography.labelSmall,
                         fontWeight = durationWeight,
                         color = MaterialTheme.colorScheme.onSurface,
                         textAlign = TextAlign.End,
@@ -364,10 +347,7 @@ private fun TimingWaterfallBody(
                         Spacer(Modifier.width(12.dp))
                         Text(
                             text = "+${TimingWaterfall.formatDurationUs(m.offsetUs)}",
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                fontFamily = FontFamily.Monospace,
-                                fontFeatureSettings = "tnum",
-                            ),
+                            style = MaterialTheme.typography.bodySmall,
                             textAlign = TextAlign.End,
                         )
                     }

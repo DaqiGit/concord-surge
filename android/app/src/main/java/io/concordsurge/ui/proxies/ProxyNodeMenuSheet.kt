@@ -3,9 +3,7 @@ package io.concordsurge.ui.proxies
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -29,10 +27,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -40,6 +38,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -49,19 +48,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import io.concordsurge.data.ProxyConfigLineFormatter
 import io.concordsurge.data.ProxyDnsLookupResult
 import io.concordsurge.data.ProxyHttpProbeResult
@@ -75,6 +73,7 @@ import io.concordsurge.ui.MiniTag
 import io.concordsurge.ui.SurgeFilterPill
 import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgeTextField
+import io.concordsurge.ui.theme.ConcordShapes
 import io.concordsurge.ui.theme.SurgeAlpha
 import io.concordsurge.ui.theme.SurgeHaptics.tick
 import io.concordsurge.ui.theme.SurgeRadius
@@ -140,17 +139,12 @@ fun ProxyNodeActionDialog(
         )
     }
 
-    // Material recipe: card surface at 96% over the scrim, top-lit hairline rim, inset telemetry well.
-    val outerBg = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.96f)
-    val outerBorder = Brush.verticalGradient(
-        listOf(MaterialTheme.extraColors.cardBorderTop, MaterialTheme.extraColors.cardBorderBottom),
-    )
+    val outerBg = MaterialTheme.colorScheme.surfaceContainer
     val innerBg = MaterialTheme.colorScheme.surfaceContainerHigh
-    val innerBorder = MaterialTheme.extraColors.cardBorder
     val dividerColor = MaterialTheme.extraColors.separator
 
-    val outerShape = RoundedCornerShape(SurgeRadius.compact)
-    val innerShape = RoundedCornerShape(SurgeRadius.inset)
+    val outerShape = ConcordShapes.card
+    val innerShape = ConcordShapes.tile
 
     val protocolText = remember(node, group, name) { surgeProtocolLabel(node, group, name) }
     val providerTag = node?.provider?.takeIf { it.isNotBlank() }
@@ -172,10 +166,14 @@ fun ProxyNodeActionDialog(
         ),
     ) {
         val p = progress.value
+        // The window dims all of the screen; a scrim drawn here would stop at the status bar.
+        val view = LocalView.current
+        SideEffect {
+            (view.parent as? DialogWindowProvider)?.window?.setDimAmount((if (dark) 0.6f else 0.4f) * p)
+        }
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = (if (dark) 0.46f else 0.34f) * p))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -194,10 +192,8 @@ fun ProxyNodeActionDialog(
                         scaleY = s
                         alpha = p.coerceIn(0f, 1f)
                     }
-                    .shadow(elevation = if (dark) 24.dp else 18.dp, shape = outerShape, clip = false)
                     .clip(outerShape)
                     .background(outerBg)
-                    .border(BorderStroke(0.5.dp, outerBorder), outerShape)
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -213,7 +209,6 @@ fun ProxyNodeActionDialog(
                         .padding(start = 10.dp, end = 10.dp, top = 10.dp, bottom = 6.dp)
                         .clip(innerShape)
                         .background(innerBg)
-                        .border(BorderStroke(0.5.dp, innerBorder), innerShape)
                         .padding(horizontal = 14.dp, vertical = 12.dp),
                 ) {
                     Row(
@@ -226,7 +221,7 @@ fun ProxyNodeActionDialog(
                             style = MaterialTheme.typography.titleMedium.copy(
                                 letterSpacing = (-0.2).sp,
                             ),
-                            fontWeight = FontWeight.Bold,
+                            fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -255,7 +250,7 @@ fun ProxyNodeActionDialog(
                             overflow = TextOverflow.Ellipsis,
                         )
                         if (providerTag != null) {
-                            MiniTag("Provider · $providerTag", MaterialTheme.colorScheme.primary)
+                            MiniTag("订阅 $providerTag", MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
 
@@ -448,7 +443,7 @@ private fun TrafficMetricColumn(
                 fontFeatureSettings = "tnum",
                 letterSpacing = (-0.2).sp,
             ),
-            fontWeight = FontWeight.Bold,
+            fontWeight = FontWeight.SemiBold,
             color = MaterialTheme.colorScheme.onSurface,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -464,8 +459,8 @@ private fun RttCapsuleBadge(
 ) {
     val (bgColor, textColor, label) = when {
         testing -> Triple(
-            MaterialTheme.colorScheme.primary.copy(alpha = SurgeAlpha.Tint),
-            MaterialTheme.colorScheme.primary,
+            MaterialTheme.colorScheme.surfaceContainerHighest,
+            MaterialTheme.colorScheme.onSurfaceVariant,
             "测速中",
         )
         delayMs == null -> Triple(
@@ -680,7 +675,6 @@ fun ProxyDiagnosticsSheet(
     }
 
     val cardBg = MaterialTheme.colorScheme.surfaceContainerHigh
-    val cardBorder = MaterialTheme.extraColors.cardBorder
 
     ConcordSheet(title = "诊断工具", skipPartiallyExpanded = true, onDismiss = onDismiss) {
         Column(
@@ -701,7 +695,7 @@ fun ProxyDiagnosticsSheet(
                     Text(
                         text = name,
                         style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
+                        fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -715,7 +709,7 @@ fun ProxyDiagnosticsSheet(
                     }
                     Text(
                         text = meta,
-                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                        style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -767,7 +761,7 @@ fun ProxyDiagnosticsSheet(
             }
 
             // 1. Outbound IP & GeoIP
-            DiagCard(title = "出口 IP 与归属", bg = cardBg, border = cardBorder, loading = ipLoading) {
+            DiagCard(title = "出口 IP 与归属", bg = cardBg, loading = ipLoading) {
                 when {
                     ipError != null -> DiagErrorText(ipError!!)
                     ipResult != null -> {
@@ -775,7 +769,7 @@ fun ProxyDiagnosticsSheet(
                         if (!r.error.isNullOrBlank() && r.ip.isBlank()) {
                             DiagErrorText(r.error)
                         } else {
-                            DiagKvRow("出口 IP", r.ip.ifBlank { "未知" }, monospace = true)
+                            DiagKvRow("出口 IP", r.ip.ifBlank { "未知" })
                             val geoSummary = buildList {
                                 if (r.countryCodes.isNotEmpty()) add(r.countryCodes.joinToString(" / "))
                                 r.asn?.let { add("AS$it") }
@@ -788,7 +782,7 @@ fun ProxyDiagnosticsSheet(
                                 DiagKvRow("出站链路", r.chains.joinToString(" → "))
                             }
                             if (r.delayMs > 0L) {
-                                DiagKvRow("探测耗时", "${r.delayMs} ms", tabular = true)
+                                DiagKvRow("探测耗时", "${r.delayMs} ms")
                             }
                         }
                     }
@@ -798,17 +792,16 @@ fun ProxyDiagnosticsSheet(
 
             // 2. Server DNS Resolution
             if (serverHost.isNotEmpty()) {
-                DiagCard(title = "节点域名解析", bg = cardBg, border = cardBorder, loading = dnsLoading) {
+                DiagCard(title = "节点域名解析", bg = cardBg, loading = dnsLoading) {
                     when {
-                        !needsDns -> DiagKvRow("服务器地址", "$serverHost（IP 直连，无需 DNS 解析）", monospace = true)
+                        !needsDns -> DiagKvRow("服务器地址", "$serverHost（IP 直连，无需 DNS 解析）")
                         dnsError != null -> DiagErrorText(dnsError!!)
                         dnsResult != null -> {
                             val d = dnsResult!!
-                            DiagKvRow("域名", d.query, monospace = true)
+                            DiagKvRow("域名", d.query)
                             DiagKvRow(
                                 "解析结果",
                                 if (d.addresses.isEmpty()) "无记录 (${d.rcode.ifBlank { "EMPTY" }})" else d.addresses.joinToString(", "),
-                                monospace = true,
                             )
                             val source = when {
                                 d.hostsHit -> "Hosts"
@@ -818,7 +811,6 @@ fun ProxyDiagnosticsSheet(
                             DiagKvRow(
                                 "来源 / 耗时",
                                 "$source · ${d.delayMs} ms" + if (d.cached) " (缓存)" else "",
-                                tabular = true,
                             )
                         }
                         !dnsLoading -> Text("等待解析…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -827,7 +819,7 @@ fun ProxyDiagnosticsSheet(
             }
 
             // 3. HTTP Connectivity Probe
-            DiagCard(title = "HTTP 连通性探测", bg = cardBg, border = cardBorder, loading = httpLoading) {
+            DiagCard(title = "HTTP 连通性探测", bg = cardBg, loading = httpLoading) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -881,7 +873,7 @@ fun ProxyDiagnosticsSheet(
                             ) {
                                 val okStatus = (h.status ?: 0) in 200..399
                                 Icon(
-                                    imageVector = if (okStatus) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
+                                    imageVector = if (okStatus) Icons.Outlined.CheckCircle else Icons.Outlined.ErrorOutline,
                                     contentDescription = null,
                                     tint = if (okStatus) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.tertiary,
                                     modifier = Modifier.size(16.dp),
@@ -900,7 +892,7 @@ fun ProxyDiagnosticsSheet(
                                 DiagKvRow("链路", h.chains.joinToString(" → "))
                             }
                             if (h.finalUrl.isNotBlank() && h.finalUrl != h.url) {
-                                DiagKvRow("最终 URL", h.finalUrl, monospace = true)
+                                DiagKvRow("最终 URL", h.finalUrl)
                             }
                         }
                     }
@@ -909,22 +901,19 @@ fun ProxyDiagnosticsSheet(
             }
 
             // 4. Session telemetry recap
-            DiagCard(title = "会话统计", bg = cardBg, border = cardBorder, loading = false) {
+            DiagCard(title = "会话统计", bg = cardBg, loading = false) {
                 val s = stats
                 DiagKvRow(
                     "流量（总 / ↑ / ↓）",
                     "${Formatters.formatBytes(s?.totalBytes ?: 0L)}  (↑ ${Formatters.formatBytes(s?.uploadBytes ?: 0L)} · ↓ ${Formatters.formatBytes(s?.downloadBytes ?: 0L)})",
-                    tabular = true,
                 )
                 DiagKvRow(
                     "最高速度",
                     "↑ ${formatPeakSpeed(s?.peakUploadBps ?: 0L)}   ↓ ${formatPeakSpeed(s?.peakDownloadBps ?: 0L)}",
-                    tabular = true,
                 )
                 DiagKvRow(
                     "请求 / 活跃连接",
                     "${s?.hits ?: 0L} 次 · ${s?.activeCount ?: 0} 活跃",
-                    tabular = true,
                 )
                 if (node != null && node.groups.isNotEmpty()) {
                     DiagKvRow("所属策略组", node.groups.joinToString("、"))
@@ -940,17 +929,15 @@ fun ProxyDiagnosticsSheet(
 private fun DiagCard(
     title: String,
     bg: Color,
-    border: Color,
     loading: Boolean,
     content: @Composable () -> Unit,
 ) {
-    val shape = RoundedCornerShape(SurgeRadius.inset)
+    val shape = ConcordShapes.tile
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(shape)
             .background(bg)
-            .border(BorderStroke(0.5.dp, border), shape)
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -981,8 +968,6 @@ private fun DiagCard(
 private fun DiagKvRow(
     label: String,
     value: String,
-    monospace: Boolean = false,
-    tabular: Boolean = false,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -997,10 +982,7 @@ private fun DiagKvRow(
         )
         Text(
             text = value,
-            style = MaterialTheme.typography.bodySmall.copy(
-                fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
-                fontFeatureSettings = if (tabular || monospace) "tnum" else null,
-            ),
+            style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurface,
             modifier = Modifier.weight(1f, fill = false),
         )
@@ -1014,7 +996,7 @@ private fun DiagErrorText(message: String) {
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Icon(
-            imageVector = Icons.Rounded.ErrorOutline,
+            imageVector = Icons.Outlined.ErrorOutline,
             contentDescription = null,
             tint = MaterialTheme.colorScheme.error,
             modifier = Modifier.size(16.dp),
