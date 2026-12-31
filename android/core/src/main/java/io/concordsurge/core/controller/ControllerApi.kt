@@ -50,7 +50,11 @@ private const val BODY_PREVIEW_BYTES = 16 * 1024
 private val MODES = setOf("rule", "global", "direct")
 
 /** What REST and MCP both answer from, talking in-process directly to [CoreRuntime]. */
-internal class ControllerApi(private val context: Context) {
+internal class ControllerApi(
+    private val context: Context,
+    private val redactor: ControllerRedactor = ControllerRedactor(),
+    private val changeNotifier: ControllerChangeNotifier = ControllerChangeNotifier(context),
+) {
     private val appContext = context.applicationContext
     private val packageNames = ConcurrentHashMap<Int, String>()
     private val temporaryRulesLock = Mutex()
@@ -58,6 +62,8 @@ internal class ControllerApi(private val context: Context) {
 
     private val vpnRunning: Boolean
         get() = CoreRuntime.status.value.state == VpnRunState.RUNNING
+
+    private fun shouldRedactSecrets(): Boolean = ControllerSettings.get(appContext).redactSecrets
 
     suspend fun status(@Suppress("UNUSED_PARAMETER") args: ControllerArgs): JsonObject {
         val status = CoreRuntime.statusSnapshot()
@@ -612,22 +618,27 @@ internal class ControllerApi(private val context: Context) {
             args.text("app")?.let { put("apps", listOf(it)) }
             args.text("keyword")?.let { put("text", it) }
         }
-        return callRpc(
+        val result = callRpc(
             "mitm.query",
             jsonOf("filter" to filter, "limit" to args.limit(32, 64)),
             requireConfig = false,
         )
+        return if (shouldRedactSecrets()) redactor.redactMitmExchanges(result) else result
     }
 
     suspend fun mitmExchange(args: ControllerArgs): JsonElement {
         val id = args.required("id").toLongOrNull() ?: throw invalidArgument("id must be an exchange id")
         val exchange = callRpcObject("mitm.exchange", jsonOf("id" to id), requireConfig = false).objectAt("result")
             ?: throw notFound("exchange", id.toString())
-        if (args.boolean("includeBody") != true) return exchange
-        val copy = LinkedHashMap<String, JsonElement>(exchange)
-        bodyPreview(id, response = false)?.let { copy["requestBody"] = it }
-        bodyPreview(id, response = true)?.let { copy["responseBody"] = it }
-        return JsonObject(copy)
+        val full = if (args.boolean("includeBody") != true) {
+            exchange
+        } else {
+            val copy = LinkedHashMap<String, JsonElement>(exchange)
+            bodyPreview(id, response = false)?.let { copy["requestBody"] = it }
+            bodyPreview(id, response = true)?.let { copy["responseBody"] = it }
+            JsonObject(copy)
+        }
+        return if (shouldRedactSecrets()) redactor.redactMitmExchange(full) else full
     }
 
     private suspend fun bodyPreview(id: Long, response: Boolean): JsonObject? {
@@ -642,6 +653,7 @@ internal class ControllerApi(private val context: Context) {
 
     suspend fun listProfiles(@Suppress("UNUSED_PARAMETER") args: ControllerArgs): JsonObject {
         val list = CoreRuntime.listProfiles()
+        val redact = shouldRedactSecrets()
         return jsonOf(
             "activeId" to list.activeId,
             "profiles" to list.profiles.map { p ->
@@ -654,7 +666,7 @@ internal class ControllerApi(private val context: Context) {
                     "proxyCount" to p.proxyCount,
                     "groupCount" to p.groupCount,
                     "ruleCount" to p.ruleCount,
-                    "urlMasked" to p.maskedSourceUrl,
+                    "urlMasked" to if (redact) redactor.redactUrl(p.sourceUrl.orEmpty()) else p.maskedSourceUrl,
                     "subscription" to p.subscription?.let { sub ->
                         jsonOf(
                             "upload" to sub.upload,
@@ -670,7 +682,9 @@ internal class ControllerApi(private val context: Context) {
 
     suspend fun switchProfile(args: ControllerArgs): JsonObject {
         val id = args.required("id")
+        val targetName = CoreRuntime.listProfiles().profiles.firstOrNull { it.id == id }?.name.orEmpty()
         val res = runProfileOp { CoreRuntime.switchProfile(id) }
+        changeNotifier.notifyPersistentProfileChange(id, targetName.ifBlank { id }, "切换配置")
         return jsonOf(
             "id" to id,
             "message" to res.message,
@@ -680,7 +694,9 @@ internal class ControllerApi(private val context: Context) {
 
     suspend fun updateProfile(args: ControllerArgs): JsonObject {
         val id = resolveProfileId(args.text("id"))
+        val targetName = CoreRuntime.listProfiles().profiles.firstOrNull { it.id == id }?.name.orEmpty()
         val res = runProfileOp { CoreRuntime.updateSubscription(id, source = ProfileHistorySource.REMOTE) }
+        changeNotifier.notifyPersistentProfileChange(id, targetName.ifBlank { id }, "更新订阅")
         return jsonOf(
             "id" to id,
             "message" to res.message,
@@ -696,6 +712,9 @@ internal class ControllerApi(private val context: Context) {
         if ((url == null) == (content == null)) {
             throw invalidArgument("add_profile needs exactly one of url and content")
         }
+        if (content != null) {
+            redactor.rejectUnknownPlaceholders(content)
+        }
         val (created, warnings) = try {
             CoreRuntime.addProfile(label, url, content, activate)
         } catch (e: RpcException) {
@@ -703,6 +722,7 @@ internal class ControllerApi(private val context: Context) {
         } catch (e: IllegalArgumentException) {
             throw invalidArgument(e.message ?: "Invalid profile")
         }
+        changeNotifier.notifyPersistentProfileChange(created.id, created.name, "新增配置")
         return jsonOf(
             "id" to created.id,
             "label" to created.name,
@@ -751,7 +771,21 @@ internal class ControllerApi(private val context: Context) {
         val offsetLine = (args.integer("offsetLine") ?: 0).coerceAtLeast(0)
         val limitLines = (args.integer("limitLines") ?: 400).coerceIn(1, 50_000)
         val yaml = CoreRuntime.readProfileYaml(profile.id)
-        val read = ProfileSections.getSection(yaml, section, offsetLine, limitLines)
+        val revision = ProfileSections.revisionOf(yaml)
+        val (exists, fullContent) = ProfileSections.extractFullSection(yaml, section)
+        val effectiveContent = if (exists && shouldRedactSecrets()) {
+            redactor.redactYaml(fullContent)
+        } else {
+            fullContent
+        }
+        val read = ProfileSections.paginateSection(
+            section = section,
+            revision = revision,
+            exists = exists,
+            fullContent = effectiveContent,
+            offsetLine = offsetLine,
+            limitLines = limitLines,
+        )
         return jsonOf(
             "id" to profile.id,
             "section" to read.section,
@@ -771,10 +805,25 @@ internal class ControllerApi(private val context: Context) {
         val revision = args.required("revision")
         val profile = findProfileOrThrow(args.text("id"))
         val currentYaml = CoreRuntime.readProfileYaml(profile.id)
-        val updatedYaml = ProfileSections.replaceSection(currentYaml, section, content, revision)
+        val currentRevision = ProfileSections.revisionOf(currentYaml)
+        if (!currentRevision.equals(revision.trim(), ignoreCase = true)) {
+            throw ControllerException(
+                409,
+                "revision_mismatch",
+                "Profile changed since it was read (expected $revision, current $currentRevision); read the section again.",
+                jsonOf("currentRevision" to currentRevision),
+            )
+        }
+        val restoredContent = redactor.restoreYamlForWrite(
+            originalYaml = currentYaml,
+            submittedContent = content,
+            section = section,
+        )
+        val updatedYaml = ProfileSections.replaceSection(currentYaml, section, restoredContent, revision)
         val res = runProfileOp {
             CoreRuntime.saveProfileYamlById(profile.id, updatedYaml, source = ProfileHistorySource.REMOTE)
         }
+        changeNotifier.notifyPersistentProfileChange(profile.id, profile.name, "修改配置段")
         val newRevision = ProfileSections.revisionOf(updatedYaml)
         return jsonOf(
             "id" to profile.id,
@@ -951,6 +1000,12 @@ internal class ControllerApi(private val context: Context) {
         val res = runProfileOp {
             CoreRuntime.saveRulesList(updated, overview.rulesDigest, source = ProfileHistorySource.REMOTE)
         }
+        val activeProfile = CoreRuntime.listProfiles().let { list ->
+            list.profiles.firstOrNull { it.id == list.activeId }
+        }
+        if (activeProfile != null) {
+            changeNotifier.notifyPersistentProfileChange(activeProfile.id, activeProfile.name, "编辑规则")
+        }
         return jsonOf(
             "action" to action,
             "ruleCount" to updated.size,
@@ -962,6 +1017,7 @@ internal class ControllerApi(private val context: Context) {
     suspend fun listModules(@Suppress("UNUSED_PARAMETER") args: ControllerArgs): JsonObject {
         val overview = CoreRuntime.listMitmModules()
         overview.yamlParseError?.let { throw ControllerException(422, "yaml_parse_error", it) }
+        val redact = shouldRedactSecrets()
         return jsonOf(
             "modules" to overview.modules.map { m ->
                 jsonOf(
@@ -969,7 +1025,7 @@ internal class ControllerApi(private val context: Context) {
                     "title" to m.displayTitle,
                     "enabled" to m.enabled,
                     "inForce" to m.inForce,
-                    "sourceUrl" to m.sourceUrl,
+                    "sourceUrl" to if (redact && m.sourceUrl.isNotBlank()) redactor.redactUrl(m.sourceUrl) else m.sourceUrl,
                     "description" to m.description,
                     "author" to m.author,
                     "iconUrl" to m.iconUrl,
@@ -1005,6 +1061,12 @@ internal class ControllerApi(private val context: Context) {
             throw mapRpcError(e)
         }
         if (!res.ok) throw ControllerException(400, "module_operation_failed", res.message)
+        val activeProfile = CoreRuntime.listProfiles().let { list ->
+            list.profiles.firstOrNull { it.id == list.activeId }
+        }
+        if (activeProfile != null) {
+            changeNotifier.notifyPersistentProfileChange(activeProfile.id, activeProfile.name, "修改模块")
+        }
         val latest = listModules(ControllerArgs(JsonObject(emptyMap())))
         return jsonOf(
             "action" to action,

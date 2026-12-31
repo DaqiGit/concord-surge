@@ -1,5 +1,8 @@
 package io.concordsurge.core.controller
 
+import io.concordsurge.shared.model.ControllerAccessMode
+import io.concordsurge.shared.model.ControllerAccessMode.FULL_CONTROL
+import io.concordsurge.shared.model.ControllerAccessMode.READ_ONLY
 import kotlinx.serialization.json.JsonObject
 
 internal const val CONTROLLER_VERSION = "1.0.0"
@@ -59,6 +62,7 @@ internal class ControllerTool(
     val name: String,
     val method: String,
     val path: String,
+    val access: ControllerAccessMode,
     private val description: String,
     val handler: ToolHandler,
     vararg val params: Param,
@@ -80,6 +84,7 @@ internal val controllerTools = listOf(
         "get_status",
         "GET",
         "/api/v1/status",
+        READ_ONLY,
         "Get the overall state: whether the VPN runs, core state, outbound mode, current profile, TUN" +
             " and per-app access control, DNS mode, MITM, traffic, memory, temporary rule count, local IPs, " +
             "Tailscale IPs, and Tailscale status. Call this first when diagnosing.",
@@ -89,6 +94,7 @@ internal val controllerTools = listOf(
         "control_vpn",
         "POST",
         "/api/v1/vpn",
+        FULL_CONTROL,
         "Start, stop, restart, or toggle the Concord Surge VPN. Stopping drops proxied connections and " +
             "temporary rules, and may cut off this session when it is reached through the tunnel. Fails " +
             "with vpn_consent_required when Android still needs the user to approve the VPN on the device.",
@@ -105,6 +111,7 @@ internal val controllerTools = listOf(
         "set_outbound_mode",
         "POST",
         "/api/v1/mode",
+        FULL_CONTROL,
         "Set and persist the outbound mode: rule routes by the rule set, global sends everything " +
             "through the GLOBAL group, direct bypasses all proxies. Temporary and profile rules only " +
             "apply in rule mode.",
@@ -115,6 +122,7 @@ internal val controllerTools = listOf(
         "list_proxy_groups",
         "GET",
         "/api/v1/proxies",
+        READ_ONLY,
         "List policy groups with their type, current selection, and members, in display order. Set " +
             "include_nodes for each node's type, liveness, and delay history; combine it with group, " +
             "because subscriptions can hold hundreds of nodes.",
@@ -126,6 +134,7 @@ internal val controllerTools = listOf(
         "select_proxy",
         "POST",
         "/api/v1/proxies/select",
+        FULL_CONTROL,
         "Select a member of a policy group and persist the choice. Names are exact, including emoji " +
             "and spaces; read them with list_proxy_groups.",
         ControllerApi::selectProxy,
@@ -136,6 +145,7 @@ internal val controllerTools = listOf(
         "test_delay",
         "POST",
         "/api/v1/proxies/delay",
+        READ_ONLY,
         "Measure latency through a node, or through every member of a group, by requesting a test " +
             "URL. Use http_probe instead to check whether one specific site works through a proxy.",
         ControllerApi::testDelay,
@@ -147,6 +157,7 @@ internal val controllerTools = listOf(
         "match_rule",
         "POST",
         "/api/v1/diagnostics/match-rule",
+        READ_ONLY,
         "Evaluate the active rules for a destination without opening a connection, and show the " +
             "matched rule, where it came from (temporary, module, provider, or profile), and the final " +
             "outbound. With explain, walk every policy group hop with its reason. Pass the Android " +
@@ -169,6 +180,7 @@ internal val controllerTools = listOf(
         "list_temporary_rules",
         "GET",
         "/api/v1/diagnostics/temporary-rules",
+        READ_ONLY,
         "List the in-memory temporary rules, which precede every module and profile rule until Concord stops.",
         ControllerApi::temporaryRules,
     ),
@@ -176,6 +188,7 @@ internal val controllerTools = listOf(
         "edit_temporary_rules",
         "POST",
         "/api/v1/diagnostics/temporary-rules",
+        FULL_CONTROL,
         "Add, remove, retarget, replace, or flush temporary rules. They take effect immediately, " +
             "precede all other rules in rule mode, and vanish when Concord stops.",
         ControllerApi::editTemporaryRules,
@@ -194,6 +207,7 @@ internal val controllerTools = listOf(
         "dns_lookup",
         "POST",
         "/api/v1/diagnostics/dns",
+        READ_ONLY,
         "Resolve a name with Concord's DNS, showing addresses, upstream used, cache/hosts hits, " +
             "delay, and fake IP. Give a fake IP (e.g. 198.18.x.x) to reverse-lookup the hostname.",
         ControllerApi::dnsLookup,
@@ -204,6 +218,7 @@ internal val controllerTools = listOf(
         "flush_dns_cache",
         "POST",
         "/api/v1/diagnostics/dns/flush",
+        FULL_CONTROL,
         "Clear the DNS cache. With flush_fake_ip, also drop fake-IP mappings.",
         ControllerApi::flushDns,
         Param("flush_fake_ip", "boolean", "Also clear the fake-IP table.", default = false),
@@ -212,6 +227,7 @@ internal val controllerTools = listOf(
         "geoip_lookup",
         "POST",
         "/api/v1/diagnostics/geoip",
+        READ_ONLY,
         "Look up the country codes and ASN of an IP address in the GEOIP / IP-ASN databases.",
         ControllerApi::geoLookup,
         Param("ip", "string", "IPv4 or IPv6 address.", required = true),
@@ -220,6 +236,7 @@ internal val controllerTools = listOf(
         "http_probe",
         "POST",
         "/api/v1/diagnostics/probe",
+        READ_ONLY,
         "Send a real HTTP request from the device through the active rules, or through a given node " +
             "or group, and show the status, delay, outbound chain, headers, and a body preview.",
         ControllerApi::httpProbe,
@@ -234,6 +251,7 @@ internal val controllerTools = listOf(
         "get_policy_stats",
         "GET",
         "/api/v1/diagnostics/policy-stats",
+        READ_ONLY,
         "Show per-policy hit counts (exit policies and policy groups), last-60s request rates, historical peak rates, traffic totals, and detected REJECT request storms with top offending hosts and Android apps.",
         ControllerApi::policyStats,
         Param("include_details", "boolean", "Include per-policy topHosts/topApps and hotReject lists.", default = true),
@@ -242,6 +260,7 @@ internal val controllerTools = listOf(
         "list_connections",
         "GET",
         "/api/v1/connections",
+        READ_ONLY,
         "List active and recently closed connections with their app, matched rule, outbound chain, " +
             "traffic, and failure. Filters combine; use them because a busy device has many connections.",
         ControllerApi::connections,
@@ -257,6 +276,7 @@ internal val controllerTools = listOf(
         "kill_connection",
         "POST",
         "/api/v1/connections/close",
+        FULL_CONTROL,
         "Close active connections: one by id, every one matching keyword and process, or all.",
         ControllerApi::killConnection,
         Param("id", "string", "Connection id from list_connections, as a string."),
@@ -268,6 +288,7 @@ internal val controllerTools = listOf(
         "get_logs",
         "GET",
         "/api/v1/logs",
+        READ_ONLY,
         "Read recent core logs, newest last, from a buffer of 2000 entries.",
         ControllerApi::logs,
         Param("level", "string", "Log level to filter by.", options = listOf("debug", "info", "warning", "error")),
@@ -278,6 +299,7 @@ internal val controllerTools = listOf(
         "list_mitm_exchanges",
         "GET",
         "/api/v1/mitm/exchanges",
+        READ_ONLY,
         "List HTTP exchanges captured by MITM decryption, with method, URL, status, sizes, and app.",
         ControllerApi::mitmExchanges,
         Param("host", "string", "Request host."),
@@ -291,6 +313,7 @@ internal val controllerTools = listOf(
         "get_mitm_exchange",
         "GET",
         "/api/v1/mitm/exchange",
+        READ_ONLY,
         "Get one captured HTTP exchange with its headers, timing, rewrite actions, and route. With " +
             "include_body, add request and response bodies cut to a 16 KiB preview each.",
         ControllerApi::mitmExchange,
@@ -301,6 +324,7 @@ internal val controllerTools = listOf(
         "list_profiles",
         "GET",
         "/api/v1/profiles",
+        READ_ONLY,
         "List profiles with id, label, type (url subscription or file), which one is current, last update, and subscription usage.",
         ControllerApi::listProfiles,
     ),
@@ -308,6 +332,7 @@ internal val controllerTools = listOf(
         "switch_profile",
         "POST",
         "/api/v1/profiles/select",
+        FULL_CONTROL,
         "Make another profile current and apply it. Policy groups and rules change with it.",
         ControllerApi::switchProfile,
         Param("id", "string", "Profile id from list_profiles.", required = true),
@@ -316,6 +341,7 @@ internal val controllerTools = listOf(
         "update_profile",
         "POST",
         "/api/v1/profiles/update",
+        FULL_CONTROL,
         "Download a URL subscription again, and re-apply it if it is current.",
         ControllerApi::updateProfile,
         Param("id", "string", "Profile id from list_profiles. Defaults to the current profile."),
@@ -324,6 +350,7 @@ internal val controllerTools = listOf(
         "add_profile",
         "POST",
         "/api/v1/profiles/add",
+        FULL_CONTROL,
         "Add a profile from a subscription URL or from YAML content; give exactly one of the two.",
         ControllerApi::addProfile,
         Param("label", "string", "Display name."),
@@ -335,6 +362,7 @@ internal val controllerTools = listOf(
         "reload_profile",
         "POST",
         "/api/v1/profiles/reload",
+        FULL_CONTROL,
         "Apply the current profile to the core again, without downloading it.",
         ControllerApi::reloadProfile,
     ),
@@ -342,6 +370,7 @@ internal val controllerTools = listOf(
         "list_profile_sections",
         "GET",
         "/api/v1/profiles/sections",
+        READ_ONLY,
         "List the top-level YAML sections of a profile with their item and line counts, and the profile's revision.",
         ControllerApi::listProfileSections,
         Param("id", "string", "Profile id from list_profiles. Defaults to the current profile."),
@@ -350,6 +379,7 @@ internal val controllerTools = listOf(
         "get_profile_section",
         "GET",
         "/api/v1/profiles/section",
+        READ_ONLY,
         "Read one top-level YAML section of a profile with the revision that replace_profile_section needs.",
         ControllerApi::getProfileSection,
         Param("section", "string", "Top-level YAML key (e.g. rules, proxies, proxy-groups, dns) or ALL.", required = true),
@@ -361,6 +391,7 @@ internal val controllerTools = listOf(
         "replace_profile_section",
         "POST",
         "/api/v1/profiles/section",
+        FULL_CONTROL,
         "Replace, create, or delete one top-level YAML section of a profile, then validate, save, and re-apply it.",
         ControllerApi::replaceProfileSection,
         Param("section", "string", "Top-level YAML key to replace.", required = true),
@@ -372,6 +403,7 @@ internal val controllerTools = listOf(
         "validate_config",
         "POST",
         "/api/v1/profiles/validate",
+        READ_ONLY,
         "Check a complete YAML configuration without saving or applying it.",
         ControllerApi::validateConfig,
         Param("content", "string", "Complete YAML configuration.", required = true),
@@ -380,6 +412,7 @@ internal val controllerTools = listOf(
         "get_per_app_proxy",
         "GET",
         "/api/v1/android/per-app",
+        READ_ONLY,
         "Get Android per-app proxy settings and optionally list installed apps.",
         ControllerApi::perAppProxy,
         Param("list_apps", "boolean", "Also list installed apps.", default = false),
@@ -391,6 +424,7 @@ internal val controllerTools = listOf(
         "edit_per_app_proxy",
         "POST",
         "/api/v1/android/per-app",
+        FULL_CONTROL,
         "Change Android per-app proxy: turn it on/off, set mode (acceptSelected / rejectSelected), and add/remove/replace packages.",
         ControllerApi::editPerAppProxy,
         Param("enable", "boolean", "Turn per-app proxy on or off."),
@@ -402,6 +436,7 @@ internal val controllerTools = listOf(
         "list_rules",
         "GET",
         "/api/v1/rules",
+        READ_ONLY,
         "List permanent rules in the active profile along with available policy targets.",
         ControllerApi::listRules,
         Param("keyword", "string", "Filter rules containing this text."),
@@ -411,6 +446,7 @@ internal val controllerTools = listOf(
         "edit_rules",
         "POST",
         "/api/v1/rules",
+        FULL_CONTROL,
         "Permanently add, remove, or replace routing rules in the active profile YAML and re-apply.",
         ControllerApi::editRules,
         Param("action", "string", "add inserts a rule; remove deletes matching rule(s); replace sets the full list.", options = listOf("add", "remove", "replace"), required = true),
@@ -422,6 +458,7 @@ internal val controllerTools = listOf(
         "list_modules",
         "GET",
         "/api/v1/mitm/modules",
+        READ_ONLY,
         "List installed Surge / Loon / QX / Stash MITM modules and their live status.",
         ControllerApi::listModules,
     ),
@@ -429,6 +466,7 @@ internal val controllerTools = listOf(
         "edit_module",
         "POST",
         "/api/v1/mitm/modules",
+        FULL_CONTROL,
         "Enable, disable, install (from URL or text), update, or delete a Surge / Loon / QX / Stash MITM module.",
         ControllerApi::editModule,
         Param(
@@ -446,6 +484,7 @@ internal val controllerTools = listOf(
         "get_tailscale_status",
         "GET",
         "/api/v1/tailscale",
+        READ_ONLY,
         "Get Concord's built-in Tailscale state, this device's Tailscale IPs and MagicDNS name, exit node, " +
             "peers, inbound port forwarding, and current Tailscale settings (auth key is redacted).",
         ControllerApi::tailscaleStatus,
@@ -456,6 +495,7 @@ internal val controllerTools = listOf(
         "edit_tailscale",
         "POST",
         "/api/v1/tailscale",
+        FULL_CONTROL,
         "Update Concord's built-in Tailscale settings (enable/disable, hostname, auth key, control URL, " +
             "ephemeral, accept routes, exit node, dialer proxy, MCP controller port exposure, or inbound TCP/UDP ports) " +
             "and apply immediately.",
@@ -477,6 +517,7 @@ internal val controllerTools = listOf(
         "tailscale_auth",
         "POST",
         "/api/v1/tailscale/auth",
+        FULL_CONTROL,
         "Trigger interactive Tailscale login (returns loginUrl when ready) or log out of the current tailnet.",
         ControllerApi::tailscaleAuth,
         Param("action", "string", "login requests an interactive browser login URL; logout leaves the tailnet.", options = listOf("login", "logout"), required = true),
@@ -485,6 +526,7 @@ internal val controllerTools = listOf(
         "tailscale_ping",
         "POST",
         "/api/v1/tailscale/ping",
+        READ_ONLY,
         "Ping a Tailscale peer by its Tailscale IP address, device name, or peer id, reporting latency and direct/relay path.",
         ControllerApi::tailscalePing,
         Param("target", "string", "Peer Tailscale IPv4/IPv6 address, device name, or peer id.", required = true),

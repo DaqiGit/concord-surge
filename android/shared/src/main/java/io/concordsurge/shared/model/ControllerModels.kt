@@ -8,6 +8,24 @@ const val DEFAULT_CONTROLLER_PORT = 19091
 const val MIN_CONTROLLER_PORT = 1024
 const val MAX_CONTROLLER_PORT = 65535
 
+/** Intent extra for opening a profile's version history directly in `MainActivity`. */
+const val EXTRA_PROFILE_HISTORY_ID = "io.concordsurge.extra.PROFILE_HISTORY_ID"
+
+@Serializable
+enum class ControllerAccessMode(val wireValue: String, val label: String) {
+    READ_ONLY("read_only", "只读"),
+    FULL_CONTROL("full_control", "完全控制");
+
+    companion object {
+        fun fromWire(raw: String?): ControllerAccessMode? {
+            val clean = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            return entries.firstOrNull {
+                it.wireValue.equals(clean, ignoreCase = true) || it.name.equals(clean, ignoreCase = true)
+            }
+        }
+    }
+}
+
 fun formatControllerHostForUrl(host: String): String {
     val clean = host.trim()
     return if (':' in clean && !clean.startsWith("[")) "[$clean]" else clean
@@ -27,6 +45,8 @@ data class ControllerConfig(
     val port: Int = DEFAULT_CONTROLLER_PORT,
     val token: String = "",
     val keepAliveInBackground: Boolean = true,
+    val accessMode: ControllerAccessMode = ControllerAccessMode.READ_ONLY,
+    val redactSecrets: Boolean = true,
 ) {
     val isLan: Boolean
         get() = bindAddress == CONTROLLER_ANY_ADDRESS

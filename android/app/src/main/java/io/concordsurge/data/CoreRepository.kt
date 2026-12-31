@@ -13,6 +13,7 @@ import io.concordsurge.data.dns.ProxyDohProbeResponse
 import io.concordsurge.shared.ipc.ICoreCallback
 import io.concordsurge.shared.ipc.ICoreService
 import io.concordsurge.shared.ipc.LargeText
+import io.concordsurge.shared.model.ControllerAccessMode
 import io.concordsurge.shared.model.ControllerState
 import io.concordsurge.shared.model.CoreStatus
 import io.concordsurge.shared.model.CoreWarning
@@ -1195,12 +1196,16 @@ class CoreRepository(private val appContext: Context) {
         bindAddress: String? = null,
         port: Int? = null,
         keepAliveInBackground: Boolean? = null,
+        accessMode: ControllerAccessMode? = null,
+        redactSecrets: Boolean? = null,
     ): Result<ControllerState> = withContext(Dispatchers.IO) {
         val patch = buildJsonObject {
             enabled?.let { put("enabled", it) }
             bindAddress?.let { put("bindAddress", it) }
             port?.let { put("port", it) }
             keepAliveInBackground?.let { put("keepAliveInBackground", it) }
+            accessMode?.let { put("accessMode", it.wireValue) }
+            redactSecrets?.let { put("redactSecrets", it) }
         }
         val raw = runCatching { service?.updateControllerConfigJson(patch.toString()) }.getOrNull()
             ?: return@withContext Result.failure(IllegalStateException(NOT_CONNECTED))

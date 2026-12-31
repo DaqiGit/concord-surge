@@ -71,6 +71,7 @@ class ControllerService : Service() {
             port = config.port,
             token = { ControllerSettings.get(this).token },
             log = { message -> Log.w(TAG, message) },
+            accessMode = { ControllerSettings.get(this).accessMode },
             run = { tool, arguments -> jsonValueOf(tool.handler(api, arguments) ?: JsonNull) },
         )
         try {
