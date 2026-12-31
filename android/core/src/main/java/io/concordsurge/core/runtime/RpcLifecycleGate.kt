@@ -43,6 +43,13 @@ internal class RpcLifecycleGate<T : Any>(
         }
     }
 
+    fun clearIfSame(lost: T): Boolean {
+        if (client !== lost) return false
+        client = null
+        initialized = false
+        return true
+    }
+
     fun clearSession() {
         client = null
         initialized = false

@@ -146,6 +146,24 @@ object CoreRuntime {
     private val startedCore = AtomicBoolean(false)
     private val profileMetadataCache = ProfileMetadataCache(maxEntries = 2)
     private val mitmTrustTracker = MitmTrustStateTracker()
+    private val networkUpdateDispatcher = NetworkUpdateDispatcher(scope) { dnsServers, interfaceChanged ->
+        sendNetworkUpdate(dnsServers, interfaceChanged)
+    }
+    private val rpcReconnectCoordinator = RpcReconnectCoordinator(
+        scope = scope,
+        shouldReconnect = {
+            startedCore.get() && appContext != null && rpcGate.initializedOrNull() == null
+        },
+        reconnectAttempt = {
+            val client = ensureRpcInitialized()
+            lifecycleMutex.withLock {
+                if (rpc === client && client.isOpen()) {
+                    syncWatchesLocked(client)
+                }
+            }
+        },
+        logger = { msg -> Log.w(TAG, msg) },
+    )
 
     /** Whether the start-up apply of the active profile was tried, and whether a config is running. */
     @Volatile
@@ -1819,19 +1837,20 @@ object CoreRuntime {
     }
 
     fun updateNetworkAsync(dnsServers: List<String>?, interfaceChanged: Boolean) {
-        scope.launch {
-            val client = rpc ?: return@launch
-            if (!client.isOpen() || !configRunning) return@launch
-            runCatching {
-                val params = buildJsonObject {
-                    if (dnsServers != null) {
-                        put("dnsServers", buildJsonArray { dnsServers.forEach { add(JsonPrimitive(it)) } })
-                    }
-                    put("interfaceChanged", interfaceChanged)
+        networkUpdateDispatcher.enqueue(dnsServers, interfaceChanged)
+    }
+
+    private suspend fun sendNetworkUpdate(dnsServers: List<String>?, interfaceChanged: Boolean) {
+        val client = runningRpcOrNull() ?: return
+        runCatching {
+            val params = buildJsonObject {
+                if (!dnsServers.isNullOrEmpty()) {
+                    put("dnsServers", buildJsonArray { dnsServers.forEach { add(JsonPrimitive(it)) } })
                 }
-                client.call("network.update", params)
-            }.onFailure { Log.w(TAG, "network.update warning: ${it.message}") }
-        }
+                put("interfaceChanged", interfaceChanged)
+            }
+            client.call("network.update", params)
+        }.onFailure { Log.w(TAG, "network.update warning: ${it.message}") }
     }
 
     fun setUiVisible(visible: Boolean) {
@@ -2284,9 +2303,11 @@ object CoreRuntime {
             mitmTrustTracker.resetSession()
             existing?.close()
 
-            val created = JsonRpcClient(
+            lateinit var created: JsonRpcClient
+            created = JsonRpcClient(
                 transport = ConcordNative,
                 logger = { msg -> Log.w(TAG, msg) },
+                onSessionClosed = { onRpcSessionUnexpectedlyClosed(created) },
             )
             try {
                 helloInfo = created.openAndHello()
@@ -2310,6 +2331,19 @@ object CoreRuntime {
         )
         Log.i(TAG, "core.init succeeded, baseline RSS ${baselineRssBytes / 1024} KiB")
         client
+    }
+
+    private fun onRpcSessionUnexpectedlyClosed(lostClient: JsonRpcClient) {
+        if (!rpcGate.clearIfSame(lostClient)) return
+        Log.w(TAG, "Concord RPC session closed unexpectedly; scheduling reconnect")
+        connectionStream = null
+        dnsStream = null
+        trafficStream = null
+        logStream = null
+        engineStream = null
+        meshStream = null
+        mitmTrustTracker.resetSession()
+        rpcReconnectCoordinator.onUnexpectedDisconnect()
     }
 
     private suspend fun readyClient(): JsonRpcClient {
@@ -2489,6 +2523,7 @@ object CoreRuntime {
                     put("options", buildJsonObject {
                         mitmOptions().toJson().forEach { (key, value) -> put(key, value) }
                         put("memoryWatchdog", true)
+                        put("memoryReportOnly", true)
                         put("memoryLimit", YamlMemoryGuard.watchdogLimitBytes(settings.memoryBudget, baselineRssBytes))
                         put("memorySafetyMargin", YamlMemoryGuard.watchdogMarginBytes(settings.memoryBudget))
                     })

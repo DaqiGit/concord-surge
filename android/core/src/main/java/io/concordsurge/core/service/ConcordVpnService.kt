@@ -17,10 +17,9 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -56,6 +55,8 @@ class ConcordVpnService : VpnService() {
     private val uidPackageCache = ConcurrentHashMap<Int, String>()
 
     private val networks = UnderlyingNetworks<Network>()
+    private val linkTracker = NetworkLinkTracker<Network>()
+    private val wakeRecovery = WakeRecoveryPolicy()
 
     @Volatile
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -71,9 +72,24 @@ class ConcordVpnService : VpnService() {
 
     private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            val nowMs = SystemClock.elapsedRealtime()
             when (intent?.action) {
-                Intent.ACTION_SCREEN_ON -> screenInteractive.value = true
-                Intent.ACTION_SCREEN_OFF -> screenInteractive.value = false
+                Intent.ACTION_SCREEN_ON -> {
+                    screenInteractive.value = true
+                    if (wakeRecovery.onScreenOn(nowMs)) {
+                        triggerWakeNetworkRecovery()
+                    }
+                }
+                Intent.ACTION_SCREEN_OFF -> {
+                    screenInteractive.value = false
+                    wakeRecovery.onScreenOff(nowMs)
+                }
+                PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
+                    val idle = powerManager?.isDeviceIdleMode == true
+                    if (wakeRecovery.onDeviceIdleChanged(idle, nowMs)) {
+                        triggerWakeNetworkRecovery()
+                    }
+                }
             }
         }
     }
@@ -347,12 +363,10 @@ class ConcordVpnService : VpnService() {
     private fun registerNetworkMonitor() {
         if (networkCallback != null) return
         val cm = connectivityManager ?: return
-        val exclusive = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
         val callback = object : ConnectivityManager.NetworkCallback() {
-            private var reported: Network? = null
-
             override fun onAvailable(network: Network) {
-                networks.available(network, exclusive)
+                val initialInfo = runCatching { cm.getNetworkCapabilities(network)?.toInfo() }.getOrNull()
+                networks.available(network, exclusive = false, initialInfo = initialInfo)
                 onNetworksChanged()
             }
 
@@ -362,7 +376,11 @@ class ConcordVpnService : VpnService() {
 
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
                 if (network != networks.best) return
-                CoreRuntime.updateNetworkAsync(linkProperties.extractDnsAddresses(), interfaceChanged = false)
+                val dns = NetworkLinkTracker.extractRoutableDnsServers(linkProperties.dnsServers)
+                val ips = NetworkLinkTracker.extractRoutableLocalIps(linkProperties.linkAddresses.map { it.address })
+                linkTracker.onLinkPropertiesChanged(network, dns, ips)?.let { decision ->
+                    CoreRuntime.updateNetworkAsync(decision.dnsServers, interfaceChanged = decision.interfaceChanged)
+                }
             }
 
             override fun onLost(network: Network) {
@@ -374,11 +392,16 @@ class ConcordVpnService : VpnService() {
                 if (networkCallback !== this) return
                 applyUnderlyingNetworks()
                 val best = networks.best
-                if (best == reported) return
-                reported = best
-                if (best == null) return
-                val dns = cm.getLinkProperties(best)?.extractDnsAddresses()
-                CoreRuntime.updateNetworkAsync(dnsServers = dns, interfaceChanged = true)
+                if (best == null) {
+                    linkTracker.reset()
+                    return
+                }
+                val lp = runCatching { cm.getLinkProperties(best) }.getOrNull()
+                val dns = lp?.let { NetworkLinkTracker.extractRoutableDnsServers(it.dnsServers) }.orEmpty()
+                val ips = lp?.let { NetworkLinkTracker.extractRoutableLocalIps(it.linkAddresses.map { la -> la.address }) }.orEmpty()
+                linkTracker.onBestNetworkChanged(best, dns, ips)?.let { decision ->
+                    CoreRuntime.updateNetworkAsync(decision.dnsServers, interfaceChanged = decision.interfaceChanged)
+                }
             }
         }
         val request = NetworkRequest.Builder()
@@ -386,13 +409,12 @@ class ConcordVpnService : VpnService() {
             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .build()
         networks.clear()
+        linkTracker.reset()
         networkCallback = callback
         runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                cm.registerBestMatchingNetworkCallback(request, callback, Handler(Looper.getMainLooper()))
-            } else {
-                cm.registerNetworkCallback(request, callback)
-            }
+            // Track every physical internet network (including Android 12+) so validated cellular
+            // remains available if Wi-Fi loses NET_CAPABILITY_VALIDATED (fake-connected Wi-Fi).
+            cm.registerNetworkCallback(request, callback)
         }.onFailure {
             networkCallback = null
             Log.w(TAG, "Watching the network failed: ${it.message}")
@@ -428,21 +450,32 @@ class ConcordVpnService : VpnService() {
         networkCallback = null
         hadNetwork = false
         networks.clear()
+        linkTracker.reset()
         runCatching { connectivityManager?.unregisterNetworkCallback(cb) }
     }
 
-    private fun LinkProperties.extractDnsAddresses(): List<String> =
-        dnsServers.mapNotNull { addr ->
-            val host = addr.hostAddress?.substringBefore('%') ?: return@mapNotNull null
-            if (host.contains(':')) "[$host]:53" else "$host:53"
+    private fun triggerWakeNetworkRecovery() {
+        val status = CoreRuntime.status.value
+        if (status.state != VpnRunState.RUNNING && status.localProxy != VpnRunState.RUNNING) return
+        val best = networks.best
+        val dns = best?.let { net ->
+            runCatching { connectivityManager?.getLinkProperties(net) }.getOrNull()
+                ?.let { NetworkLinkTracker.extractRoutableDnsServers(it.dnsServers) }
+                ?.takeIf { it.isNotEmpty() }
         }
+        CoreRuntime.updateNetworkAsync(dnsServers = dns, interfaceChanged = true)
+    }
 
     private fun registerScreenReceiver() {
-        screenInteractive.value = powerManager?.isInteractive ?: true
+        val interactive = powerManager?.isInteractive ?: true
+        val idle = powerManager?.isDeviceIdleMode == true
+        screenInteractive.value = interactive
+        wakeRecovery.reset(isInteractive = interactive, isDeviceIdle = idle, nowMs = SystemClock.elapsedRealtime())
         if (screenReceiverRegistered) return
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
         }
         runCatching {
             ContextCompat.registerReceiver(

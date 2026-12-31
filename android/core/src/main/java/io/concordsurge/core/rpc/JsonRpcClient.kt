@@ -65,6 +65,7 @@ class JsonRpcClient(
     private val clientVersion: String = "0.1.0",
     dispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val logger: (String) -> Unit = {},
+    private val onSessionClosed: (() -> Unit)? = null,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -85,8 +86,11 @@ class JsonRpcClient(
 
         override fun onClosed() {
             // The core dropped the session: this client is finished, so its owner must open another.
-            sessionLost.set(true)
+            val firstLoss = sessionLost.compareAndSet(false, true)
             failAllPending("Concord RPC session closed")
+            if (firstLoss && !closed.get()) {
+                onSessionClosed?.invoke()
+            }
         }
     }
 
