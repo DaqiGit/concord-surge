@@ -27,6 +27,7 @@ import io.concordsurge.shared.model.MitmModulesOverview
 import io.concordsurge.shared.model.MitmTrustStatus
 import io.concordsurge.shared.model.NodeEditData
 import io.concordsurge.shared.model.OperationResult
+import io.concordsurge.shared.model.PendingSubscriptionUpdatePreview
 import io.concordsurge.shared.model.PerAppConfig
 import io.concordsurge.shared.model.PerAppMode
 import io.concordsurge.shared.model.ProfileHistoryDiff
@@ -309,6 +310,23 @@ class CoreIpcService : Service() {
 
         override fun updateSubscriptionJson(profileId: String?): String =
             operation { CoreRuntime.updateSubscription(profileId.orEmpty()) }
+
+        override fun getPendingSubscriptionUpdatePreviewJson(profileId: String?): LargeText = LargeText(
+            runBlocking(Dispatchers.IO) {
+                val target = profileId.orEmpty()
+                codec.encodeToString(
+                    runCatching { CoreRuntime.getPendingSubscriptionUpdatePreview(target) }
+                        .getOrElse { PendingSubscriptionUpdatePreview(profileId = target, error = describe(it)) },
+                )
+            },
+        )
+
+        override fun confirmSubscriptionUpdateJson(profileId: String?): String =
+            operation { CoreRuntime.confirmSubscriptionUpdate(profileId.orEmpty()) }
+
+        override fun cancelPendingSubscriptionUpdate(profileId: String?) {
+            CoreRuntime.cancelPendingSubscriptionUpdate(profileId.orEmpty())
+        }
 
         override fun importLocalProfileJson(name: String?, yamlContent: LargeText): String =
             operation { CoreRuntime.importLocalProfile(name.orEmpty(), yamlContent.value) }

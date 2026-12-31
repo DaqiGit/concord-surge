@@ -12,6 +12,7 @@ import io.concordsurge.core.config.ParsedProfileMetadata
 import io.concordsurge.core.config.ProfileHistoryStore
 import io.concordsurge.core.config.ProfileMetadataCache
 import io.concordsurge.core.config.ProfileStore
+import io.concordsurge.core.config.SubscriptionBaseStore
 import io.concordsurge.core.config.SubscriptionFetcher
 import io.concordsurge.core.config.YamlConfigEditor
 import io.concordsurge.core.config.YamlDnsEditor
@@ -62,6 +63,7 @@ import io.concordsurge.shared.model.NO_LOCAL_PORT
 import io.concordsurge.shared.model.NodeEditData
 import io.concordsurge.shared.model.NodeReferences
 import io.concordsurge.shared.model.OperationResult
+import io.concordsurge.shared.model.PendingSubscriptionUpdatePreview
 import io.concordsurge.shared.model.PerAppConfig
 import io.concordsurge.shared.model.PerAppMode
 import io.concordsurge.shared.model.PolicyStatsSnapshot
@@ -209,6 +211,12 @@ object CoreRuntime {
     private var profileHistoryStore: ProfileHistoryStore? = null
 
     @Volatile
+    private var subscriptionBaseStore: SubscriptionBaseStore? = null
+
+    @Volatile
+    private var subscriptionUpdateCoordinator: SubscriptionUpdateCoordinator? = null
+
+    @Volatile
     private var connectionStream: StreamHandle? = null
 
     @Volatile
@@ -292,6 +300,8 @@ object CoreRuntime {
 
     private fun profilesHistoryDir(): File = File(concordHomeDir(), "profiles_history").apply { mkdirs() }
 
+    private fun profilesRemoteBaseDir(): File = File(concordHomeDir(), "profiles_remote_base").apply { mkdirs() }
+
     private fun tmpDir(): File = File(concordHomeDir(), "tmp").apply { mkdirs() }
 
     private fun effectiveProfileFile(): File = File(profilesDir(), "active.effective.yaml")
@@ -306,6 +316,14 @@ object CoreRuntime {
         }
     }
 
+    private fun requireSubscriptionBaseStore(): SubscriptionBaseStore {
+        val existing = subscriptionBaseStore
+        if (existing != null) return existing
+        return synchronized(this) {
+            subscriptionBaseStore ?: SubscriptionBaseStore(profilesRemoteBaseDir()).also { subscriptionBaseStore = it }
+        }
+    }
+
     private fun requireProfileStore(): ProfileStore {
         val existing = profileStore
         if (existing != null) return existing
@@ -314,7 +332,19 @@ object CoreRuntime {
                 profilesDir = profilesDir(),
                 metadataCache = profileMetadataCache,
                 historyStore = requireProfileHistoryStore(),
+                subscriptionBaseStore = requireSubscriptionBaseStore(),
             ).also { profileStore = it }
+        }
+    }
+
+    private fun requireSubscriptionUpdateCoordinator(): SubscriptionUpdateCoordinator {
+        val existing = subscriptionUpdateCoordinator
+        if (existing != null) return existing
+        return synchronized(this) {
+            subscriptionUpdateCoordinator ?: SubscriptionUpdateCoordinator(
+                profileStore = requireProfileStore(),
+                baseStore = requireSubscriptionBaseStore(),
+            ).also { subscriptionUpdateCoordinator = it }
         }
     }
 
@@ -435,6 +465,8 @@ object CoreRuntime {
                 runCatching { java.net.URL(cleanUrl).host.ifBlank { "订阅配置" } }.getOrDefault("订阅配置")
             }
             val (created, warnings) = createAndActivateLocked(derivedName, finalYaml, cleanUrl, downloaded.usage)
+            runCatching { requireSubscriptionBaseStore().saveBase(created.id, finalYaml) }
+                .onFailure { Log.w(TAG, "save initial subscription base warning: ${it.javaClass.simpleName}") }
             OperationResult(ok = true, message = "订阅已导入并生效", warnings = warnings, data = created.id)
         }
     }
@@ -442,6 +474,7 @@ object CoreRuntime {
     suspend fun updateSubscription(
         profileId: String,
         source: ProfileHistorySource = ProfileHistorySource.SUBSCRIPTION,
+        forceBaselineOverwrite: Boolean = false,
     ): OperationResult {
         val url = requireNotNull(findProfile(profileId).sourceUrl?.takeIf { it.isNotBlank() }) {
             "该配置没有绑定远程订阅地址"
@@ -451,9 +484,37 @@ object CoreRuntime {
             val finalYaml = resolveSubscriptionYamlLocked(ensureReadyLocked(), downloaded.body)
             // Look it up again: it may have been switched, renamed or deleted during the download.
             val target = findProfile(profileId)
-            val warnings = commitProfileLocked(target, finalYaml, subscription = downloaded.usage, source = source)
-            OperationResult(ok = true, message = "订阅「${target.name}」已更新", warnings = warnings)
+            requireSubscriptionUpdateCoordinator().applyDownloadedUpdate(
+                target = target,
+                remoteYaml = finalYaml,
+                usage = downloaded.usage,
+                source = source,
+                forceBaselineOverwrite = forceBaselineOverwrite,
+                commit = { profile, yaml, usage, src ->
+                    commitProfileLocked(profile, yaml, subscription = usage, source = src)
+                },
+            )
         }
+    }
+
+    fun getPendingSubscriptionUpdatePreview(profileId: String): PendingSubscriptionUpdatePreview =
+        requireSubscriptionUpdateCoordinator().getPendingPreview(profileId)
+
+    suspend fun confirmSubscriptionUpdate(
+        profileId: String,
+        source: ProfileHistorySource = ProfileHistorySource.SUBSCRIPTION,
+    ): OperationResult = lifecycleMutex.withLock {
+        requireSubscriptionUpdateCoordinator().confirmPendingUpdate(
+            profileId = profileId,
+            source = source,
+            commit = { profile, yaml, usage, src ->
+                commitProfileLocked(profile, yaml, subscription = usage, source = src)
+            },
+        )
+    }
+
+    fun cancelPendingSubscriptionUpdate(profileId: String) {
+        requireSubscriptionUpdateCoordinator().clearPending(profileId)
     }
 
     private fun userAgent(): String {
@@ -2245,6 +2306,10 @@ object CoreRuntime {
                 activate = activate,
                 subscription = downloaded?.usage,
             )
+            if (cleanUrl != null) {
+                runCatching { requireSubscriptionBaseStore().saveBase(created.id, yaml) }
+                    .onFailure { Log.w(TAG, "save initial remote base warning: ${it.javaClass.simpleName}") }
+            }
             inspectProfileLocked(client, created.id, yaml)
             created to warnings
         }
