@@ -49,4 +49,30 @@ class RequestRecordTest {
         assertTrue(record.isFailed)
         assertEquals("DNS 失败", record.statusLabel)
     }
+
+    @Test
+    fun resetAfterBidirectionalTrafficIsNotFailureButKeepsResetLabel() {
+        val noTraffic = closed("reset").copy(upload = 0L, download = 0L)
+        assertTrue(noTraffic.isFailed)
+        assertEquals("连接被重置", noTraffic.statusLabel)
+
+        val uploadOnly = closed("reset").copy(upload = 392L, download = 0L)
+        assertTrue(uploadOnly.isFailed)
+        assertEquals("连接被重置", uploadOnly.statusLabel)
+
+        val downloadOnly = closed("reset").copy(upload = 0L, download = 100L)
+        assertTrue(downloadOnly.isFailed)
+        assertEquals("连接被重置", downloadOnly.statusLabel)
+
+        val bidirectional = closed("reset").copy(upload = 1024L, download = 4096L)
+        assertFalse(bidirectional.isFailed)
+        assertEquals("连接被重置", bidirectional.statusLabel)
+
+        val withFailure = closed("reset").copy(
+            upload = 1024L,
+            download = 4096L,
+            failure = ConnectionFailureInfo(kind = "handshake"),
+        )
+        assertTrue(withFailure.isFailed)
+    }
 }

@@ -135,6 +135,7 @@ class CoreHotPathPerfTest {
         assertTrue(base.copy(failure = ConnectionFailureInfo("timeout", "x")).isFailed)
         assertTrue(base.copy(end = ConnectionEndInfo("failed", 2L)).isFailed)
         assertTrue(base.copy(end = ConnectionEndInfo("reset", 2L)).isFailed)
+        assertFalse(base.copy(upload = 1024L, download = 4096L, end = ConnectionEndInfo("reset", 2L)).isFailed)
         assertTrue(base.copy(end = ConnectionEndInfo("error", 2L)).isFailed)
         assertTrue(base.copy(network = "tcp", end = ConnectionEndInfo("timeout", 2L)).isFailed)
         assertFalse(base.copy(network = "udp", end = ConnectionEndInfo("timeout", 2L)).isFailed)
