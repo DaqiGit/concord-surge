@@ -3115,7 +3115,7 @@ index 3a207478..a7241510 100644
  pub use mesh::*;
  pub use mitm::*;
 diff --git a/crates/proxy/src/reject.rs b/crates/proxy/src/reject.rs
-index 7ef3866b..8c4c8943 100644
+index 7ef3866b..9243acf7 100644
 --- a/crates/proxy/src/reject.rs
 +++ b/crates/proxy/src/reject.rs
 @@ -1,11 +1,13 @@
@@ -3162,7 +3162,20 @@ index 7ef3866b..8c4c8943 100644
      }
  
      async fn associate(
-@@ -56,9 +62,101 @@ impl Outbound for Reject {
+@@ -48,7 +54,11 @@ impl Outbound for Reject {
+         _cx: &DialCx<'_>,
+         _hint: &Address,
+     ) -> io::Result<Arc<dyn PacketSession>> {
+-        Ok(Arc::new(Blackhole))
++        if self.drop {
++            Ok(Arc::new(DropBlackhole::new(Instant::now() + DROP_TIME)))
++        } else {
++            Ok(Arc::new(Blackhole))
++        }
+     }
+ 
+     async fn resolve_udp(&self, _cx: &DialCx<'_>, _host: &str) -> Option<io::Result<UdpIp>> {
+@@ -56,9 +66,109 @@ impl Outbound for Reject {
      }
  }
  
@@ -3219,6 +3232,14 @@ index 7ef3866b..8c4c8943 100644
 +    fn clear_waker(&self) {
 +        lock(&self.read_waker).take();
 +    }
++
++    /// Marks the signal closed and drops any stored waker without waking it,
++    /// used when the reader/receiver itself observes the deadline expiring.
++    fn finish(&self) {
++        let mut guard = lock(&self.read_waker);
++        self.closed.store(true, Ordering::Release);
++        guard.take();
++    }
 +}
 +
 +struct DropState {
@@ -3266,7 +3287,7 @@ index 7ef3866b..8c4c8943 100644
  }
  
  impl AsyncRead for Closed {
-@@ -67,9 +165,18 @@ impl AsyncRead for Closed {
+@@ -67,9 +177,18 @@ impl AsyncRead for Closed {
          cx: &mut Context<'_>,
          _buf: &mut ReadBuf<'_>,
      ) -> Poll<io::Result<()>> {
@@ -3288,7 +3309,7 @@ index 7ef3866b..8c4c8943 100644
          }
      }
  }
-@@ -77,10 +184,28 @@ impl AsyncRead for Closed {
+@@ -77,10 +196,28 @@ impl AsyncRead for Closed {
  impl AsyncWrite for Closed {
      fn poll_write(
          self: Pin<&mut Self>,
@@ -3320,7 +3341,7 @@ index 7ef3866b..8c4c8943 100644
      }
  
      fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-@@ -88,6 +213,9 @@ impl AsyncWrite for Closed {
+@@ -88,6 +225,9 @@ impl AsyncWrite for Closed {
      }
  
      fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -3330,7 +3351,7 @@ index 7ef3866b..8c4c8943 100644
          Poll::Ready(Ok(()))
      }
  }
-@@ -97,7 +225,17 @@ impl Stream for Closed {
+@@ -97,7 +237,17 @@ impl Stream for Closed {
          default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
  
      fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
@@ -3349,7 +3370,69 @@ index 7ef3866b..8c4c8943 100644
      }
  }
  
-@@ -172,6 +310,197 @@ mod tests {
+@@ -119,6 +269,61 @@ impl PacketSession for Blackhole {
+     }
+ }
+ 
++/// UDP packet session for `REJECT-DROP`: silently swallows client datagrams and keeps the
++/// NAT session alive until `DROP_TIME` elapses or `close()` is called, so QUIC handshake
++/// retransmissions reuse the same flow instead of churning a new route/connection per packet.
++struct DropBlackhole {
++    deadline: Instant,
++    delay: Mutex<Pin<Box<Sleep>>>,
++    shutdown: ShutdownSignal,
++}
++
++impl DropBlackhole {
++    fn new(deadline: Instant) -> Self {
++        DropBlackhole {
++            deadline,
++            delay: Mutex::new(Box::pin(sleep_until(deadline))),
++            shutdown: ShutdownSignal::new(),
++        }
++    }
++}
++
++impl PacketSession for DropBlackhole {
++    fn poll_send_with(
++        &self,
++        _cx: &mut Context<'_>,
++        _ticket: Option<&mut concord_common::waiters::Ticket>,
++        _pkt: &mut PacketBuf,
++        _dst: &Address,
++    ) -> Poll<io::Result<()>> {
++        if self.shutdown.is_closed() || Instant::now() >= self.deadline {
++            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
++        }
++        Poll::Ready(Ok(()))
++    }
++
++    fn poll_recv(&self, cx: &mut Context<'_>, _buf: &mut PacketBuf) -> Poll<io::Result<Address>> {
++        if self.shutdown.register_or_closed(cx) {
++            return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
++        }
++        if Instant::now() >= self.deadline {
++            self.shutdown.finish();
++            return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
++        }
++        let ready = lock(&self.delay).as_mut().poll(cx).is_ready();
++        if ready {
++            self.shutdown.finish();
++            Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()))
++        } else {
++            Poll::Pending
++        }
++    }
++
++    fn close(&self) {
++        self.shutdown.close();
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use concord_common::{Initiator, send_packet};
+@@ -172,6 +377,197 @@ mod tests {
          assert_eq!(stream.read(&mut buf).await.unwrap(), 0);
      }
  
@@ -3547,6 +3630,94 @@ index 7ef3866b..8c4c8943 100644
      #[tokio::test]
      async fn reject_resolves_udp_names_without_a_lookup() {
          let env = test_env();
+@@ -202,4 +598,87 @@ mod tests {
+             .unwrap();
+         assert!(concord_common::recv_packet(session.as_ref()).await.is_err());
+     }
++
++    #[tokio::test(start_paused = true)]
++    async fn reject_drop_udp_holds_until_drop_time_and_swallows_packets() {
++        let env = test_env();
++        let cx = DialCx::new(&env, Initiator::Other, None);
++        let drop = Reject::new("REJECT-DROP", OutboundKind::RejectDrop);
++        let dst = Address::new("ads.example", 443);
++        let session = drop.associate(&cx, &dst).await.unwrap();
++
++        let mut initial = PacketBuf::from_slice(&[0xc0u8; 1250]);
++        send_packet(session.as_ref(), &mut initial, &dst)
++            .await
++            .unwrap();
++
++        let before_drop = tokio::time::timeout(
++            Duration::from_secs(59),
++            concord_common::recv_packet(session.as_ref()),
++        )
++        .await;
++        assert!(
++            before_drop.is_err(),
++            "UDP REJECT-DROP session should stay pending before DROP_TIME"
++        );
++
++        // Retransmissions while still within DROP_TIME are silently swallowed.
++        for _ in 0..4 {
++            let mut retransmit = PacketBuf::from_slice(&[0xc0u8; 1250]);
++            send_packet(session.as_ref(), &mut retransmit, &dst)
++                .await
++                .unwrap();
++        }
++
++        // Once DROP_TIME elapses, recv ends with UnexpectedEof and subsequent sends return BrokenPipe.
++        let after_drop = tokio::time::timeout(
++            Duration::from_secs(2),
++            concord_common::recv_packet(session.as_ref()),
++        )
++        .await
++        .expect("UDP REJECT-DROP recv should finish at DROP_TIME");
++        let recv_err = after_drop
++            .err()
++            .expect("UDP REJECT-DROP recv should return EOF error");
++        assert_eq!(recv_err.kind(), io::ErrorKind::UnexpectedEof);
++
++        let mut late = PacketBuf::from_slice(b"late");
++        let send_err = send_packet(session.as_ref(), &mut late, &dst)
++            .await
++            .unwrap_err();
++        assert_eq!(send_err.kind(), io::ErrorKind::BrokenPipe);
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn reject_drop_udp_wakes_recv_promptly_on_close() {
++        let env = test_env();
++        let cx = DialCx::new(&env, Initiator::Other, None);
++        let drop = Reject::new("REJECT-DROP", OutboundKind::RejectDrop);
++        let dst = Address::new("ads.example", 443);
++        let session = drop.associate(&cx, &dst).await.unwrap();
++
++        let recv_session = Arc::clone(&session);
++        let receiver =
++            tokio::spawn(async move { concord_common::recv_packet(recv_session.as_ref()).await });
++
++        // Let the receiver park on poll_recv before closing.
++        tokio::time::advance(Duration::from_millis(10)).await;
++        assert!(!receiver.is_finished());
++
++        session.close();
++
++        let recv_err = tokio::time::timeout(Duration::from_millis(100), receiver)
++            .await
++            .expect("recv should wake promptly when session is closed")
++            .unwrap()
++            .err()
++            .expect("closed UDP REJECT-DROP recv should return EOF error");
++        assert_eq!(recv_err.kind(), io::ErrorKind::UnexpectedEof);
++
++        let mut after_close = PacketBuf::from_slice(b"after-close");
++        let send_err = send_packet(session.as_ref(), &mut after_close, &dst)
++            .await
++            .unwrap_err();
++        assert_eq!(send_err.kind(), io::ErrorKind::BrokenPipe);
++    }
+ }
 diff --git a/crates/rules/src/geo/mod.rs b/crates/rules/src/geo/mod.rs
 index 90b3bf8e..d2597d4b 100644
 --- a/crates/rules/src/geo/mod.rs
@@ -5855,7 +6026,7 @@ index 00000000..12abb7f6
 +    }
 +}
 diff --git a/crates/tunnel/src/udp/tests/lifecycle.rs b/crates/tunnel/src/udp/tests/lifecycle.rs
-index 04fcac37..e8354939 100644
+index 04fcac37..53256413 100644
 --- a/crates/tunnel/src/udp/tests/lifecycle.rs
 +++ b/crates/tunnel/src/udp/tests/lifecycle.rs
 @@ -1196,6 +1196,7 @@ fn test_runtime_built(
@@ -5866,6 +6037,126 @@ index 04fcac37..e8354939 100644
      });
      tunnel.install(runtime.clone());
      tunnel.set_status(TunnelStatus::Running);
+@@ -4413,3 +4414,119 @@ async fn the_cores_own_udp_that_a_member_refuses_has_its_group_tested() {
+         .await
+         .expect("the group was not tested");
+ }
++
++#[derive(Default)]
++struct RejectDropSink {
++    requests: AtomicUsize,
++    closed: Mutex<Vec<(u64, u64)>>,
++}
++
++impl concord_common::EventSink for RejectDropSink {
++    fn enabled(&self) -> bool {
++        true
++    }
++
++    fn publish(&self, event: concord_common::CoreEvent) {
++        self.offer(event);
++    }
++
++    fn offer(&self, event: concord_common::CoreEvent) -> bool {
++        if matches!(event, concord_common::CoreEvent::Request(_)) {
++            self.requests.fetch_add(1, Ordering::Relaxed);
++            return true;
++        }
++        false
++    }
++
++    fn closed(&self, record: &ConnRecord) {
++        lock(&self.closed).push((record.seq, record.upload.load(Ordering::Relaxed)));
++    }
++}
++
++#[tokio::test(start_paused = true)]
++async fn reject_drop_udp_quic_retransmits_reuse_session_and_reclaim_after_idle() {
++    let sink = Arc::new(RejectDropSink::default());
++    let table = ConnTable::new(sink.clone(), crate::test_tasks());
++    let tunnel =
++        Tunnel::with_udp_flows(table, LoopbackGuard::new(false), crate::test_tasks(), None);
++    let inner = tunnel.inner().clone();
++    let reject_drop = concord_proxy::builtin::reject("REJECT-DROP", OutboundKind::RejectDrop);
++    let _runtime = test_runtime_with_profile(
++        &tunnel,
++        &inner,
++        reject_drop,
++        quic_dispatcher(),
++        profile_of("rules: ['DOMAIN,quic.nginx.org,REJECT-DROP']"),
++    );
++    tunnel.set_live(LiveOptions {
++        mode: TunnelMode::Rule,
++        ..Default::default()
++    });
++
++    let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
++    let inbound = InboundInfo::new(InboundKind::Socks5);
++    let dst = Address::Socket("192.0.2.1:443".parse().unwrap());
++    let send_datagram = |payload: &[u8]| {
++        let flow = UdpFlow {
++            inbound: &inbound,
++            src: source(),
++            conn: 0,
++            dst: dst.clone(),
++            dscp: 0,
++        };
++        handle(&inner, flow, UdpPayload::Borrowed(payload), &reply);
++    };
++
++    // Initial QUIC ClientHello fragments trigger SNI sniff + rule match to REJECT-DROP.
++    let mut expected_upload = 0u64;
++    for fragment in &QUIC_NGINX[..2] {
++        let bytes = hex::decode(fragment).unwrap();
++        expected_upload += bytes.len() as u64;
++        send_datagram(&bytes);
++    }
++
++    // Let establish() finish sniffing, routing, associating DropBlackhole, and flushing.
++    sleep(Duration::from_millis(50)).await;
++    assert_eq!(inner.nat.flows.len(), 1);
++    assert_eq!(inner.nat.slots.len(), 1);
++    let initial_records = inner.table.snapshot();
++    assert_eq!(initial_records.len(), 1);
++    let conn_seq = initial_records[0].seq;
++    assert_eq!(
++        initial_records[0].upload.load(Ordering::Relaxed),
++        expected_upload
++    );
++
++    // Simulate PTO-backed QUIC retransmissions on the same 5-tuple: all must reuse the flow & slot.
++    let retransmit = vec![0xc0u8; 1250];
++    for gap_ms in [200u64, 400, 800, 1600, 3200] {
++        sleep(Duration::from_millis(gap_ms)).await;
++        expected_upload += retransmit.len() as u64;
++        send_datagram(&retransmit);
++        sleep(Duration::from_millis(10)).await;
++
++        assert_eq!(inner.nat.flows.len(), 1);
++        assert_eq!(inner.nat.slots.len(), 1);
++        let records = inner.table.snapshot();
++        assert_eq!(records.len(), 1);
++        assert_eq!(records[0].seq, conn_seq);
++    }
++
++    let records = inner.table.snapshot();
++    assert_eq!(records.len(), 1);
++    assert_eq!(records[0].upload.load(Ordering::Relaxed), expected_upload);
++    assert_eq!(sink.requests.load(Ordering::Relaxed), 1);
++
++    // Once the client stops retransmitting, QUIC_IDLE (30s) reclaims both flow and session cleanly.
++    for _ in 0..32 {
++        sleep(Duration::from_secs(1)).await;
++    }
++    sleep(Duration::from_millis(50)).await;
++
++    assert_eq!(inner.nat.flows.len(), 0);
++    assert_eq!(inner.nat.slots.len(), 0);
++    assert!(inner.table.snapshot().is_empty());
++    assert_eq!(sink.requests.load(Ordering::Relaxed), 1);
++    let closed = lock(&sink.closed);
++    assert_eq!(*closed, [(conn_seq, expected_upload)]);
++}
 diff --git a/crates/tunnel/src/upstream.rs b/crates/tunnel/src/upstream.rs
 index 08afa1fc..f2f50895 100644
 --- a/crates/tunnel/src/upstream.rs
