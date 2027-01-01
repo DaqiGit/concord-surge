@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import errno
 import fcntl
+import http.client
 import json
 import logging
 import os
@@ -137,6 +138,25 @@ class TransientFetchError(CollectorError):
         super().__init__(message)
         self.status_code = status_code
         self.error_code = error_code
+
+
+_RECOVERABLE_SQLITE_PRIMARY_CODES = frozenset({5, 6})  # SQLITE_BUSY, SQLITE_LOCKED
+_RECOVERABLE_SQLITE_MESSAGES = (
+    "database is locked",
+    "database table is locked",
+    "database schema is locked",
+    "database is busy",
+    "table is locked",
+)
+
+
+def is_recoverable_sqlite_error(exc: sqlite3.OperationalError) -> bool:
+    """Return True only for transient SQLite busy/lock contention errors."""
+    err_code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(err_code, int) and (err_code & 0xFF) in _RECOVERABLE_SQLITE_PRIMARY_CODES:
+        return True
+    msg = str(exc).lower()
+    return any(token in msg for token in _RECOVERABLE_SQLITE_MESSAGES)
 
 
 @dataclass
@@ -290,6 +310,8 @@ class RequestStore:
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             for item in items:
+                if not isinstance(item, dict):
+                    raise TypeError(f"connection entry must be a dict, got {type(item).__name__}")
                 failure = item.get("failure") if isinstance(item.get("failure"), dict) else None
                 chains = item.get("chains")
                 chains_json = json.dumps(chains, ensure_ascii=False) if chains is not None else "[]"
@@ -393,7 +415,11 @@ class RequestStore:
             )
             self.conn.execute("COMMIT")
         except Exception:
-            self.conn.execute("ROLLBACK")
+            if self.conn.in_transaction:
+                try:
+                    self.conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
             raise
         return inserted
 
@@ -415,7 +441,11 @@ class RequestStore:
             self.conn.execute("COMMIT")
             return cur_conn.rowcount, cur_gaps.rowcount
         except Exception:
-            self.conn.execute("ROLLBACK")
+            if self.conn.in_transaction:
+                try:
+                    self.conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
             raise
 
 
@@ -458,8 +488,13 @@ class ExportClient:
         except urllib.error.HTTPError as exc:
             body_text = ""
             try:
-                body_text = exc.read().decode("utf-8", errors="replace")
-            except Exception:
+                body_bytes = exc.read(65536)
+                if isinstance(body_bytes, (bytes, bytearray)):
+                    body_text = body_bytes.decode("utf-8", errors="replace")
+            except http.client.IncompleteRead as inc:
+                if isinstance(inc.partial, (bytes, bytearray)):
+                    body_text = inc.partial.decode("utf-8", errors="replace")
+            except (http.client.HTTPException, OSError, TimeoutError, ValueError, AttributeError):
                 pass
             finally:
                 try:
@@ -475,9 +510,11 @@ class ExportClient:
                     err_code = err_obj.get("code")
                     if err_obj.get("message"):
                         err_msg = f"HTTP {exc.code} ({err_code or 'error'}): {err_obj['message']}"
-            except Exception:
+            except (json.JSONDecodeError, ValueError, TypeError):
                 pass
             raise TransientFetchError(err_msg, status_code=exc.code, error_code=err_code) from exc
+        except http.client.HTTPException as exc:
+            raise TransientFetchError(f"控制器 HTTP 响应异常 {self.base_url}: {exc}") from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise TransientFetchError(f"无法连接控制器 {self.base_url}: {exc}") from exc
 
@@ -537,6 +574,7 @@ class RequestCollector:
         rows_seen = 0
         gaps_recorded = 0
         current_instance_id = prev_instance_id
+        seen_cursors: set[int] = {cursor} if prev_instance_id is not None else set()
 
         while not self.stop_event.is_set():
             data = self.client.fetch_page(
@@ -545,22 +583,83 @@ class RequestCollector:
                 instance_id=prev_instance_id,
             )
             pages_fetched += 1
-            resp_instance_id = str(data["instanceId"])
-            next_cursor = int(data["nextCursor"])
+            raw_instance_id = data["instanceId"]
+            if not isinstance(raw_instance_id, str) or not raw_instance_id:
+                raise ValueError("接口响应 instanceId 必须为非空字符串")
+            resp_instance_id = raw_instance_id
+            raw_next_cursor = data["nextCursor"]
+            if isinstance(raw_next_cursor, bool):
+                raise TypeError("接口响应 nextCursor 不能为布尔值")
+            next_cursor = int(raw_next_cursor)
             has_more = bool(data.get("hasMore", False))
             gap = bool(data.get("gap", False))
             gap_reason = data.get("gapReason")
             dropped_count = int(data.get("droppedCount") or 0)
             oldest_seq = data.get("oldestSeq")
             latest_seq = int(data.get("latestSeq") or 0)
-            items = data.get("connections") or []
+            if "connections" not in data:
+                raise ValueError("接口响应缺少 connections 字段")
+            items = data["connections"]
             if not isinstance(items, list):
-                raise TransientFetchError("接口响应 connections 不是列表")
+                raise TypeError("接口响应 connections 必须为列表")
+            if next_cursor < 0:
+                raise ValueError(f"接口响应 nextCursor 非法: {next_cursor}")
 
             # Defensive check: if server changed instanceId without setting gap, record it anyway.
-            if prev_instance_id is not None and resp_instance_id != prev_instance_id and not gap:
+            instance_changed = prev_instance_id is not None and resp_instance_id != prev_instance_id
+            if instance_changed and not gap:
                 gap = True
                 gap_reason = gap_reason or "instance_changed"
+            if instance_changed:
+                seen_cursors.clear()
+
+            # Validate pagination semantics against ObservabilityStore.exportClosedConnections:
+            # - Without a gap, an empty page must never advance the cursor.
+            if len(items) == 0 and not gap and next_cursor != cursor:
+                raise ValueError(
+                    f"无 gap 的空页不得推进游标: cursor={cursor} nextCursor={next_cursor}"
+                )
+            # - A non-empty page's last item seq must equal nextCursor.
+            if len(items) > 0:
+                last_item = items[-1]
+                if not isinstance(last_item, dict) or "seq" not in last_item:
+                    raise ValueError("接口响应非空页末条记录缺少 seq 字段")
+                raw_last_seq = last_item["seq"]
+                if isinstance(raw_last_seq, bool):
+                    raise TypeError("接口响应记录 seq 不能为布尔值")
+                last_seq = int(raw_last_seq)
+                if last_seq != next_cursor:
+                    raise ValueError(
+                        f"非空页末条 seq ({last_seq}) 与 nextCursor ({next_cursor}) 不一致"
+                    )
+
+            # Without gap or instance change, cursor must never regress, and hasMore=true requires
+            # strictly advancing cursor (otherwise stop this cycle and trigger backoff).
+            if not gap and not instance_changed:
+                if next_cursor < cursor:
+                    raise ValueError(
+                        f"无 gap 且实例未变更时游标回退: cursor={cursor} nextCursor={next_cursor}"
+                    )
+                if has_more and next_cursor <= cursor:
+                    LOG.warning(
+                        "服务端声明 hasMore=true 但游标未严格推进 (cursor=%d nextCursor=%d)，结束本轮并退避",
+                        cursor,
+                        next_cursor,
+                    )
+                    raise TransientFetchError(
+                        f"服务端声明 hasMore=true 但游标未严格推进 (cursor={cursor}, nextCursor={next_cursor})"
+                    )
+
+            # Even with gap=True and non-empty items, repeating a nextCursor already seen for the
+            # same instance in this cycle with hasMore=True would loop forever and spam gap rows.
+            if has_more and not instance_changed and next_cursor in seen_cursors:
+                LOG.warning(
+                    "同实例下 hasMore=true 且 nextCursor=%d 已在本轮出现过，停止翻页并退避（不重复提交 gap）",
+                    next_cursor,
+                )
+                raise TransientFetchError(
+                    f"同实例翻页游标原地循环 (cursor={cursor}, nextCursor={next_cursor})"
+                )
 
             inserted = self.store.commit_page(
                 prev_instance_id=prev_instance_id,
@@ -589,20 +688,12 @@ class RequestCollector:
                     next_cursor,
                 )
 
-            no_progress = (
-                len(items) == 0
-                and next_cursor == cursor
-                and resp_instance_id == prev_instance_id
-                and not gap
-            )
+            seen_cursors.add(next_cursor)
             prev_instance_id = resp_instance_id
             current_instance_id = resp_instance_id
             cursor = next_cursor
 
             if not has_more:
-                break
-            if no_progress:
-                LOG.warning("服务端声明 hasMore=true 但游标无推进，停止本轮翻页")
                 break
 
         self._maybe_prune()
@@ -670,6 +761,34 @@ class RequestCollector:
                 )
                 if self.config.once:
                     raise
+            except (KeyError, ValueError, TypeError) as exc:
+                self.consecutive_failures += 1
+                sleep_sec = self.compute_backoff_sec(self.consecutive_failures)
+                LOG.warning(
+                    "响应数据格式异常 (第 %d 次)，%.1f 秒后重试: %s: %s",
+                    self.consecutive_failures,
+                    sleep_sec,
+                    type(exc).__name__,
+                    exc,
+                )
+                if self.config.once:
+                    raise TransientFetchError(
+                        f"响应数据格式异常 ({type(exc).__name__}): {exc}"
+                    ) from exc
+            except sqlite3.OperationalError as exc:
+                if not is_recoverable_sqlite_error(exc):
+                    LOG.error("SQLite 遇到不可恢复错误，即将退出: %s", exc)
+                    raise
+                self.consecutive_failures += 1
+                sleep_sec = self.compute_backoff_sec(self.consecutive_failures)
+                LOG.warning(
+                    "SQLite 暂时不可用 (第 %d 次)，%.1f 秒后重试: %s",
+                    self.consecutive_failures,
+                    sleep_sec,
+                    exc,
+                )
+                if self.config.once:
+                    raise TransientFetchError(f"SQLite 暂时不可用: {exc}") from exc
             self.stop_event.wait(timeout=sleep_sec)
         LOG.info("采集程序已干净退出")
 

@@ -386,7 +386,7 @@ class RemoteViewsRenderer(
     }
 
     private fun createRefreshPendingIntent(appWidgetId: Int): PendingIntent {
-        val intent = Intent(context, ScriptWidgetProvider::class.java).apply {
+        val intent = Intent(context, ScriptWidgetActionReceiver::class.java).apply {
             action = ScriptWidgetProvider.ACTION_REFRESH_WIDGET
             putExtra(ScriptWidgetProvider.EXTRA_WIDGET_ID, appWidgetId)
         }

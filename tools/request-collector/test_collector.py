@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -574,6 +576,527 @@ class CollectorTestCase(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def _start_scripted_raw_http_server(
+        self, responses: list[bytes]
+    ) -> tuple[socket.socket, threading.Thread, str]:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        srv.settimeout(5.0)
+        port = srv.getsockname()[1]
+        idx = 0
+
+        def _serve() -> None:
+            nonlocal idx
+            while idx < len(responses):
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    break
+                try:
+                    conn.settimeout(2.0)
+                    # Drain HTTP request headers.
+                    buf = b""
+                    while b"\r\n\r\n" not in buf:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        buf += chunk
+                    payload = responses[idx]
+                    idx += 1
+                    conn.sendall(payload)
+                finally:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+
+        thread = threading.Thread(target=_serve, daemon=True)
+        thread.start()
+        return srv, thread, f"http://127.0.0.1:{port}"
+
+    def test_incomplete_read_on_200_and_http_error_becomes_transient_and_recovers(self) -> None:
+        now = collector.now_ms()
+        valid_body = json.dumps(
+            {
+                "ok": True,
+                "data": {
+                    "instanceId": "inst-trunc",
+                    "cursor": 0,
+                    "nextCursor": 2,
+                    "hasMore": False,
+                    "gap": False,
+                    "gapReason": None,
+                    "droppedCount": 0,
+                    "oldestSeq": 1,
+                    "latestSeq": 2,
+                    "connections": [
+                        {"seq": 1, "id": "1", "startMs": now - 2000, "endedAtMs": now - 1500, "displayHost": "a.test"},
+                        {"seq": 2, "id": "2", "startMs": now - 1000, "endedAtMs": now - 500, "displayHost": "b.test"},
+                    ],
+                },
+            }
+        ).encode("utf-8")
+        truncated_200 = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Length: 500\r\n"
+            b"Connection: close\r\n\r\n"
+            b'{"ok":true,"data":'
+        )
+        truncated_503 = (
+            b"HTTP/1.1 503 Service Unavailable\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Length: 500\r\n"
+            b"Connection: close\r\n\r\n"
+            b'{"ok":false,"error":'
+        )
+        valid_200 = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: application/json\r\n"
+            + f"Content-Length: {len(valid_body)}\r\n".encode("ascii")
+            + b"Connection: close\r\n\r\n"
+            + valid_body
+        )
+
+        srv, thread, url = self._start_scripted_raw_http_server(
+            [truncated_200, truncated_503, truncated_200, truncated_503, valid_200]
+        )
+        store, coll = self._make_collector(url, interval_sec=0.02, initial_backoff_sec=0.02, max_backoff_sec=0.05)
+        try:
+            # Direct fetch_page checks: both truncated 200 (IncompleteRead) and truncated 503 (HTTPError)
+            # must be normalized into TransientFetchError.
+            with self.assertRaises(collector.TransientFetchError):
+                coll.client.fetch_page(cursor=0, limit=10)
+            with self.assertRaises(collector.TransientFetchError) as ctx_503:
+                coll.client.fetch_page(cursor=0, limit=10)
+            self.assertEqual(ctx_503.exception.status_code, 503)
+
+            # run_forever should survive truncated 200 + truncated 503 and persist the valid 3rd response.
+            orig_commit = store.commit_page
+
+            def _commit_and_stop(**kwargs: Any) -> int:
+                inserted = orig_commit(**kwargs)
+                coll.request_stop()
+                return inserted
+
+            store.commit_page = _commit_and_stop  # type: ignore[method-assign]
+            coll.run_forever()
+
+            self.assertEqual(store.get_cursor_state(), ("inst-trunc", 2))
+            hosts = [r[0] for r in store.conn.execute("SELECT display_host FROM connections ORDER BY seq").fetchall()]
+            self.assertEqual(hosts, ["a.test", "b.test"])
+        finally:
+            store.close()
+            srv.close()
+            thread.join(timeout=2.0)
+
+    def test_recoverable_sqlite_locked_retries_without_advancing_cursor_or_losing_data(self) -> None:
+        state = FakeControllerState(self.token, capacity=20, instance_id="inst-lock")
+        state.push_event(host="lock1.test")
+        state.push_event(host="lock2.test")
+        server, _, url = start_fake_server(state)
+        store, coll = self._make_collector(url, limit=10, interval_sec=0.02, initial_backoff_sec=0.02, max_backoff_sec=0.05)
+        try:
+            orig_commit = store.commit_page
+            attempts = 0
+
+            def _flaky_commit(**kwargs: Any) -> int:
+                nonlocal attempts
+                attempts += 1
+                if attempts <= 2:
+                    raise sqlite3.OperationalError("database is locked")
+                inserted = orig_commit(**kwargs)
+                coll.request_stop()
+                return inserted
+
+            store.commit_page = _flaky_commit  # type: ignore[method-assign]
+            with self.assertLogs(collector.LOG, level="WARNING") as logs:
+                coll.run_forever()
+
+            self.assertEqual(attempts, 3)
+            self.assertEqual(store.get_cursor_state(), ("inst-lock", 2))
+            hosts = [r[0] for r in store.conn.execute("SELECT host FROM connections ORDER BY seq").fetchall()]
+            self.assertEqual(hosts, ["lock1.test", "lock2.test"])
+            self.assertTrue(any("database is locked" in m for m in logs.output))
+        finally:
+            store.close()
+            server.shutdown()
+            server.server_close()
+
+    def test_malformed_response_errors_retry_without_advancing_cursor_or_losing_data(self) -> None:
+        now = collector.now_ms()
+        store, coll = self._make_collector(
+            "http://127.0.0.1:1",
+            limit=10,
+            interval_sec=0.02,
+            initial_backoff_sec=0.02,
+            max_backoff_sec=0.05,
+        )
+        try:
+            pages: list[dict[str, Any]] = [
+                # 1. KeyError on 2nd item ("seq" missing) -> 1st item must roll back, cursor stays 0.
+                {
+                    "instanceId": "inst-bad",
+                    "nextCursor": 2,
+                    "hasMore": False,
+                    "connections": [
+                        {"seq": 1, "id": "1", "startMs": now - 2000, "endedAtMs": now - 1500, "displayHost": "partial.test"},
+                        {"id": "2", "displayHost": "missing-seq.test"},
+                    ],
+                },
+                # 2. ValueError on nextCursor.
+                {
+                    "instanceId": "inst-bad",
+                    "nextCursor": "not-an-int",
+                    "hasMore": False,
+                    "connections": [],
+                },
+                # 3. TypeError on non-dict entry inside connections.
+                {
+                    "instanceId": "inst-bad",
+                    "nextCursor": 2,
+                    "hasMore": False,
+                    "connections": ["not-a-dict"],
+                },
+                # 4. Valid page that must receive cursor=0 and commit both items.
+                {
+                    "instanceId": "inst-bad",
+                    "nextCursor": 2,
+                    "hasMore": False,
+                    "connections": [
+                        {"seq": 1, "id": "1", "startMs": now - 2000, "endedAtMs": now - 1500, "displayHost": "ok1.test"},
+                        {"seq": 2, "id": "2", "startMs": now - 1000, "endedAtMs": now - 500, "displayHost": "ok2.test"},
+                    ],
+                },
+            ]
+            seen_cursors: list[int] = []
+
+            def _fake_fetch_page(*, cursor: int, limit: int, instance_id: Optional[str] = None) -> dict[str, Any]:
+                seen_cursors.append(cursor)
+                page = pages.pop(0)
+                if not pages:
+                    orig_commit = store.commit_page
+
+                    def _commit_and_stop(**kwargs: Any) -> int:
+                        inserted = orig_commit(**kwargs)
+                        coll.request_stop()
+                        return inserted
+
+                    store.commit_page = _commit_and_stop  # type: ignore[method-assign]
+                return page
+
+            coll.client.fetch_page = _fake_fetch_page  # type: ignore[method-assign]
+            with self.assertLogs(collector.LOG, level="WARNING") as logs:
+                coll.run_forever()
+
+            # Cursor never advanced across the 3 malformed pages.
+            self.assertEqual(seen_cursors, [0, 0, 0, 0])
+            self.assertEqual(store.get_cursor_state(), ("inst-bad", 2))
+            hosts = [r[0] for r in store.conn.execute("SELECT display_host FROM connections ORDER BY seq").fetchall()]
+            self.assertEqual(hosts, ["ok1.test", "ok2.test"])
+            self.assertGreaterEqual(len(logs.output), 3)
+        finally:
+            store.close()
+
+    def test_unrecoverable_sqlite_errors_propagate_and_exit(self) -> None:
+        for fatal_exc in (
+            sqlite3.DatabaseError("database disk image is malformed"),
+            sqlite3.OperationalError("disk I/O error"),
+            sqlite3.OperationalError("database or disk is full"),
+        ):
+            with self.subTest(error=str(fatal_exc)):
+                store, coll = self._make_collector(
+                    "http://127.0.0.1:1",
+                    interval_sec=0.02,
+                    initial_backoff_sec=0.02,
+                    max_backoff_sec=0.05,
+                )
+                try:
+                    def _raise_fatal(*, cursor: int, limit: int, instance_id: Optional[str] = None) -> dict[str, Any]:
+                        raise fatal_exc
+
+                    coll.client.fetch_page = _raise_fatal  # type: ignore[method-assign]
+                    with self.assertRaises(type(fatal_exc)):
+                        coll.run_forever()
+                finally:
+                    store.close()
+
+    def test_missing_null_nonlist_connections_and_invalid_pagination_do_not_advance_cursor(self) -> None:
+        now = collector.now_ms()
+        bad_pages: list[tuple[str, dict[str, Any]]] = [
+            (
+                "missing_connections",
+                {"instanceId": "inst-p", "nextCursor": 5, "hasMore": False, "gap": False},
+            ),
+            (
+                "null_connections",
+                {"instanceId": "inst-p", "nextCursor": 5, "hasMore": False, "gap": False, "connections": None},
+            ),
+            (
+                "nonlist_connections",
+                {"instanceId": "inst-p", "nextCursor": 5, "hasMore": False, "gap": False, "connections": {"seq": 1}},
+            ),
+            (
+                "empty_no_gap_advances_cursor",
+                {"instanceId": "inst-p", "nextCursor": 5, "hasMore": False, "gap": False, "connections": []},
+            ),
+            (
+                "nonempty_last_seq_mismatch_next_cursor",
+                {
+                    "instanceId": "inst-p",
+                    "nextCursor": 9,
+                    "hasMore": False,
+                    "gap": False,
+                    "connections": [
+                        {"seq": 1, "id": "1", "startMs": now - 1000, "endedAtMs": now - 500, "displayHost": "a.test"},
+                    ],
+                },
+            ),
+        ]
+        for label, bad_page in bad_pages:
+            with self.subTest(case=label):
+                db_path = self.root / f"{label}.db"
+                store = collector.RequestStore(db_path)
+                cfg = collector.CollectorConfig(
+                    base_url="http://127.0.0.1:1",
+                    token_file=self.token_file,
+                    db_path=db_path,
+                    lock_file=self.root / f"{label}.lock",
+                    interval_sec=0.02,
+                    limit=10,
+                    retention_days=0,
+                    http_timeout_sec=5.0,
+                    initial_backoff_sec=0.02,
+                    max_backoff_sec=0.05,
+                )
+                coll = collector.RequestCollector(cfg, store, collector.ExportClient("http://127.0.0.1:1", self.token, 5.0))
+                try:
+                    pages = [
+                        bad_page,
+                        {
+                            "instanceId": "inst-p",
+                            "nextCursor": 1,
+                            "hasMore": False,
+                            "gap": False,
+                            "connections": [
+                                {"seq": 1, "id": "1", "startMs": now - 1000, "endedAtMs": now - 500, "displayHost": "ok.test"},
+                            ],
+                        },
+                    ]
+                    seen_cursors: list[int] = []
+
+                    def _fake_fetch(*, cursor: int, limit: int, instance_id: Optional[str] = None) -> dict[str, Any]:
+                        seen_cursors.append(cursor)
+                        page = pages.pop(0)
+                        if not pages:
+                            orig_commit = store.commit_page
+
+                            def _commit_and_stop(**kwargs: Any) -> int:
+                                inserted = orig_commit(**kwargs)
+                                coll.request_stop()
+                                return inserted
+
+                            store.commit_page = _commit_and_stop  # type: ignore[method-assign]
+                        return page
+
+                    coll.client.fetch_page = _fake_fetch  # type: ignore[method-assign]
+                    coll.run_forever()
+                    self.assertEqual(seen_cursors, [0, 0], f"{label} advanced cursor unexpectedly")
+                    self.assertEqual(store.get_cursor_state(), ("inst-p", 1))
+                    count = store.conn.execute("SELECT COUNT(*) FROM connections").fetchone()[0]
+                    self.assertEqual(count, 1)
+                finally:
+                    store.close()
+
+    def test_has_more_without_strict_cursor_progress_stops_cycle_and_backs_off(self) -> None:
+        now = collector.now_ms()
+        store, coll = self._make_collector(
+            "http://127.0.0.1:1",
+            limit=10,
+            interval_sec=0.02,
+            initial_backoff_sec=0.03,
+            max_backoff_sec=0.10,
+        )
+        try:
+            # Seed cursor to seq=2 on inst-spin.
+            store.commit_page(
+                prev_instance_id=None,
+                instance_id="inst-spin",
+                requested_cursor=0,
+                next_cursor=2,
+                items=[
+                    {"seq": 1, "id": "1", "startMs": now - 2000, "endedAtMs": now - 1500, "displayHost": "seed1.test"},
+                    {"seq": 2, "id": "2", "startMs": now - 1000, "endedAtMs": now - 500, "displayHost": "seed2.test"},
+                ],
+                gap=False,
+                gap_reason=None,
+                dropped_count=0,
+                oldest_seq=1,
+                latest_seq=2,
+                collected_at_ms=now,
+            )
+
+            fetch_calls = 0
+
+            def _spinning_fetch(*, cursor: int, limit: int, instance_id: Optional[str] = None) -> dict[str, Any]:
+                nonlocal fetch_calls
+                fetch_calls += 1
+                if fetch_calls > 3:
+                    raise AssertionError("poll_cycle spun without breaking on non-advancing hasMore=true")
+                return {
+                    "instanceId": "inst-spin",
+                    "nextCursor": 2,
+                    "hasMore": True,
+                    "gap": False,
+                    "connections": [
+                        {"seq": 2, "id": "2", "startMs": now - 1000, "endedAtMs": now - 500, "displayHost": "dup2.test"},
+                    ],
+                }
+
+            coll.client.fetch_page = _spinning_fetch  # type: ignore[method-assign]
+            with self.assertRaises(collector.TransientFetchError):
+                coll.poll_cycle()
+            self.assertEqual(fetch_calls, 1)
+
+            # Verify run_forever applies backoff (consecutive_failures increments) instead of busy spinning.
+            fetch_calls = 0
+            observed_waits: list[float] = []
+            orig_wait = coll.stop_event.wait
+
+            def _record_wait(timeout: Optional[float] = None) -> bool:
+                if timeout is not None:
+                    observed_waits.append(timeout)
+                if len(observed_waits) >= 2:
+                    coll.request_stop()
+                    return True
+                return orig_wait(timeout=0.0)
+
+            coll.stop_event.wait = _record_wait  # type: ignore[method-assign]
+            coll.run_forever()
+            self.assertEqual(fetch_calls, 2)
+            self.assertEqual(len(observed_waits), 2)
+            self.assertGreater(observed_waits[1], observed_waits[0])
+        finally:
+            store.close()
+
+    def test_gap_nonempty_loop_stops_without_duplicate_gap_while_cursor_ahead_still_works(self) -> None:
+        now = collector.now_ms()
+        # Part 1: server repeatedly returns gap=True + hasMore=True + same nextCursor + non-empty items.
+        store, coll = self._make_collector(
+            "http://127.0.0.1:1",
+            limit=10,
+            interval_sec=0.02,
+            initial_backoff_sec=0.03,
+            max_backoff_sec=0.10,
+        )
+        try:
+            fetch_calls = 0
+
+            def _looping_gap_fetch(*, cursor: int, limit: int, instance_id: Optional[str] = None) -> dict[str, Any]:
+                nonlocal fetch_calls
+                fetch_calls += 1
+                if fetch_calls > 4:
+                    raise AssertionError("poll_cycle spun on repeated gap=True non-empty page")
+                return {
+                    "instanceId": "inst-gap-loop",
+                    "nextCursor": 10,
+                    "hasMore": True,
+                    "gap": True,
+                    "gapReason": "cursor_expired",
+                    "droppedCount": 3,
+                    "oldestSeq": 10,
+                    "latestSeq": 10,
+                    "connections": [
+                        {"seq": 10, "id": "10", "startMs": now - 1000, "endedAtMs": now - 500, "displayHost": "loop.test"},
+                    ],
+                }
+
+            coll.client.fetch_page = _looping_gap_fetch  # type: ignore[method-assign]
+            with self.assertRaises(collector.TransientFetchError):
+                coll.poll_cycle()
+            self.assertEqual(fetch_calls, 2)
+            gap_count = store.conn.execute("SELECT COUNT(*) FROM export_gaps").fetchone()[0]
+            self.assertEqual(gap_count, 1, "Must not commit duplicate gap record when loop is detected")
+        finally:
+            store.close()
+
+        # Part 2: legal cursor_ahead rollback (local cursor=500 -> server resets to 100 -> advances to 200) works!
+        ahead_db = self.root / "cursor_ahead.db"
+        ahead_store = collector.RequestStore(ahead_db)
+        ahead_cfg = collector.CollectorConfig(
+            base_url="http://127.0.0.1:1",
+            token_file=self.token_file,
+            db_path=ahead_db,
+            lock_file=self.root / "cursor_ahead.lock",
+            interval_sec=0.02,
+            limit=10,
+            retention_days=0,
+            http_timeout_sec=5.0,
+            initial_backoff_sec=0.02,
+            max_backoff_sec=0.05,
+        )
+        ahead_coll = collector.RequestCollector(
+            ahead_cfg,
+            ahead_store,
+            collector.ExportClient("http://127.0.0.1:1", self.token, 5.0),
+        )
+        try:
+            ahead_store.commit_page(
+                prev_instance_id=None,
+                instance_id="inst-ahead",
+                requested_cursor=0,
+                next_cursor=500,
+                items=[],
+                gap=True,
+                gap_reason="seed",
+                dropped_count=0,
+                oldest_seq=500,
+                latest_seq=500,
+                collected_at_ms=now,
+            )
+            ahead_pages = [
+                {
+                    "instanceId": "inst-ahead",
+                    "nextCursor": 100,
+                    "hasMore": True,
+                    "gap": True,
+                    "gapReason": "cursor_ahead",
+                    "droppedCount": 0,
+                    "oldestSeq": 100,
+                    "latestSeq": 200,
+                    "connections": [
+                        {"seq": 100, "id": "100", "startMs": now - 2000, "endedAtMs": now - 1500, "displayHost": "a100.test"},
+                    ],
+                },
+                {
+                    "instanceId": "inst-ahead",
+                    "nextCursor": 200,
+                    "hasMore": False,
+                    "gap": False,
+                    "gapReason": None,
+                    "droppedCount": 0,
+                    "oldestSeq": 100,
+                    "latestSeq": 200,
+                    "connections": [
+                        {"seq": 200, "id": "200", "startMs": now - 1000, "endedAtMs": now - 500, "displayHost": "a200.test"},
+                    ],
+                },
+            ]
+
+            def _ahead_fetch(*, cursor: int, limit: int, instance_id: Optional[str] = None) -> dict[str, Any]:
+                return ahead_pages.pop(0)
+
+            ahead_coll.client.fetch_page = _ahead_fetch  # type: ignore[method-assign]
+            res = ahead_coll.poll_cycle()
+            self.assertEqual(res.pages_fetched, 2)
+            self.assertEqual(res.cursor, 200)
+            self.assertEqual(res.rows_inserted, 2)
+            self.assertEqual(res.gaps_recorded, 1)
+        finally:
+            ahead_store.close()
 
 
 class TermuxStartScriptTestCase(unittest.TestCase):

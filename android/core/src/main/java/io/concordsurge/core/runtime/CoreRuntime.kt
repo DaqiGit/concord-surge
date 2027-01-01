@@ -34,6 +34,7 @@ import io.concordsurge.core.logs.LogBuffer
 import io.concordsurge.core.mitm.MitmHostOptions
 import io.concordsurge.core.mitm.MitmModuleArguments
 import io.concordsurge.core.mitm.MitmModuleIconStore
+import io.concordsurge.core.mitm.MitmModulePathResolver
 import io.concordsurge.core.mitm.MitmTrustChecker
 import io.concordsurge.core.mitm.MitmTrustStateTracker
 import io.concordsurge.core.observability.ObservabilityStore
@@ -201,7 +202,24 @@ object CoreRuntime {
     private var internalHttpFaulted: Boolean = false
 
     private var baselineRssBytes = 0L
-    private val uiVisible = AtomicBoolean(false)
+
+    private val watchCoordinator by lazy {
+        WatchSubscriptionCoordinator(
+            scope = scope,
+            observability = observability,
+            onCountsUpdated = ::updateCounts,
+            onScheduleSync = { releaseMemory -> syncWatchesAsync(releaseMemory = releaseMemory) },
+            onResyncResubscribe = { originClient, action ->
+                scope.launch {
+                    lifecycleMutex.withLock {
+                        if (rpc !== originClient || !originClient.isOpen()) return@withLock
+                        action(originClient)
+                    }
+                }
+            },
+            log = { msg -> Log.w(TAG, msg) },
+        )
+    }
 
     @Volatile
     private var appContext: Context? = null
@@ -217,15 +235,6 @@ object CoreRuntime {
 
     @Volatile
     private var subscriptionUpdateCoordinator: SubscriptionUpdateCoordinator? = null
-
-    @Volatile
-    private var connectionStream: StreamHandle? = null
-
-    @Volatile
-    private var connectionCountersEnabled: Boolean = false
-
-    @Volatile
-    private var dnsStream: StreamHandle? = null
 
     @Volatile
     private var trafficStream: StreamHandle? = null
@@ -1151,19 +1160,25 @@ object CoreRuntime {
         val inlineTexts = metadata.mitmModuleInlineTexts
         val iconsDir = mitmIconsDir()
         val enriched = parsed.map { item ->
-            val file = if (item.path.isNotBlank()) File(mitmDir(), item.path) else null
-            val urlFile = if (file != null) File("${file.absolutePath}.url") else null
+            val resolvedFiles = if (item.path.isNotBlank()) {
+                MitmModulePathResolver.resolveModuleFilesOrNull(mitmDir(), item.path)
+            } else {
+                null
+            }
+            val file = resolvedFiles?.moduleFile
+            val urlFile = resolvedFiles?.urlSidecar
             val sourceUrl = if (urlFile != null && urlFile.isFile) urlFile.readText().trim() else ""
             val rawText = when {
                 file != null && file.isFile -> runCatching { file.readText() }.getOrNull()
-                else -> inlineTexts[item.name]
+                item.path.isBlank() -> inlineTexts[item.name]
+                else -> null
             }
             val meta = if (!rawText.isNullOrBlank()) {
                 MitmModuleHeaderParser.parse(rawText, sourceUrl)
             } else {
                 MitmModuleHeaderMeta()
             }
-            val customNameFile = if (file != null) File("${file.absolutePath}.customname") else null
+            val customNameFile = resolvedFiles?.customNameSidecar
             val hasCustomName = customNameFile != null && customNameFile.isFile
             val resolvedTitle = if (hasCustomName) item.name else meta.title.ifBlank { item.name }
             val (resolvedIconUrl, resolvedIconPath) = resolveModuleIconFields(iconsDir, meta.iconUrl)
@@ -1228,13 +1243,14 @@ object CoreRuntime {
             val replacedLegacyNames = if (cleanSourceUrl.isNotEmpty() && explicitCustomName.isEmpty()) {
                 existingModules.filter { mod ->
                     mod.name != resolvedName &&
-                        mod.path.startsWith("modules/") &&
+                        mod.path.isNotBlank() &&
                         run {
-                            val modFile = File(mitmDir(), mod.path)
-                            val modUrl = File("${modFile.absolutePath}.url")
+                            val resolved = MitmModulePathResolver.resolveModuleFilesOrNull(mitmDir(), mod.path)
+                                ?: return@run false
+                            val modUrl = resolved.urlSidecar
                                 .takeIf { it.isFile }
                                 ?.let { runCatching { it.readText().trim() }.getOrNull() }
-                            val isCustomNamed = File("${modFile.absolutePath}.customname").isFile
+                            val isCustomNamed = resolved.customNameSidecar.isFile
                             !isCustomNamed && modUrl == cleanSourceUrl
                         }
                 }
@@ -1246,18 +1262,24 @@ object CoreRuntime {
                 resolvedName = resolvedName,
                 existing = existingModules.filterNot { it.name in replacedNamesSet },
             )
-            val targetFile = File(mitmDir(), relPath)
-            targetFile.parentFile?.mkdirs()
-            targetFile.writeAtomically((cleanText + "\n").toByteArray(Charsets.UTF_8))
+            val resolvedTarget = try {
+                val initialResolved = MitmModulePathResolver.resolveModuleFiles(mitmDir(), relPath)
+                initialResolved.moduleFile.parentFile?.mkdirs()
+                // Re-verify canonical path after creating parent directories in case of symlink races.
+                MitmModulePathResolver.resolveModuleFiles(mitmDir(), relPath)
+            } catch (err: SecurityException) {
+                return@withContext OperationResult(ok = false, message = err.message ?: "非法模块路径")
+            }
+            resolvedTarget.moduleFile.writeAtomically((cleanText + "\n").toByteArray(Charsets.UTF_8))
 
-            val urlSidecar = File("${targetFile.absolutePath}.url")
+            val urlSidecar = resolvedTarget.urlSidecar
             if (cleanSourceUrl.isNotEmpty()) {
                 urlSidecar.writeAtomically(cleanSourceUrl.toByteArray(Charsets.UTF_8))
             } else if (urlSidecar.exists()) {
                 urlSidecar.delete()
             }
 
-            val customNameSidecar = File("${targetFile.absolutePath}.customname")
+            val customNameSidecar = resolvedTarget.customNameSidecar
             if (explicitCustomName.isNotEmpty() && explicitCustomName != meta.title) {
                 customNameSidecar.writeAtomically("1".toByteArray(Charsets.UTF_8))
             } else if (customNameSidecar.exists()) {
@@ -1292,11 +1314,13 @@ object CoreRuntime {
             }
 
             replacedLegacyNames.forEach { legacy ->
-                if (legacy.path != relPath && legacy.path.startsWith("modules/")) {
-                    val oldFile = File(mitmDir(), legacy.path)
-                    runCatching { oldFile.delete() }
-                    runCatching { File("${oldFile.absolutePath}.url").delete() }
-                    runCatching { File("${oldFile.absolutePath}.customname").delete() }
+                if (legacy.path != relPath && legacy.path.isNotBlank()) {
+                    val resolvedOld = MitmModulePathResolver.resolveModuleFilesOrNull(mitmDir(), legacy.path)
+                    if (resolvedOld != null) {
+                        runCatching { resolvedOld.moduleFile.delete() }
+                        runCatching { resolvedOld.urlSidecar.delete() }
+                        runCatching { resolvedOld.customNameSidecar.delete() }
+                    }
                 }
             }
 
@@ -1335,15 +1359,29 @@ object CoreRuntime {
         val overview = listMitmModules()
         val item = overview.modules.firstOrNull { it.name == name }
             ?: return@withContext OperationResult(ok = false, message = "未找到模块「$name」")
+        // Validate module path upfront before downloading or touching any file (even if .url wasn't read).
+        val preValidated = if (item.path.isNotBlank()) {
+            try {
+                MitmModulePathResolver.resolveModuleFiles(mitmDir(), item.path)
+            } catch (err: SecurityException) {
+                return@withContext OperationResult(ok = false, message = err.message ?: "非法模块路径")
+            }
+        } else {
+            null
+        }
         var latestTitle = item.displayTitle
         if (item.sourceUrl.isNotBlank()) {
             val download = downloadThroughActiveProxy(item.sourceUrl, "Surge/5", isModule = true)
             val cleanText = download.body.trim()
-            if (item.path.isNotBlank()) {
-                val targetFile = File(mitmDir(), item.path)
-                targetFile.parentFile?.mkdirs()
-                targetFile.writeAtomically((cleanText + "\n").toByteArray(Charsets.UTF_8))
-                val hasCustomName = File("${targetFile.absolutePath}.customname").isFile
+            if (preValidated != null) {
+                val verified = try {
+                    preValidated.moduleFile.parentFile?.mkdirs()
+                    MitmModulePathResolver.resolveModuleFiles(mitmDir(), item.path)
+                } catch (err: SecurityException) {
+                    return@withContext OperationResult(ok = false, message = err.message ?: "非法模块路径")
+                }
+                verified.moduleFile.writeAtomically((cleanText + "\n").toByteArray(Charsets.UTF_8))
+                val hasCustomName = verified.customNameSidecar.isFile
                 val meta = MitmModuleHeaderParser.parse(cleanText, item.sourceUrl)
                 if (!hasCustomName && meta.title.isNotBlank()) latestTitle = meta.title
                 if (meta.iconUrl.isNotBlank()) {
@@ -1399,25 +1437,28 @@ object CoreRuntime {
         }.getOrNull()
         val label = existing?.displayTitle?.ifBlank { name } ?: name
 
-        editActiveProfile(source = source) { yaml ->
-            val current = YamlConfigEditor.parseMitmModules(yaml)
-            val updated = current.filterNot { it.name == name }
-            YamlConfigEditor.updateMitmModulesInYaml(yaml, updated)
-        }
-
-        if (existing != null && existing.path.startsWith("modules/")) {
-            val file = File(mitmDir(), existing.path)
-            runCatching { file.delete() }
-            runCatching { File("${file.absolutePath}.url").delete() }
-            runCatching { File("${file.absolutePath}.customname").delete() }
+        val result = MitmModulePathResolver.executeModuleDeletion(
+            mitmDir = mitmDir(),
+            name = name,
+            label = label,
+            existingPath = existing?.path.orEmpty(),
+        ) { edit ->
+            editActiveProfile(source = source, edit = edit)
         }
 
         runCatching { pruneUnusedModuleIcons() }
-        OperationResult(ok = true, message = "已删除模块「$label」")
+        result
     }
 
     suspend fun readMitmModuleArguments(name: String): MitmModuleArgumentsState = withContext(Dispatchers.IO) {
-        val loaded = loadModuleEntryAndText(name)
+        val loaded = try {
+            loadModuleEntryAndText(name)
+        } catch (err: SecurityException) {
+            return@withContext MitmModuleArgumentsState(
+                moduleName = name,
+                error = err.message ?: "非法模块路径",
+            )
+        }
             ?: return@withContext MitmModuleArgumentsState(
                 moduleName = name,
                 error = "未找到模块或模块内容不可读",
@@ -1450,9 +1491,13 @@ object CoreRuntime {
         arguments: Map<String, String>,
         source: ProfileHistorySource = ProfileHistorySource.MANUAL,
     ): OperationResult = withContext(Dispatchers.IO) {
-        val (item, rawText) = requireNotNull(loadModuleEntryAndText(name)) {
-            "未找到模块「$name」"
+        val loaded = try {
+            loadModuleEntryAndText(name)
+        } catch (err: SecurityException) {
+            return@withContext OperationResult(ok = false, message = err.message ?: "非法模块路径")
         }
+        val (item, rawText) = loaded
+            ?: return@withContext OperationResult(ok = false, message = "未找到模块「$name」")
         val view = ensureRpcInitialized().call(
             "mitm.readModule",
             buildJsonObject { put("text", rawText) },
@@ -1480,7 +1525,7 @@ object CoreRuntime {
             .firstOrNull { it.name == name }
             ?: return null
         val rawText = if (item.path.isNotBlank()) {
-            val file = File(mitmDir(), item.path)
+            val file = MitmModulePathResolver.resolveModuleFiles(mitmDir(), item.path).moduleFile
             if (file.isFile) runCatching { file.readText() }.getOrNull() else null
         } else {
             runCatching { YamlConfigEditor.parseMitmModuleInlineTexts(yaml)[name] }.getOrNull()
@@ -1499,7 +1544,11 @@ object CoreRuntime {
         }.getOrNull()
 
     private fun chooseModuleRelPath(resolvedName: String, existing: List<MitmModuleItem>): String {
-        existing.firstOrNull { it.name == resolvedName && it.path.startsWith("modules/") }
+        existing.firstOrNull {
+            it.name == resolvedName &&
+                it.path.isNotBlank() &&
+                MitmModulePathResolver.resolveModuleFilesOrNull(mitmDir(), it.path) != null
+        }
             ?.path
             ?.takeIf { it.isNotBlank() }
             ?.let { return it }
@@ -1564,12 +1613,18 @@ object CoreRuntime {
             val modules = runCatching { YamlConfigEditor.parseMitmModules(yaml) }.getOrDefault(emptyList())
             val inlineTexts = runCatching { YamlConfigEditor.parseMitmModuleInlineTexts(yaml) }.getOrDefault(emptyMap())
             for (mod in modules) {
-                val file = if (mod.path.isNotBlank()) File(mitmDir(), mod.path) else null
-                val urlFile = if (file != null) File("${file.absolutePath}.url") else null
+                val resolved = if (mod.path.isNotBlank()) {
+                    MitmModulePathResolver.resolveModuleFilesOrNull(mitmDir(), mod.path)
+                } else {
+                    null
+                }
+                val file = resolved?.moduleFile
+                val urlFile = resolved?.urlSidecar
                 val sourceUrl = if (urlFile != null && urlFile.isFile) runCatching { urlFile.readText().trim() }.getOrDefault("") else ""
                 val rawText = when {
                     file != null && file.isFile -> runCatching { file.readText() }.getOrNull()
-                    else -> inlineTexts[mod.name]
+                    mod.path.isBlank() -> inlineTexts[mod.name]
+                    else -> null
                 }
                 if (!rawText.isNullOrBlank()) {
                     val icon = MitmModuleHeaderParser.parse(rawText, sourceUrl).iconUrl
@@ -2069,22 +2124,8 @@ object CoreRuntime {
         val client = readyClient()
         client.call("mesh.login", buildJsonObject { put("network", "tailscale") })
         // Give Concord a brief moment to fetch the interactive auth URL.
-        var loginUrl = ""
-        repeat(15) {
-            val st = lifecycleMutex.withLock { refreshTailscaleStatusLocked(client) }
-            if (st.loginUrl.isNotBlank()) {
-                loginUrl = st.loginUrl
-                return@repeat
-            }
-            if (st.loginError.isNotBlank()) {
-                return OperationResult(ok = false, message = "获取 Tailscale 登录链接失败：${st.loginError}")
-            }
-            delay(200L)
-        }
-        return OperationResult(
-            ok = true,
-            message = if (loginUrl.isNotBlank()) "已获取 Tailscale 登录链接" else "正在获取 Tailscale 登录链接…",
-            data = loginUrl.takeIf { it.isNotBlank() },
+        return pollTailscaleLoginResult(
+            fetchStatus = { lifecycleMutex.withLock { refreshTailscaleStatusLocked(client) } },
         )
     }
 
@@ -2274,13 +2315,11 @@ object CoreRuntime {
     }
 
     fun setUiVisible(visible: Boolean) {
-        val changed = uiVisible.getAndSet(visible) != visible
-        if (!changed) return
-        syncWatchesAsync(releaseMemory = !visible)
+        if (!watchCoordinator.setUiVisible(visible)) return
         io.concordsurge.core.controller.ControllerRuntime.onUiVisibilityChanged(visible)
     }
 
-    internal fun isUiVisibleNow(): Boolean = uiVisible.get()
+    internal fun isUiVisibleNow(): Boolean = watchCoordinator.isUiVisibleNow()
 
     internal fun coreStateLabel(): String = when {
         configRunning -> "configured"
@@ -2379,7 +2418,7 @@ object CoreRuntime {
                 runCatching { syncWatchesLocked(client) }
                     .onFailure { Log.w(TAG, "Updating subscriptions failed: ${it.message}") }
                 // Visibility may have changed again while this waited for the lock.
-                if (releaseMemory && !uiVisible.get()) {
+                if (releaseMemory && !watchCoordinator.isUiVisibleNow()) {
                     runCatching { client.call("core.releaseMemory") }
                 }
             }
@@ -2388,11 +2427,7 @@ object CoreRuntime {
 
     /** Brings every subscription in line with the current state, whatever order changes came in. */
     private suspend fun syncWatchesLocked(client: JsonRpcClient) {
-        ensureDnsWatchLocked(client)
-        val wantCounters = uiVisible.get() ||
-            _status.value.state == VpnRunState.RUNNING ||
-            _status.value.localProxy == VpnRunState.RUNNING
-        ensureConnectionWatchLocked(client, counters = wantCounters)
+        watchCoordinator.syncLocked(client)
         ensureTrafficWatchLocked(client)
         ensureLogWatchLocked(client)
         ensureMeshWatchLocked(client)
@@ -2743,8 +2778,7 @@ object CoreRuntime {
             existing
         } else {
             // Subscriptions and cached MITM patch state die with their session.
-            connectionStream = null
-            dnsStream = null
+            watchCoordinator.resetSession()
             trafficStream = null
             logStream = null
             engineStream = null
@@ -2785,8 +2819,7 @@ object CoreRuntime {
     private fun onRpcSessionUnexpectedlyClosed(lostClient: JsonRpcClient) {
         if (!rpcGate.clearIfSame(lostClient)) return
         Log.w(TAG, "Concord RPC session closed unexpectedly; scheduling reconnect")
-        connectionStream = null
-        dnsStream = null
+        watchCoordinator.resetSession()
         trafficStream = null
         logStream = null
         engineStream = null
@@ -3016,58 +3049,10 @@ object CoreRuntime {
         return warnings.take(MAX_WARNINGS)
     }
 
-    private suspend fun ensureConnectionWatchLocked(client: JsonRpcClient, counters: Boolean) {
-        if (connectionStream != null && connectionCountersEnabled == counters) return
-        connectionStream?.cancel()
-        connectionStream = null
-        connectionStream = client.subscribe(
-            method = "connection.watch",
-            params = buildJsonObject { put("counters", counters) },
-            onSnapshot = { snapshot ->
-                updateCounts(observability.applyConnectionSnapshot(snapshot))
-            },
-            onEvents = { events, dropped ->
-                if (dropped > 0) {
-                    observability.recordExportStreamGap(dropped.toLong(), reason = "stream_dropped")
-                }
-                updateCounts(observability.applyConnectionDeltas(events))
-            },
-            onResync = {
-                Log.w(TAG, "connection.watch requested resync; resubscribing")
-                observability.recordExportStreamGap(1L, reason = "stream_resync")
-                scope.launch {
-                    lifecycleMutex.withLock {
-                        // A newer subscription may already have replaced the one that fell behind.
-                        if (rpc !== client || !client.isOpen()) return@withLock
-                        connectionStream?.cancel()
-                        connectionStream = null
-                        val wantCounters = uiVisible.get() ||
-                            _status.value.state == VpnRunState.RUNNING ||
-                            _status.value.localProxy == VpnRunState.RUNNING
-                        runCatching { ensureConnectionWatchLocked(client, wantCounters) }
-                            .onFailure { Log.w(TAG, "Resubscribing failed: ${it.message}") }
-                    }
-                }
-            },
-        )
-        connectionCountersEnabled = counters
-    }
-
-    private suspend fun ensureDnsWatchLocked(client: JsonRpcClient) {
-        if (dnsStream != null) return
-        dnsStream = client.subscribe(
-            method = "dns.watch",
-            params = JsonObject(emptyMap()),
-            onEvents = { events, _ ->
-                updateCounts(observability.appendDnsEntries(events))
-            },
-        )
-    }
-
     /** Interval 0 means no subscription: nobody looks at the numbers. */
     private suspend fun ensureTrafficWatchLocked(client: JsonRpcClient) {
         val intervalMs = when {
-            uiVisible.get() -> 1000
+            watchCoordinator.isEffectiveForegroundNow() -> 1000
             _status.value.state == VpnRunState.RUNNING || _status.value.localProxy == VpnRunState.RUNNING -> 2000
             else -> 0
         }
@@ -3092,7 +3077,7 @@ object CoreRuntime {
     }
 
     private suspend fun ensureLogWatchLocked(client: JsonRpcClient) {
-        val level = if (logPageOpen.get() && uiVisible.get()) "debug" else "info"
+        val level = if (logPageOpen.get() && watchCoordinator.isEffectiveForegroundNow()) "debug" else "info"
         if (logStream != null && level == logLevel) return
         logStream?.cancel()
         logStream = null
@@ -3131,4 +3116,31 @@ object CoreRuntime {
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
         return digest.joinToString("") { "%02x".format(it) }
     }
+}
+
+internal suspend fun pollTailscaleLoginResult(
+    maxAttempts: Int = 15,
+    pollDelayMs: Long = 200L,
+    sleep: suspend (Long) -> Unit = { delay(it) },
+    fetchStatus: suspend () -> TailscaleStatus,
+): OperationResult {
+    var loginUrl = ""
+    for (attempt in 0 until maxAttempts) {
+        val st = fetchStatus()
+        if (st.loginUrl.isNotBlank()) {
+            loginUrl = st.loginUrl
+            break
+        }
+        if (st.loginError.isNotBlank()) {
+            return OperationResult(ok = false, message = "获取 Tailscale 登录链接失败：${st.loginError}")
+        }
+        if (attempt + 1 < maxAttempts) {
+            sleep(pollDelayMs)
+        }
+    }
+    return OperationResult(
+        ok = true,
+        message = if (loginUrl.isNotBlank()) "已获取 Tailscale 登录链接" else "正在获取 Tailscale 登录链接…",
+        data = loginUrl.takeIf { it.isNotBlank() },
+    )
 }

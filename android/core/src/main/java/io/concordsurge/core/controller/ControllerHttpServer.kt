@@ -16,19 +16,35 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.net.URLDecoder
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
+import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 private const val MAX_BODY_BYTES = 16 * 1024 * 1024
+private const val MAX_TOTAL_BODY_BYTES = 32L * 1024 * 1024
+private const val BODY_READ_CHUNK_BYTES = 8 * 1024
 private const val MAX_HEADER_LINE_BYTES = 16 * 1024
+private const val MAX_TOTAL_HEADER_BYTES = 64 * 1024
 private const val MAX_HEADERS = 128
 private const val MAX_CLIENTS = 32
 private const val SOCKET_TIMEOUT_MS = 30_000
+private const val HEADER_READ_TIMEOUT_MS = 10_000L
+private const val BODY_READ_TIMEOUT_MS = 120_000L
+private const val ERROR_DRAIN_MAX_BYTES = 64 * 1024
+private const val ERROR_DRAIN_TIMEOUT_MS = 500L
+private const val ERROR_DRAIN_BUFFER_BYTES = 4 * 1024
+private const val ACCEPT_BACKOFF_INITIAL_MS = 50L
+private const val ACCEPT_BACKOFF_MAX_MS = 5_000L
+private const val ACCEPT_ERROR_LOG_INTERVAL_MS = 30_000L
 private const val JSON_TYPE = "application/json; charset=utf-8"
 private const val PARSE_ERROR = -32700
 private const val INTERNAL_ERROR = -32603
@@ -44,12 +60,28 @@ internal class ControllerHttpServer(
     private val log: (String) -> Unit,
     private val tools: List<ControllerTool> = controllerTools,
     private val accessMode: () -> ControllerAccessMode = { ControllerAccessMode.FULL_CONTROL },
+    private val maxBodyBytes: Int = MAX_BODY_BYTES,
+    private val maxTotalBodyBytes: Long = MAX_TOTAL_BODY_BYTES,
+    private val maxTotalHeaderBytes: Int = MAX_TOTAL_HEADER_BYTES,
+    private val headerReadTimeoutMs: Long = HEADER_READ_TIMEOUT_MS,
+    private val bodyReadTimeoutMs: Long = BODY_READ_TIMEOUT_MS,
+    private val acceptBackoffInitialMs: Long = ACCEPT_BACKOFF_INITIAL_MS,
+    private val acceptBackoffMaxMs: Long = ACCEPT_BACKOFF_MAX_MS,
+    private val acceptErrorLogIntervalMs: Long = ACCEPT_ERROR_LOG_INTERVAL_MS,
+    private val serverSocketFactory: (String, Int) -> ServerSocket = { host, p ->
+        ServerSocket(p, 50, InetAddress.getByName(host)).apply { reuseAddress = true }
+    },
     private val run: suspend (ControllerTool, ControllerArgs) -> JsonElement,
 ) {
     private val mcp = ControllerMcp(tools, ::runLogged)
     private val running = AtomicBoolean(false)
+    private val activeBodyBytes = AtomicLong(0L)
+    @Volatile
     private var serverSocket: ServerSocket? = null
+    @Volatile
     private var acceptThread: Thread? = null
+    internal val currentBodyBytes: Long
+        get() = activeBodyBytes.get()
     private val executor = ThreadPoolExecutor(
         0,
         MAX_CLIENTS,
@@ -61,46 +93,120 @@ internal class ControllerHttpServer(
     }
 
     val isAlive: Boolean
-        get() = running.get() && serverSocket?.isClosed == false
+        get() = running.get() && serverSocket?.isClosed == false && acceptThread?.isAlive == true
 
     val listeningPort: Int
         get() = serverSocket?.localPort ?: port
 
     fun start() {
-        val socket = ServerSocket(port, 50, InetAddress.getByName(bindAddress)).apply {
-            reuseAddress = true
-        }
+        val socket = serverSocketFactory(bindAddress, port)
         serverSocket = socket
         running.set(true)
-        acceptThread = Thread({ acceptLoop(socket) }, "concord-controller-accept").apply {
+        val thread = Thread({ acceptLoop(socket) }, "concord-controller-accept").apply {
             isDaemon = true
-            start()
         }
+        acceptThread = thread
+        thread.start()
     }
 
     fun stop() {
         running.set(false)
-        runCatching { serverSocket?.close() }
+        val socket = serverSocket
+        val thread = acceptThread
         serverSocket = null
         acceptThread = null
+        runCatching { socket?.close() }
+        thread?.interrupt()
         executor.shutdownNow()
     }
 
     private fun acceptLoop(server: ServerSocket) {
-        while (running.get() && !server.isClosed) {
-            val client = try {
-                server.accept()
-            } catch (_: SocketException) {
-                break
-            } catch (e: IOException) {
-                if (running.get()) log("accept failed: ${e.message}")
-                break
+        var consecutiveErrors = 0
+        var suppressedLogs = 0
+        var lastLogNs = 0L
+        val logIntervalNs = TimeUnit.MILLISECONDS.toNanos(acceptErrorLogIntervalMs.coerceAtLeast(0L))
+        try {
+            while (running.get() && !server.isClosed) {
+                val client = try {
+                    val accepted = server.accept()
+                    if (consecutiveErrors > 0) {
+                        log("accept recovered after $consecutiveErrors errors")
+                        consecutiveErrors = 0
+                        suppressedLogs = 0
+                        lastLogNs = 0L
+                    }
+                    accepted
+                } catch (e: IOException) {
+                    if (!running.get() || isFatalAcceptError(server, e)) {
+                        if (running.get()) {
+                            log("accept stopped on invalid listening socket: ${e.message}")
+                        }
+                        break
+                    }
+                    consecutiveErrors++
+                    val nowNs = System.nanoTime()
+                    if (consecutiveErrors == 1 || nowNs - lastLogNs >= logIntervalNs) {
+                        val suffix = if (suppressedLogs > 0) " (suppressed $suppressedLogs)" else ""
+                        log("accept failed (#$consecutiveErrors)$suffix: ${e.message}")
+                        lastLogNs = nowNs
+                        suppressedLogs = 0
+                    } else {
+                        suppressedLogs++
+                    }
+                    val shift = (consecutiveErrors - 1).coerceAtMost(10)
+                    val delayMs = (acceptBackoffInitialMs shl shift).coerceAtMost(acceptBackoffMaxMs)
+                    try {
+                        Thread.sleep(delayMs)
+                    } catch (_: InterruptedException) {
+                        if (!running.get()) break
+                    }
+                    continue
+                }
+                try {
+                    executor.execute { handleConnection(client) }
+                } catch (_: RejectedExecutionException) {
+                    runCatching { client.close() }
+                }
             }
-            try {
-                executor.execute { handleConnection(client) }
-            } catch (_: RejectedExecutionException) {
-                runCatching { client.close() }
+        } finally {
+            if (serverSocket === server) {
+                running.set(false)
+                runCatching { server.close() }
             }
+        }
+    }
+
+    private fun isFatalAcceptError(server: ServerSocket, error: IOException): Boolean {
+        if (server.isClosed || !server.isBound) return true
+        val msg = error.message?.lowercase().orEmpty()
+        return "socket closed" in msg || "bad file descriptor" in msg || "ebadf" in msg
+    }
+
+    private inner class BodyQuotaLease : AutoCloseable {
+        private var reserved = 0L
+
+        fun tryAcquire(bytes: Long): Boolean {
+            if (bytes <= 0L) return true
+            if (!tryReserveBodyQuota(bytes)) return false
+            reserved += bytes
+            return true
+        }
+
+        override fun close() {
+            val toRelease = reserved
+            if (toRelease > 0L) {
+                reserved = 0L
+                activeBodyBytes.addAndGet(-toRelease)
+            }
+        }
+    }
+
+    private fun tryReserveBodyQuota(bytes: Long): Boolean {
+        while (true) {
+            val current = activeBodyBytes.get()
+            val next = current + bytes
+            if (next > maxTotalBodyBytes) return false
+            if (activeBodyBytes.compareAndSet(current, next)) return true
         }
     }
 
@@ -109,28 +215,93 @@ internal class ControllerHttpServer(
             conn.soTimeout = SOCKET_TIMEOUT_MS
             val input = BufferedInputStream(conn.getInputStream(), 8192)
             val output = conn.getOutputStream()
-            try {
-                val request = readRequest(input) ?: return
-                val response = try {
-                    route(request)
+            var bodyConsumed = false
+            var shouldDrainAfterError = false
+            BodyQuotaLease().use { lease ->
+                try {
+                    val head = readRequestHead(conn, input) ?: return
+                    conn.soTimeout = SOCKET_TIMEOUT_MS
+                    val response = if (head.path == "/api/v1/ping" && head.method == "GET") {
+                        shouldDrainAfterError =
+                            head.header("transfer-encoding") != null ||
+                            (head.header("content-length")?.toLongOrNull() ?: 0L) > 0L
+                        pingResponse()
+                    } else {
+                        if (!isAuthorized(head.header("authorization"), head.header("x-key"), token())) {
+                            throw ControllerException(401, "unauthorized", "Invalid or missing controller token")
+                        }
+                        val body = readRequestBody(conn, input, head, lease)
+                        conn.soTimeout = SOCKET_TIMEOUT_MS
+                        bodyConsumed = true
+                        val request = HttpRequest(
+                            method = head.method,
+                            path = head.path,
+                            query = head.query,
+                            headers = head.headers,
+                            body = body,
+                        )
+                        try {
+                            routeAuthorized(request)
+                        } catch (error: ControllerException) {
+                            rejected(error)
+                        } catch (error: Exception) {
+                            log("${request.path} failed: $error")
+                            rejected(internalError(error))
+                        }
+                    }
+                    writeResponse(output, response)
                 } catch (error: ControllerException) {
-                    rejected(error)
+                    runCatching { writeResponse(output, rejected(error)) }
+                    if (!bodyConsumed) shouldDrainAfterError = true
+                } catch (_: SocketTimeoutException) {
+                    runCatching {
+                        writeResponse(
+                            output,
+                            rejected(ControllerException(408, "request_timeout", "Timed out reading HTTP request")),
+                        )
+                    }
+                } catch (_: EOFException) {
+                    // Client disconnected before finishing request.
+                } catch (_: SocketException) {
+                    // Socket closed or timed out.
                 } catch (error: Exception) {
-                    log("${request.path} failed: $error")
-                    rejected(internalError(error))
+                    log("connection error: ${error.message}")
+                    runCatching { writeResponse(output, rejected(internalError(error))) }
                 }
-                writeResponse(output, response)
-            } catch (error: ControllerException) {
-                runCatching { writeResponse(output, rejected(error)) }
-            } catch (_: EOFException) {
-                // Client disconnected before finishing request.
-            } catch (_: SocketException) {
-                // Socket closed or timed out.
-            } catch (error: Exception) {
-                log("connection error: ${error.message}")
-                runCatching { writeResponse(output, rejected(internalError(error))) }
+            }
+            if (shouldDrainAfterError) {
+                gracefulCloseAfterEarlyResponse(conn, input)
             }
         }
+    }
+
+    private fun gracefulCloseAfterEarlyResponse(conn: Socket, input: BufferedInputStream) {
+        runCatching { conn.shutdownOutput() }
+        val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(ERROR_DRAIN_TIMEOUT_MS)
+        val discard = ByteArray(ERROR_DRAIN_BUFFER_BYTES)
+        var drained = 0
+        while (drained < ERROR_DRAIN_MAX_BYTES) {
+            val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
+            if (remainingMs <= 0L) break
+            try {
+                conn.soTimeout = remainingMs.coerceIn(1L, ERROR_DRAIN_TIMEOUT_MS).toInt()
+                val toRead = minOf(discard.size, ERROR_DRAIN_MAX_BYTES - drained)
+                val n = input.read(discard, 0, toRead)
+                if (n < 0) break
+                drained += n
+            } catch (_: IOException) {
+                break
+            }
+        }
+    }
+
+    private data class HttpRequestHead(
+        val method: String,
+        val path: String,
+        val query: JsonObject,
+        val headers: Map<String, String>,
+    ) {
+        fun header(name: String): String? = headers[name.lowercase()]
     }
 
     private data class HttpRequest(
@@ -161,8 +332,10 @@ internal class ControllerHttpServer(
         val extraHeaders: Map<String, String> = emptyMap(),
     )
 
-    private fun readRequest(input: BufferedInputStream): HttpRequest? {
-        val requestLine = readLineCrlf(input) ?: return null
+    private fun readRequestHead(conn: Socket, input: BufferedInputStream): HttpRequestHead? {
+        val headerDeadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(headerReadTimeoutMs.coerceAtLeast(1L))
+        val totalHeaderBytes = IntArray(1)
+        val requestLine = readLineCrlf(conn, input, headerDeadlineNs, totalHeaderBytes) ?: return null
         if (requestLine.isEmpty()) return null
         val parts = requestLine.split(' ')
         if (parts.size < 2) throw ControllerException(400, "bad_request", "Malformed HTTP request line")
@@ -176,44 +349,178 @@ internal class ControllerHttpServer(
         val headers = LinkedHashMap<String, String>()
         var count = 0
         while (true) {
-            val line = readLineCrlf(input) ?: break
+            val line = readLineCrlf(conn, input, headerDeadlineNs, totalHeaderBytes) ?: break
             if (line.isEmpty()) break
             if (++count > MAX_HEADERS) throw ControllerException(431, "headers_too_large", "Too many HTTP headers")
             val colon = line.indexOf(':')
             if (colon <= 0) continue
             val name = line.substring(0, colon).trim().lowercase()
             val value = line.substring(colon + 1).trim()
+            if (name == "content-length" && headers.containsKey(name) && headers[name] != value) {
+                throw ControllerException(400, "bad_request", "Conflicting Content-Length headers")
+            }
             headers[name] = value
         }
 
-        if (headers["transfer-encoding"] != null) {
-            throw ControllerException(411, "length_required", "Send the body with a Content-Length")
-        }
-        val length = headers["content-length"]?.toLongOrNull() ?: 0L
-        if (length !in 0L..MAX_BODY_BYTES) {
-            throw ControllerException(413, "payload_too_large", "The body is over $MAX_BODY_BYTES bytes")
-        }
-        val bodyBytes = ByteArray(length.toInt())
-        var read = 0
-        while (read < bodyBytes.size) {
-            val n = input.read(bodyBytes, read, bodyBytes.size - read)
-            if (n < 0) throw EOFException("The body ended early")
-            read += n
-        }
-        return HttpRequest(
+        return HttpRequestHead(
             method = method,
             path = path,
             query = parseQuery(rawQuery),
             headers = headers,
-            body = bodyBytes.toString(Charsets.UTF_8),
         )
     }
 
-    private fun readLineCrlf(input: BufferedInputStream): String? {
+    private fun readRequestBody(
+        conn: Socket,
+        input: BufferedInputStream,
+        head: HttpRequestHead,
+        lease: BodyQuotaLease,
+    ): String {
+        if (head.header("transfer-encoding") != null) {
+            throw ControllerException(411, "length_required", "Send the body with a Content-Length")
+        }
+        val contentLengthHeader = head.header("content-length")
+        val length = if (contentLengthHeader == null) {
+            0L
+        } else {
+            val parsed = contentLengthHeader.toLongOrNull()
+            if (parsed == null) {
+                if (contentLengthHeader.isNotEmpty() && contentLengthHeader.all { it.isDigit() }) {
+                    throw ControllerException(413, "payload_too_large", "The body is over $maxBodyBytes bytes")
+                }
+                throw ControllerException(400, "bad_request", "Invalid Content-Length header")
+            }
+            if (parsed < 0L) {
+                throw ControllerException(400, "bad_request", "Invalid Content-Length header")
+            }
+            parsed
+        }
+        if (length > maxBodyBytes) {
+            throw ControllerException(413, "payload_too_large", "The body is over $maxBodyBytes bytes")
+        }
+        if (length == 0L) return ""
+
+        val bodyDeadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(bodyReadTimeoutMs.coerceAtLeast(1L))
+        val chunks = ArrayList<ByteArray?>()
+        var currentChunk: ByteArray? = null
+        var currentOffset = 0
+        var remaining = length
+        var totalRead = 0
+        while (remaining > 0L) {
+            val remainingMs = TimeUnit.NANOSECONDS.toMillis(bodyDeadlineNs - System.nanoTime())
+            if (remainingMs <= 0L) {
+                throw SocketTimeoutException("Timed out reading HTTP request body")
+            }
+            conn.soTimeout = minOf(SOCKET_TIMEOUT_MS.toLong(), remainingMs).coerceAtLeast(1L).toInt()
+
+            var chunk = currentChunk
+            if (chunk == null) {
+                val chunkCapacity = minOf(remaining, BODY_READ_CHUNK_BYTES.toLong()).toInt()
+                if (!lease.tryAcquire(chunkCapacity.toLong())) {
+                    throw ControllerException(
+                        503,
+                        "body_memory_limit_exceeded",
+                        "Concurrent request body memory limit exceeded",
+                    )
+                }
+                chunk = ByteArray(chunkCapacity)
+                currentChunk = chunk
+                currentOffset = 0
+            }
+
+            val n = input.read(chunk, currentOffset, chunk.size - currentOffset)
+            if (n < 0) throw EOFException("The body ended early")
+            if (n == 0) continue
+            currentOffset += n
+            remaining -= n
+            totalRead += n
+            if (currentOffset == chunk.size) {
+                chunks.add(chunk)
+                currentChunk = null
+                currentOffset = 0
+            }
+        }
+        if (currentChunk != null && currentOffset > 0) {
+            chunks.add(currentChunk)
+            currentChunk = null
+        }
+        if (chunks.isEmpty()) return ""
+        if (chunks.size == 1) {
+            val only = chunks[0]!!
+            chunks[0] = null
+            chunks.clear()
+            return String(only, 0, totalRead, Charsets.UTF_8)
+        }
+        return decodeUtf8ChunksAndRelease(chunks, totalRead)
+    }
+
+    private fun decodeUtf8ChunksAndRelease(chunks: ArrayList<ByteArray?>, totalRead: Int): String {
+        val decoder = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPLACE)
+            .onUnmappableCharacter(CodingErrorAction.REPLACE)
+        val sb = StringBuilder(totalRead)
+        val outBuf = CharBuffer.allocate(BODY_READ_CHUNK_BYTES)
+        var carry = ByteArray(0)
+        for (i in chunks.indices) {
+            val raw = chunks[i] ?: continue
+            // Release each chunk reference immediately so it can be reclaimed during decoding.
+            chunks[i] = null
+            val isLast = (i == chunks.lastIndex)
+            val inBuf = if (carry.isEmpty()) {
+                ByteBuffer.wrap(raw)
+            } else {
+                val merged = ByteArray(carry.size + raw.size)
+                System.arraycopy(carry, 0, merged, 0, carry.size)
+                System.arraycopy(raw, 0, merged, carry.size, raw.size)
+                carry = ByteArray(0)
+                ByteBuffer.wrap(merged)
+            }
+            while (true) {
+                outBuf.clear()
+                val res = decoder.decode(inBuf, outBuf, isLast)
+                outBuf.flip()
+                if (outBuf.hasRemaining()) sb.append(outBuf)
+                if (res.isOverflow) continue
+                break
+            }
+            if (isLast) {
+                while (true) {
+                    outBuf.clear()
+                    val res = decoder.flush(outBuf)
+                    outBuf.flip()
+                    if (outBuf.hasRemaining()) sb.append(outBuf)
+                    if (res.isOverflow) continue
+                    break
+                }
+            } else if (inBuf.hasRemaining()) {
+                carry = ByteArray(inBuf.remaining())
+                inBuf.get(carry)
+            }
+        }
+        chunks.clear()
+        return sb.toString()
+    }
+
+    private fun readLineCrlf(
+        conn: Socket,
+        input: BufferedInputStream,
+        deadlineNs: Long,
+        totalHeaderBytes: IntArray,
+    ): String? {
         val out = ByteArrayOutputStream(128)
         while (true) {
+            if (input.available() == 0) {
+                val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
+                if (remainingMs <= 0L) {
+                    throw SocketTimeoutException("Timed out reading HTTP request headers")
+                }
+                conn.soTimeout = remainingMs.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+            }
             val b = input.read()
             if (b == -1) return if (out.size() == 0) null else out.toString(Charsets.UTF_8.name())
+            if (++totalHeaderBytes[0] > maxTotalHeaderBytes) {
+                throw ControllerException(431, "headers_too_large", "HTTP headers exceed $maxTotalHeaderBytes bytes")
+            }
             if (b == '\n'.code) {
                 val bytes = out.toByteArray()
                 val len = if (bytes.isNotEmpty() && bytes.last() == '\r'.code.toByte()) bytes.size - 1 else bytes.size
@@ -244,20 +551,17 @@ internal class ControllerHttpServer(
     private fun urlDecode(value: String): String =
         runCatching { URLDecoder.decode(value, "UTF-8") }.getOrDefault(value)
 
-    private fun route(request: HttpRequest): HttpResponse {
+    private fun pingResponse(): HttpResponse =
+        succeeded(
+            jsonOf(
+                "service" to "concord-surge-mcp",
+                "version" to CONTROLLER_VERSION,
+                "authRequired" to true,
+            ),
+        )
+
+    private fun routeAuthorized(request: HttpRequest): HttpResponse {
         val path = request.path
-        if (path == "/api/v1/ping" && request.method == "GET") {
-            return succeeded(
-                jsonOf(
-                    "service" to "concord-surge-mcp",
-                    "version" to CONTROLLER_VERSION,
-                    "authRequired" to true,
-                ),
-            )
-        }
-        if (!isAuthorized(request.header("authorization"), request.header("x-key"), token())) {
-            throw ControllerException(401, "unauthorized", "Invalid or missing controller token")
-        }
         if (path == "/mcp") return serveMcp(request)
 
         val matching = tools.filter { it.path == path }
@@ -360,11 +664,13 @@ internal class ControllerHttpServer(
         403 -> "Forbidden"
         404 -> "Not Found"
         405 -> "Method Not Allowed"
+        408 -> "Request Timeout"
         409 -> "Conflict"
         411 -> "Length Required"
         413 -> "Payload Too Large"
         431 -> "Request Header Fields Too Large"
         500 -> "Internal Server Error"
+        503 -> "Service Unavailable"
         504 -> "Gateway Timeout"
         else -> "Error"
     }

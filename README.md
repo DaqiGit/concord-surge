@@ -20,7 +20,7 @@ This project is licensed under the **GNU General Public License v3.0 or later (G
 - **Per-app proxy** — all apps, bypass selected, or only selected. The app itself always stays outside the VPN.
 - **Local proxy without VPN** — serves the profile's `mixed-port` / `port` / `socks-port` / `listeners`, shows the addresses in service and ports that failed to open.
 - **Providers** — list, update and health-check proxy and rule providers.
-- **Core log** — last 500 lines, recorded from the start of the core (debug lines only while the page is open); level filter, search, copy.
+- **Core log** — last 2000 lines, recorded from the start of the core (debug lines only while the page is open); level filter, search, copy.
 - **Recovery** — while the UI process lives, a VPN or local proxy that was running comes back after `:core` died; a second crash within 30 s is only reported.
 - **YAML editor** — full screen, with undo, a syntax check that points at the line, and a prompt before unsaved edits are dropped.
 - **Settings** — light, dark or system theme, IPv6, local proxy port, background limits, memory preset (32 / 64 / 128 MB), fake-ip / redir-host, history limits, clear history, reset traffic, always-on VPN.

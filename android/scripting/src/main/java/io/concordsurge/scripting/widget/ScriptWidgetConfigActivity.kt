@@ -2,6 +2,7 @@ package io.concordsurge.scripting.widget
 
 import android.app.Activity
 import android.appwidget.AppWidgetManager
+import android.content.ComponentName
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -69,6 +70,16 @@ class ScriptWidgetConfigActivity : ComponentActivity() {
         ) ?: AppWidgetManager.INVALID_APPWIDGET_ID
 
         if (appWidgetId == AppWidgetManager.INVALID_APPWIDGET_ID) {
+            finish()
+            return
+        }
+
+        // Verify that the supplied appWidgetId actually belongs to our ScriptWidgetProvider so
+        // third-party callers cannot launch this exported APPWIDGET_CONFIGURE activity with a
+        // forged widget ID.
+        val expectedProvider = ComponentName(this, ScriptWidgetProvider::class.java)
+        val actualProvider = AppWidgetManager.getInstance(this).getAppWidgetInfo(appWidgetId)?.provider
+        if (actualProvider != expectedProvider) {
             finish()
             return
         }

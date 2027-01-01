@@ -5,6 +5,7 @@ import io.concordsurge.core.jni.ConcordPlatformHost
 import io.concordsurge.core.jni.ConcordTransport
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -220,6 +221,212 @@ class JsonRpcClientTest {
         while (System.currentTimeMillis() < deadline) {
             if (predicate()) return
             delay(10L)
+        }
+    }
+
+    @Test
+    fun abandonedSubscribeCancelsLateReplyAndInFlightRegistrationWithoutApplyingSnapshot() = runBlocking {
+        val pendingReqIds = CopyOnWriteArrayList<Long>()
+        val transport = FakeTransport { fake, req ->
+            val id = req["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: return@FakeTransport
+            when (req["method"]?.jsonPrimitive?.content) {
+                "core.hello" -> fake.emit("""{"id":$id,"result":{"protocol":1}}""")
+                "connection.watch" -> pendingReqIds.add(id)
+            }
+        }
+        val client = JsonRpcClient(transport, dispatcher = Dispatchers.Default)
+        try {
+            client.openAndHello()
+
+            // Case 1: subscribe times out BEFORE server reply arrives; late reply must NOT apply snapshot and MUST send $/cancel.
+            val snapshotCalled = AtomicBoolean(false)
+            val err = runCatching {
+                client.subscribe(
+                    method = "connection.watch",
+                    onSnapshot = { snapshotCalled.set(true) },
+                    onEvents = { _, _ -> },
+                    timeoutMs = 50L,
+                )
+            }.exceptionOrNull()
+            assertTrue("Expected timeout RpcException, got $err", err is RpcException && err.kind == "timeout")
+            val timedOutId = pendingReqIds.removeAt(0)
+
+            // Server sends late reply after timeout!
+            transport.emit("""{"id":$timedOutId,"result":{"sub":99,"snapshot":{"connections":[{"id":1}]}}}""")
+            client.drainInbox()
+
+            assertTrue("Snapshot must NOT be applied after caller timed out", !snapshotCalled.get())
+            assertTrue(
+                "Late reply for abandoned subscribe must send \$/cancel(99)",
+                transport.sentFrames.any {
+                    it["method"]?.jsonPrimitive?.content == "$/cancel" &&
+                        it["params"]?.jsonObject?.get("sub")?.jsonPrimitive?.int == 99
+                },
+            )
+
+            // Case 2: caller cancels WHILE frame loop is executing onSnapshot -> must cancel stream 100 and never replenish credit.
+            val enteredSnapshot = java.util.concurrent.CountDownLatch(1)
+            val releaseSnapshot = java.util.concurrent.CountDownLatch(1)
+            val eventsOnAbandoned = CopyOnWriteArrayList<JsonElement>()
+            val job = kotlinx.coroutines.CoroutineScope(Dispatchers.Default).launch {
+                client.subscribe(
+                    method = "connection.watch",
+                    onSnapshot = {
+                        enteredSnapshot.countDown()
+                        releaseSnapshot.await(2, java.util.concurrent.TimeUnit.SECONDS)
+                    },
+                    onEvents = { events, _ -> eventsOnAbandoned.addAll(events) },
+                    timeoutMs = 5_000L,
+                )
+            }
+            waitUntil { pendingReqIds.isNotEmpty() }
+            val inflightId = pendingReqIds.removeAt(0)
+            transport.emit("""{"id":$inflightId,"result":{"sub":100,"snapshot":{"connections":[]}}}""")
+            assertTrue("Frame loop did not enter onSnapshot", enteredSnapshot.await(2, java.util.concurrent.TimeUnit.SECONDS))
+
+            // Cancel caller while frame loop is paused inside onSnapshot.
+            job.cancel()
+            job.join()
+            releaseSnapshot.countDown()
+
+            // Push an event on sub 100 after snapshot completes: must be ignored and no $/credit sent.
+            transport.emit("""{"method":"$/event","params":{"sub":100,"seq":1,"data":[{"opened":[{"id":5}]}]}}""")
+            client.drainInbox()
+
+            assertTrue(
+                "Stream abandoned mid-registration must send \$/cancel(100)",
+                transport.sentFrames.any {
+                    it["method"]?.jsonPrimitive?.content == "$/cancel" &&
+                        it["params"]?.jsonObject?.get("sub")?.jsonPrimitive?.int == 100
+                },
+            )
+            assertTrue("Abandoned stream must not deliver subsequent events", eventsOnAbandoned.isEmpty())
+            assertTrue(
+                "Abandoned stream must not replenish credit",
+                transport.sentFrames.none {
+                    it["method"]?.jsonPrimitive?.content == "$/credit" &&
+                        it["params"]?.jsonObject?.get("sub")?.jsonPrimitive?.int == 100
+                },
+            )
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun flushAndCancelStreamsDrainsMoreThanFourBackloggedBatchesUnderStrictCreditAndFlagsResyncUnclean() = runBlocking {
+        // Simulate a server enforcing strict credit accounting (initialCredit = 4, 6 unique backlogged batches!).
+        val creditLock = Any()
+        var remainingCredit = 0
+        val backlog = ArrayDeque<Int>((1..6).toList())
+        var activeSub = -1L
+
+        lateinit var transport: FakeTransport
+        fun flushIfAllowed() {
+            while (true) {
+                val seq = synchronized(creditLock) {
+                    if (remainingCredit <= 0 || backlog.isEmpty()) return
+                    remainingCredit--
+                    backlog.removeFirst()
+                }
+                transport.emit("""{"method":"$/event","params":{"sub":$activeSub,"seq":$seq,"data":[{"n":$seq}]}}""")
+            }
+        }
+
+        transport = FakeTransport { fake, req ->
+            val id = req["id"]?.jsonPrimitive?.content
+            when (req["method"]?.jsonPrimitive?.content) {
+                "core.hello" -> fake.emit("""{"id":$id,"result":{"protocol":1}}""")
+                "connection.watch" -> {
+                    activeSub = 11L
+                    synchronized(creditLock) { remainingCredit = 4 }
+                    fake.emit("""{"id":$id,"result":{"sub":11,"snapshot":{"connections":[]}}}""")
+                }
+                "dns.watch" -> {
+                    fake.emit("""{"id":$id,"result":{"sub":12,"snapshot":{}}}""")
+                }
+                "$/credit" -> {
+                    val sub = req["params"]?.jsonObject?.get("sub")?.jsonPrimitive?.int ?: return@FakeTransport
+                    val n = req["params"]?.jsonObject?.get("n")?.jsonPrimitive?.int ?: return@FakeTransport
+                    if (sub == 11) {
+                        synchronized(creditLock) { remainingCredit += n }
+                        flushIfAllowed()
+                    }
+                }
+            }
+        }
+        val client = JsonRpcClient(transport, dispatcher = Dispatchers.Default)
+        try {
+            client.openAndHello()
+            val delivered = CopyOnWriteArrayList<Int>()
+            val handle = client.subscribe(
+                method = "connection.watch",
+                initialCredit = 4,
+                onEvents = { events, _ ->
+                    events.forEach { delivered.add(it.jsonObject["n"]!!.jsonPrimitive.int) }
+                },
+            )
+
+            // Drain old stream: server only sends batches on $/credit(0) + subsequent $/credit(1) replenishments.
+            // With 6 backlogged batches and initialCredit=4, batches 5 & 6 REQUIRE credit replenishment during drain!
+            val res = client.flushAndCancelStreams(listOf(handle), graceMs = 120L)
+            assertEquals("All 6 backlogged batches must be delivered before cancel", listOf(1, 2, 3, 4, 5, 6), delivered.toList())
+            assertTrue("Clean drain after all 6 batches settle", res[handle]?.drainedCleanly == true)
+
+            // G1d: If an old stream already received $/resync before drain starts, drainedCleanly MUST be false!
+            val resyncedHandle = client.subscribe(
+                method = "dns.watch",
+                onEvents = { _, _ -> },
+            )
+            transport.emit("""{"method":"$/resync","params":{"sub":12}}""")
+            client.drainInbox()
+            val resyncedDrain = client.flushAndCancelStreams(listOf(resyncedHandle), graceMs = 20L)
+            assertTrue("Already-resynced old stream must report drainedCleanly=false", resyncedDrain[resyncedHandle]?.drainedCleanly == false)
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun flushAndCancelStreamsBoundsTotalWaitOnWedgedLoopAndCompletesOnClientClose() = runBlocking {
+        val enteredSlow = java.util.concurrent.CountDownLatch(1)
+        val releaseSlow = java.util.concurrent.CountDownLatch(1)
+        val transport = FakeTransport { fake, req ->
+            val id = req["id"]?.jsonPrimitive?.content ?: return@FakeTransport
+            when (req["method"]?.jsonPrimitive?.content) {
+                "core.hello" -> fake.emit("""{"id":$id,"result":{"protocol":1}}""")
+                "connection.watch" -> fake.emit("""{"id":$id,"result":{"sub":21,"snapshot":{"connections":[]}}}""")
+            }
+        }
+        val client = JsonRpcClient(transport, dispatcher = Dispatchers.Default)
+        try {
+            client.openAndHello()
+            val handle = client.subscribe(
+                method = "connection.watch",
+                onEvents = { _, _ ->
+                    enteredSlow.countDown()
+                    releaseSlow.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                },
+            )
+            // Wedge the frame loop in a slow event consumer and verify flushAndCancelStreams respects totalTimeoutMs!
+            transport.emit("""{"method":"$/event","params":{"sub":21,"seq":1,"data":[{"n":1}]}}""")
+            assertTrue(enteredSlow.await(2, java.util.concurrent.TimeUnit.SECONDS))
+
+            val res = client.flushAndCancelStreams(listOf(handle), graceMs = 10L, totalTimeoutMs = 80L)
+            assertTrue("Timed-out drain on wedged frame loop must report drainedCleanly=false", res[handle]?.drainedCleanly == false)
+            assertTrue("Forced local cleanup must mark handle inactive", !handle.isActive)
+
+            // Closing client while barriers are enqueued must never hang.
+            releaseSlow.countDown()
+            client.close()
+            val completed = kotlinx.coroutines.withTimeoutOrNull(500L) {
+                client.drainInbox()
+                true
+            } ?: false
+            assertTrue("drainInbox after close must return promptly", completed)
+        } finally {
+            releaseSlow.countDown()
+            client.close()
         }
     }
 }

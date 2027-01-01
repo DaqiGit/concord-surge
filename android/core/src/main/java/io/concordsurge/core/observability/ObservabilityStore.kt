@@ -32,6 +32,8 @@ class ObservabilityStore(
     private var maxDns: Int = CoreSettings.DEFAULT_HISTORY,
     private val maxExportRecords: Int = DEFAULT_MAX_EXPORT_RECORDS,
     val instanceId: String = UUID.randomUUID().toString(),
+    private val clockMs: () -> Long = System::currentTimeMillis,
+    private val monotonicMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
     private val rwLock = ReentrantReadWriteLock(true)
 
@@ -41,8 +43,28 @@ class ObservabilityStore(
     // Last timestamp (ms) we observed a traffic counter sample for each active connection.
     private val lastCounterSampleMs = HashMap<Long, Long>()
 
-    // Closed historical requests ordered oldest -> newest, capped at maxRequests.
-    private val closedHistory = ArrayDeque<RequestRecord>()
+    // Bounded dedup maps for subscription handoff overlap + post-handoff retention (covering
+    // delayed 1000 ms background batches). Keyed by (id -> beganMs/timeMs) so restarted IDs with
+    // different timestamps never collide; never expires by time while overlap is active, and
+    // expires uniformly via a single monotonic deadline starting when outermost overlap ends.
+    private var handoffOverlapDepth: Int = 0
+    private var handoffDedupExpiresAtMonoMs: Long = Long.MIN_VALUE
+    private var handoffClosedById: LinkedHashMap<Long, Long>? = null
+    private var handoffSeenDnsById: LinkedHashMap<Long, Long>? = null
+
+    private class ClosedNode(
+        var record: RequestRecord,
+        val foldKey: RejectDropFoldKey?,
+        var prev: ClosedNode? = null,
+        var next: ClosedNode? = null,
+    )
+
+    // Closed historical requests ordered oldest -> newest in an intrusive doubly-linked list,
+    // capped at maxRequests, paired with O(1) key -> latest REJECT-DROP node index.
+    private var closedHead: ClosedNode? = null
+    private var closedTail: ClosedNode? = null
+    private var closedCount: Int = 0
+    private val latestRejectDropByKey = HashMap<RejectDropFoldKey, ClosedNode>()
 
     // Bounded raw closed-connection ring buffer for incremental export (unfolded).
     // Empty and unused when exportEnabledFlag is false.
@@ -64,7 +86,7 @@ class ObservabilityStore(
     private val dnsHistory = ArrayDeque<DnsRecord>()
 
     // Unbounded session counters + 60s rolling storm detector per policy / host / app.
-    private val policyStats = PolicyStatsTracker()
+    private val policyStats = PolicyStatsTracker(clockMs)
 
     data class ExportConnectionRecord(
         val seq: Long,
@@ -115,13 +137,69 @@ class ObservabilityStore(
 
     fun activeRecords(): List<RequestRecord> = rwLock.read { active.values.toList() }
 
-    fun closedRecords(): List<RequestRecord> = rwLock.read { closedHistory.toList() }
+    fun closedRecords(): List<RequestRecord> = rwLock.read { copyClosedRecordsLocked() }
 
-    fun policyStatsSnapshot(includeDetails: Boolean = true): PolicyStatsSnapshot = rwLock.read {
-        policyStats.snapshot(active.values, includeDetails = includeDetails)
+    fun policyStatsSnapshot(includeDetails: Boolean = true): PolicyStatsSnapshot {
+        val activeSnapshot: ArrayList<RequestRecord>
+        val rawStats: PolicyStatsTracker.RawSnapshot
+        rwLock.read {
+            activeSnapshot = ArrayList(active.values)
+            rawStats = policyStats.captureSnapshotState(includeDetails = includeDetails)
+        }
+        return PolicyStatsTracker.materializeSnapshot(rawStats, activeSnapshot)
     }
 
     fun policyStatsSummary(): PolicyStatsSnapshot = policyStatsSnapshot(includeDetails = false)
+
+    internal fun compactIdlePolicyStats(nowSec: Long = clockMs() / 1000L) = rwLock.write {
+        policyStats.compactIdle(nowSec)
+    }
+
+    internal fun rejectDropIndexSize(): Int = rwLock.read { latestRejectDropByKey.size }
+
+    /** Activates or nests overlap deduplication while old and new watch streams coexist, preserving prior unexpired entries. */
+    internal fun beginWatchHandoffOverlap() = rwLock.write {
+        if (handoffOverlapDepth == 0) {
+            clearExpiredHandoffDedupLocked(monotonicMs())
+        }
+        handoffOverlapDepth++
+        // Do not expire entries by time while an overlap is in progress.
+        handoffDedupExpiresAtMonoMs = Long.MIN_VALUE
+        if (handoffClosedById == null) handoffClosedById = LinkedHashMap()
+        if (handoffSeenDnsById == null) handoffSeenDnsById = LinkedHashMap()
+    }
+
+    /**
+     * Ends an overlap level. When the outermost overlap ends, starts a single monotonic [retainMs]
+     * retention window from that moment so delayed background batches are still deduplicated.
+     */
+    internal fun endWatchHandoffOverlap(retainMs: Long = DEFAULT_HANDOFF_DEDUP_RETAIN_MS) = rwLock.write {
+        if (handoffOverlapDepth > 0) handoffOverlapDepth--
+        if (handoffOverlapDepth > 0) return@write
+        val hasEntries = (handoffClosedById?.isNotEmpty() == true) || (handoffSeenDnsById?.isNotEmpty() == true)
+        if (retainMs <= 0L || !hasEntries) {
+            handoffClosedById = null
+            handoffSeenDnsById = null
+            handoffDedupExpiresAtMonoMs = Long.MIN_VALUE
+        } else {
+            handoffDedupExpiresAtMonoMs = monotonicMs() + retainMs
+        }
+    }
+
+    /** Clears transient handoff overlap and retained dedup state immediately on RPC session reset. */
+    internal fun onWatchSessionReset() = rwLock.write {
+        handoffOverlapDepth = 0
+        handoffDedupExpiresAtMonoMs = Long.MIN_VALUE
+        handoffClosedById = null
+        handoffSeenDnsById = null
+    }
+
+    internal fun isWatchHandoffOverlapActive(): Boolean = rwLock.read { handoffOverlapDepth > 0 }
+
+    internal fun handoffDedupEntryCount(): Int = rwLock.write {
+        clearExpiredHandoffDedupLocked(monotonicMs())
+        (handoffClosedById?.size ?: 0) + (handoffSeenDnsById?.size ?: 0)
+    }
 
     fun resetPolicyStats(): Counts = rwLock.write {
         policyStats.reset()
@@ -150,12 +228,16 @@ class ObservabilityStore(
     fun recordExportStreamGap(droppedCount: Long, reason: String = "stream_dropped") {
         if (!exportEnabledFlag) return
         rwLock.write {
-            if (!exportEnabledFlag) return@write
-            val safeDropped = droppedCount.coerceAtLeast(1L)
-            exportStreamGaps.addLast(ExportStreamGap(afterSeq = exportSeq, droppedCount = safeDropped, reason = reason))
-            while (exportStreamGaps.size > MAX_EXPORT_STREAM_GAPS) {
-                exportStreamGaps.removeFirst()
-            }
+            recordExportStreamGapLocked(droppedCount, reason)
+        }
+    }
+
+    private fun recordExportStreamGapLocked(droppedCount: Long, reason: String) {
+        if (!exportEnabledFlag) return
+        val safeDropped = droppedCount.coerceAtLeast(1L)
+        exportStreamGaps.addLast(ExportStreamGap(afterSeq = exportSeq, droppedCount = safeDropped, reason = reason))
+        while (exportStreamGaps.size > MAX_EXPORT_STREAM_GAPS) {
+            exportStreamGaps.removeFirst()
         }
     }
 
@@ -254,42 +336,141 @@ class ObservabilityStore(
     }
 
     fun applyConnectionSnapshot(snapshot: JsonElement?): Counts = rwLock.write {
+        applyConnectionSnapshotLocked(snapshot, closeMissing = true).first
+    }
+
+    /**
+     * Applies a snapshot from a newly opened overlapping `connection.watch` subscription without
+     * prematurely closing connections whose final `closed` event may still be buffered on the
+     * outgoing subscription. Returns updated counts plus active IDs absent from the snapshot.
+     */
+    internal fun applyConnectionSnapshotHandoff(snapshot: JsonElement?): Pair<Counts, Set<Long>> = rwLock.write {
+        applyConnectionSnapshotLocked(snapshot, closeMissing = false)
+    }
+
+    /**
+     * Closes any active connections that were absent from the handoff snapshot and still did not
+     * receive a `closed` delta after the old subscription flushed and closed. Records an explicit
+     * export gap whenever synthetic closure is needed because true final counters/end time could
+     * not be confirmed from the old stream.
+     */
+    internal fun reconcileMissingAfterHandoff(candidateIds: Set<Long>): Counts {
+        if (candidateIds.isEmpty()) return counts()
+        return rwLock.write {
+            val now = clockMs()
+            var closedAny = false
+            for (id in candidateIds) {
+                val record = active[id] ?: continue
+                if (isClosedDuringOverlapLocked(id, record.beganMs)) continue
+                active.remove(id)
+                lastCounterSampleMs.remove(id)
+                recordClosedDuringOverlapLocked(id, record.beganMs)
+                val closedRecord = record.copy(active = false, end = record.end ?: ConnectionEndInfo(endedAt = now))
+                policyStats.recordClosed(closedRecord, alreadyOpened = true)
+                recordExportStreamGapLocked(1L, reason = "handoff_incomplete")
+                appendExportLocked(closedRecord)
+                appendClosedLocked(closedRecord)
+                closedAny = true
+            }
+            if (closedAny) {
+                evictClosedLocked()
+                changedLocked(requestsChanged = true, statsChanged = true)
+            } else {
+                countsLocked()
+            }
+        }
+    }
+
+    private fun applyConnectionSnapshotLocked(
+        snapshot: JsonElement?,
+        closeMissing: Boolean,
+    ): Pair<Counts, Set<Long>> {
         val previous = LinkedHashMap(active)
-        active.clear()
-        val now = System.currentTimeMillis()
+        val snapshotIds = HashSet<Long>()
+        if (closeMissing) {
+            active.clear()
+        }
+        val now = clockMs()
         val connections = (snapshot as? JsonObject)?.get("connections") as? JsonArray
         if (connections != null) {
             for (item in connections) {
                 val obj = item as? JsonObject ?: continue
                 val record = parseConnectionInfo(obj, isActive = true) ?: continue
+                if (isClosedDuringOverlapLocked(record.id, record.beganMs)) continue
+                snapshotIds.add(record.id)
                 val prev = previous[record.id]
-                active[record.id] = record
-                policyStats.recordOpened(record)
-                if (prev != null) {
-                    val deltaUp = (record.upload - prev.upload).coerceAtLeast(0L)
-                    val deltaDown = (record.download - prev.download).coerceAtLeast(0L)
+                if (prev != null && isSameConnection(prev, record)) {
+                    val mergedUp = maxOf(prev.upload, record.upload)
+                    val mergedDown = maxOf(prev.download, record.download)
+                    val mergedRecord = if (mergedUp != record.upload || mergedDown != record.download) {
+                        record.copy(upload = mergedUp, download = mergedDown)
+                    } else {
+                        record
+                    }
+                    active[record.id] = mergedRecord
+                    val deltaUp = (mergedUp - prev.upload).coerceAtLeast(0L)
+                    val deltaDown = (mergedDown - prev.download).coerceAtLeast(0L)
                     val prevAt = lastCounterSampleMs[record.id] ?: prev.beganMs.takeIf { it > 0L } ?: now
                     if (deltaUp > 0L || deltaDown > 0L) {
-                        policyStats.recordTrafficDelta(record, deltaUp, deltaDown, (now - prevAt).coerceAtLeast(1_000L), prevAt)
+                        policyStats.recordTrafficDelta(
+                            mergedRecord,
+                            deltaUp,
+                            deltaDown,
+                            (now - prevAt).coerceAtLeast(1_000L),
+                            prevAt,
+                        )
+                        lastCounterSampleMs[record.id] = now
+                    } else if (record.id !in lastCounterSampleMs) {
+                        lastCounterSampleMs[record.id] = prevAt
                     }
-                } else if (record.upload > 0L || record.download > 0L) {
+                } else {
+                    if (prev != null) {
+                        // Same numeric ID but different start time: close previous connection cleanly
+                        // without merging traffic into the new connection.
+                        lastCounterSampleMs.remove(prev.id)
+                        val closedPrev = prev.copy(active = false, end = prev.end ?: ConnectionEndInfo(endedAt = now))
+                        policyStats.recordClosed(closedPrev, alreadyOpened = true)
+                        appendExportLocked(closedPrev)
+                        appendClosedLocked(closedPrev)
+                    }
+                    active[record.id] = record
+                    policyStats.recordOpened(record)
                     val began = record.beganMs.takeIf { it > 0L } ?: now
-                    policyStats.recordTrafficDelta(record, record.upload, record.download, (now - began).coerceAtLeast(1_000L), began)
+                    if (record.upload > 0L || record.download > 0L) {
+                        policyStats.recordTrafficDelta(
+                            record,
+                            record.upload,
+                            record.download,
+                            (now - began).coerceAtLeast(1_000L),
+                            began,
+                        )
+                        lastCounterSampleMs[record.id] = now
+                    } else {
+                        lastCounterSampleMs[record.id] = began
+                    }
                 }
-                lastCounterSampleMs[record.id] = now
             }
         }
+        val missingIds = LinkedHashSet<Long>()
         // Connections that ended while nobody was subscribed belong in the history.
         for ((id, record) in previous) {
-            if (id in active) continue
-            lastCounterSampleMs.remove(id)
-            val closedRecord = record.copy(active = false, end = record.end ?: ConnectionEndInfo(endedAt = now))
-            policyStats.recordClosed(closedRecord)
-            appendExportLocked(closedRecord)
-            appendClosedLocked(closedRecord)
+            if (id in snapshotIds) continue
+            if (closeMissing) {
+                if (isClosedDuringOverlapLocked(id, record.beganMs)) continue
+                lastCounterSampleMs.remove(id)
+                recordClosedDuringOverlapLocked(id, record.beganMs)
+                val closedRecord = record.copy(active = false, end = record.end ?: ConnectionEndInfo(endedAt = now))
+                policyStats.recordClosed(closedRecord, alreadyOpened = true)
+                appendExportLocked(closedRecord)
+                appendClosedLocked(closedRecord)
+            } else if (id in active) {
+                missingIds.add(id)
+            }
         }
-        evictClosedLocked()
-        changedLocked(requestsChanged = true, statsChanged = true)
+        if (closeMissing) {
+            evictClosedLocked()
+        }
+        return changedLocked(requestsChanged = true, statsChanged = true) to missingIds
     }
 
     /**
@@ -300,7 +481,7 @@ class ObservabilityStore(
      * 4. `closed` (moves entry from active table into bounded history ring buffer)
      */
     fun applyConnectionDelta(deltaObj: JsonObject): Counts = rwLock.write {
-        val now = System.currentTimeMillis()
+        val now = clockMs()
         val result = applyConnectionDeltaLocked(deltaObj, now)
         if (result.anyClosed) {
             evictClosedLocked()
@@ -320,7 +501,7 @@ class ObservabilityStore(
     fun applyConnectionDeltas(events: List<JsonElement>): Counts {
         if (events.isEmpty()) return counts()
         return rwLock.write {
-            val now = System.currentTimeMillis()
+            val now = clockMs()
             var mutated = false
             var anyClosed = false
             var reusableEnded: HashMap<Long, ConnectionEndInfo>? = null
@@ -363,14 +544,45 @@ class ObservabilityStore(
             for (elem in opened) {
                 val obj = elem as? JsonObject ?: continue
                 val rec = parseConnectionInfo(obj, isActive = true) ?: continue
-                active[rec.id] = rec
-                lastCounterSampleMs[rec.id] = rec.beganMs.takeIf { it > 0L } ?: now
-                policyStats.recordOpened(rec)
-                if (rec.upload > 0L || rec.download > 0L) {
+                if (isClosedDuringOverlapLocked(rec.id, rec.beganMs)) continue
+                val prev = active[rec.id]
+                if (prev != null && isSameConnection(prev, rec)) {
+                    val mergedUp = maxOf(prev.upload, rec.upload)
+                    val mergedDown = maxOf(prev.download, rec.download)
+                    val merged = if (mergedUp != rec.upload || mergedDown != rec.download) {
+                        rec.copy(upload = mergedUp, download = mergedDown)
+                    } else {
+                        rec
+                    }
+                    active[rec.id] = merged
+                    val deltaUp = (mergedUp - prev.upload).coerceAtLeast(0L)
+                    val deltaDown = (mergedDown - prev.download).coerceAtLeast(0L)
+                    val prevAt = lastCounterSampleMs[rec.id] ?: prev.beganMs.takeIf { it > 0L } ?: now
+                    if (deltaUp > 0L || deltaDown > 0L) {
+                        policyStats.recordTrafficDelta(merged, deltaUp, deltaDown, (now - prevAt).coerceAtLeast(1_000L), prevAt)
+                        lastCounterSampleMs[rec.id] = now
+                    } else if (rec.id !in lastCounterSampleMs) {
+                        lastCounterSampleMs[rec.id] = prevAt
+                    }
+                } else {
+                    if (prev != null) {
+                        // Same numeric ID with different start time: finalize old connection instead of merging.
+                        lastCounterSampleMs.remove(prev.id)
+                        val closedPrev = prev.copy(active = false, end = prev.end ?: ConnectionEndInfo(endedAt = now))
+                        policyStats.recordClosed(closedPrev, alreadyOpened = true)
+                        appendExportLocked(closedPrev)
+                        appendClosedLocked(closedPrev)
+                        anyClosed = true
+                    }
+                    active[rec.id] = rec
                     val began = rec.beganMs.takeIf { it > 0L } ?: now
-                    val elapsed = (now - began).coerceAtLeast(1_000L)
-                    policyStats.recordTrafficDelta(rec, rec.upload, rec.download, elapsed, began)
-                    lastCounterSampleMs[rec.id] = now
+                    lastCounterSampleMs[rec.id] = began
+                    policyStats.recordOpened(rec)
+                    if (rec.upload > 0L || rec.download > 0L) {
+                        val elapsed = (now - began).coerceAtLeast(1_000L)
+                        policyStats.recordTrafficDelta(rec, rec.upload, rec.download, elapsed, began)
+                        lastCounterSampleMs[rec.id] = now
+                    }
                 }
                 mutated = true
             }
@@ -384,12 +596,14 @@ class ObservabilityStore(
                 val up = obj.long("upload") ?: 0L
                 val down = obj.long("download") ?: 0L
                 val existing = active[id] ?: continue
-                if (up == existing.upload && down == existing.download) continue
-                val deltaUp = (up - existing.upload).coerceAtLeast(0L)
-                val deltaDown = (down - existing.download).coerceAtLeast(0L)
+                val newUp = maxOf(existing.upload, up)
+                val newDown = maxOf(existing.download, down)
+                if (newUp == existing.upload && newDown == existing.download) continue
+                val deltaUp = (newUp - existing.upload).coerceAtLeast(0L)
+                val deltaDown = (newDown - existing.download).coerceAtLeast(0L)
                 val prevAt = lastCounterSampleMs[id] ?: existing.beganMs.takeIf { it > 0L } ?: now
                 val elapsedMs = (now - prevAt).coerceAtLeast(1_000L)
-                val updated = existing.copy(upload = up, download = down)
+                val updated = existing.copy(upload = newUp, download = newDown)
                 active[id] = updated
                 if (deltaUp > 0L || deltaDown > 0L) {
                     policyStats.recordTrafficDelta(updated, deltaUp, deltaDown, elapsedMs, prevAt)
@@ -427,13 +641,14 @@ class ObservabilityStore(
                 val id = elem.jsonPrimitive.longOrNull ?: continue
                 val rec = active.remove(id) ?: continue
                 lastCounterSampleMs.remove(id)
+                recordClosedDuringOverlapLocked(id, rec.beganMs)
                 val endInfo = endedById?.get(id) ?: rec.end ?: ConnectionEndInfo(
                     reason = if (rec.failure != null) "failed" else "finished",
                     endedAt = now,
                 )
                 val finalSynCount = endedSynCountById?.get(id) ?: rec.synCount
                 val closedRecord = rec.copy(active = false, end = endInfo, synCount = finalSynCount)
-                policyStats.recordClosed(closedRecord)
+                policyStats.recordClosed(closedRecord, alreadyOpened = true)
                 appendExportLocked(closedRecord)
                 appendClosedLocked(closedRecord)
                 mutated = true
@@ -449,6 +664,7 @@ class ObservabilityStore(
         for (elem in entries) {
             val obj = elem as? JsonObject ?: continue
             val rec = parseDnsEntry(obj) ?: continue
+            if (rec.id > 0L && !acceptDnsDuringHandoffLocked(rec.id, rec.timeMs)) continue
             dnsHistory.addLast(rec)
             policyStats.recordDns(rec)
             added++
@@ -465,13 +681,7 @@ class ObservabilityStore(
         val resolvedId = resolveMergedIdLocked(id)
         var target: RequestRecord? = active[resolvedId]
         if (target == null) {
-            for (i in closedHistory.indices.reversed()) {
-                val rec = closedHistory[i]
-                if (rec.id == resolvedId) {
-                    target = rec
-                    break
-                }
-            }
+            target = findClosedByIdReversedLocked(resolvedId)
         }
         val found = target ?: return@read null
         if (!found.isRejectDrop) return@read found
@@ -483,10 +693,12 @@ class ObservabilityStore(
                 peers.add(rec)
             }
         }
-        for (rec in closedHistory) {
-            if (rec.isRejectDrop && rejectDropFoldKey(rec) == key) {
-                peers.add(rec)
+        var node = closedHead
+        while (node != null) {
+            if (node.foldKey == key) {
+                peers.add(node.record)
             }
+            node = node.next
         }
         if (peers.size <= 1) return@read found
         peers.sortByDescending { it.id }
@@ -555,7 +767,7 @@ class ObservabilityStore(
         val closedSnapshot: ArrayList<RequestRecord>?
         rwLock.read {
             activeSnapshot = ArrayList(active.values)
-            closedSnapshot = if (filterMode == RequestFilterMode.ACTIVE) null else ArrayList(closedHistory)
+            closedSnapshot = if (filterMode == RequestFilterMode.ACTIVE) null else copyClosedRecordsLocked()
         }
 
         val needle = query.trim().lowercase()
@@ -650,7 +862,10 @@ class ObservabilityStore(
     }
 
     fun clearHistory(): Counts = rwLock.write {
-        closedHistory.clear()
+        closedHead = null
+        closedTail = null
+        closedCount = 0
+        latestRejectDropByKey.clear()
         mergedIntoId.clear()
         mergedAliasesByTarget.clear()
         dnsHistory.clear()
@@ -793,27 +1008,148 @@ class ObservabilityStore(
         }
     }
 
+    private fun isSameConnection(a: RequestRecord, b: RequestRecord): Boolean =
+        a.id == b.id && a.beganMs == b.beganMs
+
+    private fun clearExpiredHandoffDedupLocked(nowMono: Long) {
+        if (handoffOverlapDepth == 0 &&
+            handoffDedupExpiresAtMonoMs != Long.MIN_VALUE &&
+            nowMono >= handoffDedupExpiresAtMonoMs
+        ) {
+            handoffClosedById = null
+            handoffSeenDnsById = null
+            handoffDedupExpiresAtMonoMs = Long.MIN_VALUE
+        }
+    }
+
+    private fun isClosedDuringOverlapLocked(id: Long, beganMs: Long): Boolean {
+        if (handoffClosedById == null) return false
+        clearExpiredHandoffDedupLocked(monotonicMs())
+        val recordedBegan = handoffClosedById?.get(id) ?: return false
+        return recordedBegan == beganMs
+    }
+
+    private fun recordClosedDuringOverlapLocked(id: Long, beganMs: Long) {
+        if (handoffOverlapDepth <= 0) return
+        val map = handoffClosedById ?: LinkedHashMap<Long, Long>().also { handoffClosedById = it }
+        map.remove(id)
+        map[id] = beganMs
+        while (map.size > MAX_HANDOFF_CLOSED_DEDUP_ENTRIES) {
+            val it = map.entries.iterator()
+            if (it.hasNext()) {
+                it.next()
+                it.remove()
+            } else {
+                break
+            }
+        }
+    }
+
+    private fun acceptDnsDuringHandoffLocked(id: Long, timeMs: Long): Boolean {
+        if (handoffOverlapDepth <= 0 && handoffSeenDnsById == null) return true
+        clearExpiredHandoffDedupLocked(monotonicMs())
+        val map = handoffSeenDnsById
+        if (map != null) {
+            val existing = map[id]
+            if (existing != null && existing == timeMs) {
+                return false
+            }
+        }
+        if (handoffOverlapDepth > 0) {
+            val target = map ?: LinkedHashMap<Long, Long>().also { handoffSeenDnsById = it }
+            target.remove(id)
+            target[id] = timeMs
+            while (target.size > MAX_HANDOFF_DNS_DEDUP_ENTRIES) {
+                val it = target.entries.iterator()
+                if (it.hasNext()) {
+                    it.next()
+                    it.remove()
+                } else {
+                    break
+                }
+            }
+        }
+        return true
+    }
+
+    private fun appendClosedNodeLocked(record: RequestRecord, foldKey: RejectDropFoldKey?): ClosedNode {
+        val node = ClosedNode(record = record, foldKey = foldKey, prev = closedTail, next = null)
+        val tail = closedTail
+        if (tail == null) {
+            closedHead = node
+        } else {
+            tail.next = node
+        }
+        closedTail = node
+        closedCount++
+        return node
+    }
+
+    private fun moveClosedNodeToTailLocked(node: ClosedNode) {
+        if (node === closedTail) return
+        val p = node.prev
+        val n = node.next
+        if (p != null) p.next = n else closedHead = n
+        if (n != null) n.prev = p
+        val tail = closedTail
+        node.prev = tail
+        node.next = null
+        if (tail != null) tail.next = node else closedHead = node
+        closedTail = node
+    }
+
+    private fun removeFirstClosedNodeLocked(): ClosedNode? {
+        val head = closedHead ?: return null
+        val next = head.next
+        closedHead = next
+        if (next != null) {
+            next.prev = null
+        } else {
+            closedTail = null
+        }
+        head.prev = null
+        head.next = null
+        closedCount--
+        return head
+    }
+
+    private fun copyClosedRecordsLocked(): ArrayList<RequestRecord> {
+        val list = ArrayList<RequestRecord>(closedCount)
+        var node = closedHead
+        while (node != null) {
+            list.add(node.record)
+            node = node.next
+        }
+        return list
+    }
+
+    private fun findClosedByIdReversedLocked(id: Long): RequestRecord? {
+        var node = closedTail
+        while (node != null) {
+            if (node.record.id == id) return node.record
+            node = node.prev
+        }
+        return null
+    }
+
     private fun appendClosedLocked(closedRecord: RequestRecord) {
         if (!closedRecord.isRejectDrop) {
-            closedHistory.addLast(closedRecord)
+            appendClosedNodeLocked(closedRecord, foldKey = null)
             return
         }
         val key = rejectDropFoldKey(closedRecord)
-        for (i in closedHistory.lastIndex downTo 0) {
-            val existing = closedHistory[i]
-            if (!existing.isRejectDrop) continue
-            if (rejectDropFoldKey(existing) != key) continue
-            if (withinFoldWindow(existing, closedRecord)) {
-                val merged = mergeRejectDropRecords(existing, closedRecord)
-                val loserId = if (merged.id == existing.id) closedRecord.id else existing.id
-                closedHistory.removeAt(i)
-                closedHistory.addLast(merged)
-                recordMergedAliasLocked(fromId = loserId, toId = merged.id)
-                return
-            }
-            break
+        val existingNode = latestRejectDropByKey[key]
+        if (existingNode != null && withinFoldWindow(existingNode.record, closedRecord)) {
+            val existing = existingNode.record
+            val merged = mergeRejectDropRecords(existing, closedRecord)
+            val loserId = if (merged.id == existing.id) closedRecord.id else existing.id
+            existingNode.record = merged
+            moveClosedNodeToTailLocked(existingNode)
+            recordMergedAliasLocked(fromId = loserId, toId = merged.id)
+            return
         }
-        closedHistory.addLast(closedRecord)
+        val node = appendClosedNodeLocked(closedRecord, foldKey = key)
+        latestRejectDropByKey[key] = node
     }
 
     private fun foldRejectDropDescending(sortedDesc: List<RequestRecord>): ArrayList<RequestRecord> {
@@ -857,9 +1193,13 @@ class ObservabilityStore(
         }
         val effectiveActiveSlots = nonDroppingActive + (activeDroppingKeys?.size ?: 0)
         val allowedClosed = (maxRequests - effectiveActiveSlots).coerceAtLeast(0)
-        while (closedHistory.size > allowedClosed) {
-            val evicted = closedHistory.removeFirst()
-            clearMergedAliasesForLocked(evicted.id)
+        while (closedCount > allowedClosed) {
+            val evicted = removeFirstClosedNodeLocked() ?: break
+            clearMergedAliasesForLocked(evicted.record.id)
+            val key = evicted.foldKey
+            if (key != null && latestRejectDropByKey[key] === evicted) {
+                latestRejectDropByKey.remove(key)
+            }
         }
     }
 
@@ -877,7 +1217,7 @@ class ObservabilityStore(
 
     private fun countsLocked(): Counts = Counts(
         activeConnections = active.size,
-        recentRequests = active.size + closedHistory.size,
+        recentRequests = active.size + closedCount,
         recentDns = dnsHistory.size,
         revision = revision,
         requestsRevision = requestsRevision,
@@ -982,6 +1322,9 @@ class ObservabilityStore(
         const val DEFAULT_MAX_EXPORT_RECORDS: Int = 4096
         const val DEFAULT_EXPORT_LIMIT: Int = 200
         const val MAX_EXPORT_LIMIT: Int = 1000
+        internal const val DEFAULT_HANDOFF_DEDUP_RETAIN_MS: Long = 5_000L
+        private const val MAX_HANDOFF_CLOSED_DEDUP_ENTRIES: Int = 4_096
+        private const val MAX_HANDOFF_DNS_DEDUP_ENTRIES: Int = 2_048
         private const val MAX_EXPORT_STREAM_GAPS: Int = 64
         private const val MAX_ALIAS_RESOLVE_HOPS: Int = 16
         private const val MAX_ALIASES_PER_BUCKET: Int = 512
