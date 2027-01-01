@@ -2029,24 +2029,6 @@ object CoreRuntime {
                     requireSettingsStore().update { it.copy(quicBlockMode = previous) }
                     throw t
                 }
-                if (mode != QuicBlockMode.OFF) {
-                    QuicBlockCleanup.closeMatchingConnections(
-                        mode = mode,
-                        activeRecords = { observability.activeRecords() },
-                        closeBatch = { batch ->
-                            client.call(
-                                "connection.close",
-                                buildJsonObject {
-                                    put("ids", buildJsonArray { batch.forEach { add(JsonPrimitive(it)) } })
-                                },
-                                READ_RPC_TIMEOUT_MS,
-                            )
-                        },
-                        onWarning = { err ->
-                            Log.w(TAG, "close active QUIC connections failed: ${err.javaClass.simpleName}")
-                        },
-                    )
-                }
             }
         }
         OperationResult(

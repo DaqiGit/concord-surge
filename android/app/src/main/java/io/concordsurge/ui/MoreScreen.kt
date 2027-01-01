@@ -395,7 +395,7 @@ fun MoreScreen(
                         verticalArrangement = Arrangement.spacedBy(SurgeSpacing.lg),
                     ) {
                         SurgeInsetGroup(
-                            footer = "实时生效，不修改原始配置。被拦截的 UDP 443 会回发 ICMP 端口不可达，使浏览器与客户端快速降级到 TCP；" +
+                            footer = "实时生效，不修改原始配置。对支持的 TUN 流量尝试返回 ICMP 端口不可达，帮助浏览器与客户端更快降级到 TCP；" +
                                 "不会影响节点自身的底层 UDP 隧道（如 Hysteria2、TUIC、WireGuard）或内核自身流量。",
                         ) {
                             QuicBlockMode.entries.forEachIndexed { index, mode ->

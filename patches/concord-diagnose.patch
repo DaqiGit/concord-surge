@@ -1263,7 +1263,7 @@ index cfa90f81..906455ae 100644
              closed: AtomicBool::new(false),
          }
 diff --git a/crates/common/src/flow.rs b/crates/common/src/flow.rs
-index 5a04c21e..947e6f39 100644
+index 5a04c21e..b0174cc2 100644
 --- a/crates/common/src/flow.rs
 +++ b/crates/common/src/flow.rs
 @@ -11,7 +11,22 @@ use crate::meta::{FlowMeta, UdpFlow};
@@ -1289,14 +1289,15 @@ index 5a04c21e..947e6f39 100644
      fn handle_tcp(&self, meta: FlowMeta, stream: BoxStream);
  
      /// [`handle_tcp`](Self::handle_tcp) for a flow that serves one request: it is routed and
-@@ -132,6 +147,12 @@ pub trait UdpReply: Send + Sync + 'static {
+@@ -132,6 +147,13 @@ pub trait UdpReply: Send + Sync + 'static {
      fn adopt(&self, source: Arc<dyn ReplySource>) -> Result<(), Arc<dyn ReplySource>> {
          Err(source)
      }
 +
 +    /// Sends an ICMP Port Unreachable error back to the local client for datagrams aimed at
-+    /// `from` when the inbound transport supports it (TUN). Other inbounds ignore it.
-+    fn refuse_port_unreachable(&self, _from: &Address) -> bool {
++    /// `from` (with original UDP payload length `payload_len`) when the inbound transport
++    /// supports it (TUN). Other inbounds ignore it.
++    fn refuse_port_unreachable(&self, _from: &Address, _payload_len: usize) -> bool {
 +        false
 +    }
  }
@@ -3641,7 +3642,7 @@ index 238f8d1e..d9ba7e5b 100644
      let own =
          json!({"enable": true, "hostname": ["example.test"], "skip-server-cert-verify": true});
 diff --git a/crates/netstack/src/icmp.rs b/crates/netstack/src/icmp.rs
-index aa96610c..88e1c05a 100644
+index aa96610c..14edd5f2 100644
 --- a/crates/netstack/src/icmp.rs
 +++ b/crates/netstack/src/icmp.rs
 @@ -2,15 +2,17 @@ use std::io;
@@ -3664,7 +3665,7 @@ index aa96610c..88e1c05a 100644
  const V6_PACKET_TOO_BIG: u8 = 2;
  const V6_TIME_EXCEEDED: u8 = 3;
  const V6_PARAMETER_PROBLEM: u8 = 4;
-@@ -176,3 +178,52 @@ pub fn build_packet_too_big(out: &mut [u8], original: &[u8], mtu: usize) -> Opti
+@@ -176,3 +178,61 @@ pub fn build_packet_too_big(out: &mut [u8], original: &[u8], mtu: usize) -> Opti
      emit_ip(out, src, dst, proto, len)?;
      Some(total)
  }
@@ -3677,20 +3678,29 @@ index aa96610c..88e1c05a 100644
 +    out: &mut [u8],
 +    local: SocketAddr,
 +    remote: SocketAddr,
++    payload_len: usize,
 +) -> Option<usize> {
 +    if local.is_ipv4() != remote.is_ipv4() {
 +        return None;
 +    }
-+    let (proto, ip_len, icmp_type, icmp_code) = if local.is_ipv4() {
-+        (PROTO_ICMP, IPV4_HEADER, V4_UNREACHABLE, V4_PORT_UNREACHABLE)
++    let (proto, ip_len, icmp_type, icmp_code, max_l4_len) = if local.is_ipv4() {
++        (
++            PROTO_ICMP,
++            IPV4_HEADER,
++            V4_UNREACHABLE,
++            V4_PORT_UNREACHABLE,
++            usize::from(u16::MAX) - IPV4_HEADER,
++        )
 +    } else {
 +        (
 +            PROTO_ICMPV6,
 +            IPV6_HEADER,
 +            V6_UNREACHABLE,
 +            V6_PORT_UNREACHABLE,
++            usize::from(u16::MAX),
 +        )
 +    };
++    let quoted_l4_len = UDP_HEADER.saturating_add(payload_len).min(max_l4_len);
 +    let quote_len = ip_len + UDP_HEADER;
 +    let icmp_len = ERROR_HEADER + quote_len;
 +    let total = ip_len + icmp_len;
@@ -3700,11 +3710,11 @@ index aa96610c..88e1c05a 100644
 +    *icmp.get_mut(1)? = icmp_code;
 +
 +    let quote = icmp.get_mut(ERROR_HEADER..)?;
-+    emit_ip(quote, local.ip(), remote.ip(), PROTO_UDP, UDP_HEADER)?;
++    emit_ip(quote, local.ip(), remote.ip(), PROTO_UDP, quoted_l4_len)?;
 +    let udp = quote.get_mut(ip_len..quote_len)?;
 +    put16(udp, 0, local.port())?;
 +    put16(udp, 2, remote.port())?;
-+    put16(udp, 4, UDP_HEADER as u16)?;
++    put16(udp, 4, quoted_l4_len as u16)?;
 +    put16(udp, 6, 0)?;
 +
 +    let pseudo = if local.is_ipv4() {
@@ -3718,7 +3728,7 @@ index aa96610c..88e1c05a 100644
 +    Some(total)
 +}
 diff --git a/crates/netstack/src/tests/icmp.rs b/crates/netstack/src/tests/icmp.rs
-index 7328973e..12e183ed 100644
+index 7328973e..86af1ec6 100644
 --- a/crates/netstack/src/tests/icmp.rs
 +++ b/crates/netstack/src/tests/icmp.rs
 @@ -1,7 +1,7 @@
@@ -3730,7 +3740,7 @@ index 7328973e..12e183ed 100644
  use crate::wire::{DropReason, L4Kind};
  
  const PATH_MTU: usize = 1280;
-@@ -833,3 +833,53 @@ async fn a_closed_window_that_acks_everything_in_flight_ends_the_persist_probes(
+@@ -833,3 +833,57 @@ async fn a_closed_window_that_acks_everything_in_flight_ends_the_persist_probes(
          probes.len()
      );
  }
@@ -3743,7 +3753,7 @@ index 7328973e..12e183ed 100644
 +    let local_v4: SocketAddr = "172.19.0.1:54321".parse().unwrap();
 +    let remote_v4: SocketAddr = "198.18.0.5:443".parse().unwrap();
 +    let mut buf = [0u8; 128];
-+    let len = build_udp_port_unreachable(&mut buf, local_v4, remote_v4).unwrap();
++    let len = build_udp_port_unreachable(&mut buf, local_v4, remote_v4, 1200).unwrap();
 +    assert_eq!(len, IPV4_HEADER + 8 + IPV4_HEADER + 8);
 +    let Ok(Parsed::Packet(view)) = parse_packet(&buf[..len]) else {
 +        panic!("expected valid IPv4 ICMP packet");
@@ -3756,13 +3766,15 @@ index 7328973e..12e183ed 100644
 +    assert_eq!(fold(sum_bytes(0, view.l4)), 0xffff);
 +    let inner_v4 = &view.l4[8..];
 +    assert_eq!(inner_v4[9], PROTO_UDP);
++    assert_eq!(u16::from_be_bytes([inner_v4[2], inner_v4[3]]), 20 + 8 + 1200);
 +    assert_eq!(u16::from_be_bytes([inner_v4[20], inner_v4[21]]), 54321);
 +    assert_eq!(u16::from_be_bytes([inner_v4[22], inner_v4[23]]), 443);
++    assert_eq!(u16::from_be_bytes([inner_v4[24], inner_v4[25]]), 8 + 1200);
 +
 +    // IPv6 Type 1 Code 4
 +    let local_v6: SocketAddr = "[fdfe:dcba:9876::1]:54322".parse().unwrap();
 +    let remote_v6: SocketAddr = "[2001:4860:4860::8888]:443".parse().unwrap();
-+    let len = build_udp_port_unreachable(&mut buf, local_v6, remote_v6).unwrap();
++    let len = build_udp_port_unreachable(&mut buf, local_v6, remote_v6, 1232).unwrap();
 +    assert_eq!(len, IPV6_HEADER + 8 + IPV6_HEADER + 8);
 +    let Ok(Parsed::Packet(view)) = parse_packet(&buf[..len]) else {
 +        panic!("expected valid IPv6 ICMPv6 packet");
@@ -3776,13 +3788,15 @@ index 7328973e..12e183ed 100644
 +    assert_eq!(fold(sum_bytes(pseudo, view.l4)), 0xffff);
 +    let inner_v6 = &view.l4[8..];
 +    assert_eq!(inner_v6[6], PROTO_UDP);
++    assert_eq!(u16::from_be_bytes([inner_v6[4], inner_v6[5]]), 8 + 1232);
 +    assert_eq!(u16::from_be_bytes([inner_v6[40], inner_v6[41]]), 54322);
 +    assert_eq!(u16::from_be_bytes([inner_v6[42], inner_v6[43]]), 443);
++    assert_eq!(u16::from_be_bytes([inner_v6[44], inner_v6[45]]), 8 + 1232);
 +
 +    // Family mismatch and undersized buffer return None.
-+    assert!(build_udp_port_unreachable(&mut buf, local_v4, remote_v6).is_none());
++    assert!(build_udp_port_unreachable(&mut buf, local_v4, remote_v6, 1200).is_none());
 +    let mut small = [0u8; 32];
-+    assert!(build_udp_port_unreachable(&mut small, local_v4, remote_v4).is_none());
++    assert!(build_udp_port_unreachable(&mut small, local_v4, remote_v4, 1200).is_none());
 +}
 diff --git a/crates/proto/src/registry.rs b/crates/proto/src/registry.rs
 index 235a4f9c..cdb5b40e 100644
@@ -4907,23 +4921,27 @@ index f40f91eb..f4cc33dd 100644
      #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
      async fn handler_dispatch_retains_the_callers_runtime() {
 diff --git a/crates/tun/src/stack/udp.rs b/crates/tun/src/stack/udp.rs
-index b0b8453a..ec535b38 100644
+index b0b8453a..c51fc373 100644
 --- a/crates/tun/src/stack/udp.rs
 +++ b/crates/tun/src/stack/udp.rs
-@@ -84,6 +84,27 @@ impl UdpReply for UdpReplyHandle {
+@@ -84,6 +84,31 @@ impl UdpReply for UdpReplyHandle {
              None => Err(source),
          }
      }
 +
-+    fn refuse_port_unreachable(&self, from: &Address) -> bool {
++    fn refuse_port_unreachable(&self, from: &Address, payload_len: usize) -> bool {
 +        let Address::Socket(remote) = *from else {
 +            return false;
 +        };
 +        let Some(mut slot) = self.pool.take_free() else {
 +            return false;
 +        };
-+        match concord_netstack::icmp::build_udp_port_unreachable(&mut slot.buf, self.local, remote)
-+        {
++        match concord_netstack::icmp::build_udp_port_unreachable(
++            &mut slot.buf,
++            self.local,
++            remote,
++            payload_len,
++        ) {
 +            Some(len) if len <= self.mtu => {
 +                slot.len = len;
 +                self.pool.push_filled(slot);
@@ -4938,7 +4956,7 @@ index b0b8453a..ec535b38 100644
  }
  
  fn write_reply(
-@@ -458,4 +479,43 @@ mod tests {
+@@ -458,4 +483,43 @@ mod tests {
          assert_eq!(table.recency.len(), 4);
          assert!(Arc::ptr_eq(&reinserted, table.reply_for(reused)));
      }
@@ -4950,7 +4968,7 @@ index b0b8453a..ec535b38 100644
 +        let local_v4: SocketAddr = "10.0.0.2:41000".parse().unwrap();
 +        let remote_v4: SocketAddr = "198.18.0.8:443".parse().unwrap();
 +        let reply_v4 = Arc::clone(table.reply_for(local_v4));
-+        assert!(reply_v4.refuse_port_unreachable(&Address::Socket(remote_v4)));
++        assert!(reply_v4.refuse_port_unreachable(&Address::Socket(remote_v4), 1200));
 +        let slot = pool.pop_filled().expect("expected ICMPv4 packet");
 +        let Ok(Parsed::Packet(view)) = parse_packet(slot.packet()) else {
 +            panic!("invalid ICMPv4 packet");
@@ -4964,7 +4982,7 @@ index b0b8453a..ec535b38 100644
 +        let local_v6: SocketAddr = "[fdfe:dcba:9876::2]:41001".parse().unwrap();
 +        let remote_v6: SocketAddr = "[2001:4860:4860::8844]:443".parse().unwrap();
 +        let reply_v6 = Arc::clone(table.reply_for(local_v6));
-+        assert!(reply_v6.refuse_port_unreachable(&Address::Socket(remote_v6)));
++        assert!(reply_v6.refuse_port_unreachable(&Address::Socket(remote_v6), 1232));
 +        let slot = pool.pop_filled().expect("expected ICMPv6 packet");
 +        let Ok(Parsed::Packet(view)) = parse_packet(slot.packet()) else {
 +            panic!("invalid ICMPv6 packet");
@@ -4976,8 +4994,8 @@ index b0b8453a..ec535b38 100644
 +        pool.release(slot);
 +
 +        // Domain target or family mismatch does not queue a packet or leak free slots.
-+        assert!(!reply_v4.refuse_port_unreachable(&Address::new("example.com", 443)));
-+        assert!(!reply_v4.refuse_port_unreachable(&Address::Socket(remote_v6)));
++        assert!(!reply_v4.refuse_port_unreachable(&Address::new("example.com", 443), 1200));
++        assert!(!reply_v4.refuse_port_unreachable(&Address::Socket(remote_v6), 1200));
 +        assert!(pool.pop_filled().is_none());
 +        assert_eq!(pool.free_count(), 4);
 +    }
@@ -6209,7 +6227,7 @@ index 00000000..343c2b23
 +    }
 +}
 diff --git a/crates/tunnel/src/runtime.rs b/crates/tunnel/src/runtime.rs
-index 6f0eca8b..f6448a89 100644
+index 6f0eca8b..361eb5a2 100644
 --- a/crates/tunnel/src/runtime.rs
 +++ b/crates/tunnel/src/runtime.rs
 @@ -2,7 +2,7 @@ use std::collections::HashMap;
@@ -6217,7 +6235,7 @@ index 6f0eca8b..f6448a89 100644
  use std::num::NonZeroUsize;
  use std::pin::pin;
 -use std::sync::atomic::{AtomicU8, Ordering};
-+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
  use std::sync::{Arc, Mutex, Weak};
  use std::time::{Duration, Instant};
  
@@ -6290,43 +6308,61 @@ index 6f0eca8b..f6448a89 100644
      pub(crate) fn dns_lookup<'a>(
          &'a self,
          flow: &FlowState,
-@@ -274,6 +291,10 @@ pub(crate) struct Inner {
+@@ -274,6 +291,11 @@ pub(crate) struct Inner {
      pub nat: UdpNat,
      pub tasks: Tasks,
      pub interceptor: ArcSwapOption<InterceptorSlot>,
 +    pub storm_shield: StormShield,
 +    pub reject_drop_pre_connect: AtomicBool,
 +    pub quic_block: AtomicU8,
++    pub quic_block_epoch: AtomicU64,
 +    pub syn_drop: SynDropTracker,
      runtime: ArcSwapOption<Runtime>,
      status: AtomicU8,
      status_changed: Notify,
-@@ -313,6 +334,10 @@ impl Inner {
+@@ -313,6 +335,23 @@ impl Inner {
          status == TunnelStatus::Running as u8
              || (status == TunnelStatus::Inner as u8 && kind == InboundKind::Inner)
      }
 +
 +    pub(crate) fn quic_block(&self) -> QuicBlockMode {
-+        QuicBlockMode::from_u8(self.quic_block.load(Ordering::Relaxed))
++        QuicBlockMode::from_u8(self.quic_block.load(Ordering::Acquire))
++    }
++
++    pub(crate) fn quic_block_epoch(&self) -> u64 {
++        self.quic_block_epoch.load(Ordering::Acquire)
++    }
++
++    pub(crate) fn bump_quic_block_epoch(&self) -> u64 {
++        let next = self
++            .quic_block_epoch
++            .fetch_add(1, Ordering::AcqRel)
++            .wrapping_add(1);
++        self.nat.clear_quic_reject_cache(next);
++        next
 +    }
  }
  
  #[derive(Clone)]
-@@ -351,6 +376,10 @@ impl Tunnel {
+@@ -351,6 +390,11 @@ impl Tunnel {
                  nat,
                  tasks,
                  interceptor: ArcSwapOption::empty(),
 +                storm_shield: StormShield::default(),
 +                reject_drop_pre_connect: AtomicBool::new(false),
 +                quic_block: AtomicU8::new(QuicBlockMode::Off as u8),
++                quic_block_epoch: AtomicU64::new(0),
 +                syn_drop: SynDropTracker::default(),
                  runtime: ArcSwapOption::empty(),
                  status: AtomicU8::new(TunnelStatus::Suspended as u8),
                  status_changed: Notify::new(),
-@@ -381,6 +410,28 @@ impl Tunnel {
+@@ -379,10 +423,40 @@ impl Tunnel {
+     /// Puts a config in force, and its options with it.
+     pub fn install(&self, runtime: Arc<Runtime>) {
          self.inner.runtime.store(Some(runtime));
-     }
- 
++        self.inner.bump_quic_block_epoch();
++    }
++
 +    pub fn set_reject_drop_pre_connect(&self, enabled: bool) {
 +        self.inner
 +            .reject_drop_pre_connect
@@ -6338,7 +6374,13 @@ index 6f0eca8b..f6448a89 100644
 +    }
 +
 +    pub fn set_quic_block(&self, mode: QuicBlockMode) {
-+        self.inner.quic_block.store(mode as u8, Ordering::Relaxed);
++        let prev = QuicBlockMode::from_u8(self.inner.quic_block.swap(mode as u8, Ordering::AcqRel));
++        if prev != mode {
++            self.inner.bump_quic_block_epoch();
++            if mode != QuicBlockMode::Off {
++                self.inner.nat.evict_quic_blocked_flows(mode);
++            }
++        }
 +    }
 +
 +    pub fn quic_block(&self) -> QuicBlockMode {
@@ -6347,12 +6389,23 @@ index 6f0eca8b..f6448a89 100644
 +
 +    pub fn judge_tcp(&self, meta: FlowMeta) -> FlowVerdict {
 +        crate::syn_drop::judge_tcp(&self.inner, meta)
-+    }
-+
+     }
+ 
      pub fn clear(&self) {
          self.inner.runtime.store(None);
++        self.inner.bump_quic_block_epoch();
      }
-@@ -443,14 +494,16 @@ impl Tunnel {
+ 
+     pub fn runtime(&self) -> Option<Arc<Runtime>> {
+@@ -420,6 +494,7 @@ impl Tunnel {
+         if let Some(runtime) = &*self.inner.runtime.load() {
+             runtime.live.store(Arc::new(live));
+         }
++        self.inner.bump_quic_block_epoch();
+     }
+ 
+     pub fn tasks(&self) -> &Tasks {
+@@ -443,14 +518,16 @@ impl Tunnel {
  
      /// As `dial_inner`, with the chains the connection took (exit first, then the groups
      /// above it) and what `probe_route` has to repeat for an answer read over it to stand.
@@ -6370,7 +6423,7 @@ index 6f0eca8b..f6448a89 100644
      }
  
      /// The route `dial_probe` would take now, with nothing dialled.
-@@ -493,6 +546,10 @@ impl Tunnel {
+@@ -493,6 +570,10 @@ impl Tunnel {
  }
  
  impl FlowHandler for Tunnel {
@@ -8449,61 +8502,324 @@ index 00000000..12abb7f6
 +    }
 +}
 diff --git a/crates/tunnel/src/udp/mod.rs b/crates/tunnel/src/udp/mod.rs
-index a17e9d9a..f67df8d2 100644
+index a17e9d9a..705956eb 100644
 --- a/crates/tunnel/src/udp/mod.rs
 +++ b/crates/tunnel/src/udp/mod.rs
+@@ -6,7 +6,7 @@ use std::io;
+ use std::marker::PhantomData;
+ use std::net::{IpAddr, SocketAddr};
+ use std::ops::ControlFlow;
+-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+ use std::sync::{Arc, Mutex, RwLock, Weak};
+ use std::task::{Context, Poll, Waker};
+ use std::time::Duration;
 @@ -17,8 +17,8 @@ use concord_common::packet::{Datagram, PacketSession, RecvBatch, UdpTarget, is_g
  use concord_common::sync::{lock, read, write};
  use concord_common::task::until_cancelled;
  use concord_common::{
 -    Address, ConnEnd, ConnStep, EndReason, FlowMeta, Outbound, PacketBuf, UdpFlow, UdpPayload,
 -    UdpReply,
-+    Address, ConnEnd, ConnStep, EndReason, FlowMeta, Outbound, OutboundKind, PacketBuf,
++    Address, ConnEnd, ConnStep, EndReason, FlowMeta, InboundKind, Outbound, PacketBuf,
 +    QuicBlockMode, UdpFlow, UdpPayload, UdpReply,
  };
  use concord_group::Touch;
  use dashmap::DashMap;
-diff --git a/crates/tunnel/src/udp/nat.rs b/crates/tunnel/src/udp/nat.rs
-index a87b3295..1a6b1f64 100644
---- a/crates/tunnel/src/udp/nat.rs
-+++ b/crates/tunnel/src/udp/nat.rs
-@@ -484,6 +484,29 @@ pub(super) fn bind_flow_to_session(
-     })
+@@ -53,6 +53,7 @@ mod batch;
+ mod idle;
+ mod nat;
+ pub use nat::ConnectionMemory;
++mod quic_block;
+ mod recv;
+ mod session;
+ mod sweep;
+@@ -123,6 +124,13 @@ impl Queued {
+         Queued::Bytes(payload.into())
+     }
+ 
++    fn len(&self) -> usize {
++        match self {
++            Queued::Bytes(bytes) => bytes.len(),
++            Queued::Polled(packet) => packet.len(),
++        }
++    }
++
+     fn into_packet(self) -> PacketBuf {
+         match self {
+             Queued::Bytes(bytes) => PacketBuf::from_slice(&bytes),
+@@ -197,6 +205,8 @@ struct Flow {
+     last_active: AtomicU32,
+     /// In sweep ticks.
+     idle: AtomicU32,
++    /// Bitmask indicating which `QuicBlockMode`s block this flow once routed.
++    quic_block_mask: AtomicU8,
  }
  
-+pub(super) fn should_block_quic(
-+    mode: QuicBlockMode,
-+    state: &FlowState,
-+    decision: &Decision,
-+) -> bool {
-+    if mode == QuicBlockMode::Off
-+        || state.port != 443
-+        || state.is_inner()
-+        || state.meta.inbound.host
-+    {
-+        return false;
+ impl Flow {
+@@ -210,6 +220,7 @@ impl Flow {
+             sniffed: Notify::new(),
+             last_active: AtomicU32::new(now),
+             idle: AtomicU32::new(idle::ticks(idle)),
++            quic_block_mask: AtomicU8::new(0),
+         })
+     }
+ 
+@@ -942,6 +953,7 @@ pub(crate) mod tests {
+             sniffed: Notify::new(),
+             last_active: AtomicU32::new(0),
+             idle: AtomicU32::new(idle::ticks(UDP_IDLE)),
++            quic_block_mask: AtomicU8::new(0),
+         })
+     }
+ 
+diff --git a/crates/tunnel/src/udp/nat.rs b/crates/tunnel/src/udp/nat.rs
+index a87b3295..e7d93af4 100644
+--- a/crates/tunnel/src/udp/nat.rs
++++ b/crates/tunnel/src/udp/nat.rs
+@@ -59,6 +59,7 @@ pub(crate) struct UdpNat {
+     /// Counts the idle sweep's ticks.
+     pub(super) clock: AtomicU32,
+     pub(super) scanning: AtomicBool,
++    pub(super) quic_reject: quic_block::QuicRejectGuard,
+     #[cfg(test)]
+     pub(super) before_plain_publish: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+ }
+@@ -87,6 +88,7 @@ impl UdpNat {
+             slots: DashMap::default(),
+             clock: AtomicU32::default(),
+             scanning: AtomicBool::default(),
++            quic_reject: quic_block::QuicRejectGuard::default(),
+             #[cfg(test)]
+             before_plain_publish: Mutex::default(),
+         }
+@@ -119,6 +121,79 @@ impl UdpNat {
+         flow.finish_retire(binding);
+     }
+ 
++    pub(crate) fn clear_quic_reject_cache(&self, epoch: u64) {
++        self.quic_reject.clear(epoch);
 +    }
-+    let kind = decision.leaf.info().kind;
-+    match mode {
-+        QuicBlockMode::Off => false,
-+        QuicBlockMode::Proxy => kind.is_proxy() && decision.claim.is_none(),
-+        QuicBlockMode::All => !matches!(
-+            kind,
-+            OutboundKind::Reject | OutboundKind::RejectDrop | OutboundKind::Dns
-+        ),
++
++    /// Ends `session` only when it has no remaining active flows bound to it, so multi-destination
++    /// UDP sessions shared with non-443 flows stay untouched.
++    pub(super) fn end_session_if_empty(&self, session: &Session) {
++        let empty = lock(&session.flows)
++            .as_ref()
++            .is_some_and(|flows| flows.is_empty());
++        if empty {
++            session.end(ConnEnd::new(EndReason::Local));
++            session.close();
++            self.end_session(session);
++        }
++    }
++
++    /// Retires only active flows matching `mode`'s QUIC block mask. Sessions that still hold
++    /// non-443 flows remain open; standalone QUIC sessions are ended immediately.
++    pub(crate) fn evict_quic_blocked_flows(&self, mode: QuicBlockMode) {
++        if mode == QuicBlockMode::Off {
++            return;
++        }
++        let victims: Vec<(FlowId, Arc<Flow>)> = self
++            .flows
++            .iter()
++            .filter_map(|entry| {
++                let mask = entry.value().quic_block_mask.load(Ordering::Acquire);
++                quic_block::mode_blocks_mask(mode, mask)
++                    .then(|| (entry.key().clone(), entry.value().clone()))
++            })
++            .collect();
++        for (id, flow) in victims {
++            self.retire_quic_blocked_flow(&id, &flow);
++        }
++    }
++
++    pub(super) fn retire_quic_blocked_flow(&self, id: &FlowId, flow: &Arc<Flow>) {
++        let binding = self
++            .take_flow(id, Arc::as_ptr(flow))
++            .map_or_else(|| flow.take_for_retire(), |(_, binding)| binding);
++        let session = binding.as_ref().map(|b| b.session.clone());
++        flow.finish_retire(binding);
++        if let Some(session) = session {
++            self.end_session_if_empty(&session);
++        }
++    }
++
++    pub(super) fn hit_quic_reject_cache(
++        &self,
++        id: &FlowId,
++        epoch: u64,
++        reply: &Arc<dyn UdpReply>,
++        payload_len: usize,
++    ) -> bool {
++        let Some(icmp_allowed) = self.quic_reject.check_hit(id, epoch) else {
++            return false;
++        };
++        let _ = quic_block::maybe_refuse_icmp(icmp_allowed, id, reply.as_ref(), payload_len);
++        true
++    }
++
++    pub(super) fn record_quic_block(
++        &self,
++        id: &FlowId,
++        epoch: u64,
++        reply: &Arc<dyn UdpReply>,
++        payload_len: usize,
++    ) -> bool {
++        let icmp_allowed = self.quic_reject.record_block(id, epoch);
++        quic_block::maybe_refuse_icmp(icmp_allowed, id, reply.as_ref(), payload_len)
++    }
++
+     /// Marks `session` ended and removes any matching `Ready` slot under the same slot lock
+     /// that `publish_once` holds, then tears down its bound flows and transport once.
+     pub(super) fn end_session(&self, session: &Session) {
+@@ -276,6 +351,19 @@ pub(super) fn handle_scoped(
+             match found {
+                 Some(known) => (id, known),
+                 None => {
++                    if inner.quic_block() != QuicBlockMode::Off
++                        && flow.dst.port() == 443
++                        && flow.inbound.kind != InboundKind::Inner
++                        && !flow.inbound.host
++                        && inner.nat.hit_quic_reject_cache(
++                            &id,
++                            inner.quic_block_epoch(),
++                            reply,
++                            payload.as_slice().len(),
++                        )
++                    {
++                        return;
++                    }
+                     if let Some(entered) = inner.enter(flow.inbound.kind) {
+                         let scope = scope.cloned();
+                         start_flow(
+@@ -293,8 +381,32 @@ pub(super) fn handle_scoped(
+             }
+         }
+     };
+-    deliver(inner, &known, payload, reply);
+-    lease.keep(id, known);
++    if deliver_checked(inner, &id, &known, payload, reply) {
++        lease.keep(id, known);
 +    }
 +}
 +
- pub(super) async fn connect(inner: &Arc<Inner>, init: &mut FlowInit) -> io::Result<()> {
++pub(super) fn deliver_checked(
++    inner: &Arc<Inner>,
++    id: &FlowId,
++    flow: &Arc<Flow>,
++    payload: UdpPayload<'_>,
++    reply: &Arc<dyn UdpReply>,
++) -> bool {
++    let mode = inner.quic_block();
++    if quic_block::mode_blocks_mask(mode, flow.quic_block_mask.load(Ordering::Acquire)) {
++        forget_round_flow();
++        inner.nat.retire_quic_blocked_flow(id, flow);
++        inner.nat.record_quic_block(
++            id,
++            inner.quic_block_epoch(),
++            reply,
++            payload.as_slice().len(),
++        );
++        return false;
++    }
++    deliver(inner, flow, payload, reply);
++    true
+ }
+ 
+ pub(super) fn deliver(
+@@ -365,8 +477,8 @@ fn start_flow(
+         FlowSlot::Existing(flow) => (flow, false),
+         FlowSlot::Created(flow) => (flow, true),
+     };
+-    deliver(inner, &flow, payload, &reply);
+-    if created {
++    let delivered = deliver_checked(inner, &id, &flow, payload, &reply);
++    if created && delivered {
+         spawn_established(
+             inner,
+             FlowInit {
+@@ -379,6 +491,8 @@ fn start_flow(
+                 closing,
+             },
+         );
++    } else if created {
++        inner.nat.retire_flow_instance(&id, &flow);
+     }
+ }
+ 
+@@ -389,7 +503,7 @@ pub(super) async fn establish(inner: Arc<Inner>, mut init: FlowInit) {
+     let set_up = async {
+         finish_sniffing(&init.flow, &mut init.state).await;
+         if !matches!(*read(&init.flow.phase), FlowPhase::Setting) {
+-            return Ok(());
++            return Ok(ConnectOutcome::Connected);
+         }
+         let _ = pre_handle(&mut init.state, &init.runtime.dns);
+         if let Some(slot) = inner.interceptor.load_full()
+@@ -404,15 +518,21 @@ pub(super) async fn establish(inner: Arc<Inner>, mut init: FlowInit) {
+         Some(scope) => until_cancelled(&scope.0, set_up).await.flatten(),
+         None => set_up.await,
+     };
+-    if !matches!(res, Some(Ok(()))) {
+-        if let Some(Err(err)) = res {
+-            tracing::debug!(
+-                "[UDP] {} --> {} failed: {err}",
+-                init.state.source_detail(),
+-                init.state.remote_text()
+-            );
++    match res {
++        Some(Ok(ConnectOutcome::Connected)) => {}
++        Some(Ok(ConnectOutcome::QuicBlocked)) => {
++            inner.nat.retire_quic_blocked_flow(&init.id, &flow);
++        }
++        _ => {
++            if let Some(Err(err)) = res {
++                tracing::debug!(
++                    "[UDP] {} --> {} failed: {err}",
++                    init.state.source_detail(),
++                    init.state.remote_text()
++                );
++            }
++            inner.nat.retire_flow_instance(&init.id, &flow);
+         }
+-        inner.nat.retire_flow_instance(&init.id, &flow);
+     }
+ }
+ 
+@@ -484,7 +604,16 @@ pub(super) fn bind_flow_to_session(
+     })
+ }
+ 
+-pub(super) async fn connect(inner: &Arc<Inner>, init: &mut FlowInit) -> io::Result<()> {
++#[derive(Debug)]
++pub(super) enum ConnectOutcome {
++    Connected,
++    QuicBlocked,
++}
++
++pub(super) async fn connect(
++    inner: &Arc<Inner>,
++    init: &mut FlowInit,
++) -> io::Result<ConnectOutcome> {
      let live = init.runtime.live();
      let mut decision = route(&mut init.state, &init.runtime, &live, Touch::Yes)
-@@ -492,6 +515,22 @@ pub(super) async fn connect(inner: &Arc<Inner>, init: &mut FlowInit) -> io::Resu
+         .await
+@@ -492,6 +621,28 @@ pub(super) async fn connect(inner: &Arc<Inner>, init: &mut FlowInit) -> io::Resu
              tracing::warn!("[UDP] Parse metadata failed: {err}");
          })?;
  
++    let mask = quic_block::quic_block_mask(&init.state, &decision);
++    init.flow.quic_block_mask.store(mask, Ordering::Release);
++    let first_payload_len = lock(&init.flow.pending).queue.front().map_or(0, Queued::len);
++
 +    let quic_mode = inner.quic_block();
-+    if should_block_quic(quic_mode, &init.state, &decision) {
-+        let icmp = init.reply.refuse_port_unreachable(&init.id.dst);
++    if quic_block::mode_blocks_mask(quic_mode, mask) {
++        let icmp = inner.nat.record_quic_block(
++            &init.id,
++            inner.quic_block_epoch(),
++            &init.reply,
++            first_payload_len,
++        );
 +        tracing::debug!(
 +            "[UDP] {} --> {} QUIC blocked (mode={}, outbound={}, icmp={icmp})",
 +            init.state.source_detail(),
@@ -8511,15 +8827,319 @@ index a87b3295..1a6b1f64 100644
 +            quic_mode.as_str(),
 +            decision.leaf.info().kind.wire_name(),
 +        );
-+        return Err(io::Error::new(
-+            io::ErrorKind::ConnectionRefused,
-+            "QUIC blocked",
-+        ));
++        return Ok(ConnectOutcome::QuicBlocked);
 +    }
 +
      let deadline = Instant::now() + ASSOCIATE_TIMEOUT;
      let preparing = datagram_target(&init.runtime, &init.state, &mut decision, deadline);
      let (target, queries) =
+@@ -510,9 +661,11 @@ pub(super) async fn connect(inner: &Arc<Inner>, init: &mut FlowInit) -> io::Resu
+         closing: &init.closing,
+         deadline,
+     };
+-    connect_and_flush(inner, &init.runtime, &init.flow, &init.id, &spec).await
++    connect_and_flush_checked(inner, &init.runtime, &init.flow, &init.id, &spec, first_payload_len)
++        .await
+ }
+ 
++#[cfg(test)]
+ pub(super) async fn connect_and_flush(
+     inner: &Arc<Inner>,
+     runtime: &Arc<Runtime>,
+@@ -529,6 +682,44 @@ pub(super) async fn connect_and_flush(
+         .ok_or_else(aborted)
+ }
+ 
++async fn connect_and_flush_checked(
++    inner: &Arc<Inner>,
++    runtime: &Arc<Runtime>,
++    flow: &Arc<Flow>,
++    id: &FlowId,
++    spec: &session::SessionSpec<'_>,
++    first_payload_len: usize,
++) -> io::Result<ConnectOutcome> {
++    let (session, target) = session_for(inner, runtime, spec).await?;
++    let mask = flow.quic_block_mask.load(Ordering::Acquire);
++    if quic_block::mode_blocks_mask(inner.quic_block(), mask) {
++        inner.nat.end_session_if_empty(&session);
++        inner.nat.record_quic_block(
++            id,
++            inner.quic_block_epoch(),
++            spec.reply,
++            first_payload_len,
++        );
++        return Ok(ConnectOutcome::QuicBlocked);
++    }
++    let bound =
++        bind_flow_to_session(flow.clone(), id, session, target, spec.reply).ok_or_else(aborted)?;
++    if quic_block::mode_blocks_mask(inner.quic_block(), mask) {
++        inner.nat.retire_quic_blocked_flow(id, &bound.flow);
++        inner.nat.record_quic_block(
++            id,
++            inner.quic_block_epoch(),
++            spec.reply,
++            first_payload_len,
++        );
++        return Ok(ConnectOutcome::QuicBlocked);
++    }
++    flush_bound(inner, &bound)
++        .await
++        .then_some(ConnectOutcome::Connected)
++        .ok_or_else(aborted)
++}
++
+ /// Everything queued so far goes first and in order, and new arrivals keep
+ /// queueing until the queue is seen empty under the lock that publishes `ready`.
+ /// A datagram the wire is not ready for waits in the session's overflow, as any other does.
+diff --git a/crates/tunnel/src/udp/quic_block.rs b/crates/tunnel/src/udp/quic_block.rs
+new file mode 100644
+index 00000000..0e859cf7
+--- /dev/null
++++ b/crates/tunnel/src/udp/quic_block.rs
+@@ -0,0 +1,243 @@
++use std::collections::{HashMap, VecDeque};
++use std::sync::Mutex;
++use std::time::Duration;
++
++use concord_common::sync::lock;
++use concord_common::{OutboundKind, QuicBlockMode, UdpReply};
++use tokio::time::Instant;
++
++use super::FlowId;
++use crate::flow::FlowState;
++use crate::route::Decision;
++
++/// Flow is blocked when `QuicBlockMode::Proxy` is active.
++pub(super) const QUIC_MASK_PROXY: u8 = 1 << 0;
++/// Flow is blocked when `QuicBlockMode::All` is active.
++pub(super) const QUIC_MASK_ALL: u8 = 1 << 1;
++
++/// Hard bound on cached rejected UDP/443 flows.
++pub(super) const REJECT_CACHE_CAP: usize = 512;
++/// Short TTL so dynamic rule/selection changes re-evaluate promptly while bursts are absorbed.
++pub(super) const REJECT_CACHE_TTL: Duration = Duration::from_secs(4);
++/// Minimum interval between ICMP Port Unreachable replies for the same 5-tuple.
++pub(super) const PER_FLOW_ICMP_COOLDOWN: Duration = Duration::from_millis(500);
++/// Global ICMP Port Unreachable token-bucket burst and sustained rate (RFC 4443 §2.4(f)).
++pub(super) const ICMP_BURST: u32 = 24;
++pub(super) const ICMP_RATE_PER_SEC: u32 = 80;
++
++pub(super) fn quic_block_mask(state: &FlowState, decision: &Decision) -> u8 {
++    if state.port != 443 || state.is_inner() || state.meta.inbound.host {
++        return 0;
++    }
++    let kind = decision.leaf.info().kind;
++    if matches!(
++        kind,
++        OutboundKind::Reject | OutboundKind::RejectDrop | OutboundKind::Dns
++    ) {
++        return 0;
++    }
++    let mut mask = QUIC_MASK_ALL;
++    if kind.is_proxy() && decision.claim.is_none() {
++        mask |= QUIC_MASK_PROXY;
++    }
++    mask
++}
++
++pub(super) fn mode_blocks_mask(mode: QuicBlockMode, mask: u8) -> bool {
++    match mode {
++        QuicBlockMode::Off => false,
++        QuicBlockMode::Proxy => (mask & QUIC_MASK_PROXY) != 0,
++        QuicBlockMode::All => (mask & QUIC_MASK_ALL) != 0,
++    }
++}
++
++struct RejectEntry {
++    expires_at: Instant,
++    last_icmp_at: Option<Instant>,
++    seq: u64,
++}
++
++struct QuicRejectState {
++    epoch: u64,
++    next_seq: u64,
++    entries: HashMap<FlowId, RejectEntry>,
++    order: VecDeque<(FlowId, u64)>,
++    tokens: u32,
++    last_refill: Option<Instant>,
++}
++
++impl Default for QuicRejectState {
++    fn default() -> Self {
++        Self {
++            epoch: 0,
++            next_seq: 0,
++            entries: HashMap::new(),
++            order: VecDeque::new(),
++            tokens: ICMP_BURST,
++            last_refill: None,
++        }
++    }
++}
++
++impl QuicRejectState {
++    fn sync_epoch(&mut self, epoch: u64) {
++        if self.epoch != epoch {
++            self.entries.clear();
++            self.order.clear();
++            self.epoch = epoch;
++        }
++    }
++
++    fn prune_expired_front(&mut self, now: Instant) {
++        while let Some((front_id, front_seq)) = self.order.front() {
++            match self.entries.get(front_id) {
++                Some(entry) if entry.seq == *front_seq => {
++                    if now >= entry.expires_at {
++                        let (id, _) = self.order.pop_front().unwrap();
++                        self.entries.remove(&id);
++                    } else {
++                        break;
++                    }
++                }
++                _ => {
++                    self.order.pop_front();
++                }
++            }
++        }
++    }
++
++    fn evict_one_oldest(&mut self) {
++        while let Some((id, seq)) = self.order.pop_front() {
++            if self.entries.get(&id).is_some_and(|e| e.seq == seq) {
++                self.entries.remove(&id);
++                return;
++            }
++        }
++    }
++
++    fn take_global_icmp_token(&mut self, now: Instant) -> bool {
++        match self.last_refill {
++            None => {
++                self.last_refill = Some(now);
++                self.tokens = ICMP_BURST;
++            }
++            Some(prev) => {
++                let elapsed_ms = now.saturating_duration_since(prev).as_millis() as u64;
++                let added = (elapsed_ms * u64::from(ICMP_RATE_PER_SEC)) / 1000;
++                if added > 0 {
++                    let room = u64::from(ICMP_BURST);
++                    self.tokens = (self.tokens + added.min(room) as u32).min(ICMP_BURST);
++                    let consumed_ms = (added * 1000) / u64::from(ICMP_RATE_PER_SEC);
++                    self.last_refill = Some(prev + Duration::from_millis(consumed_ms));
++                }
++            }
++        }
++        if self.tokens > 0 {
++            self.tokens -= 1;
++            true
++        } else {
++            false
++        }
++    }
++
++    fn should_send_icmp(&mut self, id: &FlowId, now: Instant) -> bool {
++        let cooled_down = self
++            .entries
++            .get(id)
++            .and_then(|e| e.last_icmp_at)
++            .is_none_or(|prev| now.saturating_duration_since(prev) >= PER_FLOW_ICMP_COOLDOWN);
++        if !cooled_down {
++            return false;
++        }
++        if !self.take_global_icmp_token(now) {
++            return false;
++        }
++        if let Some(entry) = self.entries.get_mut(id) {
++            entry.last_icmp_at = Some(now);
++        }
++        true
++    }
++}
++
++/// Bounded short-TTL QUIC rejection cache and RFC 4443 §2.4(f) ICMP Port Unreachable rate limiter.
++#[derive(Default)]
++pub(super) struct QuicRejectGuard {
++    state: Mutex<QuicRejectState>,
++}
++
++impl QuicRejectGuard {
++    /// Checks whether `id` is cached as blocked under `epoch`.
++    /// Returns `Some(icmp_allowed)` on a live hit, or `None` on miss/expiry/epoch mismatch.
++    pub(super) fn check_hit(&self, id: &FlowId, epoch: u64) -> Option<bool> {
++        let now = Instant::now();
++        let mut state = lock(&self.state);
++        state.sync_epoch(epoch);
++        let expired = match state.entries.get(id) {
++            Some(entry) => now >= entry.expires_at,
++            None => return None,
++        };
++        if expired {
++            state.entries.remove(id);
++            return None;
++        }
++        let send_icmp = state.should_send_icmp(id, now);
++        Some(send_icmp)
++    }
++
++    /// Inserts or refreshes a blocked flow in the cache and returns whether an ICMP Port
++    /// Unreachable reply is allowed under per-flow cooldown and the global token bucket.
++    pub(super) fn record_block(&self, id: &FlowId, epoch: u64) -> bool {
++        let now = Instant::now();
++        let mut state = lock(&self.state);
++        state.sync_epoch(epoch);
++        state.prune_expired_front(now);
++
++        let prev_icmp = state.entries.get(id).and_then(|e| e.last_icmp_at);
++        if !state.entries.contains_key(id) && state.entries.len() >= REJECT_CACHE_CAP {
++            state.evict_one_oldest();
++        }
++        state.next_seq = state.next_seq.wrapping_add(1);
++        let seq = state.next_seq;
++        state.entries.insert(
++            id.clone(),
++            RejectEntry {
++                expires_at: now + REJECT_CACHE_TTL,
++                last_icmp_at: prev_icmp,
++                seq,
++            },
++        );
++        state.order.push_back((id.clone(), seq));
++        if state.order.len() > REJECT_CACHE_CAP * 2 {
++            // Compact stale sequence markers so `order` stays strictly bounded.
++            let mut compacted = VecDeque::with_capacity(state.entries.len());
++            while let Some((oid, oseq)) = state.order.pop_front() {
++                if state.entries.get(&oid).is_some_and(|e| e.seq == oseq) {
++                    compacted.push_back((oid, oseq));
++                }
++            }
++            state.order = compacted;
++        }
++        state.should_send_icmp(id, now)
++    }
++
++    pub(super) fn clear(&self, epoch: u64) {
++        let mut state = lock(&self.state);
++        state.entries.clear();
++        state.order.clear();
++        state.epoch = epoch;
++    }
++
++    #[cfg(test)]
++    pub(super) fn len(&self) -> usize {
++        lock(&self.state).entries.len()
++    }
++}
++
++pub(super) fn maybe_refuse_icmp(
++    allowed: bool,
++    id: &FlowId,
++    reply: &dyn UdpReply,
++    payload_len: usize,
++) -> bool {
++    allowed && reply.refuse_port_unreachable(&id.dst, payload_len)
++}
 diff --git a/crates/tunnel/src/udp/tests/lifecycle.rs b/crates/tunnel/src/udp/tests/lifecycle.rs
 index 04fcac37..ff423acc 100644
 --- a/crates/tunnel/src/udp/tests/lifecycle.rs
@@ -8666,25 +9286,25 @@ index 04fcac37..ff423acc 100644
 +    assert_eq!(*closed, [(conn_seq, expected_upload)]);
 +}
 diff --git a/crates/tunnel/src/udp/tests/quic_block.rs b/crates/tunnel/src/udp/tests/quic_block.rs
-index 52436bcc..a30d47f0 100644
+index 52436bcc..0042fd55 100644
 --- a/crates/tunnel/src/udp/tests/quic_block.rs
 +++ b/crates/tunnel/src/udp/tests/quic_block.rs
 @@ -1,5 +1,6 @@
  use async_trait::async_trait;
 -use concord_common::BoxStream;
-+use concord_common::{BoxStream, TunnelMode};
++use concord_common::{BoxStream, OutboundKind, TunnelMode};
 +use crate::LiveOptions;
  
  use super::lifecycle::{GateOutbound, profile_of, quic_dispatcher, test_runtime_with_profile};
  use super::*;
-@@ -159,3 +160,241 @@ async fn without_a_quic_sniffer_the_decision_is_by_the_address() {
+@@ -159,3 +160,478 @@ async fn without_a_quic_sniffer_the_decision_is_by_the_address() {
      let seen = send_to(ADDRESS, off(), &[&first]).await;
      assert_eq!(seen, blocked(ADDRESS, false));
  }
 +
 +#[derive(Default)]
 +struct RefusingReply {
-+    refused: Mutex<Vec<Address>>,
++    refused: Mutex<Vec<(Address, usize)>>,
 +}
 +
 +impl UdpReply for RefusingReply {
@@ -8697,8 +9317,8 @@ index 52436bcc..a30d47f0 100644
 +        Poll::Ready(Ok(()))
 +    }
 +
-+    fn refuse_port_unreachable(&self, from: &Address) -> bool {
-+        lock(&self.refused).push(from.clone());
++    fn refuse_port_unreachable(&self, from: &Address, payload_len: usize) -> bool {
++        lock(&self.refused).push((from.clone(), payload_len));
 +        true
 +    }
 +}
@@ -8870,7 +9490,7 @@ index 52436bcc..a30d47f0 100644
 +}
 +
 +#[tokio::test(start_paused = true)]
-+async fn quic_block_retransmissions_do_not_spam_connections_or_leak_nat_and_hot_switches() {
++async fn quic_block_flood_uses_reject_cache_rate_limits_icmp_and_invalidates_on_switch() {
 +    let (tunnel, inner) = inner();
 +    tunnel.set_quic_block(QuicBlockMode::Proxy);
 +    let outbound = GateOutbound::with_kind("DIRECT", OutboundKind::Shadowsocks);
@@ -8881,12 +9501,19 @@ index 52436bcc..a30d47f0 100644
 +        Dispatcher::new(DispatcherConfig::default()),
 +        profile_of("{}"),
 +    );
++    // Passive interceptor counts how many times establish() actually ran.
++    let observer = Arc::new(Blocker {
++        listed: "never.match.invalid",
++        asked: Mutex::default(),
++    });
++    tunnel.set_interceptor(observer.clone());
 +    let reply = Arc::new(RefusingReply::default());
 +    let reply_dyn: Arc<dyn UdpReply> = reply.clone();
 +    let inbound = InboundInfo::new(InboundKind::Tun);
 +    let dst = Address::Socket(SocketAddr::new(ADDRESS.parse().unwrap(), 443));
 +
-+    for _ in 0..5 {
++    // Send 100 UDP/443 packets in a rapid burst (total span < 500ms).
++    for _ in 0..100 {
 +        let flow = UdpFlow {
 +            inbound: &inbound,
 +            src: source(),
@@ -8894,17 +9521,38 @@ index 52436bcc..a30d47f0 100644
 +            dst: dst.clone(),
 +            dscp: 0,
 +        };
-+        handle(&inner, flow, UdpPayload::Borrowed(b"retransmit"), &reply_dyn);
-+        sleep(Duration::from_millis(20)).await;
++        handle(&inner, flow, UdpPayload::Borrowed(b"retransmit-1200"), &reply_dyn);
++        sleep(Duration::from_millis(3)).await;
 +    }
 +    assert_eq!(outbound.dials.load(Ordering::SeqCst), 0);
-+    assert_eq!(lock(&reply.refused).len(), 5);
 +    assert_eq!(inner.nat.flows.len(), 0);
 +    assert_eq!(inner.nat.slots.len(), 0);
 +    assert_eq!(inner.table.snapshot().len(), 0);
++    // Only the initial packet ran establish()/route(); the remaining 99 hit the reject cache.
++    assert_eq!(lock(&observer.asked).len(), 1);
++    // Per-flow ICMP cooldown (500ms) caps ICMP replies to 1 across the burst.
++    assert_eq!(lock(&reply.refused).len(), 1);
++    assert_eq!(lock(&reply.refused)[0], (dst.clone(), b"retransmit-1200".len()));
++    assert_eq!(inner.nat.quic_reject.len(), 1);
 +
-+    // Hot-switch to Off: next packet connects immediately with no config reload.
++    // After the 500ms per-flow cooldown (still inside 4s TTL), another packet sends 1 more ICMP
++    // without re-running establish()/route().
++    sleep(Duration::from_millis(550)).await;
++    let flow = UdpFlow {
++        inbound: &inbound,
++        src: source(),
++        conn: 0,
++        dst: dst.clone(),
++        dscp: 0,
++    };
++    handle(&inner, flow, UdpPayload::Borrowed(b"after-cooldown"), &reply_dyn);
++    sleep(Duration::from_millis(10)).await;
++    assert_eq!(lock(&observer.asked).len(), 1);
++    assert_eq!(lock(&reply.refused).len(), 2);
++
++    // Hot-switch to Off inside the cache TTL: epoch bumps and next packet connects immediately.
 +    tunnel.set_quic_block(QuicBlockMode::Off);
++    assert_eq!(inner.nat.quic_reject.len(), 0);
 +    let flow = UdpFlow {
 +        inbound: &inbound,
 +        src: source(),
@@ -8918,6 +9566,215 @@ index 52436bcc..a30d47f0 100644
 +    assert_eq!(inner.nat.flows.len(), 1);
 +    assert_eq!(inner.nat.slots.len(), 1);
 +    assert_eq!(inner.table.snapshot().len(), 1);
++}
++
++#[tokio::test(start_paused = true)]
++async fn quic_block_cache_is_bounded_and_global_icmp_is_rate_limited_and_clears_on_install() {
++    let (tunnel, inner) = inner();
++    tunnel.set_quic_block(QuicBlockMode::Proxy);
++    let outbound = GateOutbound::with_kind("DIRECT", OutboundKind::Shadowsocks);
++    let _runtime = test_runtime_with_profile(
++        &tunnel,
++        &inner,
++        outbound.clone(),
++        Dispatcher::new(DispatcherConfig::default()),
++        profile_of("{}"),
++    );
++    let reply = Arc::new(RefusingReply::default());
++    let reply_dyn: Arc<dyn UdpReply> = reply.clone();
++    let inbound = InboundInfo::new(InboundKind::Tun);
++
++    // Flood 600 distinct 5-tuples simultaneously: cache stays <= 512 and ICMP burst stays <= 24.
++    for port in 20_000u16..20_600u16 {
++        let flow = UdpFlow {
++            inbound: &inbound,
++            src: SocketAddr::from(([10, 0, 0, 1], port)),
++            conn: 0,
++            dst: Address::Socket(SocketAddr::new(ADDRESS.parse().unwrap(), 443)),
++            dscp: 0,
++        };
++        handle(&inner, flow, UdpPayload::Borrowed(b"flood"), &reply_dyn);
++    }
++    sleep(Duration::from_millis(20)).await;
++    assert_eq!(outbound.dials.load(Ordering::SeqCst), 0);
++    assert!(
++        inner.nat.quic_reject.len() <= crate::udp::quic_block::REJECT_CACHE_CAP,
++        "cache len {} exceeded cap",
++        inner.nat.quic_reject.len()
++    );
++    assert_eq!(
++        inner.nat.quic_reject.len(),
++        crate::udp::quic_block::REJECT_CACHE_CAP
++    );
++    assert!(
++        lock(&reply.refused).len() <= crate::udp::quic_block::ICMP_BURST as usize,
++        "ICMP burst {} exceeded global cap",
++        lock(&reply.refused).len()
++    );
++
++    // Re-installing a new runtime (e.g. direct outbound) immediately clears the reject cache.
++    let direct = GateOutbound::with_kind("DIRECT", OutboundKind::Direct);
++    let _runtime2 = test_runtime_with_profile(
++        &tunnel,
++        &inner,
++        direct.clone(),
++        Dispatcher::new(DispatcherConfig::default()),
++        profile_of("{}"),
++    );
++    assert_eq!(inner.nat.quic_reject.len(), 0);
++    let flow = UdpFlow {
++        inbound: &inbound,
++        src: SocketAddr::from(([10, 0, 0, 1], 20_599)),
++        conn: 0,
++        dst: Address::Socket(SocketAddr::new(ADDRESS.parse().unwrap(), 443)),
++        dscp: 0,
++    };
++    handle(&inner, flow, UdpPayload::Borrowed(b"now-direct"), &reply_dyn);
++    sleep(Duration::from_millis(20)).await;
++    assert_eq!(direct.dials.load(Ordering::SeqCst), 1);
++    assert_eq!(inner.nat.flows.len(), 1);
++}
++
++#[tokio::test(start_paused = true)]
++async fn hot_switch_evicts_only_udp_443_on_shared_multi_destination_session_in_both_orders() {
++    for order_443_first in [false, true] {
++        let (tunnel, inner) = inner();
++        tunnel.set_quic_block(QuicBlockMode::Off);
++        let outbound = GateOutbound::with_kind("DIRECT", OutboundKind::Shadowsocks);
++        let _runtime = test_runtime_with_profile(
++            &tunnel,
++            &inner,
++            outbound.clone(),
++            Dispatcher::new(DispatcherConfig::default()),
++            profile_of("{}"),
++        );
++        let reply = Arc::new(RefusingReply::default());
++        let reply_dyn: Arc<dyn UdpReply> = reply.clone();
++        let inbound = InboundInfo::new(InboundKind::Tun);
++        let dst_8443 = Address::Socket(SocketAddr::new(ADDRESS.parse().unwrap(), 8443));
++        let dst_443 = Address::Socket(SocketAddr::new(ADDRESS.parse().unwrap(), 443));
++
++        let send = |dst: &Address, payload: &[u8]| {
++            let flow = UdpFlow {
++                inbound: &inbound,
++                src: source(),
++                conn: 0,
++                dst: dst.clone(),
++                dscp: 0,
++            };
++            handle(&inner, flow, UdpPayload::Borrowed(payload), &reply_dyn);
++        };
++
++        if order_443_first {
++            send(&dst_443, b"init-443");
++            sleep(Duration::from_millis(20)).await;
++            send(&dst_8443, b"init-8443");
++        } else {
++            send(&dst_8443, b"init-8443");
++            sleep(Duration::from_millis(20)).await;
++            send(&dst_443, b"init-443");
++        }
++        sleep(Duration::from_millis(20)).await;
++        // Both flows share one multi-destination UDP session.
++        assert_eq!(outbound.dials.load(Ordering::SeqCst), 1, "order_443_first={order_443_first}");
++        assert_eq!(inner.nat.slots.len(), 1, "order_443_first={order_443_first}");
++        assert_eq!(inner.nat.flows.len(), 2, "order_443_first={order_443_first}");
++        assert_eq!(inner.table.snapshot().len(), 1);
++
++        // Hot-switch to Proxy: UDP/443 flow is evicted immediately, while UDP/8443 & shared session stay alive!
++        tunnel.set_quic_block(QuicBlockMode::Proxy);
++        assert_eq!(inner.nat.flows.len(), 1, "only UDP/443 flow should be evicted");
++        assert_eq!(inner.nat.slots.len(), 1, "shared session with UDP/8443 must stay alive");
++        assert_eq!(inner.table.snapshot().len(), 1);
++
++        // Subsequent UDP/8443 traffic keeps using the existing session with no re-dial and no ICMP.
++        send(&dst_8443, b"keep-8443");
++        sleep(Duration::from_millis(20)).await;
++        assert_eq!(outbound.dials.load(Ordering::SeqCst), 1);
++        assert_eq!(inner.nat.flows.len(), 1);
++        assert_eq!(inner.nat.slots.len(), 1);
++        assert_eq!(lock(&reply.refused).len(), 0);
++
++        // Subsequent UDP/443 traffic is immediately blocked with ICMP Port Unreachable.
++        send(&dst_443, b"blocked-443");
++        sleep(Duration::from_millis(20)).await;
++        assert_eq!(outbound.dials.load(Ordering::SeqCst), 1);
++        assert_eq!(inner.nat.flows.len(), 1);
++        assert_eq!(inner.nat.slots.len(), 1);
++        assert_eq!(lock(&reply.refused).len(), 1);
++        assert_eq!(lock(&reply.refused)[0], (dst_443.clone(), b"blocked-443".len()));
++    }
++}
++
++#[tokio::test(start_paused = true)]
++async fn hot_switch_closes_standalone_quic_session_and_deliver_guards_race() {
++    // 1. Standalone QUIC-only session is closed immediately on hot-switch.
++    let (tunnel, inner) = inner();
++    tunnel.set_quic_block(QuicBlockMode::Off);
++    let outbound = GateOutbound::with_kind("DIRECT", OutboundKind::Shadowsocks);
++    let _runtime = test_runtime_with_profile(
++        &tunnel,
++        &inner,
++        outbound.clone(),
++        Dispatcher::new(DispatcherConfig::default()),
++        profile_of("{}"),
++    );
++    let reply = Arc::new(RefusingReply::default());
++    let reply_dyn: Arc<dyn UdpReply> = reply.clone();
++    let inbound = InboundInfo::new(InboundKind::Tun);
++    let dst_443 = Address::Socket(SocketAddr::new(ADDRESS.parse().unwrap(), 443));
++
++    let flow = UdpFlow {
++        inbound: &inbound,
++        src: source(),
++        conn: 0,
++        dst: dst_443.clone(),
++        dscp: 0,
++    };
++    handle(&inner, flow, UdpPayload::Borrowed(b"solo-443"), &reply_dyn);
++    sleep(Duration::from_millis(20)).await;
++    assert_eq!(inner.nat.flows.len(), 1);
++    assert_eq!(inner.nat.slots.len(), 1);
++    assert_eq!(inner.table.snapshot().len(), 1);
++
++    tunnel.set_quic_block(QuicBlockMode::Proxy);
++    assert_eq!(inner.nat.flows.len(), 0);
++    assert_eq!(inner.nat.slots.len(), 0);
++    sleep(Duration::from_millis(10)).await;
++    assert_eq!(inner.table.snapshot().len(), 0);
++
++    // 2. Race guard in deliver(): even if quic_block flips atomically before eviction runs,
++    // deliver() blocks the packet, retires the flow, closes the empty session, and emits ICMP.
++    tunnel.set_quic_block(QuicBlockMode::Off);
++    let flow = UdpFlow {
++        inbound: &inbound,
++        src: source(),
++        conn: 0,
++        dst: dst_443.clone(),
++        dscp: 0,
++    };
++    handle(&inner, flow, UdpPayload::Borrowed(b"before-race"), &reply_dyn);
++    sleep(Duration::from_millis(20)).await;
++    assert_eq!(inner.nat.flows.len(), 1);
++    assert_eq!(inner.nat.slots.len(), 1);
++
++    // Flip atomic directly without running evict_quic_blocked_flows to simulate race window.
++    inner
++        .quic_block
++        .store(QuicBlockMode::Proxy as u8, Ordering::Release);
++    let flow = UdpFlow {
++        inbound: &inbound,
++        src: source(),
++        conn: 0,
++        dst: dst_443.clone(),
++        dscp: 0,
++    };
++    handle(&inner, flow, UdpPayload::Borrowed(b"raced-443"), &reply_dyn);
++    sleep(Duration::from_millis(10)).await;
++    assert_eq!(inner.nat.flows.len(), 0);
++    assert_eq!(inner.nat.slots.len(), 0);
++    assert_eq!(lock(&reply.refused).len(), 1);
++    assert_eq!(lock(&reply.refused)[0], (dst_443, b"raced-443".len()));
 +}
 diff --git a/crates/tunnel/src/upstream.rs b/crates/tunnel/src/upstream.rs
 index 08afa1fc..f2f50895 100644
