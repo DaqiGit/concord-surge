@@ -18,6 +18,9 @@ import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.URLDecoder
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
+import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.SynchronousQueue
@@ -35,6 +38,7 @@ private const val MAX_HEADERS = 128
 private const val MAX_CLIENTS = 32
 private const val SOCKET_TIMEOUT_MS = 30_000
 private const val HEADER_READ_TIMEOUT_MS = 10_000L
+private const val BODY_READ_TIMEOUT_MS = 120_000L
 private const val ERROR_DRAIN_MAX_BYTES = 64 * 1024
 private const val ERROR_DRAIN_TIMEOUT_MS = 500L
 private const val ERROR_DRAIN_BUFFER_BYTES = 4 * 1024
@@ -60,6 +64,7 @@ internal class ControllerHttpServer(
     private val maxTotalBodyBytes: Long = MAX_TOTAL_BODY_BYTES,
     private val maxTotalHeaderBytes: Int = MAX_TOTAL_HEADER_BYTES,
     private val headerReadTimeoutMs: Long = HEADER_READ_TIMEOUT_MS,
+    private val bodyReadTimeoutMs: Long = BODY_READ_TIMEOUT_MS,
     private val acceptBackoffInitialMs: Long = ACCEPT_BACKOFF_INITIAL_MS,
     private val acceptBackoffMaxMs: Long = ACCEPT_BACKOFF_MAX_MS,
     private val acceptErrorLogIntervalMs: Long = ACCEPT_ERROR_LOG_INTERVAL_MS,
@@ -225,7 +230,8 @@ internal class ControllerHttpServer(
                         if (!isAuthorized(head.header("authorization"), head.header("x-key"), token())) {
                             throw ControllerException(401, "unauthorized", "Invalid or missing controller token")
                         }
-                        val body = readRequestBody(input, head, lease)
+                        val body = readRequestBody(conn, input, head, lease)
+                        conn.soTimeout = SOCKET_TIMEOUT_MS
                         bodyConsumed = true
                         val request = HttpRequest(
                             method = head.method,
@@ -365,6 +371,7 @@ internal class ControllerHttpServer(
     }
 
     private fun readRequestBody(
+        conn: Socket,
         input: BufferedInputStream,
         head: HttpRequestHead,
         lease: BodyQuotaLease,
@@ -393,35 +400,105 @@ internal class ControllerHttpServer(
         }
         if (length == 0L) return ""
 
-        val scratch = ByteArray(minOf(length.toInt(), BODY_READ_CHUNK_BYTES))
-        val chunks = ArrayList<ByteArray>()
+        val bodyDeadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(bodyReadTimeoutMs.coerceAtLeast(1L))
+        val chunks = ArrayList<ByteArray?>()
+        var currentChunk: ByteArray? = null
+        var currentOffset = 0
         var remaining = length
         var totalRead = 0
         while (remaining > 0L) {
-            val toRead = minOf(remaining, scratch.size.toLong()).toInt()
-            val n = input.read(scratch, 0, toRead)
+            val remainingMs = TimeUnit.NANOSECONDS.toMillis(bodyDeadlineNs - System.nanoTime())
+            if (remainingMs <= 0L) {
+                throw SocketTimeoutException("Timed out reading HTTP request body")
+            }
+            conn.soTimeout = minOf(SOCKET_TIMEOUT_MS.toLong(), remainingMs).coerceAtLeast(1L).toInt()
+
+            var chunk = currentChunk
+            if (chunk == null) {
+                val chunkCapacity = minOf(remaining, BODY_READ_CHUNK_BYTES.toLong()).toInt()
+                if (!lease.tryAcquire(chunkCapacity.toLong())) {
+                    throw ControllerException(
+                        503,
+                        "body_memory_limit_exceeded",
+                        "Concurrent request body memory limit exceeded",
+                    )
+                }
+                chunk = ByteArray(chunkCapacity)
+                currentChunk = chunk
+                currentOffset = 0
+            }
+
+            val n = input.read(chunk, currentOffset, chunk.size - currentOffset)
             if (n < 0) throw EOFException("The body ended early")
             if (n == 0) continue
-            if (!lease.tryAcquire(n.toLong())) {
-                throw ControllerException(
-                    503,
-                    "body_memory_limit_exceeded",
-                    "Concurrent request body memory limit exceeded",
-                )
-            }
-            chunks.add(scratch.copyOf(n))
+            currentOffset += n
             remaining -= n
             totalRead += n
+            if (currentOffset == chunk.size) {
+                chunks.add(chunk)
+                currentChunk = null
+                currentOffset = 0
+            }
+        }
+        if (currentChunk != null && currentOffset > 0) {
+            chunks.add(currentChunk)
+            currentChunk = null
         }
         if (chunks.isEmpty()) return ""
-        if (chunks.size == 1) return String(chunks[0], Charsets.UTF_8)
-        val combined = ByteArray(totalRead)
-        var offset = 0
-        for (chunk in chunks) {
-            System.arraycopy(chunk, 0, combined, offset, chunk.size)
-            offset += chunk.size
+        if (chunks.size == 1) {
+            val only = chunks[0]!!
+            chunks[0] = null
+            chunks.clear()
+            return String(only, 0, totalRead, Charsets.UTF_8)
         }
-        return String(combined, Charsets.UTF_8)
+        return decodeUtf8ChunksAndRelease(chunks, totalRead)
+    }
+
+    private fun decodeUtf8ChunksAndRelease(chunks: ArrayList<ByteArray?>, totalRead: Int): String {
+        val decoder = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPLACE)
+            .onUnmappableCharacter(CodingErrorAction.REPLACE)
+        val sb = StringBuilder(totalRead)
+        val outBuf = CharBuffer.allocate(BODY_READ_CHUNK_BYTES)
+        var carry = ByteArray(0)
+        for (i in chunks.indices) {
+            val raw = chunks[i] ?: continue
+            // Release each chunk reference immediately so it can be reclaimed during decoding.
+            chunks[i] = null
+            val isLast = (i == chunks.lastIndex)
+            val inBuf = if (carry.isEmpty()) {
+                ByteBuffer.wrap(raw)
+            } else {
+                val merged = ByteArray(carry.size + raw.size)
+                System.arraycopy(carry, 0, merged, 0, carry.size)
+                System.arraycopy(raw, 0, merged, carry.size, raw.size)
+                carry = ByteArray(0)
+                ByteBuffer.wrap(merged)
+            }
+            while (true) {
+                outBuf.clear()
+                val res = decoder.decode(inBuf, outBuf, isLast)
+                outBuf.flip()
+                if (outBuf.hasRemaining()) sb.append(outBuf)
+                if (res.isOverflow) continue
+                break
+            }
+            if (isLast) {
+                while (true) {
+                    outBuf.clear()
+                    val res = decoder.flush(outBuf)
+                    outBuf.flip()
+                    if (outBuf.hasRemaining()) sb.append(outBuf)
+                    if (res.isOverflow) continue
+                    break
+                }
+            } else if (inBuf.hasRemaining()) {
+                carry = ByteArray(inBuf.remaining())
+                inBuf.get(carry)
+            }
+        }
+        chunks.clear()
+        return sb.toString()
     }
 
     private fun readLineCrlf(

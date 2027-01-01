@@ -725,4 +725,100 @@ class ControllerHttpServerTest {
             }
         }
     }
+
+    @Test
+    fun chunkedBodyHandlesTinySegmentsAndUtf8AcrossChunkBoundariesAndReleasesQuota() {
+        // Place 4-byte emoji right across the 8192-byte chunk boundary and deliver in small 13-byte writes.
+        val prefix = "a".repeat(8170)
+        val multiByte = "香港🇭🇰测试🚀"
+        val suffix = "b".repeat(8300)
+        val expectedContent = prefix + multiByte + suffix
+        val bodyBytes = """{"section":"rules","content":"$expectedContent"}""".toByteArray(Charsets.UTF_8)
+        assertTrue("Body must span multiple 8 KiB chunks", bodyBytes.size > 16 * 1024)
+
+        Socket("127.0.0.1", server.listeningPort).use { sock ->
+            sock.tcpNoDelay = true
+            sock.soTimeout = 5_000
+            val out = sock.getOutputStream()
+            val headers = (
+                "POST /api/v1/profiles/section HTTP/1.1\r\n" +
+                    "Host: 127.0.0.1\r\n" +
+                    "Authorization: Bearer $token\r\n" +
+                    "Content-Type: application/json; charset=utf-8\r\n" +
+                    "Content-Length: ${bodyBytes.size}\r\n" +
+                    "\r\n"
+                ).toByteArray(Charsets.US_ASCII)
+            out.write(headers)
+            var offset = 0
+            while (offset < bodyBytes.size) {
+                val n = minOf(13, bodyBytes.size - offset)
+                out.write(bodyBytes, offset, n)
+                offset += n
+            }
+            out.flush()
+
+            val rawResponse = sock.getInputStream().bufferedReader(Charsets.UTF_8).readText()
+            assertTrue("Expected 200 OK, got: ${rawResponse.take(200)}", rawResponse.startsWith("HTTP/1.1 200 "))
+        }
+        assertEquals(expectedContent, lastArgs?.text("content"))
+        assertTrue(
+            "Expected body quota to return to 0 after chunked read, was ${server.currentBodyBytes}",
+            awaitCondition { server.currentBodyBytes == 0L },
+        )
+    }
+
+    @Test
+    fun slowDripBodyExceedingAbsoluteDeadlineReturns408AndReleasesQuota() {
+        val fastBodyServer = ControllerHttpServer(
+            bindAddress = "127.0.0.1",
+            port = 0,
+            token = { token },
+            log = {},
+            bodyReadTimeoutMs = 240L,
+            run = { _, _ -> jsonOf("ok" to true) },
+        )
+        fastBodyServer.start()
+        try {
+            val startNs = System.nanoTime()
+            Socket("127.0.0.1", fastBodyServer.listeningPort).use { sock ->
+                sock.tcpNoDelay = true
+                sock.soTimeout = 3_000
+                val out = sock.getOutputStream()
+                out.write(
+                    (
+                        "POST /mcp HTTP/1.1\r\n" +
+                            "Host: 127.0.0.1\r\n" +
+                            "Authorization: Bearer $token\r\n" +
+                            "Content-Type: application/json\r\n" +
+                            "Content-Length: 4096\r\n" +
+                            "\r\n"
+                        ).toByteArray(Charsets.US_ASCII),
+                )
+                out.flush()
+                val dripThread = Thread {
+                    runCatching {
+                        repeat(30) {
+                            Thread.sleep(35L)
+                            out.write('x'.code)
+                            out.flush()
+                        }
+                    }
+                }.apply {
+                    isDaemon = true
+                    start()
+                }
+                val response = sock.getInputStream().bufferedReader(Charsets.UTF_8).readText()
+                val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs)
+                dripThread.interrupt()
+                assertTrue("Expected 408 on slow-drip body exceeding absolute deadline, got: $response", response.startsWith("HTTP/1.1 408 "))
+                assertTrue("Expected prompt abort (< 1200ms), took ${elapsedMs}ms", elapsedMs < 1_200L)
+            }
+            assertTrue(
+                "Expected body quota to be released back to 0 after 408 timeout, was ${fastBodyServer.currentBodyBytes}",
+                awaitCondition { fastBodyServer.currentBodyBytes == 0L },
+            )
+        } finally {
+            fastBodyServer.stop()
+        }
+    }
 }
