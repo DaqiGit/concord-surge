@@ -15,6 +15,8 @@ private const val SPARSE_INITIAL_CAP = 4
 private const val SPARSE_COUNT_MASK = 0x03FF_FFFF
 private const val SPARSE_AGE_SHIFT = 26
 private const val COMPACT_INTERVAL_SEC = 60L
+private const val CLOCK_ROLLBACK_THRESHOLD_SEC = 300L
+private const val EMPTY_RING_SEC_OFFSET = Int.MIN_VALUE
 
 private const val MAX_SEEN_IDS = 8_192
 private const val MAX_HOSTS_PER_POLICY = 256
@@ -215,7 +217,9 @@ internal class PolicyStatsTracker(
             lastCompactSec = nowSec
             return
         }
-        if (nowSec - lastCompactSec >= COMPACT_INTERVAL_SEC) {
+        if (nowSec - lastCompactSec >= COMPACT_INTERVAL_SEC ||
+            lastCompactSec - nowSec > CLOCK_ROLLBACK_THRESHOLD_SEC
+        ) {
             compactIdle(nowSec)
         }
     }
@@ -356,8 +360,8 @@ internal class PolicyStatsTracker(
         val headSec: Long,
         val deferredSparse: IntArray?,
         val deferredRing: IntArray?,
-        val deferredRingEpochs: ByteArray?,
-        val deferredRingBaseEpoch: Long,
+        val deferredRingSecOffsets: IntArray?,
+        val deferredRingBaseSec: Long,
     ) {
         val upperBound: Int
             get() = immediateSum
@@ -374,19 +378,15 @@ internal class PolicyStatsTracker(
                 return total
             }
             val ring = deferredRing
-            val epochs = deferredRingEpochs
-            if (ring != null && epochs != null) {
+            val secOffsets = deferredRingSecOffsets
+            if (ring != null && secOffsets != null) {
+                val cutoff = nowSec - (WINDOW_SECONDS - 1)
                 var total = 0
-                var s = nowSec - (WINDOW_SECONDS - 1)
-                while (s <= nowSec) {
-                    val offset = Math.floorDiv(s, WINDOW_SECONDS.toLong()) - deferredRingBaseEpoch
-                    if (offset in 1L..127L) {
-                        val slot = slotOf(s)
-                        if (epochs[slot].toInt() == offset.toInt()) {
-                            total += ring[slot]
-                        }
-                    }
-                    s++
+                for (i in 0 until WINDOW_SECONDS) {
+                    val off = secOffsets[i]
+                    if (off == EMPTY_RING_SEC_OFFSET) continue
+                    val sec = deferredRingBaseSec + off.toLong()
+                    if (sec in cutoff..nowSec) total += ring[i]
                 }
                 return total
             }
@@ -622,7 +622,7 @@ internal class PolicyStatsTracker(
                 return
             }
             val curSec = inlineSec
-            if (curSec == Long.MIN_VALUE || nowSec >= curSec + WINDOW_SECONDS) {
+            if (curSec == Long.MIN_VALUE || nowSec >= curSec + WINDOW_SECONDS || curSec - nowSec > CLOCK_ROLLBACK_THRESHOLD_SEC) {
                 inlineSec = nowSec
                 inlineCount = 1
             } else if (nowSec == curSec) {
@@ -655,7 +655,9 @@ internal class PolicyStatsTracker(
                     inlineSec = Long.MIN_VALUE
                     inlineCount = 0
                 }
-            } else if (inlineSec != Long.MIN_VALUE && nowSec >= inlineSec + WINDOW_SECONDS) {
+            } else if (inlineSec != Long.MIN_VALUE &&
+                (nowSec >= inlineSec + WINDOW_SECONDS || inlineSec - nowSec > CLOCK_ROLLBACK_THRESHOLD_SEC)
+            ) {
                 inlineSec = Long.MIN_VALUE
                 inlineCount = 0
             }
@@ -722,7 +724,7 @@ internal class PolicyStatsTracker(
                 return
             }
             val curSec = inlineSec
-            if (curSec == Long.MIN_VALUE || nowSec >= curSec + WINDOW_SECONDS) {
+            if (curSec == Long.MIN_VALUE || nowSec >= curSec + WINDOW_SECONDS || curSec - nowSec > CLOCK_ROLLBACK_THRESHOLD_SEC) {
                 inlineSec = nowSec
                 inlineCount = 1
             } else if (nowSec == curSec) {
@@ -754,7 +756,9 @@ internal class PolicyStatsTracker(
                     inlineSec = Long.MIN_VALUE
                     inlineCount = 0
                 }
-            } else if (inlineSec != Long.MIN_VALUE && nowSec >= inlineSec + WINDOW_SECONDS) {
+            } else if (inlineSec != Long.MIN_VALUE &&
+                (nowSec >= inlineSec + WINDOW_SECONDS || inlineSec - nowSec > CLOCK_ROLLBACK_THRESHOLD_SEC)
+            ) {
                 inlineSec = Long.MIN_VALUE
                 inlineCount = 0
             }
@@ -798,8 +802,11 @@ internal class PolicyStatsTracker(
      * Compact, on-demand 60-second sliding counter:
      * - Empty / single-second: 0 backing arrays.
      * - 2..8 distinct seconds in 60s window: packed `IntArray` of 4 or 8 ints (`age<<26 | count`).
-     * - 9..60 distinct seconds in 60s window: dense `IntArray(60)` + `ByteArray(60)` epoch tag
-     *   (332 B total vs 752 B for `IntArray(60) + LongArray(60)`).
+     * - 9..60 distinct seconds in 60s window: dense `IntArray(60)` counts + `IntArray(60)` relative
+     *   second offsets from [ringBaseSec] (512 B total vs 752 B for `IntArray(60) + LongArray(60)`),
+     *   spanning +/-68 years with zero epoch-rebase drift.
+     * Distinguishes late out-of-order events (`60..300s` behind head -> ignored without overwriting
+     * valid slots) from large system clock rollbacks (`> 300s` behind head -> re-anchored cleanly).
      * Automatically collapses back to 0 arrays after >= 60s idle or via [compact].
      */
     internal class SlidingMinuteCounter {
@@ -809,8 +816,8 @@ internal class PolicyStatsTracker(
         private var sparseSize: Int = 0
         private var sparse: IntArray? = null
         private var ring: IntArray? = null
-        private var ringEpochs: ByteArray? = null
-        private var ringBaseEpoch: Long = 0L
+        private var ringSecOffsets: IntArray? = null
+        private var ringBaseSec: Long = 0L
 
         fun isEmpty(): Boolean = headSec == Long.MIN_VALUE
 
@@ -829,7 +836,9 @@ internal class PolicyStatsTracker(
 
         fun compact(nowSec: Long) {
             val h = headSec
-            if (h != Long.MIN_VALUE && nowSec >= h + WINDOW_SECONDS) {
+            if (h != Long.MIN_VALUE &&
+                (nowSec >= h + WINDOW_SECONDS || h - nowSec > CLOCK_ROLLBACK_THRESHOLD_SEC)
+            ) {
                 clear()
             }
         }
@@ -854,10 +863,24 @@ internal class PolicyStatsTracker(
                 return
             }
 
+            // Large system clock rollback (> 5 min) or forward jump past full 60s window: re-anchor cleanly.
+            if (nowSec >= h + WINDOW_SECONDS || h - nowSec > CLOCK_ROLLBACK_THRESHOLD_SEC) {
+                clear()
+                headSec = nowSec
+                headCount = 1
+                cachedSum = 1
+                return
+            }
+
+            // Slightly late out-of-order event strictly older than the 60s window ending at h: ignore.
+            if (h - nowSec >= WINDOW_SECONDS) {
+                return
+            }
+
             val r = ring
-            val ep = ringEpochs
-            if (r != null && ep != null) {
-                incrementRing(r, ep, nowSec)
+            val secs = ringSecOffsets
+            if (r != null && secs != null) {
+                incrementRing(r, secs, nowSec)
                 return
             }
 
@@ -867,19 +890,10 @@ internal class PolicyStatsTracker(
                 return
             }
 
-            // Single-second inline mode
+            // Single-second inline mode (nowSec is guaranteed within [h - 59, h + 59]).
             if (nowSec == h) {
                 headCount++
                 cachedSum++
-                return
-            }
-            if (nowSec >= h + WINDOW_SECONDS) {
-                headSec = nowSec
-                headCount = 1
-                cachedSum = 1
-                return
-            }
-            if (h - nowSec >= WINDOW_SECONDS) {
                 return
             }
             if (headCount >= SPARSE_COUNT_MASK) {
@@ -906,16 +920,7 @@ internal class PolicyStatsTracker(
         private fun incrementSparse(sp: IntArray, nowSec: Long) {
             val h = headSec
             if (nowSec > h) {
-                val shift = nowSec - h
-                if (shift >= WINDOW_SECONDS) {
-                    sparse = null
-                    sparseSize = 0
-                    headSec = nowSec
-                    headCount = 1
-                    cachedSum = 1
-                    return
-                }
-                val shiftInt = shift.toInt()
+                val shiftInt = (nowSec - h).toInt()
                 var writeIdx = 0
                 var sumAcc = 0
                 for (i in 0 until sparseSize) {
@@ -955,9 +960,7 @@ internal class PolicyStatsTracker(
                 return
             }
 
-            val ageDiff = h - nowSec
-            if (ageDiff >= WINDOW_SECONDS) return
-            val targetAge = ageDiff.toInt()
+            val targetAge = (h - nowSec).toInt()
             for (i in 0 until sparseSize) {
                 val entry = sp[i]
                 if ((entry ushr SPARSE_AGE_SHIFT) == targetAge) {
@@ -988,35 +991,33 @@ internal class PolicyStatsTracker(
 
         private fun promoteSingleToRing(h: Long, hCount: Int, nowSec: Long) {
             val r = IntArray(WINDOW_SECONDS)
-            val ep = ByteArray(WINDOW_SECONDS)
-            val baseEp = Math.floorDiv(h, WINDOW_SECONDS.toLong()) - 2L
+            val secs = IntArray(WINDOW_SECONDS) { EMPTY_RING_SEC_OFFSET }
             val slot = slotOf(h)
             r[slot] = hCount
-            ep[slot] = (Math.floorDiv(h, WINDOW_SECONDS.toLong()) - baseEp).toByte()
+            secs[slot] = 0
             ring = r
-            ringEpochs = ep
-            ringBaseEpoch = baseEp
+            ringSecOffsets = secs
+            ringBaseSec = h
             headCount = 0
             cachedSum = hCount
-            incrementRing(r, ep, nowSec)
+            incrementRing(r, secs, nowSec)
         }
 
         private fun promoteSparseToRing(sp: IntArray, count: Int, nowSec: Long) {
             val h = headSec
             val r = IntArray(WINDOW_SECONDS)
-            val ep = ByteArray(WINDOW_SECONDS)
-            val baseEp = Math.floorDiv(h, WINDOW_SECONDS.toLong()) - 2L
+            val secs = IntArray(WINDOW_SECONDS) { EMPTY_RING_SEC_OFFSET }
             var sumAcc = 0
             for (i in 0 until count) {
                 val entry = sp[i]
                 val sec = h - (entry ushr SPARSE_AGE_SHIFT)
                 val cnt = entry and SPARSE_COUNT_MASK
                 val slot = slotOf(sec)
-                val off = (Math.floorDiv(sec, WINDOW_SECONDS.toLong()) - baseEp).toByte()
-                if (ep[slot] == off) {
+                val rel = (sec - h).toInt()
+                if (secs[slot] == rel) {
                     r[slot] += cnt
                 } else {
-                    ep[slot] = off
+                    secs[slot] = rel
                     r[slot] = cnt
                 }
                 sumAcc += cnt
@@ -1024,55 +1025,48 @@ internal class PolicyStatsTracker(
             sparse = null
             sparseSize = 0
             ring = r
-            ringEpochs = ep
-            ringBaseEpoch = baseEp
+            ringSecOffsets = secs
+            ringBaseSec = h
             cachedSum = sumAcc
-            incrementRing(r, ep, nowSec)
+            incrementRing(r, secs, nowSec)
         }
 
-        private fun rebaseRing(r: IntArray, ep: ByteArray, anchorSec: Long) {
-            val newBase = Math.floorDiv(anchorSec, WINDOW_SECONDS.toLong()) - 2L
-            val delta = newBase - ringBaseEpoch
+        private fun reanchorRingBase(r: IntArray, secs: IntArray, newBase: Long) {
+            val oldBase = ringBaseSec
+            val cutoff = headSec - (WINDOW_SECONDS - 1)
+            var recomputed = 0
             for (i in 0 until WINDOW_SECONDS) {
-                val oldOff = ep[i].toInt()
-                if (oldOff == 0) continue
-                val shifted = oldOff - delta
-                if (shifted in 1L..127L) {
-                    ep[i] = shifted.toByte()
+                val off = secs[i]
+                if (off == EMPTY_RING_SEC_OFFSET) continue
+                val sec = oldBase + off.toLong()
+                if (sec in cutoff..headSec) {
+                    secs[i] = (sec - newBase).toInt()
+                    recomputed += r[i]
                 } else {
-                    ep[i] = 0
+                    secs[i] = EMPTY_RING_SEC_OFFSET
                     r[i] = 0
                 }
             }
-            ringBaseEpoch = newBase
+            ringBaseSec = newBase
+            cachedSum = recomputed
         }
 
-        private fun incrementRing(r: IntArray, ep: ByteArray, nowSec: Long) {
+        private fun incrementRing(r: IntArray, secs: IntArray, nowSec: Long) {
             val h = headSec
-            if (nowSec >= h + WINDOW_SECONDS) {
-                ring = null
-                ringEpochs = null
-                ringBaseEpoch = 0L
-                headSec = nowSec
-                headCount = 1
-                cachedSum = 1
-                return
+            // Guard against Int overflow only after ~68 years of uninterrupted per-minute traffic.
+            val relLong = nowSec - ringBaseSec
+            if (relLong <= Int.MIN_VALUE.toLong() + 1L || relLong >= Int.MAX_VALUE.toLong()) {
+                reanchorRingBase(r, secs, h)
             }
-            val nowEpoch = Math.floorDiv(nowSec, WINDOW_SECONDS.toLong())
-            var off = nowEpoch - ringBaseEpoch
-            if (off !in 1L..126L) {
-                rebaseRing(r, ep, maxOf(h, nowSec))
-                off = nowEpoch - ringBaseEpoch
-            }
-            val offByte = off.toByte()
+            val rel = (nowSec - ringBaseSec).toInt()
             val slot = slotOf(nowSec)
 
             if (nowSec == h) {
-                if (ep[slot] != offByte) {
-                    ep[slot] = offByte
-                    r[slot] = 1
-                } else {
+                if (secs[slot] == rel) {
                     r[slot]++
+                } else {
+                    secs[slot] = rel
+                    r[slot] = 1
                 }
                 cachedSum++
                 return
@@ -1082,49 +1076,41 @@ internal class PolicyStatsTracker(
                 val expireEnd = nowSec - WINDOW_SECONDS
                 var s = expireStart
                 while (s <= expireEnd) {
-                    val sOff = Math.floorDiv(s, WINDOW_SECONDS.toLong()) - ringBaseEpoch
-                    if (sOff in 1L..127L) {
-                        val oldSlot = slotOf(s)
-                        if (ep[oldSlot].toInt() == sOff.toInt()) {
-                            cachedSum -= r[oldSlot]
-                        }
+                    val oldSlot = slotOf(s)
+                    val expectedRel = (s - ringBaseSec).toInt()
+                    if (secs[oldSlot] == expectedRel) {
+                        cachedSum -= r[oldSlot]
                     }
                     s++
                 }
-                if (ep[slot] != offByte) {
-                    ep[slot] = offByte
-                    r[slot] = 1
-                } else {
+                if (secs[slot] == rel) {
                     r[slot]++
+                } else {
+                    secs[slot] = rel
+                    r[slot] = 1
                 }
                 headSec = nowSec
                 cachedSum++
                 return
             }
-            // Out-of-order timestamp earlier than headSec: update slot directly and refresh cachedSum.
-            if (off in 1L..127L) {
-                if (ep[slot] != offByte) {
-                    ep[slot] = offByte
-                    r[slot] = 1
-                } else {
-                    r[slot]++
-                }
+            // In-window out-of-order (nowSec in [h - 59, h - 1]): each second in window owns a unique slot.
+            if (secs[slot] == rel) {
+                r[slot]++
+            } else {
+                secs[slot] = rel
+                r[slot] = 1
             }
-            cachedSum = sumRing(r, ep, headSec)
+            cachedSum++
         }
 
-        private fun sumRing(r: IntArray, ep: ByteArray, nowSec: Long): Int {
+        private fun sumRing(r: IntArray, secs: IntArray, nowSec: Long): Int {
+            val cutoff = nowSec - (WINDOW_SECONDS - 1)
             var total = 0
-            var s = nowSec - (WINDOW_SECONDS - 1)
-            while (s <= nowSec) {
-                val off = Math.floorDiv(s, WINDOW_SECONDS.toLong()) - ringBaseEpoch
-                if (off in 1L..127L) {
-                    val slot = slotOf(s)
-                    if (ep[slot].toInt() == off.toInt()) {
-                        total += r[slot]
-                    }
-                }
-                s++
+            for (i in 0 until WINDOW_SECONDS) {
+                val off = secs[i]
+                if (off == EMPTY_RING_SEC_OFFSET) continue
+                val sec = ringBaseSec + off.toLong()
+                if (sec in cutoff..nowSec) total += r[i]
             }
             return total
         }
@@ -1135,9 +1121,9 @@ internal class PolicyStatsTracker(
             if (nowSec == h) return cachedSum
             if (nowSec >= h + WINDOW_SECONDS) return 0
             val r = ring
-            val ep = ringEpochs
-            if (r != null && ep != null) {
-                return sumRing(r, ep, nowSec)
+            val secs = ringSecOffsets
+            if (r != null && secs != null) {
+                return sumRing(r, secs, nowSec)
             }
             val cutoff = nowSec - (WINDOW_SECONDS - 1)
             val sp = sparse
@@ -1168,20 +1154,20 @@ internal class PolicyStatsTracker(
                     headSec = h,
                     deferredSparse = null,
                     deferredRing = null,
-                    deferredRingEpochs = null,
-                    deferredRingBaseEpoch = 0L,
+                    deferredRingSecOffsets = null,
+                    deferredRingBaseSec = 0L,
                 )
             }
             val r = ring
-            val ep = ringEpochs
-            if (r != null && ep != null) {
+            val secs = ringSecOffsets
+            if (r != null && secs != null) {
                 return RateSnapshot(
                     immediateSum = cachedSum,
                     headSec = h,
                     deferredSparse = null,
                     deferredRing = r.copyOf(),
-                    deferredRingEpochs = ep.copyOf(),
-                    deferredRingBaseEpoch = ringBaseEpoch,
+                    deferredRingSecOffsets = secs.copyOf(),
+                    deferredRingBaseSec = ringBaseSec,
                 )
             }
             val sp = sparse
@@ -1191,8 +1177,8 @@ internal class PolicyStatsTracker(
                     headSec = h,
                     deferredSparse = sp.copyOf(sparseSize),
                     deferredRing = null,
-                    deferredRingEpochs = null,
-                    deferredRingBaseEpoch = 0L,
+                    deferredRingSecOffsets = null,
+                    deferredRingBaseSec = 0L,
                 )
             }
             val cutoff = nowSec - (WINDOW_SECONDS - 1)
@@ -1202,8 +1188,8 @@ internal class PolicyStatsTracker(
                 headSec = h,
                 deferredSparse = null,
                 deferredRing = null,
-                deferredRingEpochs = null,
-                deferredRingBaseEpoch = 0L,
+                deferredRingSecOffsets = null,
+                deferredRingBaseSec = 0L,
             )
         }
 
@@ -1214,8 +1200,8 @@ internal class PolicyStatsTracker(
             sparseSize = 0
             sparse = null
             ring = null
-            ringEpochs = null
-            ringBaseEpoch = 0L
+            ringSecOffsets = null
+            ringBaseSec = 0L
         }
 
         companion object {

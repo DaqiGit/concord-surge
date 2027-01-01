@@ -459,4 +459,196 @@ class PolicyStatsTrackerTest {
         assertEquals("Renumbered close-only connection must be counted once", 2L, hkAfterRenumber.hits)
         assertEquals(700L, hkAfterRenumber.totalBytes)
     }
+
+    @Test
+    fun slidingMinuteCounterRebaseLateEventAndClockRollbackStayExact() {
+        // F2a: continuous progression past 125+ minutes (old epoch rebase boundary: 7430 -> 7470 -> 7500).
+        val longCounter = PolicyStatsTracker.SlidingMinuteCounter()
+        // Promote to ring starting at sec 0 (9 distinct seconds), then walk forward every 30s
+        // landing on 7400 -> 7430 -> 7470 -> 7500 so ring stays alive continuously past 125 minutes.
+        for (s in 0L..8L) {
+            longCounter.increment(s)
+        }
+        var cur = 20L
+        longCounter.increment(cur)
+        while (cur < 7430L) {
+            cur += 30L
+            longCounter.increment(cur)
+        }
+        longCounter.increment(7470L)
+        // Window at 7470 covers [7411..7470]: contains 7430 (1) and 7470 (1) -> sum must be 2.
+        assertEquals(2, longCounter.sum(7470L))
+        val sumAt7500 = longCounter.increment(7500L)
+        // Window at 7500 covers [7441..7500]: 7430 expired, contains 7470 (1) and 7500 (1) -> sum MUST be 2 (not 3!).
+        assertEquals("Sliding sum after >125m progression must not drift", 2, sumAt7500)
+        assertEquals(2, longCounter.sum(7500L))
+
+        // F2b: ring mode late event before 60s window (120..128 then write 68 -> same slot as 128!).
+        val lateCounter = PolicyStatsTracker.SlidingMinuteCounter()
+        for (s in 120L..128L) {
+            lateCounter.increment(s)
+        }
+        assertEquals(9, lateCounter.sum(128L))
+        lateCounter.increment(68L) // 60s before 128 -> outside [69..128], must NOT overwrite slot 8 (sec 128)!
+        assertEquals("Late event outside window must not overwrite valid slot", 9, lateCounter.sum(128L))
+        assertEquals("Slot for sec 128 must still have count 1", 1, lateCounter.sum(187L))
+
+        // F2c: large system clock rollback in single-second and sparse modes must re-anchor rather than ignoring new hits.
+        val singleRollback = PolicyStatsTracker.SlidingMinuteCounter()
+        singleRollback.increment(10_000L)
+        assertEquals(1, singleRollback.increment(5_000L))
+        assertEquals(1, singleRollback.sum(5_000L))
+
+        val sparseRollback = PolicyStatsTracker.SlidingMinuteCounter()
+        sparseRollback.increment(10_000L)
+        sparseRollback.increment(10_002L)
+        sparseRollback.increment(10_005L)
+        assertEquals(1, sparseRollback.increment(5_000L))
+        assertEquals(2, sparseRollback.increment(5_001L))
+        assertEquals(2, sparseRollback.sum(5_001L))
+
+        // F2c: maybeCompactIdle recovers after clock rollback (lastCompactSec does not block compaction).
+        var clockMs = 10_000_000L
+        val tracker = PolicyStatsTracker { clockMs }
+        for (i in 1..10) {
+            val r = record(i.toLong(), listOf("REJECT"), host = "rb.test", startMs = clockMs)
+            tracker.recordOpened(r)
+            tracker.recordClosed(r)
+            clockMs += 1_000L
+        }
+        assertTrue(tracker.allocatedCounterArrayCountForTest() > 0)
+        // Roll clock back by 1 hour: next hit should trigger compaction and clear stale pre-rollback arrays.
+        clockMs = 6_400_000L
+        val afterRollback = record(100L, listOf("DIRECT"), host = "after-rb.test", startMs = clockMs)
+        tracker.recordOpened(afterRollback)
+        tracker.recordClosed(afterRollback)
+        assertEquals(0, tracker.allocatedCounterArrayCountForTest())
+    }
+
+    @Test
+    fun slidingMinuteCounterMatchesNaiveOracleAcrossLongSequenceGapsOutOfOrderAndRollbacks() {
+        // Naive reference implementation with the exact same window/late/rollback contract.
+        class NaiveOracle {
+            var headSec: Long = Long.MIN_VALUE
+            val counts = HashMap<Long, Int>()
+
+            fun increment(nowSec: Long): Int {
+                val h = headSec
+                if (h == Long.MIN_VALUE || nowSec >= h + 60L || h - nowSec > 300L) {
+                    counts.clear()
+                    headSec = nowSec
+                    counts[nowSec] = 1
+                    return 1
+                }
+                if (h - nowSec >= 60L) {
+                    return sum(nowSec)
+                }
+                counts[nowSec] = (counts[nowSec] ?: 0) + 1
+                if (nowSec > h) {
+                    headSec = nowSec
+                    val cutoff = headSec - 59L
+                    counts.keys.removeIf { it < cutoff }
+                }
+                return sum(headSec)
+            }
+
+            fun sum(querySec: Long): Int {
+                if (headSec == Long.MIN_VALUE) return 0
+                if (querySec >= headSec + 60L) return 0
+                val cutoff = querySec - 59L
+                var total = 0
+                for ((sec, cnt) in counts) {
+                    if (sec in cutoff..querySec) total += cnt
+                }
+                return total
+            }
+
+            fun compact(nowSec: Long) {
+                val h = headSec
+                if (h != Long.MIN_VALUE && (nowSec >= h + 60L || h - nowSec > 300L)) {
+                    counts.clear()
+                    headSec = Long.MIN_VALUE
+                }
+            }
+        }
+
+        val rng = java.util.Random(20270102L)
+        val sut = PolicyStatsTracker.SlidingMinuteCounter()
+        val oracle = NaiveOracle()
+
+        // Phase 1: > 130 minutes (> 7,800s) monotonic/out-of-order/gap progression (no rollbacks) so
+        // the counter is guaranteed to traverse > 125 minutes across single, sparse, and ring modes.
+        // Phase 2: additional 2,000 steps mixing gaps, out-of-order, late events, and large rollbacks.
+        var curSec = 10_000L
+        var maxSecReached = curSec
+        var sawSingle = false
+        var sawSparse = false
+        var sawRing = false
+
+        for (step in 0 until 5_000) {
+            val allowRollback = step >= 3_000
+            val roll = rng.nextInt(100)
+            val eventSec: Long = when {
+                roll < 10 -> {
+                    // Dense 1s progression to guarantee ring promotion and long ring retention.
+                    curSec += 1L
+                    curSec
+                }
+                roll < 58 -> {
+                    // Forward progression 0..6s (easily spans > 130 min over 3000 steps).
+                    curSec += rng.nextInt(7).toLong()
+                    curSec
+                }
+                roll < 72 -> {
+                    // In-window out-of-order (1..59s behind curSec).
+                    curSec - (1 + rng.nextInt(59)).toLong()
+                }
+                roll < 84 -> {
+                    // Late event outside 60s window (60..240s behind curSec): must be ignored.
+                    curSec - (60 + rng.nextInt(181)).toLong()
+                }
+                roll < 93 || !allowRollback -> {
+                    // Idle gap (>= 60s forward) collapsing back to single-second mode.
+                    curSec += (60 + rng.nextInt(120)).toLong()
+                    curSec
+                }
+                else -> {
+                    // Large clock rollback (> 300s backwards: 400..3600s).
+                    curSec -= (400 + rng.nextInt(3200)).toLong()
+                    curSec
+                }
+            }
+            if (curSec > maxSecReached) maxSecReached = curSec
+
+            // Periodically inject compact() on gaps or rollbacks.
+            if (step % 73 == 0) {
+                sut.compact(eventSec)
+                oracle.compact(eventSec)
+            }
+
+            val actualInc = sut.increment(eventSec)
+            val expectedHeadSum = oracle.increment(eventSec)
+            if (eventSec == oracle.headSec) {
+                assertEquals("Mismatch on head increment at step=$step eventSec=$eventSec", expectedHeadSum, actualInc)
+            }
+
+            // Verify sum() and deferred captureForSnapshot().sum() across the active window [headSec..headSec+65].
+            val head = oracle.headSec
+            if (head != Long.MIN_VALUE) {
+                for (q in longArrayOf(head, head + 15L, head + 65L)) {
+                    val expectedSum = oracle.sum(q)
+                    assertEquals("sum($q) mismatch at step=$step", expectedSum, sut.sum(q))
+                    val snap = sut.captureForSnapshot(q)
+                    assertEquals("captureForSnapshot($q).sum($q) mismatch at step=$step", expectedSum, snap.sum(q))
+                    if (snap.deferredSparse != null) sawSparse = true
+                    if (snap.deferredRing != null) sawRing = true
+                    if (!sut.hasBackingArrayForTest() && !sut.isEmpty()) sawSingle = true
+                }
+            }
+        }
+        assertTrue("Random test must span > 125 minutes (7500s), spanned ${maxSecReached - 10_000L}s", maxSecReached - 10_000L > 7_500L)
+        assertTrue("Random test must exercise single-second mode", sawSingle)
+        assertTrue("Random test must exercise sparse mode", sawSparse)
+        assertTrue("Random test must exercise ring mode", sawRing)
+    }
 }
