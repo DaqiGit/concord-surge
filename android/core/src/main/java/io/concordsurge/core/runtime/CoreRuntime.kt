@@ -2069,22 +2069,8 @@ object CoreRuntime {
         val client = readyClient()
         client.call("mesh.login", buildJsonObject { put("network", "tailscale") })
         // Give Concord a brief moment to fetch the interactive auth URL.
-        var loginUrl = ""
-        repeat(15) {
-            val st = lifecycleMutex.withLock { refreshTailscaleStatusLocked(client) }
-            if (st.loginUrl.isNotBlank()) {
-                loginUrl = st.loginUrl
-                return@repeat
-            }
-            if (st.loginError.isNotBlank()) {
-                return OperationResult(ok = false, message = "获取 Tailscale 登录链接失败：${st.loginError}")
-            }
-            delay(200L)
-        }
-        return OperationResult(
-            ok = true,
-            message = if (loginUrl.isNotBlank()) "已获取 Tailscale 登录链接" else "正在获取 Tailscale 登录链接…",
-            data = loginUrl.takeIf { it.isNotBlank() },
+        return pollTailscaleLoginResult(
+            fetchStatus = { lifecycleMutex.withLock { refreshTailscaleStatusLocked(client) } },
         )
     }
 
@@ -3131,4 +3117,31 @@ object CoreRuntime {
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
         return digest.joinToString("") { "%02x".format(it) }
     }
+}
+
+internal suspend fun pollTailscaleLoginResult(
+    maxAttempts: Int = 15,
+    pollDelayMs: Long = 200L,
+    sleep: suspend (Long) -> Unit = { delay(it) },
+    fetchStatus: suspend () -> TailscaleStatus,
+): OperationResult {
+    var loginUrl = ""
+    for (attempt in 0 until maxAttempts) {
+        val st = fetchStatus()
+        if (st.loginUrl.isNotBlank()) {
+            loginUrl = st.loginUrl
+            break
+        }
+        if (st.loginError.isNotBlank()) {
+            return OperationResult(ok = false, message = "获取 Tailscale 登录链接失败：${st.loginError}")
+        }
+        if (attempt + 1 < maxAttempts) {
+            sleep(pollDelayMs)
+        }
+    }
+    return OperationResult(
+        ok = true,
+        message = if (loginUrl.isNotBlank()) "已获取 Tailscale 登录链接" else "正在获取 Tailscale 登录链接…",
+        data = loginUrl.takeIf { it.isNotBlank() },
+    )
 }
