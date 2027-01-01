@@ -140,7 +140,9 @@ class AppUpdateManager(
         }
         val token = config.customToken.takeIf { it.isNotBlank() }
         val raw = fetchText(url = url, accept = "application/json", bearerToken = token)
-        return UpdateParsers.parseCustomManifest(raw, url, sourceLabel = "自定义更新源")
+        val parsed = UpdateParsers.parseCustomManifest(raw, url, sourceLabel = "自定义更新源")
+        validateCustomManifestApkScheme(url, parsed.apkUrl)
+        return parsed
     }
 
     suspend fun downloadAndVerify(
@@ -159,16 +161,13 @@ class AppUpdateManager(
         val partFile = File(updatesDir, "$safeName.part")
         val finalFile = File(updatesDir, safeName)
 
-        val token = when (config.sourceType) {
-            UpdateSourceType.GITHUB_RELEASE -> config.githubToken.takeIf { it.isNotBlank() }
-            UpdateSourceType.CUSTOM_URL -> config.customToken.takeIf { it.isNotBlank() }
-        }
-        val useGithubAssetApi = config.sourceType == UpdateSourceType.GITHUB_RELEASE &&
-            token != null && !release.apkAssetApiUrl.isNullOrBlank()
-        val downloadUrl = if (useGithubAssetApi) release.apkAssetApiUrl!! else release.apkUrl
-        val accept = if (useGithubAssetApi) "application/octet-stream" else "*/*"
-
-        val conn = openFollowingRedirects(downloadUrl, accept = accept, bearerToken = token)
+        val reqPolicy = resolveDownloadRequest(release, config)
+        val conn = openFollowingRedirects(
+            initialUrl = reqPolicy.url,
+            accept = reqPolicy.accept,
+            bearerToken = reqPolicy.bearerToken,
+            credentialOriginUrl = reqPolicy.credentialOriginUrl,
+        )
         val digest = MessageDigest.getInstance("SHA-256")
         try {
             val contentLength = conn.contentLengthLong.takeIf { it > 0L } ?: release.apkSizeBytes
@@ -368,18 +367,19 @@ class AppUpdateManager(
         initialUrl: String,
         accept: String,
         bearerToken: String?,
+        credentialOriginUrl: String = initialUrl,
     ): HttpURLConnection {
         val proxy = proxyProvider()?.takeIf { it != Proxy.NO_PROXY }
         if (proxy != null) {
             try {
-                return openFollowingRedirectsWithProxy(initialUrl, accept, bearerToken, proxy)
+                return openFollowingRedirectsWithProxy(initialUrl, accept, bearerToken, proxy, credentialOriginUrl)
             } catch (err: HttpStatusException) {
                 if (err.code != 407 && err.code !in 502..504) throw err
             } catch (_: IOException) {
                 // Fall back to direct / system route below.
             }
         }
-        return openFollowingRedirectsWithProxy(initialUrl, accept, bearerToken, null)
+        return openFollowingRedirectsWithProxy(initialUrl, accept, bearerToken, null, credentialOriginUrl)
     }
 
     private fun openFollowingRedirectsWithProxy(
@@ -387,17 +387,75 @@ class AppUpdateManager(
         accept: String,
         bearerToken: String?,
         proxy: Proxy?,
+        credentialOriginUrl: String = initialUrl,
     ): HttpURLConnection = openFollowingRedirectsInternal(
         initialUrl = initialUrl,
         accept = accept,
         bearerToken = bearerToken,
         proxy = proxy,
         userAgent = userAgent,
+        credentialOriginUrl = credentialOriginUrl,
     )
 
     class HttpStatusException(val code: Int, detail: String) : IOException("请求失败 (HTTP $code): $detail")
 
+    internal data class DownloadRequestPolicy(
+        val url: String,
+        val accept: String,
+        val bearerToken: String?,
+        val credentialOriginUrl: String,
+    )
+
     companion object {
+        internal fun validateCustomManifestApkScheme(manifestUrl: String, apkUrl: String) {
+            val parsedManifest = URL(manifestUrl)
+            val parsedApk = URL(apkUrl)
+            val apkScheme = parsedApk.protocol.lowercase()
+            if (apkScheme != "http" && apkScheme != "https") {
+                throw IOException("不支持的安装包协议: $apkScheme")
+            }
+            if (parsedManifest.protocol.equals("https", ignoreCase = true) && apkScheme == "http") {
+                throw IOException("拒绝从 HTTPS 更新清单下载非加密 HTTP 安装包: ${parsedApk.host}")
+            }
+        }
+
+        internal fun resolveDownloadRequest(
+            release: UpdateReleaseInfo,
+            config: UpdateConfig,
+        ): DownloadRequestPolicy {
+            if (config.sourceType == UpdateSourceType.GITHUB_RELEASE) {
+                val token = config.githubToken.takeIf { it.isNotBlank() }
+                val useGithubAssetApi = token != null && !release.apkAssetApiUrl.isNullOrBlank()
+                val downloadUrl = if (useGithubAssetApi) release.apkAssetApiUrl!! else release.apkUrl
+                val accept = if (useGithubAssetApi) "application/octet-stream" else "*/*"
+                return DownloadRequestPolicy(
+                    url = downloadUrl,
+                    accept = accept,
+                    bearerToken = token,
+                    credentialOriginUrl = downloadUrl,
+                )
+            }
+
+            val manifestUrl = config.customManifestUrl.trim()
+            if (manifestUrl.isBlank()) {
+                throw IOException("缺少自定义更新清单来源 URL")
+            }
+            validateCustomManifestApkScheme(manifestUrl, release.apkUrl)
+            val parsedManifest = URL(manifestUrl)
+            val parsedApk = URL(release.apkUrl)
+            val rawToken = config.customToken.takeIf { it.isNotBlank() }
+            val effectiveToken = if (rawToken != null && shouldAttachBearerToken(parsedManifest, parsedApk)) {
+                rawToken
+            } else {
+                null
+            }
+            return DownloadRequestPolicy(
+                url = release.apkUrl,
+                accept = "*/*",
+                bearerToken = effectiveToken,
+                credentialOriginUrl = manifestUrl,
+            )
+        }
         internal fun effectivePort(url: URL): Int = when {
             url.port > 0 -> url.port
             url.protocol.equals("https", ignoreCase = true) -> 443
@@ -438,12 +496,17 @@ class AppUpdateManager(
             bearerToken: String?,
             proxy: Proxy?,
             userAgent: String,
+            credentialOriginUrl: String = initialUrl,
         ): HttpURLConnection {
             var currentUrl = initialUrl
             val parsedInitial = URL(initialUrl)
+            val parsedCredentialOrigin = URL(credentialOriginUrl)
             val initialScheme = parsedInitial.protocol.lowercase()
             if (initialScheme != "http" && initialScheme != "https") {
                 throw IOException("不支持的协议: $initialScheme")
+            }
+            if (parsedCredentialOrigin.protocol.equals("https", ignoreCase = true) && initialScheme == "http") {
+                throw IOException("拒绝从 HTTPS 更新来源降级请求非加密 HTTP: ${parsedInitial.host}")
             }
             var previousUrl = parsedInitial
             for (hop in 0..MAX_REDIRECTS) {
@@ -463,7 +526,7 @@ class AppUpdateManager(
                     readTimeout = READ_TIMEOUT_MS
                     setRequestProperty("User-Agent", userAgent)
                     setRequestProperty("Accept", accept)
-                    if (bearerToken != null && shouldAttachBearerToken(parsedInitial, parsedUrl)) {
+                    if (bearerToken != null && shouldAttachBearerToken(parsedCredentialOrigin, parsedUrl)) {
                         setRequestProperty("Authorization", "Bearer $bearerToken")
                     }
                 }

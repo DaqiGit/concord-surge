@@ -168,4 +168,171 @@ class AppUpdateRedirectSecurityTest {
             t2.join(1_000L)
         }
     }
+
+    @Test
+    fun customSourceBindsTokenToManifestOriginRejectsHttpsToHttpApkAndPreservesHttpLanAndGithub() {
+        val baseRelease = UpdateReleaseInfo(
+            versionName = "1.2.3",
+            versionCode = 102039,
+            tagName = "v1.2.3",
+            title = "v1.2.3",
+            releaseNotes = "",
+            publishedAt = "",
+            apkUrl = "https://cdn.b.example/app.apk",
+            apkAssetApiUrl = null,
+            apkFileName = "app.apk",
+            apkSizeBytes = 1024L,
+            sha256 = null,
+            isPrerelease = false,
+            sourceLabel = "自定义更新源",
+        )
+
+        // 1. Custom HTTPS manifest at origin A, APK at origin B -> customToken MUST NOT be sent on hop 0!
+        val crossOriginPolicy = AppUpdateManager.resolveDownloadRequest(
+            release = baseRelease,
+            config = UpdateConfig(
+                sourceType = UpdateSourceType.CUSTOM_URL,
+                customManifestUrl = "https://updates.a.example/latest.json",
+                customToken = "secret-origin-a",
+            ),
+        )
+        assertNull("customToken must not be sent when APK is on origin B", crossOriginPolicy.bearerToken)
+        assertEquals("https://updates.a.example/latest.json", crossOriginPolicy.credentialOriginUrl)
+
+        // 2. Custom HTTPS manifest at origin A, APK on SAME origin A (including explicit :443) -> token kept!
+        val sameOriginPolicy = AppUpdateManager.resolveDownloadRequest(
+            release = baseRelease.copy(apkUrl = "https://UPDATES.A.EXAMPLE:443/downloads/app.apk"),
+            config = UpdateConfig(
+                sourceType = UpdateSourceType.CUSTOM_URL,
+                customManifestUrl = "https://updates.a.example/latest.json",
+                customToken = "secret-origin-a",
+            ),
+        )
+        assertEquals("secret-origin-a", sameOriginPolicy.bearerToken)
+
+        // 3. Custom HTTPS manifest + HTTP APK -> MUST reject downgrade!
+        for (httpApk in listOf("http://updates.a.example/app.apk", "http://cdn.b.example/app.apk")) {
+            try {
+                AppUpdateManager.resolveDownloadRequest(
+                    release = baseRelease.copy(apkUrl = httpApk),
+                    config = UpdateConfig(
+                        sourceType = UpdateSourceType.CUSTOM_URL,
+                        customManifestUrl = "https://updates.a.example/latest.json",
+                        customToken = "secret-origin-a",
+                    ),
+                )
+                fail("Expected IOException rejecting HTTP APK from HTTPS manifest: $httpApk")
+            } catch (e: IOException) {
+                assertTrue(e.message.orEmpty().contains("HTTP"))
+            }
+        }
+
+        // 4. End-to-end HTTP LAN scenario (scripts/serve-local-update.sh):
+        //    - HTTP manifest on server1 + HTTP APK on server1 -> succeeds and keeps token.
+        //    - HTTP manifest on server1 + HTTP APK on server2 -> succeeds and strips token on hop 0!
+        val authServer1 = CopyOnWriteArrayList<String?>()
+        val authServer2 = CopyOnWriteArrayList<String?>()
+        val srv1 = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val srv2 = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+
+        fun serveOneShotLoop(srv: ServerSocket, authLog: CopyOnWriteArrayList<String?>, payload: String): Thread =
+            Thread {
+                while (!srv.isClosed) {
+                    val sock = runCatching { srv.accept() }.getOrNull() ?: break
+                    sock.use { conn ->
+                        conn.soTimeout = 3_000
+                        val reader = conn.getInputStream().bufferedReader(Charsets.UTF_8)
+                        reader.readLine() ?: return@use
+                        var auth: String? = null
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                            if (line.startsWith("Authorization:", ignoreCase = true)) {
+                                auth = line.substringAfter(':').trim()
+                            }
+                        }
+                        authLog.add(auth)
+                        val body = payload.toByteArray(Charsets.UTF_8)
+                        val headers = "HTTP/1.1 200 OK\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
+                            .toByteArray(Charsets.US_ASCII)
+                        conn.getOutputStream().apply {
+                            write(headers)
+                            write(body)
+                            flush()
+                        }
+                    }
+                }
+            }.apply {
+                isDaemon = true
+                start()
+            }
+
+        val t1 = serveOneShotLoop(srv1, authServer1, "apk-from-lan-origin-a")
+        val t2 = serveOneShotLoop(srv2, authServer2, "apk-from-origin-b")
+        try {
+            val manifestA = "http://127.0.0.1:${srv1.localPort}/latest.json"
+            val lanSamePolicy = AppUpdateManager.resolveDownloadRequest(
+                release = baseRelease.copy(apkUrl = "http://127.0.0.1:${srv1.localPort}/app-release.apk"),
+                config = UpdateConfig(
+                    sourceType = UpdateSourceType.CUSTOM_URL,
+                    customManifestUrl = manifestA,
+                    customToken = "lan-token",
+                ),
+            )
+            assertEquals("lan-token", lanSamePolicy.bearerToken)
+            val c1 = AppUpdateManager.openFollowingRedirectsInternal(
+                initialUrl = lanSamePolicy.url,
+                accept = lanSamePolicy.accept,
+                bearerToken = lanSamePolicy.bearerToken,
+                proxy = null,
+                userAgent = "test-agent",
+                credentialOriginUrl = lanSamePolicy.credentialOriginUrl,
+            )
+            assertEquals("apk-from-lan-origin-a", c1.inputStream.bufferedReader().use { it.readText() })
+            c1.disconnect()
+            assertEquals(listOf("Bearer lan-token"), authServer1)
+
+            val lanCrossPolicy = AppUpdateManager.resolveDownloadRequest(
+                release = baseRelease.copy(apkUrl = "http://127.0.0.1:${srv2.localPort}/app-release.apk"),
+                config = UpdateConfig(
+                    sourceType = UpdateSourceType.CUSTOM_URL,
+                    customManifestUrl = manifestA,
+                    customToken = "lan-token",
+                ),
+            )
+            assertNull(lanCrossPolicy.bearerToken)
+            val c2 = AppUpdateManager.openFollowingRedirectsInternal(
+                initialUrl = lanCrossPolicy.url,
+                accept = lanCrossPolicy.accept,
+                bearerToken = lanCrossPolicy.bearerToken,
+                proxy = null,
+                userAgent = "test-agent",
+                credentialOriginUrl = lanCrossPolicy.credentialOriginUrl,
+            )
+            assertEquals("apk-from-origin-b", c2.inputStream.bufferedReader().use { it.readText() })
+            c2.disconnect()
+            assertEquals(listOf<String?>(null), authServer2)
+        } finally {
+            runCatching { srv1.close() }
+            runCatching { srv2.close() }
+            t1.join(1_000L)
+            t2.join(1_000L)
+        }
+
+        // 5. GitHub release behavior unchanged: uses apkAssetApiUrl + application/octet-stream when githubToken present.
+        val ghPolicy = AppUpdateManager.resolveDownloadRequest(
+            release = baseRelease.copy(
+                apkUrl = "https://github.com/owner/repo/releases/download/v1.2.3/app.apk",
+                apkAssetApiUrl = "https://api.github.com/repos/owner/repo/releases/assets/12345",
+            ),
+            config = UpdateConfig(
+                sourceType = UpdateSourceType.GITHUB_RELEASE,
+                githubToken = "ghp_readonly",
+            ),
+        )
+        assertEquals("https://api.github.com/repos/owner/repo/releases/assets/12345", ghPolicy.url)
+        assertEquals("application/octet-stream", ghPolicy.accept)
+        assertEquals("ghp_readonly", ghPolicy.bearerToken)
+        assertEquals("https://api.github.com/repos/owner/repo/releases/assets/12345", ghPolicy.credentialOriginUrl)
+    }
 }
