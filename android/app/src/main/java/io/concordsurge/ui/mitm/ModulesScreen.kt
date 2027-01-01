@@ -19,8 +19,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.Delete
@@ -375,6 +377,7 @@ fun ModulesScreen(
                 selectedModule = null
                 onClearModuleArguments()
             },
+            skipPartiallyExpanded = true,
             leading = {
                 ModuleIconBadge(
                     module = latest,
@@ -384,70 +387,78 @@ fun ModulesScreen(
                     shape = ConcordShapes.icon,
                 )
             },
+            bottomPadding = 0.dp,
         ) {
-            if (latest.description.isNotBlank()) {
-                Text(
-                    text = latest.description,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
-                )
-            }
-            if (!latest.problem.isNullOrBlank()) {
-                Text(
-                    text = "加载异常：${latest.problem}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
-                )
-            }
-            Spacer(Modifier.height(6.dp))
-            val details = buildList {
-                add("状态" to if (latest.enabled) "已启用" else "已停用")
-                if (latest.name != latest.displayTitle) add("标识" to latest.name)
-                if (latest.author.isNotBlank()) add("作者" to latest.author)
-                if (latest.path.isNotBlank()) add("文件" to latest.path)
-                if (latest.sourceUrl.isNotBlank()) add("来源" to latest.sourceUrl)
-            }
-            SurgeInsetGroup(modifier = Modifier.padding(horizontal = 14.dp)) {
-                details.forEachIndexed { idx, (key, value) ->
-                    SurgeKeyValueRow(key, value, last = idx == details.lastIndex)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = 24.dp),
+            ) {
+                if (latest.description.isNotBlank()) {
+                    Text(
+                        text = latest.description,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                    )
                 }
-            }
-            Spacer(Modifier.height(10.dp))
-            if (argsForModule != null) {
-                val customizedCount = argsForModule.specs.count { spec -> spec.name in argsForModule.currentValues }
+                if (!latest.problem.isNullOrBlank()) {
+                    Text(
+                        text = "加载异常：${latest.problem}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                val details = buildList {
+                    add("状态" to if (latest.enabled) "已启用" else "已停用")
+                    if (latest.name != latest.displayTitle) add("标识" to latest.name)
+                    if (latest.author.isNotBlank()) add("作者" to latest.author)
+                    if (latest.path.isNotBlank()) add("文件" to latest.path)
+                    if (latest.sourceUrl.isNotBlank()) add("来源" to latest.sourceUrl)
+                }
+                SurgeInsetGroup(modifier = Modifier.padding(horizontal = 14.dp)) {
+                    details.forEachIndexed { idx, (key, value) ->
+                        SurgeKeyValueRow(key, value, last = idx == details.lastIndex)
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                if (argsForModule != null) {
+                    val customizedCount = argsForModule.specs.count { spec -> spec.name in argsForModule.currentValues }
+                    SheetRow(
+                        icon = Icons.Outlined.Tune,
+                        title = "参数",
+                        summary = if (customizedCount > 0) {
+                            "共 ${argsForModule.specs.size} 项 · 已自定义 $customizedCount 项"
+                        } else {
+                            "共 ${argsForModule.specs.size} 项参数"
+                        },
+                    ) {
+                        selectedModule = null
+                        onOpenModuleArguments(latest.name, latest.displayTitle)
+                    }
+                }
                 SheetRow(
-                    icon = Icons.Outlined.Tune,
-                    title = "参数",
-                    summary = if (customizedCount > 0) {
-                        "共 ${argsForModule.specs.size} 项 · 已自定义 $customizedCount 项"
-                    } else {
-                        "共 ${argsForModule.specs.size} 项参数"
-                    },
+                    icon = Icons.Outlined.Refresh,
+                    title = if (latest.sourceUrl.isNotBlank()) "更新模块与远程脚本" else "刷新远程脚本资源",
+                    summary = if (latest.sourceUrl.isNotBlank()) "重新下载模块文件、图标与引用脚本" else "让核心拉取模块引用的远程脚本",
                 ) {
                     selectedModule = null
-                    onOpenModuleArguments(latest.name, latest.displayTitle)
+                    onClearModuleArguments()
+                    onUpdateModule(latest.name)
                 }
-            }
-            SheetRow(
-                icon = Icons.Outlined.Refresh,
-                title = if (latest.sourceUrl.isNotBlank()) "更新模块与远程脚本" else "刷新远程脚本资源",
-                summary = if (latest.sourceUrl.isNotBlank()) "重新下载模块文件、图标与引用脚本" else "让核心拉取模块引用的远程脚本",
-            ) {
-                selectedModule = null
-                onClearModuleArguments()
-                onUpdateModule(latest.name)
-            }
-            SheetRow(
-                icon = Icons.Outlined.Delete,
-                title = "删除模块",
-                summary = "从当前配置移除并清理本地模块文件",
-                destructive = true,
-            ) {
-                selectedModule = null
-                onClearModuleArguments()
-                deleteConfirmTarget = latest
+                SheetRow(
+                    icon = Icons.Outlined.Delete,
+                    title = "删除模块",
+                    summary = "从当前配置移除并清理本地模块文件",
+                    destructive = true,
+                ) {
+                    selectedModule = null
+                    onClearModuleArguments()
+                    deleteConfirmTarget = latest
+                }
             }
         }
     }

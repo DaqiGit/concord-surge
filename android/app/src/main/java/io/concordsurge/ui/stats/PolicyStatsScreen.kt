@@ -18,7 +18,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Rule
 import androidx.compose.material.icons.outlined.Apps
@@ -1191,11 +1193,17 @@ private fun PolicyDetailSheet(
     onInspectTarget: (String) -> Unit,
     onQuickRuleTarget: (QuickRuleTargetContext) -> Unit,
 ) {
-    ConcordSheet(title = item.name, onDismiss = onDismiss) {
+    ConcordSheet(
+        title = item.name,
+        onDismiss = onDismiss,
+        skipPartiallyExpanded = true,
+        bottomPadding = 0.dp,
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp),
+                .verticalScroll(rememberScrollState())
+                .padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Row(
@@ -1261,7 +1269,6 @@ private fun PolicyDetailSheet(
                 modifier = Modifier.fillMaxWidth(),
                 onClick = onInspectPolicy,
             )
-            Spacer(Modifier.height(8.dp))
         }
     }
 }
@@ -1289,11 +1296,17 @@ private fun MetricBox(label: String, value: String, modifier: Modifier = Modifie
 
 @Composable
 private fun StormDefenseGuideSheet(onDismiss: () -> Unit) {
-    ConcordSheet(title = "应对 REJECT 请求风暴建议", onDismiss = onDismiss) {
+    ConcordSheet(
+        title = "应对 REJECT 请求风暴建议",
+        onDismiss = onDismiss,
+        skipPartiallyExpanded = true,
+        bottomPadding = 0.dp,
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp),
+                .verticalScroll(rememberScrollState())
+                .padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             SurgeInsetGroup {
@@ -1317,7 +1330,6 @@ private fun StormDefenseGuideSheet(onDismiss: () -> Unit) {
                     body = "对于纯国内且不需去广告的顽固后台 App，可加入分应用代理绕过列表，或在系统电池设置中限制其后台自启。",
                 )
             }
-            Spacer(Modifier.height(8.dp))
         }
     }
 }
