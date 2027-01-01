@@ -385,4 +385,49 @@ class RequestExportTest {
         val decoded = SharedJson.codec.decodeFromString(ControllerConfig.serializer(), legacyJson)
         assertFalse(decoded.requestExportEnabled)
     }
+
+    @Test
+    fun preConnectDropFinalSynCountFromEndedIsExportedAndFoldedInUi() {
+        val store = ObservabilityStore(maxRequests = 20, maxDns = 20, maxExportRecords = 32)
+        store.setExportEnabled(true)
+        val t0 = 1_700_000_000_000L
+
+        // Two separate pre_connect_drop attempts (0 B) open with synCount=1 and settle with final synCount in `ended`.
+        val open1 = json.parseToJsonElement(
+            """{"opened":[{"id":1,"start":$t0,"network":"tcp","sourceIp":"172.19.0.1","sourcePort":41001,"destinationPort":443,"host":"ads.xiaomi.com","inboundType":"tun","process":"com.android.deskclock","uid":10100,"chains":["REJECT-DROP"],"rule":"DOMAIN","rulePayload":"ads.xiaomi.com","upload":0,"download":0,"interceptMode":"pre_connect_drop","synCount":1}]}""",
+        ).jsonObject
+        val close1 = json.parseToJsonElement(
+            """{"ended":[{"id":1,"reason":"finished","endedAt":${t0 + 15_000L},"synCount":4}],"closed":[1]}""",
+        ).jsonObject
+        val open2 = json.parseToJsonElement(
+            """{"opened":[{"id":2,"start":${t0 + 20_000L},"network":"tcp","sourceIp":"172.19.0.1","sourcePort":41002,"destinationPort":443,"host":"ads.xiaomi.com","inboundType":"tun","process":"com.android.deskclock","uid":10100,"chains":["REJECT-DROP"],"rule":"DOMAIN","rulePayload":"ads.xiaomi.com","upload":0,"download":0,"interceptMode":"pre_connect_drop","synCount":1}]}""",
+        ).jsonObject
+        val close2 = json.parseToJsonElement(
+            """{"ended":[{"id":2,"reason":"finished","endedAt":${t0 + 35_000L},"synCount":2}],"closed":[2]}""",
+        ).jsonObject
+
+        store.applyConnectionDelta(open1)
+        store.applyConnectionDelta(close1)
+        store.applyConnectionDelta(open2)
+        store.applyConnectionDelta(close2)
+
+        // UI folds both attempts within 5-minute window as 0 B REJECT-DROP.
+        val ui = store.queryRequestsFiltered(filterMode = RequestFilterMode.ALL)
+        assertEquals(1, ui.totalCount)
+        val folded = ui.items.first()
+        assertEquals(2, folded.collapsedCount)
+        assertEquals(0L, folded.upload)
+        assertEquals(0L, folded.download)
+        assertEquals("pre_connect_drop", folded.effectiveInterceptMode)
+        assertEquals(6, folded.synCount)
+
+        // Export sees both raw attempts with exact per-attempt synCount and interceptMode.
+        val exported = store.exportClosedConnections(cursor = 0L, limit = 10)
+        assertEquals(2, exported.items.size)
+        assertEquals(4, exported.items[0].record.synCount)
+        assertEquals("pre_connect_drop", exported.items[0].record.effectiveInterceptMode)
+        assertEquals(0L, exported.items[0].record.upload)
+        assertEquals(2, exported.items[1].record.synCount)
+        assertEquals("pre_connect_drop", exported.items[1].record.effectiveInterceptMode)
+    }
 }

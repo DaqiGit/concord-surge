@@ -5,6 +5,7 @@ import io.concordsurge.shared.model.Ipv6Mode
 import io.concordsurge.shared.model.MemoryBudget
 import io.concordsurge.shared.model.PerAppConfig
 import io.concordsurge.shared.model.PerAppMode
+import io.concordsurge.shared.model.RejectDropMode
 import io.concordsurge.shared.model.ThemeMode
 import io.concordsurge.shared.model.ThemePalette
 import org.junit.Assert.assertEquals
@@ -105,5 +106,26 @@ class SettingsTest {
         SettingsStore(file).update { it.copy(mitmCapture = true, ipv6Mode = Ipv6Mode.FORCE_OFF) }
         assertEquals(true, SettingsStore(file).get().mitmCapture)
         assertEquals(Ipv6Mode.FORCE_OFF, SettingsStore(file).get().ipv6Mode)
+    }
+
+    @Test
+    fun rejectDropModeDefaultsToPostHandshakePersistsAndHandlesLegacyFiles() {
+        val file = File(folder.root, "rejectdrop/settings.json")
+        assertEquals(RejectDropMode.POST_HANDSHAKE_HOLD, SettingsStore(file).get().rejectDropMode)
+
+        SettingsStore(file).update { it.copy(rejectDropMode = RejectDropMode.PRE_CONNECT_DROP) }
+        assertEquals(RejectDropMode.PRE_CONNECT_DROP, SettingsStore(file).get().rejectDropMode)
+
+        val legacy = File(folder.root, "rejectdrop-legacy/settings.json").apply {
+            parentFile?.mkdirs()
+            writeText("""{"memoryBudget":"BALANCED","maxRequests":500,"ipv6Mode":"FORCE_ON"}""")
+        }
+        val loaded = SettingsStore(legacy).get()
+        assertEquals(RejectDropMode.POST_HANDSHAKE_HOLD, loaded.rejectDropMode)
+        assertEquals(Ipv6Mode.FORCE_ON, loaded.ipv6Mode)
+
+        assertEquals(RejectDropMode.PRE_CONNECT_DROP, RejectDropMode.fromWire("pre_connect_drop"))
+        assertEquals(RejectDropMode.POST_HANDSHAKE_HOLD, RejectDropMode.fromWire("post_handshake_hold"))
+        assertEquals(RejectDropMode.POST_HANDSHAKE_HOLD, RejectDropMode.fromWire("unknown"))
     }
 }

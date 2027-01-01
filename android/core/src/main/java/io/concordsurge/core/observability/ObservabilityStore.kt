@@ -400,6 +400,7 @@ class ObservabilityStore(
         }
 
         val ended = deltaObj["ended"] as? JsonArray
+        var endedSynCountById: HashMap<Long, Int>? = null
         val endedById: HashMap<Long, ConnectionEndInfo>? = if (ended != null && ended.isNotEmpty()) {
             (reusableEnded ?: HashMap(ended.size)).also { map ->
                 for (elem in ended) {
@@ -410,6 +411,10 @@ class ObservabilityStore(
                         endedAt = obj.long("endedAt") ?: 0L,
                         message = obj.str("message") ?: "",
                     )
+                    val synCount = obj.int("synCount")
+                    if (synCount != null) {
+                        (endedSynCountById ?: HashMap<Long, Int>().also { endedSynCountById = it })[id] = synCount
+                    }
                 }
             }
         } else {
@@ -426,7 +431,8 @@ class ObservabilityStore(
                     reason = if (rec.failure != null) "failed" else "finished",
                     endedAt = now,
                 )
-                val closedRecord = rec.copy(active = false, end = endInfo)
+                val finalSynCount = endedSynCountById?.get(id) ?: rec.synCount
+                val closedRecord = rec.copy(active = false, end = endInfo, synCount = finalSynCount)
                 policyStats.recordClosed(closedRecord)
                 appendExportLocked(closedRecord)
                 appendClosedLocked(closedRecord)
@@ -720,6 +726,11 @@ class ObservabilityStore(
             download = first.download + second.download,
             collapsedCount = first.collapsedCount.coerceAtLeast(1) + second.collapsedCount.coerceAtLeast(1),
             collapsedSinceMs = mergedSinceMs,
+            synCount = when {
+                first.synCount != null || second.synCount != null ->
+                    (first.synCount ?: 0) + (second.synCount ?: 0)
+                else -> null
+            },
         )
     }
 

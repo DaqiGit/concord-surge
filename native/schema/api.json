@@ -2278,6 +2278,13 @@
             "null"
           ],
           "description": "Report-only mode override (publishes pressure and runs lossless pool/allocator release\nwithout closing active connections): `true` enables it; `false` clears the host\noverride and falls back to CLI/profile settings; absent keeps what is in force."
+        },
+        "rejectDropPreConnect": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "When `true`, drop TUN TCP SYN packets pre-connect if routing deterministically hits\n`REJECT-DROP`; `false` keeps the default post-handshake hold; absent keeps what is in force."
         }
       }
     },
@@ -4811,6 +4818,22 @@
             "minimum": 0
           },
           "description": "The `id`s, in no set order, of the `dns.watch` entries that gave out the destination's\naddress: every lookup the core made for it, for the rules and for a DIRECT dial (A and\nAAAA, cache hits included), or the client's query that a redir-host address maps back\nto. A fake-ip address, a `hosts` entry and a node's lookup of its own server have\nnone, and neither has a lookup made while nobody watched DNS."
+        },
+        "interceptMode": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "How `REJECT-DROP` intercepted this connection (`pre_connect_drop` or `post_handshake_hold`)."
+        },
+        "synCount": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Number of TCP SYN packets observed for a pre-connect dropped attempt."
         }
       },
       "required": [
@@ -5025,6 +5048,15 @@
         "message": {
           "type": "string",
           "description": "The error's text for `timeout`, `reset` and `error`, for display only."
+        },
+        "synCount": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Final TCP SYN packet count when a pre-connect dropped attempt settles."
         }
       },
       "required": [

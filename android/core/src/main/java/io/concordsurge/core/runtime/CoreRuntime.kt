@@ -80,6 +80,7 @@ import io.concordsurge.shared.model.ProxyGroupDraft
 import io.concordsurge.shared.model.ProxyGroupEditData
 import io.concordsurge.shared.model.ProxyMode
 import io.concordsurge.shared.model.ProxyOverview
+import io.concordsurge.shared.model.RejectDropMode
 import io.concordsurge.shared.model.RpcCallResult
 import io.concordsurge.shared.model.RulesOverview
 import io.concordsurge.shared.model.SettingsState
@@ -1922,6 +1923,35 @@ object CoreRuntime {
         )
     }
 
+    suspend fun setRejectDropMode(mode: RejectDropMode): OperationResult = lifecycleMutex.withLock {
+        val previous = settings().rejectDropMode
+        requireSettingsStore().update { it.copy(rejectDropMode = mode) }
+        if (previous != mode && configRunning) {
+            val client = runningRpcOrNull()
+            if (client != null) {
+                try {
+                    val patch = buildJsonObject {
+                        put(
+                            "options",
+                            buildJsonObject {
+                                mitmOptions().toJson().forEach { (key, value) -> put(key, value) }
+                                put("rejectDropPreConnect", mode == RejectDropMode.PRE_CONNECT_DROP)
+                            },
+                        )
+                    }
+                    client.call("config.patch", patch)
+                } catch (t: Throwable) {
+                    requireSettingsStore().update { it.copy(rejectDropMode = previous) }
+                    throw t
+                }
+            }
+        }
+        OperationResult(
+            ok = true,
+            message = "REJECT-DROP 拦截方式已设为「${mode.label}」（对新连接生效）",
+        )
+    }
+
     fun setHistoryLimits(maxRequests: Int, maxDns: Int): OperationResult {
         val saved = requireSettingsStore().update { it.copy(maxRequests = maxRequests, maxDns = maxDns) }
         updateCounts(observability.setLimits(saved.maxRequests, saved.maxDns))
@@ -2945,6 +2975,7 @@ object CoreRuntime {
                         put("memoryReportOnly", true)
                         put("memoryLimit", YamlMemoryGuard.watchdogLimitBytes(settings.memoryBudget, baselineRssBytes))
                         put("memorySafetyMargin", YamlMemoryGuard.watchdogMarginBytes(settings.memoryBudget))
+                        put("rejectDropPreConnect", settings.rejectDropMode == RejectDropMode.PRE_CONNECT_DROP)
                     })
                 })
             })

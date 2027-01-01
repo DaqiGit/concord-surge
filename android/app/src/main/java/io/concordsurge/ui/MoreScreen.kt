@@ -14,6 +14,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Article
 import androidx.compose.material.icons.outlined.BatterySaver
+import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.Contrast
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.History
@@ -44,6 +45,7 @@ import io.concordsurge.shared.model.ControllerState
 import io.concordsurge.shared.model.CoreSettings
 import io.concordsurge.shared.model.Ipv6Mode
 import io.concordsurge.shared.model.MemoryBudget
+import io.concordsurge.shared.model.RejectDropMode
 import io.concordsurge.shared.model.ThemeMode
 import io.concordsurge.shared.model.ThemePalette
 import io.concordsurge.ui.theme.SurgeHaptics.tick
@@ -52,6 +54,7 @@ import io.concordsurge.ui.theme.isDark
 
 private enum class MoreSheet {
     IPV6,
+    REJECT_DROP_MODE,
     MEMORY,
     HISTORY,
     THEME,
@@ -64,6 +67,7 @@ fun MoreScreen(
     onOpenDnsProbe: () -> Unit,
     onOpenLogs: () -> Unit,
     onSelectIpv6Mode: (Ipv6Mode) -> Unit,
+    onSelectRejectDropMode: (RejectDropMode) -> Unit,
     onSetSmartUrlTest: (Boolean) -> Unit,
     onOpenControllerSettings: () -> Unit,
     onOpenVpnSettings: () -> Unit,
@@ -122,6 +126,13 @@ fun MoreScreen(
                             value = settings?.ipv6Mode?.label.orEmpty(),
                             enabled = canEditSettings,
                             onClick = { activeSheet = MoreSheet.IPV6 },
+                        )
+                        SurgeGroupedRow(
+                            title = "REJECT-DROP 拦截方式",
+                            icon = Icons.Outlined.Block,
+                            value = settings?.rejectDropMode?.label.orEmpty(),
+                            enabled = canEditSettings,
+                            onClick = { activeSheet = MoreSheet.REJECT_DROP_MODE },
                         )
                         val smartUrlTest = settings?.smartUrlTest == true
                         SurgeGroupedRow(
@@ -295,6 +306,52 @@ fun MoreScreen(
                                     onSelectIpv6Mode(mode)
                                 }
                                 if (index < Ipv6Mode.entries.lastIndex) {
+                                    SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                                }
+                            }
+                        }
+                    }
+                    if (state.settingsBusy) {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .align(Alignment.TopCenter),
+                        )
+                    }
+                }
+            }
+        }
+
+        MoreSheet.REJECT_DROP_MODE -> {
+            ConcordSheet(
+                title = "REJECT-DROP 拦截方式",
+                onDismiss = { activeSheet = null },
+                skipPartiallyExpanded = true,
+                bottomPadding = 0.dp,
+            ) {
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
+                            .padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
+                        verticalArrangement = Arrangement.spacedBy(SurgeSpacing.lg),
+                    ) {
+                        SurgeInsetGroup(
+                            footer = "仅对新建立的 TUN TCP 连接生效。普通 REJECT、UDP/QUIC 及其他入站行为不变；" +
+                                "遇到需要嗅探 SNI、MITM、DNS 解析或应用查询的规则时会自动回退到握手后挂起，绝不误杀。",
+                        ) {
+                            RejectDropMode.entries.forEachIndexed { index, mode ->
+                                SurgeCheckRow(
+                                    title = mode.label,
+                                    summary = mode.summary,
+                                    selected = settings?.rejectDropMode == mode,
+                                    enabled = canEditSettings,
+                                ) {
+                                    haptics.tick()
+                                    onSelectRejectDropMode(mode)
+                                }
+                                if (index < RejectDropMode.entries.lastIndex) {
                                     SurgeIndentedDivider(start = 16.dp, end = 16.dp)
                                 }
                             }
