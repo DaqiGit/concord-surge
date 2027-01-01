@@ -6,15 +6,17 @@ import io.concordsurge.core.jni.ConcordTransport
 import io.concordsurge.core.observability.ObservabilityStore
 import io.concordsurge.core.rpc.JsonRpcClient
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -335,9 +337,11 @@ class WatchSubscriptionCoordinatorTest {
             assertEquals(30_000_000L + 2000L + 3000L + 4000L, hk.downloadBytes)
             assertTrue("30 MB over 30s must amortize (~1 MB/s), not spike: ${hk.peakDownloadBps}", hk.peakDownloadBps <= 1_500_000L)
 
-            // Verify DNS overlap deduplication.
+            // Verify DNS overlap deduplication & that overlap dedup state is cleared after handoff!
             assertEquals(1, store.queryDns().totalCount)
             assertEquals(1L, store.policyStatsSummary().dnsTotalHits)
+            assertFalse("Overlap dedup must be inactive after handoff", store.isWatchHandoffOverlapActive())
+            assertEquals(0, store.handoffDedupEntryCount())
         } finally {
             client.close()
             scope.cancel()
@@ -419,6 +423,204 @@ class WatchSubscriptionCoordinatorTest {
             assertEquals(1000, coordinator.desiredBatchMs())
             assertTrue("Sustained background must trigger releaseMemory sync", syncCalls.last())
         } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun sessionResetAllowsIdsRestartingFromOneForConnectionsAndDns() = runBlocking {
+        val store = ObservabilityStore(maxRequests = 50, maxDns = 50)
+        store.setExportEnabled(true)
+        val transport1 = ScriptedWatchTransport()
+        val client1 = JsonRpcClient(transport = transport1, dispatcher = Dispatchers.Default)
+        val transport2 = ScriptedWatchTransport()
+        val client2 = JsonRpcClient(transport = transport2, dispatcher = Dispatchers.Default)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val coordinator = WatchSubscriptionCoordinator(
+            scope = scope,
+            observability = store,
+            onCountsUpdated = {},
+            onScheduleSync = {},
+            onResyncResubscribe = { _, _ -> },
+            backgroundDebounceMs = 0L,
+            handoffGraceMs = 20L,
+        )
+        try {
+            // Session 1: conn id=1 (start=1000) and dns id=1 (time=1000).
+            client1.openAndHello()
+            coordinator.syncLocked(client1)
+            val connSub1 = transport1.activeSubs[0]
+            val dnsSub1 = transport1.activeSubs[1]
+            transport1.emitEvent(connSub1, listOf(openCloseDelta(1L, 1_000L, up = 100L, down = 500L)))
+            transport1.emitEvent(
+                dnsSub1,
+                listOf(
+                    buildJsonObject {
+                        put("id", 1L)
+                        put("domain", "session1.test")
+                        put("type", "A")
+                        put("initiator", "app")
+                        put("upstream", "1.1.1.1")
+                        put("cached", false)
+                        put("answers", JsonArray(listOf(JsonPrimitive("1.1.1.1"))))
+                        put("rcode", "NOERROR")
+                        put("delay", 5L)
+                        put("time", 1_000L)
+                    },
+                ),
+            )
+            client1.drainInbox()
+            assertEquals(1, store.closedRecords().size)
+            assertEquals(1, store.queryDns().totalCount)
+
+            // Simulate RPC session reset & core restart where IDs start from 1 again (even with same timestamp or new!).
+            coordinator.resetSession()
+            client1.close()
+            assertFalse(store.isWatchHandoffOverlapActive())
+            assertEquals(0, store.handoffDedupEntryCount())
+
+            client2.openAndHello()
+            coordinator.syncLocked(client2)
+            val connSub2 = transport2.activeSubs[0]
+            val dnsSub2 = transport2.activeSubs[1]
+            transport2.emitEvent(connSub2, listOf(openCloseDelta(1L, 50_000L, up = 200L, down = 700L)))
+            transport2.emitEvent(
+                dnsSub2,
+                listOf(
+                    buildJsonObject {
+                        put("id", 1L)
+                        put("domain", "session2.test")
+                        put("type", "A")
+                        put("initiator", "app")
+                        put("upstream", "1.1.1.1")
+                        put("cached", false)
+                        put("answers", JsonArray(listOf(JsonPrimitive("2.2.2.2"))))
+                        put("rcode", "NOERROR")
+                        put("delay", 6L)
+                        put("time", 50_000L)
+                    },
+                ),
+            )
+            client2.drainInbox()
+
+            // New id=1 connection and DNS must be fully recorded, counted, and exported.
+            assertEquals(2, store.closedRecords().size)
+            val hk = store.policyStatsSummary().exitPolicies.first { it.name == "HK-01" }
+            assertEquals(2L, hk.hits)
+            assertEquals(300L, hk.uploadBytes)
+            assertEquals(1200L, hk.downloadBytes)
+            assertEquals(2, store.exportClosedConnections(cursor = 0L, limit = 10).items.size)
+            assertEquals(2, store.queryDns().totalCount)
+            assertEquals(2L, store.policyStatsSummary().dnsTotalHits)
+        } finally {
+            client1.close()
+            client2.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun handoffFailureAndCancellationCleanUpOverlapDedupState() = runBlocking {
+        val store = ObservabilityStore(maxRequests = 50, maxDns = 50)
+        val transport = ScriptedWatchTransport()
+        val client = JsonRpcClient(transport = transport, dispatcher = Dispatchers.Default)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val coordinator = WatchSubscriptionCoordinator(
+            scope = scope,
+            observability = store,
+            onCountsUpdated = {},
+            onScheduleSync = {},
+            onResyncResubscribe = { _, _ -> },
+            backgroundDebounceMs = 0L,
+            handoffGraceMs = 200L,
+        )
+        try {
+            client.openAndHello()
+            coordinator.syncLocked(client)
+
+            // 1. Exception during handoff subscribe must clean up overlap dedup state.
+            transport.failNextConnectionWatch = true
+            coordinator.setUiVisible(true)
+            assertTrue(runCatching { coordinator.syncLocked(client) }.isFailure)
+            assertFalse("Overlap dedup must be cleaned after subscribe failure", store.isWatchHandoffOverlapActive())
+            assertEquals(0, store.handoffDedupEntryCount())
+
+            // 2. Coroutine cancellation mid-handoff (during grace delay) must also clean up overlap dedup state.
+            val syncJob = launch { coordinator.syncLocked(client) }
+            delay(40L)
+            syncJob.cancel()
+            syncJob.join()
+            assertFalse("Overlap dedup must be cleaned after coroutine cancellation", store.isWatchHandoffOverlapActive())
+            assertEquals(0, store.handoffDedupEntryCount())
+        } finally {
+            client.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun staleBackgroundDebounceCannotOverwriteForegroundStateUnderDeterministicInterleaving() = runBlocking {
+        val store = ObservabilityStore(maxRequests = 20, maxDns = 20)
+        // Unconfined dispatcher resumes continuations synchronously when a gate completes: zero sleep/delay!
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val syncCalls = CopyOnWriteArrayList<Boolean>()
+        val gates = List(3) { CompletableDeferred<Unit>() to CompletableDeferred<Unit>() }
+        val gateIdx = AtomicInteger(0)
+
+        val coordinator = WatchSubscriptionCoordinator(
+            scope = scope,
+            observability = store,
+            onCountsUpdated = {},
+            onScheduleSync = { releaseMem -> syncCalls.add(releaseMem) },
+            onResyncResubscribe = { _, _ -> },
+            backgroundDebounceMs = 3_000L,
+            handoffGraceMs = 10L,
+            debounceDelay = {
+                val (entered, release) = gates[gateIdx.getAndIncrement()]
+                withContext(NonCancellable) {
+                    entered.complete(Unit)
+                    release.await()
+                }
+            },
+        )
+        try {
+            // Interleaving 1: false (gen A enters NonCancellable gate 0) -> true -> stale gen A finishes after cancel was too late.
+            coordinator.setUiVisible(true)
+            assertTrue(coordinator.isUiVisibleNow())
+            assertTrue(coordinator.isEffectiveForegroundNow())
+
+            coordinator.setUiVisible(false)
+            gates[0].first.await()
+
+            coordinator.setUiVisible(true)
+            gates[0].second.complete(Unit)
+
+            assertTrue("uiVisible must stay true", coordinator.isUiVisibleNow())
+            assertTrue("stale debounce task must NOT flip effectiveForeground to false", coordinator.isEffectiveForegroundNow())
+            assertTrue("counters must remain enabled while visible", coordinator.desiredConnectionCounters())
+            assertFalse("stale task must NOT trigger background sync", syncCalls.any { it })
+
+            // Interleaving 2: false (gen B enters gate 1) -> true -> false (gen C enters gate 2) ->
+            // stale gen B finishes while uiVisible is false again, MUST still be rejected by generation check!
+            coordinator.setUiVisible(false)
+            gates[1].first.await()
+            coordinator.setUiVisible(true)
+            coordinator.setUiVisible(false)
+            gates[2].first.await()
+
+            // Release stale gen B: uiVisible happens to be false, but generation moved to C!
+            gates[1].second.complete(Unit)
+            assertTrue("Stale gen B must NOT prematurely transition to background before gen C elapses", coordinator.isEffectiveForegroundNow())
+            assertFalse("Stale gen B must NOT trigger background sync", syncCalls.any { it })
+
+            // Release current gen C: NOW transitions to background cleanly.
+            gates[2].second.complete(Unit)
+            assertFalse(coordinator.isUiVisibleNow())
+            assertFalse("Current gen C must transition effectiveForeground to false", coordinator.isEffectiveForegroundNow())
+            assertFalse(coordinator.desiredConnectionCounters())
+            assertTrue("Current gen C must trigger background sync", syncCalls.last())
+        } finally {
+            gates.forEach { it.second.complete(Unit) }
             scope.cancel()
         }
     }

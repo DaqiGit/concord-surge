@@ -42,9 +42,12 @@ class ObservabilityStore(
     // Last timestamp (ms) we observed a traffic counter sample for each active connection.
     private val lastCounterSampleMs = HashMap<Long, Long>()
 
-    // Bounded dedup sets so subscription handoff overlap cannot replay closed connections or DNS rows.
-    private val recentlyClosedIds = LinkedHashSet<Long>()
-    private val recentlySeenDnsIds = LinkedHashSet<Long>()
+    // Scoped dedup maps active ONLY during subscription handoff overlap (null outside overlap).
+    // Keyed by (id -> beganMs) for connections and (id -> timeMs) for DNS entries so restarted IDs
+    // with different timestamps are never treated as duplicates.
+    private var handoffOverlapActive: Boolean = false
+    private var handoffClosedById: HashMap<Long, Long>? = null
+    private var handoffSeenDnsById: HashMap<Long, Long>? = null
 
     private class ClosedNode(
         var record: RequestRecord,
@@ -150,6 +153,34 @@ class ObservabilityStore(
     }
 
     internal fun rejectDropIndexSize(): Int = rwLock.read { latestRejectDropByKey.size }
+
+    /** Activates scoped overlap deduplication while an old and new watch stream coexist. */
+    internal fun beginWatchHandoffOverlap() = rwLock.write {
+        handoffOverlapActive = true
+        handoffClosedById = HashMap()
+        handoffSeenDnsById = HashMap()
+    }
+
+    /** Clears and disables overlap deduplication once the old stream is cancelled and drained. */
+    internal fun endWatchHandoffOverlap() = rwLock.write {
+        handoffOverlapActive = false
+        handoffClosedById = null
+        handoffSeenDnsById = null
+    }
+
+    /** Clears session-scoped ID dedup state on RPC session reset or non-handoff fresh subscription. */
+    internal fun onWatchSessionReset() = rwLock.write {
+        handoffOverlapActive = false
+        handoffClosedById = null
+        handoffSeenDnsById = null
+        policyStats.clearSeenIds()
+    }
+
+    internal fun isWatchHandoffOverlapActive(): Boolean = rwLock.read { handoffOverlapActive }
+
+    internal fun handoffDedupEntryCount(): Int = rwLock.read {
+        (handoffClosedById?.size ?: 0) + (handoffSeenDnsById?.size ?: 0)
+    }
 
     fun resetPolicyStats(): Counts = rwLock.write {
         policyStats.reset()
@@ -304,10 +335,11 @@ class ObservabilityStore(
             val now = clockMs()
             var closedAny = false
             for (id in candidateIds) {
-                if (id in recentlyClosedIds) continue
-                val record = active.remove(id) ?: continue
+                val record = active[id] ?: continue
+                if (isClosedDuringOverlapLocked(id, record.beganMs)) continue
+                active.remove(id)
                 lastCounterSampleMs.remove(id)
-                recordRecentlyClosedLocked(id)
+                recordClosedDuringOverlapLocked(id, record.beganMs)
                 val closedRecord = record.copy(active = false, end = record.end ?: ConnectionEndInfo(endedAt = now))
                 policyStats.recordClosed(closedRecord)
                 appendExportLocked(closedRecord)
@@ -338,10 +370,10 @@ class ObservabilityStore(
             for (item in connections) {
                 val obj = item as? JsonObject ?: continue
                 val record = parseConnectionInfo(obj, isActive = true) ?: continue
-                if (record.id in recentlyClosedIds) continue
+                if (isClosedDuringOverlapLocked(record.id, record.beganMs)) continue
                 snapshotIds.add(record.id)
                 val prev = previous[record.id]
-                if (prev != null) {
+                if (prev != null && isSameConnection(prev, record)) {
                     val mergedUp = maxOf(prev.upload, record.upload)
                     val mergedDown = maxOf(prev.download, record.download)
                     val mergedRecord = if (mergedUp != record.upload || mergedDown != record.download) {
@@ -367,6 +399,15 @@ class ObservabilityStore(
                         lastCounterSampleMs[record.id] = prevAt
                     }
                 } else {
+                    if (prev != null) {
+                        // Same numeric ID but different start time: close previous connection cleanly
+                        // without merging traffic into the new connection.
+                        lastCounterSampleMs.remove(prev.id)
+                        val closedPrev = prev.copy(active = false, end = prev.end ?: ConnectionEndInfo(endedAt = now))
+                        policyStats.recordClosed(closedPrev)
+                        appendExportLocked(closedPrev)
+                        appendClosedLocked(closedPrev)
+                    }
                     active[record.id] = record
                     policyStats.recordOpened(record)
                     val began = record.beganMs.takeIf { it > 0L } ?: now
@@ -390,9 +431,9 @@ class ObservabilityStore(
         for ((id, record) in previous) {
             if (id in snapshotIds) continue
             if (closeMissing) {
-                if (id in recentlyClosedIds) continue
+                if (isClosedDuringOverlapLocked(id, record.beganMs)) continue
                 lastCounterSampleMs.remove(id)
-                recordRecentlyClosedLocked(id)
+                recordClosedDuringOverlapLocked(id, record.beganMs)
                 val closedRecord = record.copy(active = false, end = record.end ?: ConnectionEndInfo(endedAt = now))
                 policyStats.recordClosed(closedRecord)
                 appendExportLocked(closedRecord)
@@ -478,9 +519,9 @@ class ObservabilityStore(
             for (elem in opened) {
                 val obj = elem as? JsonObject ?: continue
                 val rec = parseConnectionInfo(obj, isActive = true) ?: continue
-                if (rec.id in recentlyClosedIds) continue
+                if (isClosedDuringOverlapLocked(rec.id, rec.beganMs)) continue
                 val prev = active[rec.id]
-                if (prev != null) {
+                if (prev != null && isSameConnection(prev, rec)) {
                     val mergedUp = maxOf(prev.upload, rec.upload)
                     val mergedDown = maxOf(prev.download, rec.download)
                     val merged = if (mergedUp != rec.upload || mergedDown != rec.download) {
@@ -500,6 +541,15 @@ class ObservabilityStore(
                         lastCounterSampleMs[rec.id] = prevAt
                     }
                 } else {
+                    if (prev != null) {
+                        // Same numeric ID with different start time: finalize old connection instead of merging.
+                        lastCounterSampleMs.remove(prev.id)
+                        val closedPrev = prev.copy(active = false, end = prev.end ?: ConnectionEndInfo(endedAt = now))
+                        policyStats.recordClosed(closedPrev)
+                        appendExportLocked(closedPrev)
+                        appendClosedLocked(closedPrev)
+                        anyClosed = true
+                    }
                     active[rec.id] = rec
                     val began = rec.beganMs.takeIf { it > 0L } ?: now
                     lastCounterSampleMs[rec.id] = began
@@ -519,7 +569,6 @@ class ObservabilityStore(
             for (elem in counters) {
                 val obj = elem as? JsonObject ?: continue
                 val id = obj.long("id") ?: continue
-                if (id in recentlyClosedIds) continue
                 val up = obj.long("upload") ?: 0L
                 val down = obj.long("download") ?: 0L
                 val existing = active[id] ?: continue
@@ -566,10 +615,9 @@ class ObservabilityStore(
         if (closed != null) {
             for (elem in closed) {
                 val id = elem.jsonPrimitive.longOrNull ?: continue
-                if (id in recentlyClosedIds) continue
                 val rec = active.remove(id) ?: continue
                 lastCounterSampleMs.remove(id)
-                recordRecentlyClosedLocked(id)
+                recordClosedDuringOverlapLocked(id, rec.beganMs)
                 val endInfo = endedById?.get(id) ?: rec.end ?: ConnectionEndInfo(
                     reason = if (rec.failure != null) "failed" else "finished",
                     endedAt = now,
@@ -592,7 +640,7 @@ class ObservabilityStore(
         for (elem in entries) {
             val obj = elem as? JsonObject ?: continue
             val rec = parseDnsEntry(obj) ?: continue
-            if (rec.id > 0L && !markDnsSeenLocked(rec.id)) continue
+            if (handoffOverlapActive && rec.id > 0L && !markDnsSeenDuringOverlapLocked(rec.id, rec.timeMs)) continue
             dnsHistory.addLast(rec)
             policyStats.recordDns(rec)
             added++
@@ -936,26 +984,25 @@ class ObservabilityStore(
         }
     }
 
-    private fun recordRecentlyClosedLocked(id: Long) {
-        if (!recentlyClosedIds.add(id)) return
-        if (recentlyClosedIds.size > MAX_RECENTLY_CLOSED_IDS) {
-            val it = recentlyClosedIds.iterator()
-            if (it.hasNext()) {
-                it.next()
-                it.remove()
-            }
-        }
+    private fun isSameConnection(a: RequestRecord, b: RequestRecord): Boolean =
+        a.id == b.id && a.beganMs == b.beganMs
+
+    private fun isClosedDuringOverlapLocked(id: Long, beganMs: Long): Boolean {
+        if (!handoffOverlapActive) return false
+        val closedBegan = handoffClosedById?.get(id) ?: return false
+        return closedBegan == beganMs
     }
 
-    private fun markDnsSeenLocked(id: Long): Boolean {
-        if (!recentlySeenDnsIds.add(id)) return false
-        if (recentlySeenDnsIds.size > MAX_RECENTLY_SEEN_DNS_IDS) {
-            val it = recentlySeenDnsIds.iterator()
-            if (it.hasNext()) {
-                it.next()
-                it.remove()
-            }
-        }
+    private fun recordClosedDuringOverlapLocked(id: Long, beganMs: Long) {
+        if (!handoffOverlapActive) return
+        handoffClosedById?.put(id, beganMs)
+    }
+
+    private fun markDnsSeenDuringOverlapLocked(id: Long, timeMs: Long): Boolean {
+        val map = handoffSeenDnsById ?: return true
+        val existingTime = map[id]
+        if (existingTime != null && existingTime == timeMs) return false
+        map[id] = timeMs
         return true
     }
 
@@ -1212,8 +1259,6 @@ class ObservabilityStore(
         private const val MAX_EXPORT_STREAM_GAPS: Int = 64
         private const val MAX_ALIAS_RESOLVE_HOPS: Int = 16
         private const val MAX_ALIASES_PER_BUCKET: Int = 512
-        private const val MAX_RECENTLY_CLOSED_IDS: Int = 16_384
-        private const val MAX_RECENTLY_SEEN_DNS_IDS: Int = 4_096
 
         fun parseConnectionInfo(obj: JsonObject, isActive: Boolean): RequestRecord? {
             val id = obj.long("id") ?: return null

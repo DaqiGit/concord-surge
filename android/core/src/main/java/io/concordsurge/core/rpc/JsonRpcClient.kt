@@ -74,14 +74,19 @@ class JsonRpcClient(
     private val closed = AtomicBoolean(false)
     private val sessionLost = AtomicBoolean(false)
 
+    private sealed interface InboxItem {
+        class Frame(val bytes: ByteArray) : InboxItem
+        class Barrier(val done: CompletableDeferred<Unit>) : InboxItem
+    }
+
     private val pending = ConcurrentHashMap<Long, PendingCall>()
     private val streams = ConcurrentHashMap<String, StreamRegistration>()
-    private val inbox = Channel<ByteArray>(Channel.UNLIMITED)
+    private val inbox = Channel<InboxItem>(Channel.UNLIMITED)
 
     private val receiver = object : ConcordFrameReceiver {
         override fun onFrame(frame: ByteArray): Boolean {
             if (closed.get()) return false
-            return inbox.trySend(frame).isSuccess
+            return inbox.trySend(InboxItem.Frame(frame)).isSuccess
         }
 
         override fun onClosed() {
@@ -96,14 +101,39 @@ class JsonRpcClient(
 
     init {
         scope.launch {
-            for (frame in inbox) {
-                // One malformed frame must not end the loop, and with it every later reply.
-                try {
-                    handleFrame(frame)
-                } catch (t: Throwable) {
-                    logger("Failed to handle RPC frame: $t")
+            try {
+                for (item in inbox) {
+                    when (item) {
+                        is InboxItem.Barrier -> item.done.complete(Unit)
+                        is InboxItem.Frame -> {
+                            // One malformed frame must not end the loop, and with it every later reply.
+                            try {
+                                handleFrame(item.bytes)
+                            } catch (t: Throwable) {
+                                logger("Failed to handle RPC frame: $t")
+                            }
+                        }
+                    }
+                }
+            } finally {
+                // Complete any barriers still queued if the scope/channel was shut down.
+                while (true) {
+                    val remaining = inbox.tryReceive().getOrNull() ?: break
+                    if (remaining is InboxItem.Barrier) remaining.done.complete(Unit)
                 }
             }
+        }
+    }
+
+    /**
+     * Suspends until all frames already enqueued in [inbox] (and any currently executing callback
+     * on the single frame-loop coroutine) have completed. Returns immediately if closed.
+     */
+    internal suspend fun drainInbox() {
+        if (closed.get()) return
+        val done = CompletableDeferred<Unit>()
+        if (inbox.trySend(InboxItem.Barrier(done)).isSuccess) {
+            done.await()
         }
     }
 

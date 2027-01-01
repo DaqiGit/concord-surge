@@ -55,8 +55,8 @@ internal class PolicyStatsTracker(
     private var dnsPeakPerMinute: Int = 0
     private var lastCompactSec: Long = Long.MIN_VALUE
 
-    // Dedup guard for snapshot resyncs and duplicate `opened` deltas.
-    private val seenIds = LinkedHashSet<Long>()
+    // Dedup guard for snapshot resyncs and duplicate `opened` deltas: id -> beganMs.
+    private val seenIds = LinkedHashMap<Long, Long>()
     private var maxSeenId: Long = 0L
 
     private val exitBuckets = LinkedHashMap<String, PolicyBucket>()
@@ -66,7 +66,7 @@ internal class PolicyStatsTracker(
     private val dnsDomainBuckets = LinkedHashMap<String, DnsDomainBucket>()
 
     fun recordOpened(rec: RequestRecord) {
-        if (!markSeen(rec.id)) return
+        if (!markSeen(rec.id, rec.beganMs)) return
         val nowMs = rec.beganMs.takeIf { it > 0L } ?: clockMs()
         val nowSec = nowMs / 1000L
         maybeCompactIdle(nowSec)
@@ -149,7 +149,8 @@ internal class PolicyStatsTracker(
 
     fun recordClosed(rec: RequestRecord) {
         // Ensure a connection that appeared only on close (shouldn't happen normally) is still counted.
-        if (rec.id !in seenIds && rec.id > maxSeenId) {
+        val recordedBegan = seenIds[rec.id]
+        if ((recordedBegan == null || recordedBegan != rec.beganMs) && rec.id > maxSeenId) {
             recordOpened(rec)
         }
         val up = rec.upload.coerceAtLeast(0L)
@@ -317,14 +318,19 @@ internal class PolicyStatsTracker(
         includeDetails: Boolean = true,
     ): PolicyStatsSnapshot = materializeSnapshot(captureSnapshotState(includeDetails), activeRecords)
 
-    private fun markSeen(id: Long): Boolean {
-        if (id in seenIds) return false
-        // If `id` is far below the high-water mark and already evicted from `seenIds`, ignore duplicate resyncs.
-        if (seenIds.size >= MAX_SEEN_IDS && id < maxSeenId - MAX_SEEN_IDS) return false
-        seenIds.add(id)
+    /** Clears connection ID dedup state on RPC session reset without wiping cumulative stats. */
+    fun clearSeenIds() {
+        seenIds.clear()
+        maxSeenId = 0L
+    }
+
+    private fun markSeen(id: Long, beganMs: Long): Boolean {
+        val existing = seenIds[id]
+        if (existing != null && existing == beganMs) return false
+        seenIds[id] = beganMs
         if (id > maxSeenId) maxSeenId = id
         if (seenIds.size > MAX_SEEN_IDS) {
-            val it = seenIds.iterator()
+            val it = seenIds.entries.iterator()
             if (it.hasNext()) {
                 it.next()
                 it.remove()

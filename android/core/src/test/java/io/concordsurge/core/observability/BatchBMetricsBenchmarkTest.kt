@@ -12,6 +12,7 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 /**
@@ -290,6 +291,13 @@ class BatchBMetricsBenchmarkTest {
 
     @Test
     fun runBatchBMetrics() {
+        val enabled = System.getenv("CONCORD_RUN_BENCHMARKS").equals("true", ignoreCase = true) ||
+            java.lang.Boolean.getBoolean("concord.runBenchmarks")
+        assumeTrue(
+            "BatchBMetricsBenchmarkTest skipped by default (~12s); run with CONCORD_RUN_BENCHMARKS=true or -Dconcord.runBenchmarks=true",
+            enabled,
+        )
+
         // 1. PolicyStatsTracker memory at 20 full-load buckets (7,680 targets + 256 DNS)
         val memSingleSecKiB = measureTrackerMemoryKiB(distinctSecondsPerTarget = 1)
         val memMultiSec4KiB = measureTrackerMemoryKiB(distinctSecondsPerTarget = 4)

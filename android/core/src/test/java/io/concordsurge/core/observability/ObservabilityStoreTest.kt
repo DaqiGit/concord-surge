@@ -925,8 +925,16 @@ class ObservabilityStoreTest {
         ).jsonObject
 
         // Both old and new subscriptions deliver the same short-lived connection during handoff overlap.
-        store.applyConnectionDelta(delta)
-        store.applyConnectionDelta(delta)
+        store.beginWatchHandoffOverlap()
+        try {
+            assertTrue(store.isWatchHandoffOverlapActive())
+            store.applyConnectionDelta(delta)
+            store.applyConnectionDelta(delta)
+        } finally {
+            store.endWatchHandoffOverlap()
+        }
+        assertFalse(store.isWatchHandoffOverlapActive())
+        assertEquals(0, store.handoffDedupEntryCount())
 
         val stats = store.policyStatsSummary()
         val hk = stats.exitPolicies.first { it.name == "HK-01" }
@@ -1194,5 +1202,93 @@ class ObservabilityStoreTest {
         assertEquals(200L, finalSnap.rejectHits)
         assertEquals(200L, finalSnap.directHits)
         assertEquals(200L, finalSnap.proxyHits)
+    }
+
+    @Test
+    fun idRestartWithDifferentBeganTimeIsTreatedAsNewConnectionAndDnsNotDropped() {
+        val store = ObservabilityStore(maxRequests = 50, maxDns = 50)
+        store.setExportEnabled(true)
+
+        // Session 1: conn id=1 (start=1000) and dns id=1 (time=1000).
+        val conn1Old = json.parseToJsonElement(
+            """
+            {
+              "opened":[{"id":1,"start":1000,"network":"tcp","sourceIp":"10.0.0.1","sourcePort":40001,"destinationPort":443,"host":"old.test","inboundType":"tun","chains":["HK-01","PROXY"],"rule":"MATCH","upload":0,"download":0}],
+              "counters":[{"id":1,"upload":100,"download":500}],
+              "ended":[{"id":1,"reason":"finished","endedAt":2000}],
+              "closed":[1]
+            }
+            """.trimIndent(),
+        ).jsonObject
+        val dns1Old = json.parseToJsonElement(
+            """[{"id":1,"domain":"old.dns.test","type":"A","initiator":"app","upstream":"1.1.1.1","cached":false,"answers":["1.1.1.1"],"rcode":"NOERROR","error":"","delay":5,"time":1000}]""",
+        ).jsonArray
+        store.applyConnectionDelta(conn1Old)
+        store.appendDnsEntries(dns1Old)
+
+        // Core restarts / engine restarts: ids restart from 1 with new start/time timestamps!
+        val conn1New = json.parseToJsonElement(
+            """
+            {
+              "opened":[{"id":1,"start":90000,"network":"tcp","sourceIp":"10.0.0.1","sourcePort":40002,"destinationPort":443,"host":"new.test","inboundType":"tun","chains":["HK-01","PROXY"],"rule":"MATCH","upload":0,"download":0}],
+              "counters":[{"id":1,"upload":200,"download":800}],
+              "ended":[{"id":1,"reason":"finished","endedAt":91000}],
+              "closed":[1]
+            }
+            """.trimIndent(),
+        ).jsonObject
+        val dns1New = json.parseToJsonElement(
+            """[{"id":1,"domain":"new.dns.test","type":"A","initiator":"app","upstream":"1.1.1.1","cached":false,"answers":["2.2.2.2"],"rcode":"NOERROR","error":"","delay":6,"time":90000}]""",
+        ).jsonArray
+        store.applyConnectionDelta(conn1New)
+        store.appendDnsEntries(dns1New)
+
+        // Both old and new connections & DNS entries must be recorded, counted, and exported!
+        assertEquals(2, store.closedRecords().size)
+        val hk = store.policyStatsSummary().exitPolicies.first { it.name == "HK-01" }
+        assertEquals(2L, hk.hits)
+        assertEquals(300L, hk.uploadBytes)
+        assertEquals(1300L, hk.downloadBytes)
+        val exported = store.exportClosedConnections(cursor = 0L, limit = 10)
+        assertEquals(2, exported.items.size)
+        assertEquals(listOf("old.test", "new.test"), exported.items.map { it.record.host })
+
+        val dnsPage = store.queryDns()
+        assertEquals(2, dnsPage.totalCount)
+        assertEquals(2L, store.policyStatsSummary().dnsTotalHits)
+    }
+
+    @Test
+    fun activeConnectionWithSameIdAndDifferentBeganTimeDoesNotMergeTraffic() {
+        val store = ObservabilityStore(maxRequests = 50, maxDns = 50)
+        val oldOpen = json.parseToJsonElement(
+            """{"opened":[{"id":5,"start":1000,"network":"tcp","sourceIp":"10.0.0.1","sourcePort":40005,"destinationPort":443,"host":"old-active.test","inboundType":"tun","chains":["HK-01","PROXY"],"rule":"MATCH","upload":1000,"download":5000}]}""",
+        ).jsonObject
+        val newOpen = json.parseToJsonElement(
+            """{"opened":[{"id":5,"start":90000,"network":"tcp","sourceIp":"10.0.0.1","sourcePort":40006,"destinationPort":443,"host":"new-active.test","inboundType":"tun","chains":["HK-01","PROXY"],"rule":"MATCH","upload":10,"download":20}]}""",
+        ).jsonObject
+
+        store.applyConnectionDelta(oldOpen)
+        store.applyConnectionDelta(newOpen)
+
+        // Old connection closed into history with its own traffic; new connection active with its own traffic (not merged!).
+        val activeRec = store.activeRecords().single()
+        assertEquals(5L, activeRec.id)
+        assertEquals(90000L, activeRec.beganMs)
+        assertEquals("new-active.test", activeRec.host)
+        assertEquals(10L, activeRec.upload)
+        assertEquals(20L, activeRec.download)
+
+        val closedRec = store.closedRecords().single()
+        assertEquals(5L, closedRec.id)
+        assertEquals(1000L, closedRec.beganMs)
+        assertEquals("old-active.test", closedRec.host)
+        assertEquals(1000L, closedRec.upload)
+        assertEquals(5000L, closedRec.download)
+
+        val hk = store.policyStatsSummary().exitPolicies.first { it.name == "HK-01" }
+        assertEquals(2L, hk.hits)
+        assertEquals(1010L, hk.uploadBytes)
+        assertEquals(5020L, hk.downloadBytes)
     }
 }
