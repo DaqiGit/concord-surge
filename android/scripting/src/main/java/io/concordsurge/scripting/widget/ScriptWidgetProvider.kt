@@ -19,24 +19,10 @@ import io.concordsurge.scripting.storage.ScriptingPaths
 class ScriptWidgetProvider : AppWidgetProvider() {
 
     override fun onReceive(context: Context, intent: Intent) {
+        // Only handle standard system AppWidgetProvider actions here; internal refresh and
+        // pin-confirmation broadcasts are handled exclusively by the non-exported
+        // ScriptWidgetActionReceiver so external apps cannot forge them.
         super.onReceive(context, intent)
-        when (intent.action) {
-            ACTION_REFRESH_WIDGET -> {
-                val widgetId = intent.getIntExtra(EXTRA_WIDGET_ID, AppWidgetManager.INVALID_APPWIDGET_ID)
-                if (widgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
-                    ScriptScheduleManager.enqueueImmediateRefresh(context, widgetId)
-                }
-            }
-            ACTION_PIN_CONFIRMED -> {
-                val widgetId = intent.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, AppWidgetManager.INVALID_APPWIDGET_ID)
-                val scriptId = intent.getStringExtra(EXTRA_SCRIPT_ID)
-                val param = intent.getStringExtra(EXTRA_PARAMETER).orEmpty()
-                val interval = intent.getLongExtra(EXTRA_INTERVAL_MINUTES, 30L)
-                if (widgetId != AppWidgetManager.INVALID_APPWIDGET_ID && !scriptId.isNullOrBlank()) {
-                    bindAndScheduleWidget(context, widgetId, scriptId, param, interval)
-                }
-            }
-        }
     }
 
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
@@ -124,12 +110,15 @@ class ScriptWidgetProvider : AppWidgetProvider() {
             val mgr = AppWidgetManager.getInstance(context)
             if (!mgr.isRequestPinAppWidgetSupported) return false
             val provider = ComponentName(context, ScriptWidgetProvider::class.java)
-            val callbackIntent = Intent(context, ScriptWidgetProvider::class.java).apply {
+            val callbackIntent = Intent(context, ScriptWidgetActionReceiver::class.java).apply {
                 action = ACTION_PIN_CONFIRMED
                 putExtra(EXTRA_SCRIPT_ID, scriptId)
                 putExtra(EXTRA_PARAMETER, parameter)
                 putExtra(EXTRA_INTERVAL_MINUTES, intervalMinutes)
             }
+            // FLAG_MUTABLE is required here so the system launcher can fill AppWidgetManager.EXTRA_APPWIDGET_ID
+            // when the user confirms pinning. Safe on API 34+ because callbackIntent is explicit and targets
+            // our non-exported ScriptWidgetActionReceiver.
             val successCallback = PendingIntent.getBroadcast(
                 context,
                 scriptId.hashCode(),
