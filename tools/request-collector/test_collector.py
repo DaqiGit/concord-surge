@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -574,6 +576,253 @@ class CollectorTestCase(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def _start_scripted_raw_http_server(
+        self, responses: list[bytes]
+    ) -> tuple[socket.socket, threading.Thread, str]:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        srv.settimeout(5.0)
+        port = srv.getsockname()[1]
+        idx = 0
+
+        def _serve() -> None:
+            nonlocal idx
+            while idx < len(responses):
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    break
+                try:
+                    conn.settimeout(2.0)
+                    # Drain HTTP request headers.
+                    buf = b""
+                    while b"\r\n\r\n" not in buf:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        buf += chunk
+                    payload = responses[idx]
+                    idx += 1
+                    conn.sendall(payload)
+                finally:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+
+        thread = threading.Thread(target=_serve, daemon=True)
+        thread.start()
+        return srv, thread, f"http://127.0.0.1:{port}"
+
+    def test_incomplete_read_on_200_and_http_error_becomes_transient_and_recovers(self) -> None:
+        now = collector.now_ms()
+        valid_body = json.dumps(
+            {
+                "ok": True,
+                "data": {
+                    "instanceId": "inst-trunc",
+                    "cursor": 0,
+                    "nextCursor": 2,
+                    "hasMore": False,
+                    "gap": False,
+                    "gapReason": None,
+                    "droppedCount": 0,
+                    "oldestSeq": 1,
+                    "latestSeq": 2,
+                    "connections": [
+                        {"seq": 1, "id": "1", "startMs": now - 2000, "endedAtMs": now - 1500, "displayHost": "a.test"},
+                        {"seq": 2, "id": "2", "startMs": now - 1000, "endedAtMs": now - 500, "displayHost": "b.test"},
+                    ],
+                },
+            }
+        ).encode("utf-8")
+        truncated_200 = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Length: 500\r\n"
+            b"Connection: close\r\n\r\n"
+            b'{"ok":true,"data":'
+        )
+        truncated_503 = (
+            b"HTTP/1.1 503 Service Unavailable\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Length: 500\r\n"
+            b"Connection: close\r\n\r\n"
+            b'{"ok":false,"error":'
+        )
+        valid_200 = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: application/json\r\n"
+            + f"Content-Length: {len(valid_body)}\r\n".encode("ascii")
+            + b"Connection: close\r\n\r\n"
+            + valid_body
+        )
+
+        srv, thread, url = self._start_scripted_raw_http_server(
+            [truncated_200, truncated_503, truncated_200, truncated_503, valid_200]
+        )
+        store, coll = self._make_collector(url, interval_sec=0.02, initial_backoff_sec=0.02, max_backoff_sec=0.05)
+        try:
+            # Direct fetch_page checks: both truncated 200 (IncompleteRead) and truncated 503 (HTTPError)
+            # must be normalized into TransientFetchError.
+            with self.assertRaises(collector.TransientFetchError):
+                coll.client.fetch_page(cursor=0, limit=10)
+            with self.assertRaises(collector.TransientFetchError) as ctx_503:
+                coll.client.fetch_page(cursor=0, limit=10)
+            self.assertEqual(ctx_503.exception.status_code, 503)
+
+            # run_forever should survive truncated 200 + truncated 503 and persist the valid 3rd response.
+            orig_commit = store.commit_page
+
+            def _commit_and_stop(**kwargs: Any) -> int:
+                inserted = orig_commit(**kwargs)
+                coll.request_stop()
+                return inserted
+
+            store.commit_page = _commit_and_stop  # type: ignore[method-assign]
+            coll.run_forever()
+
+            self.assertEqual(store.get_cursor_state(), ("inst-trunc", 2))
+            hosts = [r[0] for r in store.conn.execute("SELECT display_host FROM connections ORDER BY seq").fetchall()]
+            self.assertEqual(hosts, ["a.test", "b.test"])
+        finally:
+            store.close()
+            srv.close()
+            thread.join(timeout=2.0)
+
+    def test_recoverable_sqlite_locked_retries_without_advancing_cursor_or_losing_data(self) -> None:
+        state = FakeControllerState(self.token, capacity=20, instance_id="inst-lock")
+        state.push_event(host="lock1.test")
+        state.push_event(host="lock2.test")
+        server, _, url = start_fake_server(state)
+        store, coll = self._make_collector(url, limit=10, interval_sec=0.02, initial_backoff_sec=0.02, max_backoff_sec=0.05)
+        try:
+            orig_commit = store.commit_page
+            attempts = 0
+
+            def _flaky_commit(**kwargs: Any) -> int:
+                nonlocal attempts
+                attempts += 1
+                if attempts <= 2:
+                    raise sqlite3.OperationalError("database is locked")
+                inserted = orig_commit(**kwargs)
+                coll.request_stop()
+                return inserted
+
+            store.commit_page = _flaky_commit  # type: ignore[method-assign]
+            with self.assertLogs(collector.LOG, level="WARNING") as logs:
+                coll.run_forever()
+
+            self.assertEqual(attempts, 3)
+            self.assertEqual(store.get_cursor_state(), ("inst-lock", 2))
+            hosts = [r[0] for r in store.conn.execute("SELECT host FROM connections ORDER BY seq").fetchall()]
+            self.assertEqual(hosts, ["lock1.test", "lock2.test"])
+            self.assertTrue(any("database is locked" in m for m in logs.output))
+        finally:
+            store.close()
+            server.shutdown()
+            server.server_close()
+
+    def test_malformed_response_errors_retry_without_advancing_cursor_or_losing_data(self) -> None:
+        now = collector.now_ms()
+        store, coll = self._make_collector(
+            "http://127.0.0.1:1",
+            limit=10,
+            interval_sec=0.02,
+            initial_backoff_sec=0.02,
+            max_backoff_sec=0.05,
+        )
+        try:
+            pages: list[dict[str, Any]] = [
+                # 1. KeyError on 2nd item ("seq" missing) -> 1st item must roll back, cursor stays 0.
+                {
+                    "instanceId": "inst-bad",
+                    "nextCursor": 2,
+                    "hasMore": False,
+                    "connections": [
+                        {"seq": 1, "id": "1", "startMs": now - 2000, "endedAtMs": now - 1500, "displayHost": "partial.test"},
+                        {"id": "2", "displayHost": "missing-seq.test"},
+                    ],
+                },
+                # 2. ValueError on nextCursor.
+                {
+                    "instanceId": "inst-bad",
+                    "nextCursor": "not-an-int",
+                    "hasMore": False,
+                    "connections": [],
+                },
+                # 3. TypeError on non-dict entry inside connections.
+                {
+                    "instanceId": "inst-bad",
+                    "nextCursor": 2,
+                    "hasMore": False,
+                    "connections": ["not-a-dict"],
+                },
+                # 4. Valid page that must receive cursor=0 and commit both items.
+                {
+                    "instanceId": "inst-bad",
+                    "nextCursor": 2,
+                    "hasMore": False,
+                    "connections": [
+                        {"seq": 1, "id": "1", "startMs": now - 2000, "endedAtMs": now - 1500, "displayHost": "ok1.test"},
+                        {"seq": 2, "id": "2", "startMs": now - 1000, "endedAtMs": now - 500, "displayHost": "ok2.test"},
+                    ],
+                },
+            ]
+            seen_cursors: list[int] = []
+
+            def _fake_fetch_page(*, cursor: int, limit: int, instance_id: Optional[str] = None) -> dict[str, Any]:
+                seen_cursors.append(cursor)
+                page = pages.pop(0)
+                if not pages:
+                    orig_commit = store.commit_page
+
+                    def _commit_and_stop(**kwargs: Any) -> int:
+                        inserted = orig_commit(**kwargs)
+                        coll.request_stop()
+                        return inserted
+
+                    store.commit_page = _commit_and_stop  # type: ignore[method-assign]
+                return page
+
+            coll.client.fetch_page = _fake_fetch_page  # type: ignore[method-assign]
+            with self.assertLogs(collector.LOG, level="WARNING") as logs:
+                coll.run_forever()
+
+            # Cursor never advanced across the 3 malformed pages.
+            self.assertEqual(seen_cursors, [0, 0, 0, 0])
+            self.assertEqual(store.get_cursor_state(), ("inst-bad", 2))
+            hosts = [r[0] for r in store.conn.execute("SELECT display_host FROM connections ORDER BY seq").fetchall()]
+            self.assertEqual(hosts, ["ok1.test", "ok2.test"])
+            self.assertGreaterEqual(len(logs.output), 3)
+        finally:
+            store.close()
+
+    def test_unrecoverable_sqlite_errors_propagate_and_exit(self) -> None:
+        for fatal_exc in (
+            sqlite3.DatabaseError("database disk image is malformed"),
+            sqlite3.OperationalError("disk I/O error"),
+            sqlite3.OperationalError("database or disk is full"),
+        ):
+            with self.subTest(error=str(fatal_exc)):
+                store, coll = self._make_collector(
+                    "http://127.0.0.1:1",
+                    interval_sec=0.02,
+                    initial_backoff_sec=0.02,
+                    max_backoff_sec=0.05,
+                )
+                try:
+                    def _raise_fatal(*, cursor: int, limit: int, instance_id: Optional[str] = None) -> dict[str, Any]:
+                        raise fatal_exc
+
+                    coll.client.fetch_page = _raise_fatal  # type: ignore[method-assign]
+                    with self.assertRaises(type(fatal_exc)):
+                        coll.run_forever()
+                finally:
+                    store.close()
 
 
 class TermuxStartScriptTestCase(unittest.TestCase):
