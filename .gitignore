@@ -34,3 +34,7 @@ cli/bin/
 # Android signing / secrets
 *.jks
 *.keystore
+
+# Python bytecode
+__pycache__/
+*.pyc
