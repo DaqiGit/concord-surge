@@ -3115,10 +3115,26 @@ index 3a207478..a7241510 100644
  pub use mesh::*;
  pub use mitm::*;
 diff --git a/crates/proxy/src/reject.rs b/crates/proxy/src/reject.rs
-index 7ef3866b..81f536f9 100644
+index 7ef3866b..8c4c8943 100644
 --- a/crates/proxy/src/reject.rs
 +++ b/crates/proxy/src/reject.rs
-@@ -14,6 +14,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+@@ -1,11 +1,13 @@
+ use std::io;
+ use std::net::{IpAddr, Ipv4Addr};
+ use std::pin::Pin;
+-use std::sync::Arc;
+-use std::task::{Context, Poll};
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Mutex};
++use std::task::{Context, Poll, Waker};
+ use std::time::Duration;
+ 
+ use async_trait::async_trait;
++use concord_common::sync::lock;
+ use concord_common::{
+     Address, BoxRead, BoxStream, BoxWrite, DialCx, Outbound, OutboundInfo, OutboundKind, PacketBuf,
+     PacketSession, Stream, UdpIp,
+@@ -14,6 +16,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
  use tokio::time::{Instant, Sleep, sleep_until};
  
  const DROP_TIME: Duration = Duration::from_secs(60);
@@ -3128,7 +3144,7 @@ index 7ef3866b..81f536f9 100644
  
  pub(crate) struct Reject {
      info: OutboundInfo,
-@@ -36,11 +39,12 @@ impl Outbound for Reject {
+@@ -36,11 +41,12 @@ impl Outbound for Reject {
      }
  
      async fn connect(&self, _cx: &DialCx<'_>, _dst: &Address) -> io::Result<BoxStream> {
@@ -3146,27 +3162,85 @@ index 7ef3866b..81f536f9 100644
      }
  
      async fn associate(
-@@ -56,9 +60,40 @@ impl Outbound for Reject {
+@@ -56,9 +62,101 @@ impl Outbound for Reject {
      }
  }
  
+-/// Reads end at once, and for `REJECT-DROP` only after `DROP_TIME`, so the client sees a hang.
++/// Shared write-to-read shutdown signal for a `REJECT-DROP` connection.
++///
++/// When the client times out and sends TCP `FIN`, `concord_net::relay` drives `poll_shutdown`
++/// on the `Closed` stream. Signaling `ShutdownSignal` immediately wakes any pending `poll_read`
++/// (including across `into_split()`) so the relay finishes instead of hanging until `DROP_TIME`.
++struct ShutdownSignal {
++    closed: AtomicBool,
++    read_waker: Mutex<Option<Waker>>,
++}
++
++impl ShutdownSignal {
++    fn new() -> Self {
++        ShutdownSignal {
++            closed: AtomicBool::new(false),
++            read_waker: Mutex::new(None),
++        }
++    }
++
++    fn is_closed(&self) -> bool {
++        self.closed.load(Ordering::Acquire)
++    }
++
++    fn close(&self) {
++        let waker = {
++            let mut guard = lock(&self.read_waker);
++            self.closed.store(true, Ordering::Release);
++            guard.take()
++        };
++        if let Some(waker) = waker {
++            waker.wake();
++        }
++    }
++
++    /// Registers `cx.waker()` and re-checks `closed` under the lock so a concurrent `close()`
++    /// can never miss waking the reader. Returns `true` if already closed.
++    fn register_or_closed(&self, cx: &Context<'_>) -> bool {
++        if self.is_closed() {
++            return true;
++        }
++        let mut guard = lock(&self.read_waker);
++        if self.is_closed() {
++            return true;
++        }
++        if !guard.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
++            *guard = Some(cx.waker().clone());
++        }
++        false
++    }
++
++    fn clear_waker(&self) {
++        lock(&self.read_waker).take();
++    }
++}
++
 +struct DropState {
 +    deadline: Instant,
 +    delay: Pin<Box<Sleep>>,
 +    written: usize,
++    shutdown: Arc<ShutdownSignal>,
 +}
 +
 +impl DropState {
-+    fn new(deadline: Instant, written: usize) -> Self {
++    fn new(deadline: Instant, written: usize, shutdown: Arc<ShutdownSignal>) -> Self {
 +        DropState {
 +            deadline,
 +            delay: Box::pin(sleep_until(deadline)),
 +            written,
++            shutdown,
 +        }
 +    }
 +}
 +
- /// Reads end at once, and for `REJECT-DROP` only after `DROP_TIME`, so the client sees a hang.
++/// Reads end at once, and for `REJECT-DROP` only after `DROP_TIME` (or client `FIN`), so the
++/// client sees a hang while alive without leaving a 60s zombie once it closes.
 +/// For `REJECT-DROP`, writes are silently swallowed up to `DROP_WRITE_CAP` bytes and then
 +/// backpressured until `DROP_TIME` expires so real HTTP/TLS clients block waiting for a reply
 +/// instead of tearing down immediately on upload error.
@@ -3182,24 +3256,39 @@ index 7ef3866b..81f536f9 100644
 +
 +    fn drop_until(deadline: Instant) -> Self {
 +        Closed {
-+            drop: Some(DropState::new(deadline, 0)),
++            drop: Some(DropState::new(
++                deadline,
++                0,
++                Arc::new(ShutdownSignal::new()),
++            )),
 +        }
 +    }
  }
  
  impl AsyncRead for Closed {
-@@ -67,8 +102,8 @@ impl AsyncRead for Closed {
+@@ -67,9 +165,18 @@ impl AsyncRead for Closed {
          cx: &mut Context<'_>,
          _buf: &mut ReadBuf<'_>,
      ) -> Poll<io::Result<()>> {
 -        match self.get_mut().delay.as_mut() {
 -            Some(delay) => delay.as_mut().poll(cx).map(|()| Ok(())),
-+        match self.get_mut().drop.as_mut() {
-+            Some(state) => state.delay.as_mut().poll(cx).map(|()| Ok(())),
-             None => Poll::Ready(Ok(())),
+-            None => Poll::Ready(Ok(())),
++        let Some(state) = self.get_mut().drop.as_mut() else {
++            return Poll::Ready(Ok(()));
++        };
++        if state.shutdown.register_or_closed(cx) {
++            return Poll::Ready(Ok(()));
++        }
++        match state.delay.as_mut().poll(cx) {
++            Poll::Ready(()) => {
++                state.shutdown.clear_waker();
++                Poll::Ready(Ok(()))
++            }
++            Poll::Pending => Poll::Pending,
          }
      }
-@@ -77,10 +112,28 @@ impl AsyncRead for Closed {
+ }
+@@ -77,10 +184,28 @@ impl AsyncRead for Closed {
  impl AsyncWrite for Closed {
      fn poll_write(
          self: Pin<&mut Self>,
@@ -3212,7 +3301,7 @@ index 7ef3866b..81f536f9 100644
 +        let Some(state) = self.get_mut().drop.as_mut() else {
 +            return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
 +        };
-+        if Instant::now() >= state.deadline {
++        if state.shutdown.is_closed() || Instant::now() >= state.deadline {
 +            return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
 +        }
 +        if data.is_empty() {
@@ -3231,14 +3320,28 @@ index 7ef3866b..81f536f9 100644
      }
  
      fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-@@ -97,7 +150,13 @@ impl Stream for Closed {
+@@ -88,6 +213,9 @@ impl AsyncWrite for Closed {
+     }
+ 
+     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        if let Some(state) = &self.drop {
++            state.shutdown.close();
++        }
+         Poll::Ready(Ok(()))
+     }
+ }
+@@ -97,7 +225,17 @@ impl Stream for Closed {
          default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
  
      fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
 -        (Box::new(*self), Box::new(Closed { delay: None }))
 +        let write_half = match &self.drop {
 +            Some(state) => Closed {
-+                drop: Some(DropState::new(state.deadline, state.written)),
++                drop: Some(DropState::new(
++                    state.deadline,
++                    state.written,
++                    Arc::clone(&state.shutdown),
++                )),
 +            },
 +            None => Closed::immediate(),
 +        };
@@ -3246,7 +3349,7 @@ index 7ef3866b..81f536f9 100644
      }
  }
  
-@@ -172,6 +231,138 @@ mod tests {
+@@ -172,6 +310,197 @@ mod tests {
          assert_eq!(stream.read(&mut buf).await.unwrap(), 0);
      }
  
@@ -3300,6 +3403,65 @@ index 7ef3866b..81f536f9 100644
 +            .unwrap();
 +        assert!(matches!(outcome.end, concord_net::RelayEnd::Eof));
 +        assert!(outcome.upload > 0);
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn reject_drop_exits_promptly_on_client_fin_across_relay() {
++        let env = test_env();
++        let cx = DialCx::new(&env, Initiator::Other, None);
++        let drop = Reject::new("REJECT-DROP", OutboundKind::RejectDrop);
++        let remote = drop
++            .connect(&cx, &Address::new("ads.example", 443))
++            .await
++            .unwrap();
++        let (mut client, local) = tokio::io::duplex(4096);
++        let cancel = tokio_util::sync::CancellationToken::new();
++        let relay_task = tokio::spawn({
++            let cancel = cancel.clone();
++            async move { concord_net::relay(Box::new(local), remote, &NullMeter, &cancel).await }
++        });
++
++        // Client sends TLS ClientHello, waits 1s, then times out and sends FIN.
++        client.write_all(b"\x16\x03\x01\x00\x05hello").await.unwrap();
++        tokio::time::advance(Duration::from_secs(1)).await;
++        client.shutdown().await.unwrap();
++
++        let outcome = tokio::time::timeout(Duration::from_millis(100), relay_task)
++            .await
++            .expect("relay should exit promptly once client sends FIN")
++            .unwrap();
++        assert!(matches!(outcome.end, concord_net::RelayEnd::Eof));
++        assert!(outcome.upload > 0);
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn reject_drop_into_split_wakes_reader_on_write_shutdown() {
++        let env = test_env();
++        let cx = DialCx::new(&env, Initiator::Other, None);
++        let drop = Reject::new("REJECT-DROP", OutboundKind::RejectDrop);
++        let stream = drop
++            .connect(&cx, &Address::new("ads.example", 443))
++            .await
++            .unwrap();
++        let (mut read, mut write) = stream.into_split();
++
++        let reader = tokio::spawn(async move {
++            let mut buf = [0u8; 8];
++            read.read(&mut buf).await
++        });
++
++        // Let the reader park on poll_read before shutting down the write half.
++        tokio::time::advance(Duration::from_millis(10)).await;
++        assert!(!reader.is_finished());
++
++        write.shutdown().await.unwrap();
++        let n = tokio::time::timeout(Duration::from_millis(100), reader)
++            .await
++            .expect("reader should wake immediately on write shutdown")
++            .unwrap()
++            .unwrap();
++        assert_eq!(n, 0);
++        assert!(write.write_all(b"after-shutdown").await.is_err());
 +    }
 +
 +    #[tokio::test(start_paused = true)]
@@ -4616,10 +4778,10 @@ index ecbb7eaa..ebdb551a 100644
          let (send, mut pending) = mpsc::unbounded_channel();
 diff --git a/crates/tunnel/src/storm.rs b/crates/tunnel/src/storm.rs
 new file mode 100644
-index 00000000..4ea627e8
+index 00000000..a8531cdf
 --- /dev/null
 +++ b/crates/tunnel/src/storm.rs
-@@ -0,0 +1,751 @@
+@@ -0,0 +1,901 @@
 +//! Surge-style Smart REJECT Storm Shield.
 +//!
 +//! Mobile ad and analytics SDKs often retry `REJECT`ed connections in tight loops
@@ -4633,9 +4795,9 @@ index 00000000..4ea627e8
 +use std::io;
 +use std::net::IpAddr;
 +use std::pin::Pin;
-+use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 +use std::sync::{Arc, Mutex};
-+use std::task::{Context, Poll};
++use std::task::{Context, Poll, Waker};
 +use std::time::Duration;
 +
 +use concord_common::sync::lock;
@@ -4891,11 +5053,65 @@ index 00000000..4ea627e8
 +    }
 +}
 +
++/// Shared write-to-read shutdown signal for a `StormDropStream`.
++///
++/// Releases the hold immediately once the client closes its write side (TCP `FIN`) instead of
++/// occupying a `HoldGuard` slot as a zombie until `STORM_HOLD_TIME` expires.
++struct ShutdownSignal {
++    closed: AtomicBool,
++    read_waker: Mutex<Option<Waker>>,
++}
++
++impl ShutdownSignal {
++    fn new() -> Self {
++        ShutdownSignal {
++            closed: AtomicBool::new(false),
++            read_waker: Mutex::new(None),
++        }
++    }
++
++    fn is_closed(&self) -> bool {
++        self.closed.load(Ordering::Acquire)
++    }
++
++    fn close(&self) {
++        let waker = {
++            let mut guard = lock(&self.read_waker);
++            self.closed.store(true, Ordering::Release);
++            guard.take()
++        };
++        if let Some(waker) = waker {
++            waker.wake();
++        }
++    }
++
++    /// Registers `cx.waker()` and re-checks `closed` under the lock so a concurrent `close()`
++    /// can never miss waking the reader. Returns `true` if already closed.
++    fn register_or_closed(&self, cx: &Context<'_>) -> bool {
++        if self.is_closed() {
++            return true;
++        }
++        let mut guard = lock(&self.read_waker);
++        if self.is_closed() {
++            return true;
++        }
++        if !guard.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
++            *guard = Some(cx.waker().clone());
++        }
++        false
++    }
++
++    fn clear_waker(&self) {
++        lock(&self.read_waker).take();
++    }
++}
++
 +struct StormDropStream {
 +    deadline: Instant,
 +    delay: Pin<Box<Sleep>>,
 +    written: usize,
 +    guard: Arc<HoldGuard>,
++    shutdown: Arc<ShutdownSignal>,
 +}
 +
 +impl StormDropStream {
@@ -4905,6 +5121,7 @@ index 00000000..4ea627e8
 +            delay: Box::pin(sleep_until(deadline)),
 +            written: 0,
 +            guard,
++            shutdown: Arc::new(ShutdownSignal::new()),
 +        }
 +    }
 +}
@@ -4915,7 +5132,17 @@ index 00000000..4ea627e8
 +        cx: &mut Context<'_>,
 +        _buf: &mut ReadBuf<'_>,
 +    ) -> Poll<io::Result<()>> {
-+        self.get_mut().delay.as_mut().poll(cx).map(|()| Ok(()))
++        let this = self.get_mut();
++        if this.shutdown.register_or_closed(cx) {
++            return Poll::Ready(Ok(()));
++        }
++        match this.delay.as_mut().poll(cx) {
++            Poll::Ready(()) => {
++                this.shutdown.clear_waker();
++                Poll::Ready(Ok(()))
++            }
++            Poll::Pending => Poll::Pending,
++        }
 +    }
 +}
 +
@@ -4926,7 +5153,7 @@ index 00000000..4ea627e8
 +        data: &[u8],
 +    ) -> Poll<io::Result<usize>> {
 +        let this = self.get_mut();
-+        if Instant::now() >= this.deadline {
++        if this.shutdown.is_closed() || Instant::now() >= this.deadline {
 +            return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
 +        }
 +        if data.is_empty() {
@@ -4949,6 +5176,7 @@ index 00000000..4ea627e8
 +    }
 +
 +    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        self.shutdown.close();
 +        Poll::Ready(Ok(()))
 +    }
 +}
@@ -4963,6 +5191,7 @@ index 00000000..4ea627e8
 +            delay: Box::pin(sleep_until(self.deadline)),
 +            written: self.written,
 +            guard: Arc::clone(&self.guard),
++            shutdown: Arc::clone(&self.shutdown),
 +        };
 +        (self, Box::new(write_half))
 +    }
@@ -4993,7 +5222,11 @@ index 00000000..4ea627e8
 +            &self.0
 +        }
 +
-+        async fn connect(&self, _cx: &concord_common::DialCx<'_>, _dst: &Address) -> io::Result<BoxStream> {
++        async fn connect(
++            &self,
++            _cx: &concord_common::DialCx<'_>,
++            _dst: &Address,
++        ) -> io::Result<BoxStream> {
 +            Err(io::ErrorKind::Unsupported.into())
 +        }
 +
@@ -5047,6 +5280,13 @@ index 00000000..4ea627e8
 +            }));
 +        }
 +        flow
++    }
++
++    struct NullMeter;
++
++    impl concord_net::Meter for NullMeter {
++        fn on_upload(&self, _bytes: u64) {}
++        fn on_download(&self, _bytes: u64) {}
 +    }
 +
 +    #[tokio::test(start_paused = true)]
@@ -5171,6 +5411,78 @@ index 00000000..4ea627e8
 +
 +        drop(hold2);
 +        drop(hold3);
++        assert_eq!(shield.active_holds(), 0);
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn storm_drop_stream_exits_promptly_on_client_fin_across_relay_and_releases_hold() {
++        let shield = StormShield::default();
++        let flow = flow_for("storm-fin.example", Some(10077));
++        let decision = reject_decision("REJECT", OutboundKind::Reject);
++
++        for _ in 0..STORM_THRESHOLD {
++            assert!(shield.maybe_escalate(&flow, &decision).is_none());
++        }
++        let remote = shield
++            .maybe_escalate(&flow, &decision)
++            .expect("should escalate to StormDropStream");
++        assert_eq!(shield.active_holds(), 1);
++
++        let (mut client, local) = tokio::io::duplex(4096);
++        let cancel = tokio_util::sync::CancellationToken::new();
++        let relay_task = tokio::spawn({
++            let cancel = cancel.clone();
++            async move { concord_net::relay(Box::new(local), remote, &NullMeter, &cancel).await }
++        });
++
++        client.write_all(b"\x16\x03\x01\x00\x05hello").await.unwrap();
++        tokio::time::advance(Duration::from_secs(1)).await;
++        client.shutdown().await.unwrap();
++
++        let outcome = tokio::time::timeout(Duration::from_millis(100), relay_task)
++            .await
++            .expect("storm relay should exit promptly once client sends FIN")
++            .unwrap();
++        assert!(matches!(outcome.end, concord_net::RelayEnd::Eof));
++        assert!(outcome.upload > 0);
++        assert_eq!(shield.active_holds(), 0);
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn storm_drop_stream_into_split_wakes_reader_on_write_shutdown_and_releases_hold() {
++        let shield = StormShield::default();
++        let flow = flow_for("storm-split.example", Some(10078));
++        let decision = reject_decision("REJECT", OutboundKind::Reject);
++
++        for _ in 0..STORM_THRESHOLD {
++            assert!(shield.maybe_escalate(&flow, &decision).is_none());
++        }
++        let stream = shield
++            .maybe_escalate(&flow, &decision)
++            .expect("should escalate to StormDropStream");
++        assert_eq!(shield.active_holds(), 1);
++
++        let (mut read, mut write) = stream.into_split();
++        let reader = tokio::spawn(async move {
++            let mut buf = [0u8; 8];
++            read.read(&mut buf).await
++        });
++
++        tokio::time::advance(Duration::from_millis(10)).await;
++        assert!(!reader.is_finished());
++
++        write.shutdown().await.unwrap();
++        let n = tokio::time::timeout(Duration::from_millis(100), reader)
++            .await
++            .expect("reader should wake immediately on write shutdown")
++            .unwrap()
++            .unwrap();
++        assert_eq!(n, 0);
++        assert!(write.write_all(b"after-shutdown").await.is_err());
++
++        // Write half still holds the guard until dropped.
++        assert_eq!(shield.active_holds(), 1);
++        drop(write);
 +        assert_eq!(shield.active_holds(), 0);
 +    }
 +

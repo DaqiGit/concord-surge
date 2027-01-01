@@ -209,6 +209,9 @@ fun RequestDetailScreen(
                     }
 
                     SurgeIndentedDivider(start = 16.dp)
+                    if (record.collapsedCount > 1) {
+                        SurgeKeyValueRow("合并统计", "5 分钟内已合并 ${record.collapsedCount} 次拦截尝试")
+                    }
                     val hostDisplay = listOfNotNull(record.host, record.sniffHost)
                         .distinct()
                         .joinToString(" / ")

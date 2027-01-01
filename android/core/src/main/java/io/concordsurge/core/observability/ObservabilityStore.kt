@@ -122,8 +122,8 @@ class ObservabilityStore(
             if (id in active) continue
             lastCounterSampleMs.remove(id)
             val closedRecord = record.copy(active = false, end = record.end ?: ConnectionEndInfo(endedAt = now))
-            closedHistory.addLast(closedRecord)
             policyStats.recordClosed(closedRecord)
+            appendClosedLocked(closedRecord)
         }
         evictClosedLocked()
         changedLocked(requestsChanged = true, statsChanged = true)
@@ -264,8 +264,8 @@ class ObservabilityStore(
                     endedAt = now,
                 )
                 val closedRecord = rec.copy(active = false, end = endInfo)
-                closedHistory.addLast(closedRecord)
                 policyStats.recordClosed(closedRecord)
+                appendClosedLocked(closedRecord)
                 mutated = true
                 anyClosed = true
             }
@@ -292,12 +292,51 @@ class ObservabilityStore(
     }
 
     fun getRequestById(id: Long): RequestRecord? = rwLock.read {
-        active[id]?.let { return it }
-        for (i in closedHistory.indices.reversed()) {
-            val rec = closedHistory[i]
-            if (rec.id == id) return rec
+        var target: RequestRecord? = active[id]
+        if (target == null) {
+            for (i in closedHistory.indices.reversed()) {
+                val rec = closedHistory[i]
+                if (rec.id == id) {
+                    target = rec
+                    break
+                }
+            }
         }
-        null
+        val found = target ?: return@read null
+        if (!found.isRejectDrop) return@read found
+
+        val key = rejectDropFoldKey(found)
+        val peers = ArrayList<RequestRecord>(4)
+        for (rec in active.values) {
+            if (rec.isRejectDrop && rejectDropFoldKey(rec) == key) {
+                peers.add(rec)
+            }
+        }
+        for (rec in closedHistory) {
+            if (rec.isRejectDrop && rejectDropFoldKey(rec) == key) {
+                peers.add(rec)
+            }
+        }
+        if (peers.size <= 1) return@read found
+        peers.sortByDescending { it.id }
+
+        var currentBucket: RequestRecord? = null
+        var currentContainsTarget = false
+        for (rec in peers) {
+            val cur = currentBucket
+            if (cur == null) {
+                currentBucket = rec
+                currentContainsTarget = (rec.id == id)
+            } else if (withinFoldWindow(cur, rec)) {
+                currentBucket = mergeRejectDropRecords(cur, rec)
+                if (rec.id == id) currentContainsTarget = true
+            } else {
+                if (currentContainsTarget) return@read cur
+                currentBucket = rec
+                currentContainsTarget = (rec.id == id)
+            }
+        }
+        if (currentContainsTarget) currentBucket else found
     }
 
     fun getDnsByIds(ids: LongArray): List<DnsRecord> = rwLock.read {
@@ -357,15 +396,18 @@ class ObservabilityStore(
         }
         val filtered = ArrayList<RequestRecord>(estimatedCapacity)
         var effectiveActiveCount = 0
+        var hasRejectDrop = false
         for (rec in activeSnapshot) {
             if (rec.isEffectiveActive) effectiveActiveCount++
             if (matchesFilter(rec, filterMode, excludedModes) && (!hasNeedle || matchesRequest(rec, needle, asciiNeedle))) {
+                if (rec.isRejectDrop) hasRejectDrop = true
                 filtered.add(rec)
             }
         }
         if (closedSnapshot != null) {
             for (rec in closedSnapshot) {
                 if (matchesFilter(rec, filterMode, excludedModes) && (!hasNeedle || matchesRequest(rec, needle, asciiNeedle))) {
+                    if (rec.isRejectDrop) hasRejectDrop = true
                     filtered.add(rec)
                 }
             }
@@ -373,19 +415,20 @@ class ObservabilityStore(
         // Newest first by id, which Concord counts up. Neither a snapshot nor the order in which
         // connections end says anything about when they began, and a row should not jump on ending.
         filtered.sortByDescending { it.id }
+        val folded = if (hasRejectDrop) foldRejectDropDescending(filtered) else filtered
 
-        val safeOffset = offset.coerceAtLeast(0).coerceAtMost(filtered.size)
+        val safeOffset = offset.coerceAtLeast(0).coerceAtMost(folded.size)
         val safeLimit = limit.coerceIn(1, 500)
-        val end = (safeOffset + safeLimit).coerceAtMost(filtered.size)
-        val pageItems = if (safeOffset == 0 && end == filtered.size) {
-            filtered
+        val end = (safeOffset + safeLimit).coerceAtMost(folded.size)
+        val pageItems = if (safeOffset == 0 && end == folded.size) {
+            folded
         } else {
-            ArrayList(filtered.subList(safeOffset, end))
+            ArrayList(folded.subList(safeOffset, end))
         }
         return RequestPage(
             items = pageItems,
             activeCount = effectiveActiveCount,
-            totalCount = filtered.size,
+            totalCount = folded.size,
         )
     }
 
@@ -437,6 +480,84 @@ class ObservabilityStore(
         closedHistory.clear()
         dnsHistory.clear()
         changedLocked(requestsChanged = true, dnsChanged = true)
+    }
+
+    private data class RejectDropFoldKey(
+        val process: String,
+        val host: String,
+        val port: Int,
+        val exitNode: String,
+    )
+
+    private fun rejectDropFoldKey(rec: RequestRecord): RejectDropFoldKey = RejectDropFoldKey(
+        process = rec.process.orEmpty().lowercase(),
+        host = rec.displayHost.trim().lowercase(),
+        port = rec.destinationPort,
+        exitNode = rec.exitNode.uppercase(),
+    )
+
+    private fun foldAnchorMs(rec: RequestRecord): Long =
+        rec.beganMs.takeIf { it > 0L } ?: rec.end?.endedAt?.takeIf { it > 0L } ?: 0L
+
+    private fun withinFoldWindow(a: RequestRecord, b: RequestRecord): Boolean =
+        kotlin.math.abs(foldAnchorMs(a) - foldAnchorMs(b)) <= REJECT_DROP_FOLD_WINDOW_MS
+
+    private fun mergeRejectDropRecords(first: RequestRecord, second: RequestRecord): RequestRecord {
+        val latest = if (second.id >= first.id) second else first
+        val older = if (second.id >= first.id) first else second
+        val anyActive = first.active || second.active
+        return latest.copy(
+            active = anyActive,
+            end = if (anyActive) null else latest.end ?: older.end,
+            upload = first.upload + second.upload,
+            download = first.download + second.download,
+            collapsedCount = first.collapsedCount.coerceAtLeast(1) + second.collapsedCount.coerceAtLeast(1),
+        )
+    }
+
+    private fun appendClosedLocked(closedRecord: RequestRecord) {
+        if (!closedRecord.isRejectDrop) {
+            closedHistory.addLast(closedRecord)
+            return
+        }
+        val key = rejectDropFoldKey(closedRecord)
+        for (i in closedHistory.lastIndex downTo 0) {
+            val existing = closedHistory[i]
+            if (!existing.isRejectDrop) continue
+            if (rejectDropFoldKey(existing) != key) continue
+            if (withinFoldWindow(existing, closedRecord)) {
+                val merged = mergeRejectDropRecords(existing, closedRecord)
+                closedHistory.removeAt(i)
+                closedHistory.addLast(merged)
+                return
+            }
+            break
+        }
+        closedHistory.addLast(closedRecord)
+    }
+
+    private fun foldRejectDropDescending(sortedDesc: List<RequestRecord>): ArrayList<RequestRecord> {
+        val result = ArrayList<RequestRecord>(sortedDesc.size)
+        var latestBucketByKey: HashMap<RejectDropFoldKey, Int>? = null
+        for (rec in sortedDesc) {
+            if (!rec.isRejectDrop) {
+                result.add(rec)
+                continue
+            }
+            val map = latestBucketByKey ?: HashMap<RejectDropFoldKey, Int>().also { latestBucketByKey = it }
+            val key = rejectDropFoldKey(rec)
+            val existingIdx = map[key]
+            if (existingIdx != null) {
+                val existing = result[existingIdx]
+                if (withinFoldWindow(existing, rec)) {
+                    result[existingIdx] = mergeRejectDropRecords(existing, rec)
+                    continue
+                }
+            }
+            map[key] = result.size
+            result.add(rec)
+        }
+        return result
     }
 
     private fun evictDnsLocked() {
@@ -565,6 +686,7 @@ class ObservabilityStore(
     }
 
     companion object {
+        const val REJECT_DROP_FOLD_WINDOW_MS: Long = 300_000L
 
         fun parseConnectionInfo(obj: JsonObject, isActive: Boolean): RequestRecord? {
             val id = obj.long("id") ?: return null

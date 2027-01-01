@@ -197,6 +197,7 @@ data class RequestRecord(
     val failure: ConnectionFailureInfo? = null,
     val end: ConnectionEndInfo? = null,
     val dnsQueries: List<Long> = emptyList(),
+    val collapsedCount: Int = 1,
 ) {
     val displayHost: String
         get() = sniffHost?.takeIf { it.isNotBlank() }

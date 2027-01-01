@@ -433,6 +433,16 @@ private fun SurgeFlatRequestRow(
                 MiniTag(record.displayProtocol.uppercase(), MaterialTheme.colorScheme.onSurfaceVariant)
                 if (record.mitm) MiniTag("MITM", MaterialTheme.colorScheme.onSurfaceVariant)
                 if (record.isFakeIp) MiniTag("Fake-IP", MaterialTheme.colorScheme.onSurfaceVariant)
+                if (record.collapsedCount > 1) {
+                    MiniTag(
+                        text = "×${record.collapsedCount}",
+                        color = if (record.isDropping) {
+                            MaterialTheme.colorScheme.tertiary
+                        } else {
+                            MaterialTheme.colorScheme.error
+                        },
+                    )
+                }
                 Text(
                     text = listOfNotNull("#${record.id}", duration).joinToString("  "),
                     style = MaterialTheme.typography.labelSmall,
