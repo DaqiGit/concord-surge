@@ -1,5 +1,7 @@
 package io.concordsurge.core.mitm
 
+import io.concordsurge.core.config.YamlConfigEditor
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -119,5 +121,79 @@ class MitmModulePathResolverTest {
         } finally {
             outsideDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun deleteModuleWithInvalidPathRemovesYamlEntryWithoutTouchingAnyFile() = withTempMitmDir { mitmDir ->
+        val outsideSecret = File(mitmDir, "ca.key").apply { writeText("KEEP-CA-KEY") }
+        val outsideUrl = File(mitmDir, "ca.key.url").apply { writeText("https://example.test/ca.key") }
+        val modulesDir = File(mitmDir, "modules").apply { mkdirs() }
+        val validFile = File(modulesDir, "good.sgmodule").apply { writeText("#!name=Good\n") }
+
+        var yaml = """
+            mitm:
+              modules:
+                - name: Good
+                  path: modules/good.sgmodule
+                  enabled: true
+                - name: EvilTraversal
+                  path: modules/../ca.key
+                  enabled: true
+        """.trimIndent() + "\n"
+
+        val result = runBlocking {
+            MitmModulePathResolver.executeModuleDeletion(
+                mitmDir = mitmDir,
+                name = "EvilTraversal",
+                label = "EvilTraversal",
+                existingPath = "modules/../ca.key",
+            ) { edit ->
+                yaml = edit(yaml)
+            }
+        }
+
+        assertTrue(result.ok)
+        assertTrue("Result must explain no file was deleted: ${result.message}", result.message.contains("未删除任何文件"))
+
+        val remaining = YamlConfigEditor.parseMitmModules(yaml)
+        assertEquals(listOf("Good"), remaining.map { it.name })
+        assertTrue("External target must remain untouched", outsideSecret.exists())
+        assertEquals("KEEP-CA-KEY", outsideSecret.readText())
+        assertTrue("External sidecar must remain untouched", outsideUrl.exists())
+        assertTrue("Unrelated valid module must remain untouched", validFile.exists())
+    }
+
+    @Test
+    fun deleteModuleWithValidPathRemovesYamlEntryAndModuleFiles() = withTempMitmDir { mitmDir ->
+        val modulesDir = File(mitmDir, "modules").apply { mkdirs() }
+        val moduleFile = File(modulesDir, "good.sgmodule").apply { writeText("#!name=Good\n") }
+        val urlSidecar = File(modulesDir, "good.sgmodule.url").apply { writeText("https://example.test/good.sgmodule") }
+        val customSidecar = File(modulesDir, "good.sgmodule.customname").apply { writeText("1") }
+
+        var yaml = """
+            mitm:
+              modules:
+                - name: Good
+                  path: modules/good.sgmodule
+                  enabled: true
+        """.trimIndent() + "\n"
+
+        val result = runBlocking {
+            MitmModulePathResolver.executeModuleDeletion(
+                mitmDir = mitmDir,
+                name = "Good",
+                label = "Good",
+                existingPath = "modules/good.sgmodule",
+            ) { edit ->
+                yaml = edit(yaml)
+            }
+        }
+
+        assertTrue(result.ok)
+        assertEquals("已删除模块「Good」", result.message)
+        assertTrue(YamlConfigEditor.parseMitmModules(yaml).isEmpty())
+        assertFalse(moduleFile.exists())
+        assertFalse(urlSidecar.exists())
+        assertFalse(customSidecar.exists())
     }
 }

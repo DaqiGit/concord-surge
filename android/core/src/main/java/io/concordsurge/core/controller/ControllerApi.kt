@@ -12,6 +12,7 @@ import io.concordsurge.core.runtime.CoreRuntime
 import io.concordsurge.core.service.ConcordVpnService
 import io.concordsurge.shared.model.CONTROLLER_ANY_ADDRESS
 import io.concordsurge.shared.model.CoreWarning
+import io.concordsurge.shared.model.OperationResult
 import io.concordsurge.shared.model.PerAppConfig
 import io.concordsurge.shared.model.PerAppMode
 import io.concordsurge.shared.model.ProfileHistorySource
@@ -1048,7 +1049,7 @@ internal class ControllerApi(
 
     suspend fun editModule(args: ControllerArgs): JsonObject {
         val action = args.required("action")
-        val res = try {
+        val res = executeControllerModuleAction(mapRpc = ::mapRpcError) {
             when (action) {
                 "enable" -> CoreRuntime.setMitmModuleEnabled(args.required("name"), true, source = ProfileHistorySource.REMOTE)
                 "disable" -> CoreRuntime.setMitmModuleEnabled(args.required("name"), false, source = ProfileHistorySource.REMOTE)
@@ -1066,12 +1067,7 @@ internal class ControllerApi(
                 "delete" -> CoreRuntime.deleteMitmModule(args.required("name"), source = ProfileHistorySource.REMOTE)
                 else -> throw invalidArgument("Unknown action: $action")
             }
-        } catch (e: IllegalArgumentException) {
-            throw invalidArgument(e.message ?: "Invalid module arguments")
-        } catch (e: RpcException) {
-            throw mapRpcError(e)
         }
-        if (!res.ok) throw ControllerException(400, "module_operation_failed", res.message)
         val activeProfile = CoreRuntime.listProfiles().let { list ->
             list.profiles.firstOrNull { it.id == list.activeId }
         }
@@ -1307,16 +1303,7 @@ internal class ControllerApi(
         requireConfig: Boolean = true,
     ): JsonObject = callRpc(method, params, timeoutMs, requireConfig).jsonObject
 
-    private fun mapRpcError(error: RpcException): ControllerException {
-        val status = when (error.kind) {
-            "invalid_field", "invalid_argument", "invalid_params" -> 400
-            "not_found" -> 404
-            "conflict" -> 409
-            "timeout" -> 504
-            else -> 500
-        }
-        return ControllerException(status, error.kind ?: "rpc_error", error.message ?: error.toString())
-    }
+    private fun mapRpcError(error: RpcException): ControllerException = mapControllerRpcError(error)
 
     private suspend fun <T> orNull(block: suspend () -> T): T? = try {
         block()
@@ -1483,4 +1470,32 @@ private fun utf8Prefix(bytes: ByteArray, limit: Int): String? {
     } catch (_: CharacterCodingException) {
         null
     }
+}
+
+internal fun mapControllerRpcError(error: RpcException): ControllerException {
+    val status = when (error.kind) {
+        "invalid_field", "invalid_argument", "invalid_params" -> 400
+        "not_found" -> 404
+        "conflict" -> 409
+        "timeout" -> 504
+        else -> 500
+    }
+    return ControllerException(status, error.kind ?: "rpc_error", error.message ?: error.toString())
+}
+
+internal suspend fun executeControllerModuleAction(
+    mapRpc: (RpcException) -> ControllerException = ::mapControllerRpcError,
+    block: suspend () -> OperationResult,
+): OperationResult {
+    val res = try {
+        block()
+    } catch (e: IllegalArgumentException) {
+        throw invalidArgument(e.message ?: "Invalid module arguments")
+    } catch (e: SecurityException) {
+        throw invalidArgument(e.message ?: "Invalid module path")
+    } catch (e: RpcException) {
+        throw mapRpc(e)
+    }
+    if (!res.ok) throw ControllerException(400, "module_operation_failed", res.message)
+    return res
 }

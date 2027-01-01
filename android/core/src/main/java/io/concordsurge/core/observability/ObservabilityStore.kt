@@ -168,12 +168,11 @@ class ObservabilityStore(
         handoffSeenDnsById = null
     }
 
-    /** Clears session-scoped ID dedup state on RPC session reset or non-handoff fresh subscription. */
+    /** Clears transient handoff overlap state on RPC session reset or non-handoff fresh subscription. */
     internal fun onWatchSessionReset() = rwLock.write {
         handoffOverlapActive = false
         handoffClosedById = null
         handoffSeenDnsById = null
-        policyStats.clearSeenIds()
     }
 
     internal fun isWatchHandoffOverlapActive(): Boolean = rwLock.read { handoffOverlapActive }
@@ -341,7 +340,7 @@ class ObservabilityStore(
                 lastCounterSampleMs.remove(id)
                 recordClosedDuringOverlapLocked(id, record.beganMs)
                 val closedRecord = record.copy(active = false, end = record.end ?: ConnectionEndInfo(endedAt = now))
-                policyStats.recordClosed(closedRecord)
+                policyStats.recordClosed(closedRecord, alreadyOpened = true)
                 appendExportLocked(closedRecord)
                 appendClosedLocked(closedRecord)
                 closedAny = true
@@ -382,7 +381,6 @@ class ObservabilityStore(
                         record
                     }
                     active[record.id] = mergedRecord
-                    policyStats.recordOpened(mergedRecord)
                     val deltaUp = (mergedUp - prev.upload).coerceAtLeast(0L)
                     val deltaDown = (mergedDown - prev.download).coerceAtLeast(0L)
                     val prevAt = lastCounterSampleMs[record.id] ?: prev.beganMs.takeIf { it > 0L } ?: now
@@ -404,7 +402,7 @@ class ObservabilityStore(
                         // without merging traffic into the new connection.
                         lastCounterSampleMs.remove(prev.id)
                         val closedPrev = prev.copy(active = false, end = prev.end ?: ConnectionEndInfo(endedAt = now))
-                        policyStats.recordClosed(closedPrev)
+                        policyStats.recordClosed(closedPrev, alreadyOpened = true)
                         appendExportLocked(closedPrev)
                         appendClosedLocked(closedPrev)
                     }
@@ -435,7 +433,7 @@ class ObservabilityStore(
                 lastCounterSampleMs.remove(id)
                 recordClosedDuringOverlapLocked(id, record.beganMs)
                 val closedRecord = record.copy(active = false, end = record.end ?: ConnectionEndInfo(endedAt = now))
-                policyStats.recordClosed(closedRecord)
+                policyStats.recordClosed(closedRecord, alreadyOpened = true)
                 appendExportLocked(closedRecord)
                 appendClosedLocked(closedRecord)
             } else if (id in active) {
@@ -530,7 +528,6 @@ class ObservabilityStore(
                         rec
                     }
                     active[rec.id] = merged
-                    policyStats.recordOpened(merged)
                     val deltaUp = (mergedUp - prev.upload).coerceAtLeast(0L)
                     val deltaDown = (mergedDown - prev.download).coerceAtLeast(0L)
                     val prevAt = lastCounterSampleMs[rec.id] ?: prev.beganMs.takeIf { it > 0L } ?: now
@@ -545,7 +542,7 @@ class ObservabilityStore(
                         // Same numeric ID with different start time: finalize old connection instead of merging.
                         lastCounterSampleMs.remove(prev.id)
                         val closedPrev = prev.copy(active = false, end = prev.end ?: ConnectionEndInfo(endedAt = now))
-                        policyStats.recordClosed(closedPrev)
+                        policyStats.recordClosed(closedPrev, alreadyOpened = true)
                         appendExportLocked(closedPrev)
                         appendClosedLocked(closedPrev)
                         anyClosed = true
@@ -624,7 +621,7 @@ class ObservabilityStore(
                 )
                 val finalSynCount = endedSynCountById?.get(id) ?: rec.synCount
                 val closedRecord = rec.copy(active = false, end = endInfo, synCount = finalSynCount)
-                policyStats.recordClosed(closedRecord)
+                policyStats.recordClosed(closedRecord, alreadyOpened = true)
                 appendExportLocked(closedRecord)
                 appendClosedLocked(closedRecord)
                 mutated = true

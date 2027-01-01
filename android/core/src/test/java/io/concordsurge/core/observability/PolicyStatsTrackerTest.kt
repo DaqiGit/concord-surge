@@ -428,4 +428,35 @@ class PolicyStatsTrackerTest {
         assertEquals(15L, denseItem.hits)
         assertEquals(12, denseItem.recentMinuteHits)
     }
+
+    @Test
+    fun recordClosedFallbackAvoidsDoubleCountAfterEvictionAndCountsRenumberedCloseOnly() {
+        var now = 9_000_000L
+        val tracker = PolicyStatsTracker { now }
+
+        // 1. Open long-lived connection #1 on HK-01.
+        val longLived = record(1L, listOf("HK-01", "Proxy"), host = "long.test", startMs = now, up = 100L, down = 400L)
+        tracker.recordOpened(longLived)
+
+        // 2. Evict #1 from seenIds (> 8192 newer connections).
+        for (i in 2L..8_501L) {
+            now += 1L
+            val shortConn = record(i, listOf("DIRECT"), host = "short.test", startMs = now)
+            tracker.recordOpened(shortConn)
+            tracker.recordClosed(shortConn)
+        }
+
+        // 3. Long-lived #1 closes via direct recordClosed: must NOT double-count hit, and MUST record bytes.
+        tracker.recordClosed(longLived)
+        val hkAfterLongClose = tracker.snapshot(emptyList()).exitPolicies.first { it.name == "HK-01" }
+        assertEquals("Evicted long-lived connection must not double-count on close", 1L, hkAfterLongClose.hits)
+        assertEquals(500L, hkAfterLongClose.totalBytes)
+
+        // 4. Core restarts and IDs renumber from 1; a connection appears ONLY on close with newer startMs: must NOT be missed.
+        val renumberedCloseOnly = record(1L, listOf("HK-01", "Proxy"), host = "restarted.test", startMs = now + 50_000L, up = 50L, down = 150L)
+        tracker.recordClosed(renumberedCloseOnly)
+        val hkAfterRenumber = tracker.snapshot(emptyList()).exitPolicies.first { it.name == "HK-01" }
+        assertEquals("Renumbered close-only connection must be counted once", 2L, hkAfterRenumber.hits)
+        assertEquals(700L, hkAfterRenumber.totalBytes)
+    }
 }

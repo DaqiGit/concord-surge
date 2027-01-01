@@ -131,4 +131,65 @@ class ControllerLogicTest {
         val listConnectionsTool = controllerTools.first { it.name == "list_connections" }
         assertTrue(listConnectionsTool.describe()["description"].toString().contains("collapsedCount"))
     }
+
+    @Test
+    fun controllerModuleActionMapsSecurityExceptionAndFailureResultToStructured400AndMcpError() {
+        val securityErr = try {
+            kotlinx.coroutines.runBlocking {
+                executeControllerModuleAction {
+                    throw SecurityException("非法模块路径（越出 modules 目录）: modules/../ca.key")
+                }
+            }
+            fail("Expected ControllerException for SecurityException")
+            throw AssertionError("unreachable")
+        } catch (e: ControllerException) {
+            e
+        }
+        assertEquals(400, securityErr.status)
+        assertEquals("invalid_argument", securityErr.code)
+        assertTrue(securityErr.message.orEmpty().contains("非法模块路径"))
+
+        val opFailErr = try {
+            kotlinx.coroutines.runBlocking {
+                executeControllerModuleAction {
+                    io.concordsurge.shared.model.OperationResult(ok = false, message = "非法模块路径（越出 modules 目录）")
+                }
+            }
+            fail("Expected ControllerException for ok=false OperationResult")
+            throw AssertionError("unreachable")
+        } catch (e: ControllerException) {
+            e
+        }
+        assertEquals(400, opFailErr.status)
+        assertEquals("module_operation_failed", opFailErr.code)
+        assertTrue(opFailErr.message.orEmpty().contains("非法模块路径"))
+
+        // Verify MCP tool call surfaces the mapped ControllerException as structured isError=true rather than crashing.
+        val mcp = ControllerMcp(
+            tools = listOf(controllerTools.first { it.name == "edit_module" }),
+        ) { _, _ ->
+            executeControllerModuleAction {
+                throw SecurityException("非法模块路径（越出 modules 目录）: modules/../ca.key")
+            }
+            jsonOf()
+        }
+        val response = kotlinx.coroutines.runBlocking {
+            mcp.answer(
+                jsonOf(
+                    "jsonrpc" to "2.0",
+                    "id" to 7,
+                    "method" to "tools/call",
+                    "params" to mapOf(
+                        "name" to "edit_module",
+                        "arguments" to mapOf("action" to "update", "name" to "Evil"),
+                    ),
+                ),
+            )
+        } as kotlinx.serialization.json.JsonObject
+        val resultObj = response.objectAt("result")!!
+        assertEquals(true, resultObj.flag("isError"))
+        val text = resultObj.arrayAt("content")!!.first().let { (it as kotlinx.serialization.json.JsonObject).text("text")!! }
+        assertTrue(text.contains("invalid_argument"))
+        assertTrue(text.contains("非法模块路径"))
+    }
 }

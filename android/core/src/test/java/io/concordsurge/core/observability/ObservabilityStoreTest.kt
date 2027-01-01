@@ -1291,4 +1291,84 @@ class ObservabilityStoreTest {
         assertEquals(1010L, hk.uploadBytes)
         assertEquals(5020L, hk.downloadBytes)
     }
+
+    @Test
+    fun longLivedConnectionNotDoubleCountedAfterSeenIdsEvictionAndRepeatedSnapshots() {
+        val store = ObservabilityStore(maxRequests = 100, maxDns = 20)
+        // Open long-lived connection #1 on HK-01.
+        store.applyConnectionDelta(
+            json.parseToJsonElement(
+                """{"opened":[{"id":1,"start":1000,"network":"tcp","sourceIp":"10.0.0.1","sourcePort":40001,"destinationPort":443,"host":"long.test","inboundType":"tun","chains":["HK-01","PROXY"],"rule":"MATCH","upload":0,"download":0}]}""",
+            ).jsonObject,
+        )
+
+        // Open and close > 8192 newer connections on DIRECT to evict #1 from PolicyStatsTracker.seenIds.
+        val batchSize = 500
+        var cid = 2L
+        while (cid <= 8_501L) {
+            val end = minOf(cid + batchSize - 1, 8_501L)
+            val opened = (cid..end).joinToString(",") { id ->
+                """{"id":$id,"start":${1000L + id},"network":"tcp","sourceIp":"10.0.0.1","sourcePort":${20000 + (id % 30000)},"destinationPort":443,"host":"short.test","inboundType":"tun","chains":["DIRECT"],"rule":"GEOIP","upload":0,"download":0}"""
+            }
+            val closed = (cid..end).joinToString(",")
+            store.applyConnectionDelta(
+                json.parseToJsonElement("""{"opened":[$opened],"closed":[$closed]}""").jsonObject,
+            )
+            cid = end + 1
+        }
+
+        // Switch subscription 3 times (delivering handoff snapshot containing still-active #1 each time).
+        val snapWithLongLived = json.parseToJsonElement(
+            """{"connections":[{"id":1,"start":1000,"network":"tcp","sourceIp":"10.0.0.1","sourcePort":40001,"destinationPort":443,"host":"long.test","inboundType":"tun","chains":["HK-01","PROXY"],"rule":"MATCH","upload":100,"download":500}]}""",
+        )
+        repeat(3) {
+            store.beginWatchHandoffOverlap()
+            store.applyConnectionSnapshotHandoff(snapWithLongLived)
+            store.endWatchHandoffOverlap()
+        }
+
+        val hkBeforeClose = store.policyStatsSummary().exitPolicies.first { it.name == "HK-01" }
+        assertEquals("Long-lived active connection must still have hit count 1 after 3 snapshots", 1L, hkBeforeClose.hits)
+
+        // Close #1 -> must still be hit count 1 with exact final bytes.
+        store.applyConnectionDelta(
+            json.parseToJsonElement(
+                """{"counters":[{"id":1,"upload":100,"download":500}],"ended":[{"id":1,"reason":"finished","endedAt":90000}],"closed":[1]}""",
+            ).jsonObject,
+        )
+        val hkAfterClose = store.policyStatsSummary().exitPolicies.first { it.name == "HK-01" }
+        assertEquals(1L, hkAfterClose.hits)
+        assertEquals(100L, hkAfterClose.uploadBytes)
+        assertEquals(500L, hkAfterClose.downloadBytes)
+    }
+
+    @Test
+    fun sessionResetWithSameActiveConnectionDoesNotDoubleCountAndIdRenumberStillCounts() {
+        val store = ObservabilityStore(maxRequests = 100, maxDns = 20)
+        // Open active #10 on HK-01.
+        store.applyConnectionDelta(
+            json.parseToJsonElement(
+                """{"opened":[{"id":10,"start":5000,"network":"tcp","sourceIp":"10.0.0.1","sourcePort":40010,"destinationPort":443,"host":"alive.test","inboundType":"tun","chains":["HK-01","PROXY"],"rule":"MATCH","upload":0,"download":0}]}""",
+            ).jsonObject,
+        )
+
+        // Simulate RPC session disconnect/reconnect while engine kept #10 alive.
+        store.onWatchSessionReset()
+        store.applyConnectionSnapshot(
+            json.parseToJsonElement(
+                """{"connections":[{"id":10,"start":5000,"network":"tcp","sourceIp":"10.0.0.1","sourcePort":40010,"destinationPort":443,"host":"alive.test","inboundType":"tun","chains":["HK-01","PROXY"],"rule":"MATCH","upload":50,"download":200}]}""",
+            ),
+        )
+        val hkAfterReconnect = store.policyStatsSummary().exitPolicies.first { it.name == "HK-01" }
+        assertEquals("Same active connection across RPC reconnect must stay at 1 hit", 1L, hkAfterReconnect.hits)
+
+        // Now simulate core restart where IDs restart from 1 with a new start timestamp.
+        store.applyConnectionDelta(
+            json.parseToJsonElement(
+                """{"opened":[{"id":1,"start":99000,"network":"tcp","sourceIp":"10.0.0.1","sourcePort":40001,"destinationPort":443,"host":"fresh.test","inboundType":"tun","chains":["HK-01","PROXY"],"rule":"MATCH","upload":10,"download":20}],"ended":[{"id":1,"reason":"finished","endedAt":99500}],"closed":[1]}""",
+            ).jsonObject,
+        )
+        val hkAfterNew = store.policyStatsSummary().exitPolicies.first { it.name == "HK-01" }
+        assertEquals("Renumbered new connection id=1 must be counted", 2L, hkAfterNew.hits)
+    }
 }

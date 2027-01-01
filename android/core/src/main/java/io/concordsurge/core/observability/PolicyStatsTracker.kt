@@ -58,6 +58,8 @@ internal class PolicyStatsTracker(
     // Dedup guard for snapshot resyncs and duplicate `opened` deltas: id -> beganMs.
     private val seenIds = LinkedHashMap<Long, Long>()
     private var maxSeenId: Long = 0L
+    private var hasEvictedSeenIds: Boolean = false
+    private var maxEvictedBeganMs: Long = Long.MIN_VALUE
 
     private val exitBuckets = LinkedHashMap<String, PolicyBucket>()
     private val groupBuckets = LinkedHashMap<String, PolicyBucket>()
@@ -147,11 +149,21 @@ internal class PolicyStatsTracker(
         }
     }
 
-    fun recordClosed(rec: RequestRecord) {
-        // Ensure a connection that appeared only on close (shouldn't happen normally) is still counted.
-        val recordedBegan = seenIds[rec.id]
-        if ((recordedBegan == null || recordedBegan != rec.beganMs) && rec.id > maxSeenId) {
-            recordOpened(rec)
+    fun recordClosed(rec: RequestRecord, alreadyOpened: Boolean = false) {
+        // Ensure a connection that appeared only on close (shouldn't happen normally) is still counted,
+        // without double-counting long-lived connections evicted from `seenIds` and without missing
+        // renumbered connections after a core restart.
+        if (!alreadyOpened) {
+            val recordedBegan = seenIds[rec.id]
+            val alreadySeen = recordedBegan != null && recordedBegan == rec.beganMs
+            if (!alreadySeen) {
+                val neverOpened = !hasEvictedSeenIds ||
+                    rec.id > maxSeenId ||
+                    (rec.beganMs > 0L && rec.beganMs > maxEvictedBeganMs)
+                if (neverOpened) {
+                    recordOpened(rec)
+                }
+            }
         }
         val up = rec.upload.coerceAtLeast(0L)
         val down = rec.download.coerceAtLeast(0L)
@@ -318,21 +330,21 @@ internal class PolicyStatsTracker(
         includeDetails: Boolean = true,
     ): PolicyStatsSnapshot = materializeSnapshot(captureSnapshotState(includeDetails), activeRecords)
 
-    /** Clears connection ID dedup state on RPC session reset without wiping cumulative stats. */
-    fun clearSeenIds() {
-        seenIds.clear()
-        maxSeenId = 0L
-    }
-
     private fun markSeen(id: Long, beganMs: Long): Boolean {
         val existing = seenIds[id]
         if (existing != null && existing == beganMs) return false
+        if (existing != null) {
+            // Re-insert so a renumbered ID moves to the newest position in insertion order.
+            seenIds.remove(id)
+        }
         seenIds[id] = beganMs
         if (id > maxSeenId) maxSeenId = id
         if (seenIds.size > MAX_SEEN_IDS) {
             val it = seenIds.entries.iterator()
             if (it.hasNext()) {
-                it.next()
+                val evicted = it.next()
+                hasEvictedSeenIds = true
+                if (evicted.value > maxEvictedBeganMs) maxEvictedBeganMs = evicted.value
                 it.remove()
             }
         }

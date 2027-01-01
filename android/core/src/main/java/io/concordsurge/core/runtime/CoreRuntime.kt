@@ -1262,10 +1262,14 @@ object CoreRuntime {
                 resolvedName = resolvedName,
                 existing = existingModules.filterNot { it.name in replacedNamesSet },
             )
-            val initialResolved = MitmModulePathResolver.resolveModuleFiles(mitmDir(), relPath)
-            initialResolved.moduleFile.parentFile?.mkdirs()
-            // Re-verify canonical path after creating parent directories in case of symlink races.
-            val resolvedTarget = MitmModulePathResolver.resolveModuleFiles(mitmDir(), relPath)
+            val resolvedTarget = try {
+                val initialResolved = MitmModulePathResolver.resolveModuleFiles(mitmDir(), relPath)
+                initialResolved.moduleFile.parentFile?.mkdirs()
+                // Re-verify canonical path after creating parent directories in case of symlink races.
+                MitmModulePathResolver.resolveModuleFiles(mitmDir(), relPath)
+            } catch (err: SecurityException) {
+                return@withContext OperationResult(ok = false, message = err.message ?: "非法模块路径")
+            }
             resolvedTarget.moduleFile.writeAtomically((cleanText + "\n").toByteArray(Charsets.UTF_8))
 
             val urlSidecar = resolvedTarget.urlSidecar
@@ -1355,19 +1359,27 @@ object CoreRuntime {
         val overview = listMitmModules()
         val item = overview.modules.firstOrNull { it.name == name }
             ?: return@withContext OperationResult(ok = false, message = "未找到模块「$name」")
+        // Validate module path upfront before downloading or touching any file (even if .url wasn't read).
+        val preValidated = if (item.path.isNotBlank()) {
+            try {
+                MitmModulePathResolver.resolveModuleFiles(mitmDir(), item.path)
+            } catch (err: SecurityException) {
+                return@withContext OperationResult(ok = false, message = err.message ?: "非法模块路径")
+            }
+        } else {
+            null
+        }
         var latestTitle = item.displayTitle
         if (item.sourceUrl.isNotBlank()) {
-            // Validate module path BEFORE downloading or writing any file.
-            val preValidated = if (item.path.isNotBlank()) {
-                MitmModulePathResolver.resolveModuleFiles(mitmDir(), item.path)
-            } else {
-                null
-            }
             val download = downloadThroughActiveProxy(item.sourceUrl, "Surge/5", isModule = true)
             val cleanText = download.body.trim()
             if (preValidated != null) {
-                preValidated.moduleFile.parentFile?.mkdirs()
-                val verified = MitmModulePathResolver.resolveModuleFiles(mitmDir(), item.path)
+                val verified = try {
+                    preValidated.moduleFile.parentFile?.mkdirs()
+                    MitmModulePathResolver.resolveModuleFiles(mitmDir(), item.path)
+                } catch (err: SecurityException) {
+                    return@withContext OperationResult(ok = false, message = err.message ?: "非法模块路径")
+                }
                 verified.moduleFile.writeAtomically((cleanText + "\n").toByteArray(Charsets.UTF_8))
                 val hasCustomName = verified.customNameSidecar.isFile
                 val meta = MitmModuleHeaderParser.parse(cleanText, item.sourceUrl)
@@ -1425,26 +1437,17 @@ object CoreRuntime {
         }.getOrNull()
         val label = existing?.displayTitle?.ifBlank { name } ?: name
 
-        val resolvedToDelete = if (existing != null && existing.path.isNotBlank()) {
-            MitmModulePathResolver.resolveModuleFiles(mitmDir(), existing.path)
-        } else {
-            null
-        }
-
-        editActiveProfile(source = source) { yaml ->
-            val current = YamlConfigEditor.parseMitmModules(yaml)
-            val updated = current.filterNot { it.name == name }
-            YamlConfigEditor.updateMitmModulesInYaml(yaml, updated)
-        }
-
-        if (resolvedToDelete != null) {
-            runCatching { resolvedToDelete.moduleFile.delete() }
-            runCatching { resolvedToDelete.urlSidecar.delete() }
-            runCatching { resolvedToDelete.customNameSidecar.delete() }
+        val result = MitmModulePathResolver.executeModuleDeletion(
+            mitmDir = mitmDir(),
+            name = name,
+            label = label,
+            existingPath = existing?.path.orEmpty(),
+        ) { edit ->
+            editActiveProfile(source = source, edit = edit)
         }
 
         runCatching { pruneUnusedModuleIcons() }
-        OperationResult(ok = true, message = "已删除模块「$label」")
+        result
     }
 
     suspend fun readMitmModuleArguments(name: String): MitmModuleArgumentsState = withContext(Dispatchers.IO) {
@@ -1488,9 +1491,13 @@ object CoreRuntime {
         arguments: Map<String, String>,
         source: ProfileHistorySource = ProfileHistorySource.MANUAL,
     ): OperationResult = withContext(Dispatchers.IO) {
-        val (item, rawText) = requireNotNull(loadModuleEntryAndText(name)) {
-            "未找到模块「$name」"
+        val loaded = try {
+            loadModuleEntryAndText(name)
+        } catch (err: SecurityException) {
+            return@withContext OperationResult(ok = false, message = err.message ?: "非法模块路径")
         }
+        val (item, rawText) = loaded
+            ?: return@withContext OperationResult(ok = false, message = "未找到模块「$name」")
         val view = ensureRpcInitialized().call(
             "mitm.readModule",
             buildJsonObject { put("text", rawText) },

@@ -1,5 +1,7 @@
 package io.concordsurge.core.mitm
 
+import io.concordsurge.core.config.YamlConfigEditor
+import io.concordsurge.shared.model.OperationResult
 import java.io.File
 
 /**
@@ -59,4 +61,44 @@ internal object MitmModulePathResolver {
     /** Non-throwing variant for read-only enumeration paths that skip invalid YAML entries safely. */
     fun resolveModuleFilesOrNull(mitmDir: File, rawPath: String): ResolvedModuleFiles? =
         runCatching { resolveModuleFiles(mitmDir, rawPath) }.getOrNull()
+
+    /**
+     * Removes [name] from `mitm.modules` in profile YAML even when [existingPath] is invalid.
+     * On-disk module/sidecar files are deleted ONLY when [existingPath] resolves strictly inside
+     * `<mitmDir>/modules/`; for invalid paths, no file is touched and the result message states so.
+     */
+    suspend fun executeModuleDeletion(
+        mitmDir: File,
+        name: String,
+        label: String,
+        existingPath: String,
+        editProfileYaml: suspend ((String) -> String) -> Unit,
+    ): OperationResult {
+        val hasPath = existingPath.isNotBlank()
+        val resolvedToDelete = if (hasPath) {
+            resolveModuleFilesOrNull(mitmDir, existingPath)
+        } else {
+            null
+        }
+        val invalidPath = hasPath && resolvedToDelete == null
+
+        editProfileYaml { yaml ->
+            val current = YamlConfigEditor.parseMitmModules(yaml)
+            val updated = current.filterNot { it.name == name }
+            YamlConfigEditor.updateMitmModulesInYaml(yaml, updated)
+        }
+
+        if (resolvedToDelete != null) {
+            runCatching { resolvedToDelete.moduleFile.delete() }
+            runCatching { resolvedToDelete.urlSidecar.delete() }
+            runCatching { resolvedToDelete.customNameSidecar.delete() }
+        }
+
+        val message = if (invalidPath) {
+            "已从配置移除模块「$label」（路径非法，未删除任何文件）"
+        } else {
+            "已删除模块「$label」"
+        }
+        return OperationResult(ok = true, message = message)
+    }
 }
