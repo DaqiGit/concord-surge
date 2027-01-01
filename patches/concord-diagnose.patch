@@ -8509,7 +8509,7 @@ index 00000000..12abb7f6
 +    }
 +}
 diff --git a/crates/tunnel/src/udp/mod.rs b/crates/tunnel/src/udp/mod.rs
-index a17e9d9a..705956eb 100644
+index a17e9d9a..b10ca9b0 100644
 --- a/crates/tunnel/src/udp/mod.rs
 +++ b/crates/tunnel/src/udp/mod.rs
 @@ -6,7 +6,7 @@ use std::io;
@@ -8517,7 +8517,7 @@ index a17e9d9a..705956eb 100644
  use std::net::{IpAddr, SocketAddr};
  use std::ops::ControlFlow;
 -use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
  use std::sync::{Arc, Mutex, RwLock, Weak};
  use std::task::{Context, Poll, Waker};
  use std::time::Duration;
@@ -8554,33 +8554,37 @@ index a17e9d9a..705956eb 100644
      fn into_packet(self) -> PacketBuf {
          match self {
              Queued::Bytes(bytes) => PacketBuf::from_slice(&bytes),
-@@ -197,6 +205,8 @@ struct Flow {
+@@ -197,6 +205,10 @@ struct Flow {
      last_active: AtomicU32,
      /// In sweep ticks.
      idle: AtomicU32,
 +    /// Bitmask indicating which `QuicBlockMode`s block this flow once routed.
 +    quic_block_mask: AtomicU8,
++    /// `quic_block_epoch` captured before routing produced `quic_block_mask`.
++    quic_route_epoch: AtomicU64,
  }
  
  impl Flow {
-@@ -210,6 +220,7 @@ impl Flow {
+@@ -210,6 +222,8 @@ impl Flow {
              sniffed: Notify::new(),
              last_active: AtomicU32::new(now),
              idle: AtomicU32::new(idle::ticks(idle)),
 +            quic_block_mask: AtomicU8::new(0),
++            quic_route_epoch: AtomicU64::new(0),
          })
      }
  
-@@ -942,6 +953,7 @@ pub(crate) mod tests {
+@@ -942,6 +956,8 @@ pub(crate) mod tests {
              sniffed: Notify::new(),
              last_active: AtomicU32::new(0),
              idle: AtomicU32::new(idle::ticks(UDP_IDLE)),
 +            quic_block_mask: AtomicU8::new(0),
++            quic_route_epoch: AtomicU64::new(0),
          })
      }
  
 diff --git a/crates/tunnel/src/udp/nat.rs b/crates/tunnel/src/udp/nat.rs
-index a87b3295..5aa9ee6e 100644
+index a87b3295..97503611 100644
 --- a/crates/tunnel/src/udp/nat.rs
 +++ b/crates/tunnel/src/udp/nat.rs
 @@ -59,6 +59,7 @@ pub(crate) struct UdpNat {
@@ -8706,7 +8710,7 @@ index a87b3295..5aa9ee6e 100644
                      if let Some(entered) = inner.enter(flow.inbound.kind) {
                          let scope = scope.cloned();
                          start_flow(
-@@ -293,8 +388,34 @@ pub(super) fn handle_scoped(
+@@ -293,8 +388,40 @@ pub(super) fn handle_scoped(
              }
          }
      };
@@ -8724,17 +8728,23 @@ index a87b3295..5aa9ee6e 100644
 +    payload: UdpPayload<'_>,
 +    reply: &Arc<dyn UdpReply>,
 +) -> bool {
-+    // Load epoch BEFORE mode (pairs with writer's store(mode) -> bump(epoch)) so an older
-+    // mode can never be written into the reject cache under a newer epoch.
 +    let epoch = inner.quic_block_epoch();
 +    let mode = inner.quic_block();
-+    if quic_block::mode_blocks_mask(mode, flow.quic_block_mask.load(Ordering::Acquire)) {
++    let mask = flow.quic_block_mask.load(Ordering::Acquire);
++    if quic_block::mode_blocks_mask(mode, mask) {
++        let flow_route_epoch = flow.quic_route_epoch.load(Ordering::Acquire);
 +        forget_round_flow();
 +        inner.nat.retire_quic_blocked_flow(id, flow);
-+        if inner.quic_block_epoch() == epoch {
-+            inner
-+                .nat
-+                .record_quic_block(id, epoch, reply, payload.as_slice().len());
++        // Only write to the reject cache under the original route epoch that produced `mask`;
++        // if epoch already advanced (e.g. set_live / set_quic_block), retire cleanly without
++        // polluting the new epoch's cache so the next packet re-routes fresh.
++        if epoch == flow_route_epoch && inner.quic_block_epoch() == flow_route_epoch {
++            inner.nat.record_quic_block(
++                id,
++                flow_route_epoch,
++                reply,
++                payload.as_slice().len(),
++            );
 +        }
 +        return false;
 +    }
@@ -8743,7 +8753,7 @@ index a87b3295..5aa9ee6e 100644
  }
  
  pub(super) fn deliver(
-@@ -365,8 +486,8 @@ fn start_flow(
+@@ -365,8 +492,8 @@ fn start_flow(
          FlowSlot::Existing(flow) => (flow, false),
          FlowSlot::Created(flow) => (flow, true),
      };
@@ -8754,7 +8764,7 @@ index a87b3295..5aa9ee6e 100644
          spawn_established(
              inner,
              FlowInit {
-@@ -379,6 +500,8 @@ fn start_flow(
+@@ -379,6 +506,8 @@ fn start_flow(
                  closing,
              },
          );
@@ -8763,7 +8773,7 @@ index a87b3295..5aa9ee6e 100644
      }
  }
  
-@@ -389,7 +512,7 @@ pub(super) async fn establish(inner: Arc<Inner>, mut init: FlowInit) {
+@@ -389,7 +518,7 @@ pub(super) async fn establish(inner: Arc<Inner>, mut init: FlowInit) {
      let set_up = async {
          finish_sniffing(&init.flow, &mut init.state).await;
          if !matches!(*read(&init.flow.phase), FlowPhase::Setting) {
@@ -8772,7 +8782,7 @@ index a87b3295..5aa9ee6e 100644
          }
          let _ = pre_handle(&mut init.state, &init.runtime.dns);
          if let Some(slot) = inner.interceptor.load_full()
-@@ -404,15 +527,21 @@ pub(super) async fn establish(inner: Arc<Inner>, mut init: FlowInit) {
+@@ -404,15 +533,21 @@ pub(super) async fn establish(inner: Arc<Inner>, mut init: FlowInit) {
          Some(scope) => until_cancelled(&scope.0, set_up).await.flatten(),
          None => set_up.await,
      };
@@ -8802,7 +8812,7 @@ index a87b3295..5aa9ee6e 100644
      }
  }
  
-@@ -484,7 +613,20 @@ pub(super) fn bind_flow_to_session(
+@@ -484,7 +619,20 @@ pub(super) fn bind_flow_to_session(
      })
  }
  
@@ -8824,11 +8834,14 @@ index a87b3295..5aa9ee6e 100644
      let live = init.runtime.live();
      let mut decision = route(&mut init.state, &init.runtime, &live, Touch::Yes)
          .await
-@@ -492,6 +634,31 @@ pub(super) async fn connect(inner: &Arc<Inner>, init: &mut FlowInit) -> io::Resu
+@@ -492,6 +640,34 @@ pub(super) async fn connect(inner: &Arc<Inner>, init: &mut FlowInit) -> io::Resu
              tracing::warn!("[UDP] Parse metadata failed: {err}");
          })?;
  
 +    let mask = quic_block::quic_block_mask(&init.state, &decision);
++    init.flow
++        .quic_route_epoch
++        .store(route_epoch, Ordering::Release);
 +    init.flow.quic_block_mask.store(mask, Ordering::Release);
 +    let first_payload_len = lock(&init.flow.pending).queue.front().map_or(0, Queued::len);
 +
@@ -8856,20 +8869,28 @@ index a87b3295..5aa9ee6e 100644
      let deadline = Instant::now() + ASSOCIATE_TIMEOUT;
      let preparing = datagram_target(&init.runtime, &init.state, &mut decision, deadline);
      let (target, queries) =
-@@ -510,9 +677,11 @@ pub(super) async fn connect(inner: &Arc<Inner>, init: &mut FlowInit) -> io::Resu
+@@ -510,9 +686,19 @@ pub(super) async fn connect(inner: &Arc<Inner>, init: &mut FlowInit) -> io::Resu
          closing: &init.closing,
          deadline,
      };
 -    connect_and_flush(inner, &init.runtime, &init.flow, &init.id, &spec).await
-+    connect_and_flush_checked(inner, &init.runtime, &init.flow, &init.id, &spec, first_payload_len)
-+        .await
++    connect_and_flush_checked(
++        inner,
++        &init.runtime,
++        &init.flow,
++        &init.id,
++        &spec,
++        first_payload_len,
++        route_epoch,
++    )
++    .await
  }
  
 +#[cfg(test)]
  pub(super) async fn connect_and_flush(
      inner: &Arc<Inner>,
      runtime: &Arc<Runtime>,
-@@ -529,6 +698,44 @@ pub(super) async fn connect_and_flush(
+@@ -529,6 +715,44 @@ pub(super) async fn connect_and_flush(
          .ok_or_else(aborted)
  }
  
@@ -8880,28 +8901,28 @@ index a87b3295..5aa9ee6e 100644
 +    id: &FlowId,
 +    spec: &session::SessionSpec<'_>,
 +    first_payload_len: usize,
++    route_epoch: u64,
 +) -> io::Result<ConnectOutcome> {
 +    let (session, target) = session_for(inner, runtime, spec).await?;
 +    let mask = flow.quic_block_mask.load(Ordering::Acquire);
-+    let epoch = inner.quic_block_epoch();
 +    if quic_block::mode_blocks_mask(inner.quic_block(), mask) {
 +        inner.nat.end_session_if_empty(&session);
-+        if inner.is_current_runtime(runtime) && inner.quic_block_epoch() == epoch {
++        // Never write a routing decision produced under `route_epoch` into a newer epoch's cache.
++        if inner.is_current_runtime(runtime) && inner.quic_block_epoch() == route_epoch {
 +            inner
 +                .nat
-+                .record_quic_block(id, epoch, spec.reply, first_payload_len);
++                .record_quic_block(id, route_epoch, spec.reply, first_payload_len);
 +        }
 +        return Ok(ConnectOutcome::QuicBlocked);
 +    }
 +    let bound =
 +        bind_flow_to_session(flow.clone(), id, session, target, spec.reply).ok_or_else(aborted)?;
-+    let epoch = inner.quic_block_epoch();
 +    if quic_block::mode_blocks_mask(inner.quic_block(), mask) {
 +        inner.nat.retire_quic_blocked_flow(id, &bound.flow);
-+        if inner.is_current_runtime(runtime) && inner.quic_block_epoch() == epoch {
++        if inner.is_current_runtime(runtime) && inner.quic_block_epoch() == route_epoch {
 +            inner
 +                .nat
-+                .record_quic_block(id, epoch, spec.reply, first_payload_len);
++                .record_quic_block(id, route_epoch, spec.reply, first_payload_len);
 +        }
 +        return Ok(ConnectOutcome::QuicBlocked);
 +    }
@@ -9233,10 +9254,10 @@ index 00000000..16644ed8
 +    }
 +}
 diff --git a/crates/tunnel/src/udp/tests/lifecycle.rs b/crates/tunnel/src/udp/tests/lifecycle.rs
-index 04fcac37..ff423acc 100644
+index 04fcac37..60b56d6c 100644
 --- a/crates/tunnel/src/udp/tests/lifecycle.rs
 +++ b/crates/tunnel/src/udp/tests/lifecycle.rs
-@@ -910,6 +910,12 @@ impl GateOutbound {
+@@ -910,6 +910,18 @@ impl GateOutbound {
          node.info.kind = OutboundKind::Direct;
          Arc::new(node)
      }
@@ -9246,10 +9267,130 @@ index 04fcac37..ff423acc 100644
 +        node.info.kind = kind;
 +        Arc::new(node)
 +    }
++
++    pub(crate) fn with_kind_paused(name: &str, kind: OutboundKind) -> Arc<Self> {
++        let node = Self::with_kind(name, kind);
++        node.paused.store(true, Ordering::Relaxed);
++        node
++    }
  }
  
  #[async_trait]
-@@ -1196,6 +1202,7 @@ fn test_runtime_built(
+@@ -1003,17 +1015,27 @@ impl RouteMoved for NoMoved {
+     fn moved(&self) {}
+ }
+ 
+-struct StaticFactory(Arc<dyn Outbound>);
++struct StaticFactory {
++    builtin: Arc<dyn Outbound>,
++    named: Vec<Arc<dyn Outbound>>,
++}
+ 
+ impl NodeFactory for StaticFactory {
+     fn builtin(&self, _which: Builtin) -> Arc<dyn Outbound> {
+-        self.0.clone()
++        self.builtin.clone()
+     }
+ 
+     fn build_def(
+         &self,
+         def: &concord_config::proxy::ProxyDef,
+     ) -> Result<Arc<dyn Outbound>, BuildFailure> {
++        if let Some(found) = self
++            .named
++            .iter()
++            .find(|node| node.info().name.as_ref() == def.name)
++        {
++            return Ok(found.clone());
++        }
+         let node = GateOutbound::node(&def.name, false);
+         Ok(match def.name.strip_prefix("carried:") {
+             Some(by) => Arc::new(Carried {
+@@ -1035,7 +1057,7 @@ impl NodeFactory for StaticFactory {
+         Ok(Built::Node(
+             match _map.get("name").and_then(|n| n.as_str()) {
+                 Some(TAILSCALE) => GateOutbound::node(TAILSCALE, false),
+-                _ => self.0.clone(),
++                _ => self.builtin.clone(),
+             },
+         ))
+     }
+@@ -1073,6 +1095,26 @@ pub(crate) fn test_runtime_with_profile(
+     test_runtime_joined(tunnel, inner, outbound, sniffer, profile, None)
+ }
+ 
++pub(crate) fn test_runtime_with_direct_and_proxy(
++    tunnel: &Tunnel,
++    inner: &Arc<Inner>,
++    direct: Arc<dyn Outbound>,
++    proxy: Arc<dyn Outbound>,
++    profile: concord_config::Profile,
++) -> Arc<Runtime> {
++    test_runtime_built_extra(
++        tunnel,
++        inner,
++        direct,
++        Dispatcher::new(DispatcherConfig::default()),
++        profile,
++        None,
++        None,
++        Vec::new(),
++        vec![proxy],
++    )
++}
++
+ pub(crate) fn test_runtime_over(
+     tunnel: &Tunnel,
+     outbound: Arc<dyn Outbound>,
+@@ -1113,12 +1155,36 @@ fn test_runtime_built(
+     inner: &Arc<Inner>,
+     outbound: Arc<dyn Outbound>,
+     sniffer: Dispatcher,
+-    mut profile: concord_config::Profile,
++    profile: concord_config::Profile,
+     sockets: Option<Arc<dyn concord_common::SocketFactory>>,
+     joined: Option<Joined>,
+ ) -> Arc<Runtime> {
+     let (mesh, node) = joined.unzip();
+-    let extra_builtins: Vec<Arc<dyn Outbound>> = node.into_iter().collect();
++    test_runtime_built_extra(
++        tunnel,
++        inner,
++        outbound,
++        sniffer,
++        profile,
++        sockets,
++        mesh,
++        node.into_iter().collect(),
++        Vec::new(),
++    )
++}
++
++#[allow(clippy::too_many_arguments)]
++fn test_runtime_built_extra(
++    tunnel: &Tunnel,
++    inner: &Arc<Inner>,
++    outbound: Arc<dyn Outbound>,
++    sniffer: Dispatcher,
++    mut profile: concord_config::Profile,
++    sockets: Option<Arc<dyn concord_common::SocketFactory>>,
++    mesh: Option<Arc<dyn MeshClaims>>,
++    extra_builtins: Vec<Arc<dyn Outbound>>,
++    named_proxies: Vec<Arc<dyn Outbound>>,
++) -> Arc<Runtime> {
+     let platform: Arc<dyn Platform> = Arc::new(NativePlatform::new());
+     let sockets = sockets.unwrap_or_else(|| Arc::new(concord_net::Sockets::new(platform.clone())));
+     let trust = concord_tls::TrustStore::new(&[], Vec::new());
+@@ -1168,7 +1234,7 @@ fn test_runtime_built(
+             default_url: Default::default(),
+             home: Arc::new(HomeDir::new(std::env::temp_dir())),
+             trust,
+-            factory: Arc::new(StaticFactory(outbound)),
++            factory: Arc::new(StaticFactory { builtin: outbound, named: named_proxies }),
+             extra_builtins,
+             tasks: Tasks::current(Default::default(), Default::default()),
+             etag_support: true,
+@@ -1196,6 +1262,7 @@ fn test_runtime_built(
              ..Default::default()
          },
          refuse_all: profile.refuse_all,
@@ -9257,7 +9398,7 @@ index 04fcac37..ff423acc 100644
      });
      tunnel.install(runtime.clone());
      tunnel.set_status(TunnelStatus::Running);
-@@ -4413,3 +4420,119 @@ async fn the_cores_own_udp_that_a_member_refuses_has_its_group_tested() {
+@@ -4413,3 +4480,119 @@ async fn the_cores_own_udp_that_a_member_refuses_has_its_group_tested() {
          .await
          .expect("the group was not tested");
  }
@@ -9378,7 +9519,7 @@ index 04fcac37..ff423acc 100644
 +    assert_eq!(*closed, [(conn_seq, expected_upload)]);
 +}
 diff --git a/crates/tunnel/src/udp/tests/quic_block.rs b/crates/tunnel/src/udp/tests/quic_block.rs
-index 52436bcc..c1557caf 100644
+index 52436bcc..7dd95121 100644
 --- a/crates/tunnel/src/udp/tests/quic_block.rs
 +++ b/crates/tunnel/src/udp/tests/quic_block.rs
 @@ -1,5 +1,6 @@
@@ -9389,7 +9530,7 @@ index 52436bcc..c1557caf 100644
  
  use super::lifecycle::{GateOutbound, profile_of, quic_dispatcher, test_runtime_with_profile};
  use super::*;
-@@ -159,3 +160,701 @@ async fn without_a_quic_sniffer_the_decision_is_by_the_address() {
+@@ -159,3 +160,863 @@ async fn without_a_quic_sniffer_the_decision_is_by_the_address() {
      let seen = send_to(ADDRESS, off(), &[&first]).await;
      assert_eq!(seen, blocked(ADDRESS, false));
  }
@@ -10090,6 +10231,168 @@ index 52436bcc..c1557caf 100644
 +    assert!(guard.check_hit(&id, 0, &tun_reply, 1200));
 +    assert_eq!(tun_reply.sent.load(Ordering::Relaxed), 1);
 +    assert_eq!(guard.tokens(), crate::udp::quic_block::ICMP_BURST - 1);
++}
++
++#[tokio::test(start_paused = true)]
++async fn stale_route_epoch_in_connect_and_deliver_never_pollutes_new_direct_epoch_cache() {
++    let dst_443 = Address::Socket(SocketAddr::new(ADDRESS.parse().unwrap(), 443));
++    let inbound = InboundInfo::new(InboundKind::Tun);
++
++    // Part A: session_for() paused while mode switches Rule(proxy) -> Direct + QuicBlockMode::Proxy.
++    {
++        let (tunnel, inner) = inner();
++        tunnel.set_quic_block(QuicBlockMode::Off);
++        let direct = GateOutbound::with_kind("DIRECT", OutboundKind::Direct);
++        let proxy = GateOutbound::with_kind_paused("PROXY_NODE", OutboundKind::Shadowsocks);
++        let _runtime = super::lifecycle::test_runtime_with_direct_and_proxy(
++            &tunnel,
++            &inner,
++            direct.clone(),
++            proxy.clone(),
++            profile_of("proxies: [{name: PROXY_NODE, type: direct}]\nrules: ['MATCH,PROXY_NODE']"),
++        );
++        tunnel.set_live(LiveOptions {
++            mode: TunnelMode::Rule,
++            ..Default::default()
++        });
++        let reply = Arc::new(RefusingReply::default());
++        let reply_dyn: Arc<dyn UdpReply> = reply.clone();
++
++        // Packet 1 routes to PROXY_NODE under Rule mode and pauses inside proxy.associate().
++        handle(
++            &inner,
++            UdpFlow {
++                inbound: &inbound,
++                src: source(),
++                conn: 0,
++                dst: dst_443.clone(),
++                dscp: 0,
++            },
++            UdpPayload::Borrowed(b"while-rule-proxy"),
++            &reply_dyn,
++        );
++        sleep(Duration::from_millis(20)).await;
++        assert_eq!(proxy.dials.load(Ordering::SeqCst), 1);
++
++        // Switch to Direct mode (same Arc<Runtime>, bumps epoch) and enable Proxy QUIC blocking.
++        tunnel.set_live(LiveOptions {
++            mode: TunnelMode::Direct,
++            ..Default::default()
++        });
++        tunnel.set_quic_block(QuicBlockMode::Proxy);
++        proxy.release.notify_one();
++        sleep(Duration::from_millis(20)).await;
++
++        // Stale proxy flow is retired cleanly, without polluting the new epoch cache or emitting false ICMP.
++        assert_eq!(inner.nat.flows.len(), 0);
++        assert_eq!(inner.nat.slots.len(), 0);
++        assert_eq!(inner.nat.quic_reject.len(), 0);
++        assert_eq!(lock(&reply.refused).len(), 0);
++
++        // Next UDP/443 packet on the same 5-tuple must immediately dial DIRECT and succeed!
++        handle(
++            &inner,
++            UdpFlow {
++                inbound: &inbound,
++                src: source(),
++                conn: 0,
++                dst: dst_443.clone(),
++                dscp: 0,
++            },
++            UdpPayload::Borrowed(b"now-direct-443"),
++            &reply_dyn,
++        );
++        sleep(Duration::from_millis(20)).await;
++        assert_eq!(direct.dials.load(Ordering::SeqCst), 1);
++        assert_eq!(inner.nat.flows.len(), 1);
++        assert_eq!(inner.nat.slots.len(), 1);
++        assert_eq!(lock(&reply.refused).len(), 0);
++    }
++
++    // Part B: active proxy flow hits deliver_checked() after set_live(Direct) bumped epoch.
++    {
++        let (tunnel, inner) = inner();
++        tunnel.set_quic_block(QuicBlockMode::Off);
++        let direct = GateOutbound::with_kind("DIRECT", OutboundKind::Direct);
++        let proxy = GateOutbound::with_kind("PROXY_NODE", OutboundKind::Shadowsocks);
++        let _runtime = super::lifecycle::test_runtime_with_direct_and_proxy(
++            &tunnel,
++            &inner,
++            direct.clone(),
++            proxy.clone(),
++            profile_of("proxies: [{name: PROXY_NODE, type: direct}]\nrules: ['MATCH,PROXY_NODE']"),
++        );
++        tunnel.set_live(LiveOptions {
++            mode: TunnelMode::Rule,
++            ..Default::default()
++        });
++        let reply = Arc::new(RefusingReply::default());
++        let reply_dyn: Arc<dyn UdpReply> = reply.clone();
++
++        handle(
++            &inner,
++            UdpFlow {
++                inbound: &inbound,
++                src: source(),
++                conn: 0,
++                dst: dst_443.clone(),
++                dscp: 0,
++            },
++            UdpPayload::Borrowed(b"established-proxy"),
++            &reply_dyn,
++        );
++        sleep(Duration::from_millis(20)).await;
++        assert_eq!(proxy.dials.load(Ordering::SeqCst), 1);
++        assert_eq!(inner.nat.flows.len(), 1);
++
++        // Switch to Direct mode (bumps epoch past flow.quic_route_epoch) and flip quic_block to
++        // Proxy directly to exercise deliver_checked() before eviction.
++        tunnel.set_live(LiveOptions {
++            mode: TunnelMode::Direct,
++            ..Default::default()
++        });
++        inner
++            .quic_block
++            .store(QuicBlockMode::Proxy as u8, Ordering::Release);
++
++        handle(
++            &inner,
++            UdpFlow {
++                inbound: &inbound,
++                src: source(),
++                conn: 0,
++                dst: dst_443.clone(),
++                dscp: 0,
++            },
++            UdpPayload::Borrowed(b"deliver-race"),
++            &reply_dyn,
++        );
++        sleep(Duration::from_millis(10)).await;
++        // Old proxy flow is retired without polluting the new Direct epoch cache or sending false ICMP.
++        assert_eq!(inner.nat.flows.len(), 0);
++        assert_eq!(inner.nat.slots.len(), 0);
++        assert_eq!(inner.nat.quic_reject.len(), 0);
++        assert_eq!(lock(&reply.refused).len(), 0);
++
++        // Next UDP/443 packet re-routes under Direct mode and succeeds immediately.
++        handle(
++            &inner,
++            UdpFlow {
++                inbound: &inbound,
++                src: source(),
++                conn: 0,
++                dst: dst_443,
++                dscp: 0,
++            },
++            UdpPayload::Borrowed(b"fresh-direct-443"),
++            &reply_dyn,
++        );
++        sleep(Duration::from_millis(20)).await;
++        assert_eq!(direct.dials.load(Ordering::SeqCst), 1);
++        assert_eq!(inner.nat.flows.len(), 1);
++        assert_eq!(inner.nat.slots.len(), 1);
++        assert_eq!(lock(&reply.refused).len(), 0);
++    }
 +}
 diff --git a/crates/tunnel/src/upstream.rs b/crates/tunnel/src/upstream.rs
 index 08afa1fc..f2f50895 100644
