@@ -574,6 +574,7 @@ class RequestCollector:
         rows_seen = 0
         gaps_recorded = 0
         current_instance_id = prev_instance_id
+        seen_cursors: set[int] = {cursor} if prev_instance_id is not None else set()
 
         while not self.stop_event.is_set():
             data = self.client.fetch_page(
@@ -609,6 +610,8 @@ class RequestCollector:
             if instance_changed and not gap:
                 gap = True
                 gap_reason = gap_reason or "instance_changed"
+            if instance_changed:
+                seen_cursors.clear()
 
             # Validate pagination semantics against ObservabilityStore.exportClosedConnections:
             # - Without a gap, an empty page must never advance the cursor.
@@ -647,6 +650,17 @@ class RequestCollector:
                         f"服务端声明 hasMore=true 但游标未严格推进 (cursor={cursor}, nextCursor={next_cursor})"
                     )
 
+            # Even with gap=True and non-empty items, repeating a nextCursor already seen for the
+            # same instance in this cycle with hasMore=True would loop forever and spam gap rows.
+            if has_more and not instance_changed and next_cursor in seen_cursors:
+                LOG.warning(
+                    "同实例下 hasMore=true 且 nextCursor=%d 已在本轮出现过，停止翻页并退避（不重复提交 gap）",
+                    next_cursor,
+                )
+                raise TransientFetchError(
+                    f"同实例翻页游标原地循环 (cursor={cursor}, nextCursor={next_cursor})"
+                )
+
             inserted = self.store.commit_page(
                 prev_instance_id=prev_instance_id,
                 instance_id=resp_instance_id,
@@ -674,22 +688,13 @@ class RequestCollector:
                     next_cursor,
                 )
 
-            no_progress = (
-                len(items) == 0
-                and next_cursor == cursor
-                and resp_instance_id == prev_instance_id
-            )
+            seen_cursors.add(next_cursor)
             prev_instance_id = resp_instance_id
             current_instance_id = resp_instance_id
             cursor = next_cursor
 
             if not has_more:
                 break
-            if no_progress:
-                LOG.warning("服务端声明 hasMore=true 但游标无推进，结束本轮并退避")
-                raise TransientFetchError(
-                    f"服务端声明 hasMore=true 但游标无推进 (cursor={cursor}, nextCursor={next_cursor})"
-                )
 
         self._maybe_prune()
         return PollResult(

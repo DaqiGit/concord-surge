@@ -982,6 +982,122 @@ class CollectorTestCase(unittest.TestCase):
         finally:
             store.close()
 
+    def test_gap_nonempty_loop_stops_without_duplicate_gap_while_cursor_ahead_still_works(self) -> None:
+        now = collector.now_ms()
+        # Part 1: server repeatedly returns gap=True + hasMore=True + same nextCursor + non-empty items.
+        store, coll = self._make_collector(
+            "http://127.0.0.1:1",
+            limit=10,
+            interval_sec=0.02,
+            initial_backoff_sec=0.03,
+            max_backoff_sec=0.10,
+        )
+        try:
+            fetch_calls = 0
+
+            def _looping_gap_fetch(*, cursor: int, limit: int, instance_id: Optional[str] = None) -> dict[str, Any]:
+                nonlocal fetch_calls
+                fetch_calls += 1
+                if fetch_calls > 4:
+                    raise AssertionError("poll_cycle spun on repeated gap=True non-empty page")
+                return {
+                    "instanceId": "inst-gap-loop",
+                    "nextCursor": 10,
+                    "hasMore": True,
+                    "gap": True,
+                    "gapReason": "cursor_expired",
+                    "droppedCount": 3,
+                    "oldestSeq": 10,
+                    "latestSeq": 10,
+                    "connections": [
+                        {"seq": 10, "id": "10", "startMs": now - 1000, "endedAtMs": now - 500, "displayHost": "loop.test"},
+                    ],
+                }
+
+            coll.client.fetch_page = _looping_gap_fetch  # type: ignore[method-assign]
+            with self.assertRaises(collector.TransientFetchError):
+                coll.poll_cycle()
+            self.assertEqual(fetch_calls, 2)
+            gap_count = store.conn.execute("SELECT COUNT(*) FROM export_gaps").fetchone()[0]
+            self.assertEqual(gap_count, 1, "Must not commit duplicate gap record when loop is detected")
+        finally:
+            store.close()
+
+        # Part 2: legal cursor_ahead rollback (local cursor=500 -> server resets to 100 -> advances to 200) works!
+        ahead_db = self.root / "cursor_ahead.db"
+        ahead_store = collector.RequestStore(ahead_db)
+        ahead_cfg = collector.CollectorConfig(
+            base_url="http://127.0.0.1:1",
+            token_file=self.token_file,
+            db_path=ahead_db,
+            lock_file=self.root / "cursor_ahead.lock",
+            interval_sec=0.02,
+            limit=10,
+            retention_days=0,
+            http_timeout_sec=5.0,
+            initial_backoff_sec=0.02,
+            max_backoff_sec=0.05,
+        )
+        ahead_coll = collector.RequestCollector(
+            ahead_cfg,
+            ahead_store,
+            collector.ExportClient("http://127.0.0.1:1", self.token, 5.0),
+        )
+        try:
+            ahead_store.commit_page(
+                prev_instance_id=None,
+                instance_id="inst-ahead",
+                requested_cursor=0,
+                next_cursor=500,
+                items=[],
+                gap=True,
+                gap_reason="seed",
+                dropped_count=0,
+                oldest_seq=500,
+                latest_seq=500,
+                collected_at_ms=now,
+            )
+            ahead_pages = [
+                {
+                    "instanceId": "inst-ahead",
+                    "nextCursor": 100,
+                    "hasMore": True,
+                    "gap": True,
+                    "gapReason": "cursor_ahead",
+                    "droppedCount": 0,
+                    "oldestSeq": 100,
+                    "latestSeq": 200,
+                    "connections": [
+                        {"seq": 100, "id": "100", "startMs": now - 2000, "endedAtMs": now - 1500, "displayHost": "a100.test"},
+                    ],
+                },
+                {
+                    "instanceId": "inst-ahead",
+                    "nextCursor": 200,
+                    "hasMore": False,
+                    "gap": False,
+                    "gapReason": None,
+                    "droppedCount": 0,
+                    "oldestSeq": 100,
+                    "latestSeq": 200,
+                    "connections": [
+                        {"seq": 200, "id": "200", "startMs": now - 1000, "endedAtMs": now - 500, "displayHost": "a200.test"},
+                    ],
+                },
+            ]
+
+            def _ahead_fetch(*, cursor: int, limit: int, instance_id: Optional[str] = None) -> dict[str, Any]:
+                return ahead_pages.pop(0)
+
+            ahead_coll.client.fetch_page = _ahead_fetch  # type: ignore[method-assign]
+            res = ahead_coll.poll_cycle()
+            self.assertEqual(res.pages_fetched, 2)
+            self.assertEqual(res.cursor, 200)
+            self.assertEqual(res.rows_inserted, 2)
+            self.assertEqual(res.gaps_recorded, 1)
+        finally:
+            ahead_store.close()
+
 
 class TermuxStartScriptTestCase(unittest.TestCase):
     """Tests termux-start.sh wake-lock release, signal forwarding, and exit code passthrough."""
