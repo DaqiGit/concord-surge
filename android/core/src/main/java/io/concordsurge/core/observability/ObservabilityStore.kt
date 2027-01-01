@@ -489,29 +489,61 @@ class ObservabilityStore(
         val exitNode: String,
     )
 
-    private fun rejectDropFoldKey(rec: RequestRecord): RejectDropFoldKey = RejectDropFoldKey(
-        process = rec.process.orEmpty().lowercase(),
-        host = rec.displayHost.trim().lowercase(),
-        port = rec.destinationPort,
-        exitNode = rec.exitNode.uppercase(),
-    )
+    private fun rejectDropFoldKey(rec: RequestRecord): RejectDropFoldKey {
+        val appKey = rec.process?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            ?: rec.uid?.let { "uid:$it" }.orEmpty()
+        return RejectDropFoldKey(
+            process = appKey,
+            host = rec.displayHost.trim().lowercase(),
+            port = rec.destinationPort,
+            exitNode = rec.exitNode.uppercase(),
+        )
+    }
 
     private fun foldAnchorMs(rec: RequestRecord): Long =
         rec.beganMs.takeIf { it > 0L } ?: rec.end?.endedAt?.takeIf { it > 0L } ?: 0L
 
-    private fun withinFoldWindow(a: RequestRecord, b: RequestRecord): Boolean =
-        kotlin.math.abs(foldAnchorMs(a) - foldAnchorMs(b)) <= REJECT_DROP_FOLD_WINDOW_MS
+    private fun bucketStartMs(rec: RequestRecord): Long {
+        val anchor = foldAnchorMs(rec)
+        val since = rec.collapsedSinceMs
+        return when {
+            since > 0L && anchor > 0L -> minOf(since, anchor)
+            since > 0L -> since
+            else -> anchor
+        }
+    }
+
+    private fun withinFoldWindow(a: RequestRecord, b: RequestRecord): Boolean {
+        val startA = bucketStartMs(a)
+        val startB = bucketStartMs(b)
+        val minStart = when {
+            startA > 0L && startB > 0L -> minOf(startA, startB)
+            startA > 0L -> startA
+            startB > 0L -> startB
+            else -> return true
+        }
+        val maxEnd = maxOf(foldAnchorMs(a), foldAnchorMs(b), startA, startB)
+        return maxEnd - minStart <= REJECT_DROP_FOLD_WINDOW_MS
+    }
 
     private fun mergeRejectDropRecords(first: RequestRecord, second: RequestRecord): RequestRecord {
         val latest = if (second.id >= first.id) second else first
         val older = if (second.id >= first.id) first else second
         val anyActive = first.active || second.active
+        val startFirst = bucketStartMs(first)
+        val startSecond = bucketStartMs(second)
+        val mergedSinceMs = when {
+            startFirst > 0L && startSecond > 0L -> minOf(startFirst, startSecond)
+            startFirst > 0L -> startFirst
+            else -> startSecond
+        }
         return latest.copy(
             active = anyActive,
             end = if (anyActive) null else latest.end ?: older.end,
             upload = first.upload + second.upload,
             download = first.download + second.download,
             collapsedCount = first.collapsedCount.coerceAtLeast(1) + second.collapsedCount.coerceAtLeast(1),
+            collapsedSinceMs = mergedSinceMs,
         )
     }
 

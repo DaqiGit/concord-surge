@@ -427,6 +427,7 @@ class ObservabilityStoreTest {
         host: String = "sdkconfig.ad.xiaomi.com",
         port: Int = 443,
         process: String? = "com.android.deskclock",
+        uid: Int? = null,
         policy: String = "REJECT-DROP",
         upload: Long = 517L,
         download: Long = 0L,
@@ -435,6 +436,7 @@ class ObservabilityStoreTest {
         buildString {
             append("""{"opened":[{"id":$id,"start":$startMs,"network":"tcp","sourceIp":"172.19.0.1","sourcePort":${40000 + id},"destinationPort":$port,"host":"$host","inboundType":"tun",""")
             if (process != null) append(""""process":"$process",""")
+            if (uid != null) append(""""uid":$uid,""")
             append(""""chains":["$policy"],"rule":"DOMAIN","rulePayload":"$host","upload":$upload,"download":$download}]""")
             if (close) {
                 append(""","ended":[{"id":$id,"reason":"finished","endedAt":$endedAtMs}],"closed":[$id]""")
@@ -645,5 +647,97 @@ class ObservabilityStoreTest {
         val page = store.queryRequestsFiltered(filterMode = RequestFilterMode.ALL)
         assertEquals(6, page.totalCount)
         assertTrue(page.items.all { it.collapsedCount == 1 })
+    }
+
+    @Test
+    fun continuousRejectDropRetriesDoNotSlideBucketPastFiveMinutes() {
+        val store = ObservabilityStore(maxRequests = 50, maxDns = 50)
+        val t0 = 1_700_000_000_000L
+
+        // Continuous retries every 60s across 6 minutes:
+        // #1..#6 are at t0 + 0s, 60s, 120s, 180s, 240s, 300s (total span 300s <= 5m -> bucket 1).
+        for (i in 0 until 6) {
+            store.applyConnectionDelta(
+                rejectDropOpenCloseDelta(
+                    id = (i + 1).toLong(),
+                    startMs = t0 + i * 60_000L,
+                ),
+            )
+        }
+
+        // #7 arrives at t0 + 360s (6m after #1, even though only 60s after #6).
+        // First keep #7 active (isDropping) to verify queryRequestsFiltered & getRequestById
+        // do not merge it back into bucket 1.
+        store.applyConnectionDelta(
+            rejectDropOpenCloseDelta(
+                id = 7L,
+                startMs = t0 + 360_000L,
+                close = false,
+            ),
+        )
+        val whileSeventhActive = store.queryRequestsFiltered(filterMode = RequestFilterMode.ALL)
+        assertEquals(2, whileSeventhActive.totalCount)
+        assertEquals(listOf(7L, 6L), whileSeventhActive.items.map { it.id })
+        assertEquals(1, whileSeventhActive.items[0].collapsedCount)
+        assertTrue(whileSeventhActive.items[0].isDropping)
+        assertEquals(6, whileSeventhActive.items[1].collapsedCount)
+        assertEquals(t0, whileSeventhActive.items[1].collapsedSinceMs)
+        assertEquals(1, store.getRequestById(7L)?.collapsedCount)
+        assertEquals(6, store.getRequestById(6L)?.collapsedCount)
+
+        // Close #7 and add #8 at t0 + 420s -> #8 folds into #7's new bucket, not bucket 1.
+        val closeSeventh = json.parseToJsonElement(
+            """{"ended":[{"id":7,"reason":"finished","endedAt":${t0 + 361_000L}}],"closed":[7]}""",
+        ).jsonObject
+        store.applyConnectionDelta(closeSeventh)
+        store.applyConnectionDelta(
+            rejectDropOpenCloseDelta(
+                id = 8L,
+                startMs = t0 + 420_000L,
+            ),
+        )
+
+        val afterEighth = store.queryRequestsFiltered(filterMode = RequestFilterMode.ALL)
+        assertEquals(2, afterEighth.totalCount)
+        assertEquals(listOf(8L, 6L), afterEighth.items.map { it.id })
+        assertEquals(2, afterEighth.items[0].collapsedCount)
+        assertEquals(t0 + 360_000L, afterEighth.items[0].collapsedSinceMs)
+        assertEquals(6, afterEighth.items[1].collapsedCount)
+        assertEquals(t0, afterEighth.items[1].collapsedSinceMs)
+        assertEquals(8L, store.policyStatsSummary().rejectHits)
+    }
+
+    @Test
+    fun unknownProcessRejectDropFallsBackToUidInFoldKey() {
+        val store = ObservabilityStore(maxRequests = 50, maxDns = 50)
+        val t0 = 1_700_000_000_000L
+
+        // Native/system process uid=1000 without package name hits twice (null and blank process).
+        store.applyConnectionDelta(
+            rejectDropOpenCloseDelta(id = 1, startMs = t0, process = null, uid = 1000),
+        )
+        store.applyConnectionDelta(
+            rejectDropOpenCloseDelta(id = 2, startMs = t0 + 10_000L, process = "   ", uid = 1000),
+        )
+        // Different native process uid=10200 without package name hits the same host:port.
+        store.applyConnectionDelta(
+            rejectDropOpenCloseDelta(id = 3, startMs = t0 + 15_000L, process = null, uid = 10200),
+        )
+        store.applyConnectionDelta(
+            rejectDropOpenCloseDelta(id = 4, startMs = t0 + 20_000L, process = "", uid = 10200),
+        )
+        // Process with neither package name nor uid stays separate from uid-tagged buckets.
+        store.applyConnectionDelta(
+            rejectDropOpenCloseDelta(id = 5, startMs = t0 + 25_000L, process = null, uid = null),
+        )
+
+        val page = store.queryRequestsFiltered(filterMode = RequestFilterMode.REJECT)
+        assertEquals(3, page.totalCount)
+        assertEquals(listOf(5L, 4L, 2L), page.items.map { it.id })
+        assertEquals(1, page.items[0].collapsedCount)
+        assertEquals(2, page.items[1].collapsedCount)
+        assertEquals(10200, page.items[1].uid)
+        assertEquals(2, page.items[2].collapsedCount)
+        assertEquals(1000, page.items[2].uid)
     }
 }
