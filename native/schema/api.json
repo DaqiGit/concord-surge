@@ -2285,8 +2285,28 @@
             "null"
           ],
           "description": "When `true`, drop TUN TCP SYN packets pre-connect if routing deterministically hits\n`REJECT-DROP`; `false` keeps the default post-handshake hold; absent keeps what is in force."
+        },
+        "quicBlock": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuicBlockMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Policy for blocking UDP/443 (QUIC) flows: `\"off\"` disables extra blocking; `\"proxy\"`\nblocks UDP/443 routed to proxy outbounds; `\"all\"` blocks all inbound UDP/443 except\ncore-owned flows and explicit `REJECT`/`REJECT-DROP` rules; absent keeps what is in force."
         }
       }
+    },
+    "QuicBlockMode": {
+      "type": "string",
+      "enum": [
+        "off",
+        "proxy",
+        "all"
+      ],
+      "description": "Policy for blocking UDP/443 (QUIC) flows to force fast fallback to TCP."
     },
     "HostSettings": {
       "type": "object",

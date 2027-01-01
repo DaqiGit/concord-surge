@@ -144,4 +144,5 @@ interface ICoreService {
     void cancelPendingSubscriptionUpdate(String profileId);
     String setSmartUrlTest(boolean enabled);
     String setRejectDropMode(String mode);
+    String setQuicBlockMode(String mode);
 }

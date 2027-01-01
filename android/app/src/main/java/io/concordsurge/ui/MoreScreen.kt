@@ -17,6 +17,7 @@ import androidx.compose.material.icons.outlined.BatterySaver
 import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.Contrast
 import androidx.compose.material.icons.outlined.DeleteSweep
+import androidx.compose.material.icons.outlined.FlashOff
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Language
@@ -45,6 +46,7 @@ import io.concordsurge.shared.model.ControllerState
 import io.concordsurge.shared.model.CoreSettings
 import io.concordsurge.shared.model.Ipv6Mode
 import io.concordsurge.shared.model.MemoryBudget
+import io.concordsurge.shared.model.QuicBlockMode
 import io.concordsurge.shared.model.RejectDropMode
 import io.concordsurge.shared.model.ThemeMode
 import io.concordsurge.shared.model.ThemePalette
@@ -55,6 +57,7 @@ import io.concordsurge.ui.theme.isDark
 private enum class MoreSheet {
     IPV6,
     REJECT_DROP_MODE,
+    QUIC_BLOCK_MODE,
     MEMORY,
     HISTORY,
     THEME,
@@ -68,6 +71,7 @@ fun MoreScreen(
     onOpenLogs: () -> Unit,
     onSelectIpv6Mode: (Ipv6Mode) -> Unit,
     onSelectRejectDropMode: (RejectDropMode) -> Unit,
+    onSelectQuicBlockMode: (QuicBlockMode) -> Unit,
     onSetSmartUrlTest: (Boolean) -> Unit,
     onOpenControllerSettings: () -> Unit,
     onOpenVpnSettings: () -> Unit,
@@ -133,6 +137,13 @@ fun MoreScreen(
                             value = settings?.rejectDropMode?.label.orEmpty(),
                             enabled = canEditSettings,
                             onClick = { activeSheet = MoreSheet.REJECT_DROP_MODE },
+                        )
+                        SurgeGroupedRow(
+                            title = "屏蔽 QUIC",
+                            icon = Icons.Outlined.FlashOff,
+                            value = settings?.quicBlockMode?.label.orEmpty(),
+                            enabled = canEditSettings,
+                            onClick = { activeSheet = MoreSheet.QUIC_BLOCK_MODE },
                         )
                         val smartUrlTest = settings?.smartUrlTest == true
                         SurgeGroupedRow(
@@ -352,6 +363,52 @@ fun MoreScreen(
                                     onSelectRejectDropMode(mode)
                                 }
                                 if (index < RejectDropMode.entries.lastIndex) {
+                                    SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                                }
+                            }
+                        }
+                    }
+                    if (state.settingsBusy) {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .align(Alignment.TopCenter),
+                        )
+                    }
+                }
+            }
+        }
+
+        MoreSheet.QUIC_BLOCK_MODE -> {
+            ConcordSheet(
+                title = "屏蔽 QUIC",
+                onDismiss = { activeSheet = null },
+                skipPartiallyExpanded = true,
+                bottomPadding = 0.dp,
+            ) {
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
+                            .padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
+                        verticalArrangement = Arrangement.spacedBy(SurgeSpacing.lg),
+                    ) {
+                        SurgeInsetGroup(
+                            footer = "实时生效，不修改原始配置。被拦截的 UDP 443 会回发 ICMP 端口不可达，使浏览器与客户端快速降级到 TCP；" +
+                                "不会影响节点自身的底层 UDP 隧道（如 Hysteria2、TUIC、WireGuard）或内核自身流量。",
+                        ) {
+                            QuicBlockMode.entries.forEachIndexed { index, mode ->
+                                SurgeCheckRow(
+                                    title = mode.label,
+                                    summary = mode.summary,
+                                    selected = settings?.quicBlockMode == mode,
+                                    enabled = canEditSettings,
+                                ) {
+                                    haptics.tick()
+                                    onSelectQuicBlockMode(mode)
+                                }
+                                if (index < QuicBlockMode.entries.lastIndex) {
                                     SurgeIndentedDivider(start = 16.dp, end = 16.dp)
                                 }
                             }

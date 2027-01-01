@@ -81,6 +81,35 @@ enum class RejectDropMode(val wireValue: String, val label: String, val summary:
     }
 }
 
+/** Policy for blocking UDP/443 (QUIC) flows to force fast fallback to TCP. */
+@Serializable
+enum class QuicBlockMode(val wireValue: String, val label: String, val summary: String) {
+    OFF(
+        "off",
+        "关闭",
+        "不额外拦截 QUIC，保留配置内用户规则与 MITM 自动屏蔽",
+    ),
+    PROXY(
+        "proxy",
+        "仅代理",
+        "仅拦截走代理出站的 UDP 443，快速降级到 TCP；直连、拒绝、DNS 与 Tailscale 放行",
+    ),
+    ALL(
+        "all",
+        "全部",
+        "拦截所有经代理或 TUN 的 UDP 443（含直连），保留内核自身流量与显式拒绝规则",
+    ),
+    ;
+
+    companion object {
+        fun fromWire(raw: String?): QuicBlockMode =
+            entries.firstOrNull {
+                it.wireValue.equals(raw?.trim(), ignoreCase = true) ||
+                    it.name.equals(raw?.trim(), ignoreCase = true)
+            } ?: PROXY
+    }
+}
+
 @Serializable
 enum class ThemeMode(val label: String) { SYSTEM("跟随系统"), DARK("深色"), LIGHT("浅色") }
 
@@ -103,6 +132,8 @@ data class CoreSettings(
     val smartUrlTest: Boolean = false,
     /** How TCP `REJECT-DROP` connections are intercepted (applies to new connections). */
     val rejectDropMode: RejectDropMode = RejectDropMode.POST_HANDSHAKE_HOLD,
+    /** Policy for blocking UDP/443 (QUIC) flows without modifying stored YAML. */
+    val quicBlockMode: QuicBlockMode = QuicBlockMode.PROXY,
     /** Kept so that capturing goes on after the system killed and restarted `:core`. */
     val mitmCapture: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,

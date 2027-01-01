@@ -138,18 +138,34 @@ index 467fd66a..91d7a9e7 100644
  pub(crate) mod mesh;
  mod mitm;
 diff --git a/crates/api/src/control/config.rs b/crates/api/src/control/config.rs
-index 05f7415b..24772c0c 100644
+index 05f7415b..260a4df5 100644
 --- a/crates/api/src/control/config.rs
 +++ b/crates/api/src/control/config.rs
-@@ -51,6 +51,7 @@ fn core_options(options: Options) -> CoreOptions {
+@@ -40,6 +40,14 @@ fn geo_links(links: BTreeMap<String, String>) -> Result<GeoPatch, ApiError> {
+     GeoPatch::parse(links).map_err(|err| ApiError::invalid_field("geoxUrl", err.to_string()))
+ }
+ 
++fn quic_block_mode(mode: QuicBlockMode) -> concord_common::QuicBlockMode {
++    match mode {
++        QuicBlockMode::Off => concord_common::QuicBlockMode::Off,
++        QuicBlockMode::Proxy => concord_common::QuicBlockMode::Proxy,
++        QuicBlockMode::All => concord_common::QuicBlockMode::All,
++    }
++}
++
+ fn core_options(options: Options) -> CoreOptions {
+     CoreOptions {
+         test_url: concord_common::TestUrl::new(&options.test_url),
+@@ -51,6 +59,8 @@ fn core_options(options: Options) -> CoreOptions {
          memory_limit: options.memory_limit,
          memory_safety_margin: options.memory_safety_margin,
          memory_report_only: options.memory_report_only,
 +        reject_drop_pre_connect: options.reject_drop_pre_connect,
++        quic_block: options.quic_block.map(quic_block_mode),
      }
  }
  
-@@ -355,13 +356,16 @@ impl Control {
+@@ -355,13 +365,16 @@ impl Control {
          &self,
          params: ConfigValidateParams,
      ) -> Result<ConfigValidateResult, ApiError> {
@@ -578,7 +594,7 @@ index 00000000..f6e76028
 +    }
 +}
 diff --git a/crates/api/tests/behaviour.rs b/crates/api/tests/behaviour.rs
-index 5f0bb64f..353330ad 100644
+index 5f0bb64f..4b1400fe 100644
 --- a/crates/api/tests/behaviour.rs
 +++ b/crates/api/tests/behaviour.rs
 @@ -483,7 +483,8 @@ async fn a_profile_with_a_wrongly_typed_key_is_rejected_when_it_is_read() {
@@ -611,6 +627,71 @@ index 5f0bb64f..353330ad 100644
          })
          .await
          .unwrap();
+@@ -3609,3 +3612,64 @@ fn memory_stats_accept_legacy_rss_and_optional_views() {
+     let accepted = objects.map(|raw| serde_json::from_str::<CoreStatsParams>(raw).ok());
+     assert_eq!(accepted, [None, None]);
+ }
++
++#[tokio::test]
++async fn quic_block_option_roundtrips_through_config_apply_and_patch_without_clobbering() {
++    let rig = Rig::new().await;
++    rig.write_config("rules:
++  - MATCH,DIRECT
++");
++
++    // Verify wire serialization ("off" | "proxy" | "all").
++    for (wire, expected) in [
++        ("off", QuicBlockMode::Off),
++        ("proxy", QuicBlockMode::Proxy),
++        ("all", QuicBlockMode::All),
++    ] {
++        let parsed: Options = serde_json::from_value(json!({"quicBlock": wire})).unwrap();
++        assert_eq!(parsed.quic_block, Some(expected));
++        assert_eq!(
++            serde_json::to_value(&parsed).unwrap()["quicBlock"],
++            json!(wire)
++        );
++    }
++
++    rig.apply_with(ApplySetup {
++        options: Options {
++            quic_block: Some(QuicBlockMode::Proxy),
++            reject_drop_pre_connect: Some(true),
++            ..Options::default()
++        },
++        ..ApplySetup::default()
++    })
++    .await
++    .unwrap();
++
++    // Patching only quicBlock succeeds without error.
++    for mode in [QuicBlockMode::All, QuicBlockMode::Off, QuicBlockMode::Proxy] {
++        rig.control
++            .config_patch(ConfigPatchParams {
++                options: Some(Options {
++                    quic_block: Some(mode),
++                    ..Options::default()
++                }),
++                ..ConfigPatchParams::default()
++            })
++            .await
++            .unwrap();
++    }
++
++    // Patching another option without quicBlock also succeeds.
++    rig.control
++        .config_patch(ConfigPatchParams {
++            options: Some(Options {
++                reject_drop_pre_connect: Some(false),
++                ..Options::default()
++            }),
++            ..ConfigPatchParams::default()
++        })
++        .await
++        .unwrap();
++
++    rig.finish().await;
++}
 diff --git a/crates/api/tests/diagnose.rs b/crates/api/tests/diagnose.rs
 new file mode 100644
 index 00000000..5a13bd1c
@@ -1182,7 +1263,7 @@ index cfa90f81..906455ae 100644
              closed: AtomicBool::new(false),
          }
 diff --git a/crates/common/src/flow.rs b/crates/common/src/flow.rs
-index 5a04c21e..be883e04 100644
+index 5a04c21e..947e6f39 100644
 --- a/crates/common/src/flow.rs
 +++ b/crates/common/src/flow.rs
 @@ -11,7 +11,22 @@ use crate::meta::{FlowMeta, UdpFlow};
@@ -1208,6 +1289,19 @@ index 5a04c21e..be883e04 100644
      fn handle_tcp(&self, meta: FlowMeta, stream: BoxStream);
  
      /// [`handle_tcp`](Self::handle_tcp) for a flow that serves one request: it is routed and
+@@ -132,6 +147,12 @@ pub trait UdpReply: Send + Sync + 'static {
+     fn adopt(&self, source: Arc<dyn ReplySource>) -> Result<(), Arc<dyn ReplySource>> {
+         Err(source)
+     }
++
++    /// Sends an ICMP Port Unreachable error back to the local client for datagrams aimed at
++    /// `from` when the inbound transport supports it (TUN). Other inbounds ignore it.
++    fn refuse_port_unreachable(&self, _from: &Address) -> bool {
++        false
++    }
+ }
+ 
+ /// A session's arriving datagrams, polled by the writer that adopted it.
 diff --git a/crates/common/src/intercept.rs b/crates/common/src/intercept.rs
 index 492216e9..e571b0e2 100644
 --- a/crates/common/src/intercept.rs
@@ -1226,9 +1320,18 @@ index 492216e9..e571b0e2 100644
  
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 diff --git a/crates/common/src/lib.rs b/crates/common/src/lib.rs
-index 9211e3a5..5c08bf89 100644
+index 9211e3a5..749b6daa 100644
 --- a/crates/common/src/lib.rs
 +++ b/crates/common/src/lib.rs
+@@ -94,7 +94,7 @@ pub use meta::{
+     DnsMode, FlowKey, FlowMeta, HttpFacts, InboundInfo, InboundKind, ProcessInfo, RouteState,
+     Special, UdpFlow, next_conn,
+ };
+-pub use options::{CoreOptions, DEFAULT_TEST_URL, FindProcessMode, LogLevel, TestUrl, TunnelMode};
++pub use options::{CoreOptions, DEFAULT_TEST_URL, FindProcessMode, LogLevel, QuicBlockMode, TestUrl, TunnelMode};
+ #[cfg(any(test, feature = "testing"))]
+ pub use pressure::memory_pressure;
+ pub use pressure::{MemoryPressure, under_memory_pressure};
 @@ -113,8 +113,8 @@ pub use event::{
  };
  #[cfg(feature = "io")]
@@ -1241,24 +1344,62 @@ index 9211e3a5..5c08bf89 100644
  #[cfg(feature = "io")]
  pub use outbound::{
 diff --git a/crates/common/src/options.rs b/crates/common/src/options.rs
-index 51e28430..1b99c2cd 100644
+index 51e28430..de0b6f79 100644
 --- a/crates/common/src/options.rs
 +++ b/crates/common/src/options.rs
-@@ -40,6 +40,9 @@ pub struct CoreOptions {
+@@ -40,6 +40,47 @@ pub struct CoreOptions {
      pub memory_limit: Option<u64>,
      pub memory_safety_margin: Option<u64>,
      pub memory_report_only: Option<bool>,
 +    /// When `Some(true)`, synchronously drop TUN TCP SYN packets whose route deterministically
 +    /// resolves to `REJECT-DROP` without completing the TCP handshake.
 +    pub reject_drop_pre_connect: Option<bool>,
++    /// Policy for blocking UDP/443 (QUIC) flows to force fast fallback to TCP.
++    pub quic_block: Option<QuicBlockMode>,
++}
++
++/// Policy for blocking UDP/443 (QUIC) flows to force fast fallback to TCP.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
++#[repr(u8)]
++pub enum QuicBlockMode {
++    #[default]
++    Off = 0,
++    Proxy = 1,
++    All = 2,
++}
++
++impl QuicBlockMode {
++    pub const ALL: [Self; 3] = [QuicBlockMode::Off, QuicBlockMode::Proxy, QuicBlockMode::All];
++
++    pub fn parse(text: &str) -> Option<Self> {
++        Self::ALL
++            .into_iter()
++            .find(|mode| mode.as_str().eq_ignore_ascii_case(text))
++    }
++
++    pub fn as_str(self) -> &'static str {
++        match self {
++            QuicBlockMode::Off => "off",
++            QuicBlockMode::Proxy => "proxy",
++            QuicBlockMode::All => "all",
++        }
++    }
++
++    pub fn from_u8(raw: u8) -> Self {
++        match raw {
++            1 => QuicBlockMode::Proxy,
++            2 => QuicBlockMode::All,
++            _ => QuicBlockMode::Off,
++        }
++    }
  }
  
  impl CoreOptions {
 diff --git a/crates/common/src/outbound_kind.rs b/crates/common/src/outbound_kind.rs
-index b3a8f5d6..0474221d 100644
+index b3a8f5d6..56e1cecc 100644
 --- a/crates/common/src/outbound_kind.rs
 +++ b/crates/common/src/outbound_kind.rs
-@@ -71,6 +71,43 @@ impl OutboundKind {
+@@ -71,10 +71,84 @@ impl OutboundKind {
          }
      }
  
@@ -1302,6 +1443,102 @@ index b3a8f5d6..0474221d 100644
      pub fn is_direct(self) -> bool {
          matches!(self, OutboundKind::Direct | OutboundKind::Compatible)
      }
+ 
++    /// Whether this outbound is a proxy tunnel (as opposed to a built-in policy or mesh network).
++    pub fn is_proxy(self) -> bool {
++        match self {
++            OutboundKind::Direct
++            | OutboundKind::Reject
++            | OutboundKind::RejectDrop
++            | OutboundKind::Compatible
++            | OutboundKind::Pass
++            | OutboundKind::PassRule
++            | OutboundKind::Dns
++            | OutboundKind::Rematch
++            | OutboundKind::Tailscale
++            | OutboundKind::EasyTier => false,
++            OutboundKind::Shadowsocks
++            | OutboundKind::ShadowsocksR
++            | OutboundKind::Snell
++            | OutboundKind::Socks5
++            | OutboundKind::GostRelay
++            | OutboundKind::Http
++            | OutboundKind::Vmess
++            | OutboundKind::Vless
++            | OutboundKind::Trojan
++            | OutboundKind::Hysteria
++            | OutboundKind::Hysteria2
++            | OutboundKind::WireGuard
++            | OutboundKind::Masque
++            | OutboundKind::OpenVpn
++            | OutboundKind::Tuic
++            | OutboundKind::Ssh
++            | OutboundKind::Mieru
++            | OutboundKind::AnyTls
++            | OutboundKind::ShadowQuic
++            | OutboundKind::Naive
++            | OutboundKind::TrustTunnel => true,
++        }
++    }
++
+     /// mihomo's `IsL3Protocol`: a DNS upstream's connection through such an outbound is given
+     /// an address, as the outbound would look a name up itself, maybe through that upstream.
+     pub fn is_l3(self) -> bool {
+@@ -113,3 +187,54 @@ impl OutboundKind {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::OutboundKind;
++
++    #[test]
++    fn is_proxy_distinguishes_proxy_outbounds_from_builtin_and_mesh() {
++        let non_proxy = [
++            OutboundKind::Direct,
++            OutboundKind::Reject,
++            OutboundKind::RejectDrop,
++            OutboundKind::Compatible,
++            OutboundKind::Pass,
++            OutboundKind::PassRule,
++            OutboundKind::Dns,
++            OutboundKind::Rematch,
++            OutboundKind::Tailscale,
++            OutboundKind::EasyTier,
++        ];
++        for kind in non_proxy {
++            assert!(!kind.is_proxy(), "{kind:?} must not be classified as proxy");
++        }
++
++        let proxy = [
++            OutboundKind::Shadowsocks,
++            OutboundKind::ShadowsocksR,
++            OutboundKind::Snell,
++            OutboundKind::Socks5,
++            OutboundKind::GostRelay,
++            OutboundKind::Http,
++            OutboundKind::Vmess,
++            OutboundKind::Vless,
++            OutboundKind::Trojan,
++            OutboundKind::Hysteria,
++            OutboundKind::Hysteria2,
++            OutboundKind::WireGuard,
++            OutboundKind::Masque,
++            OutboundKind::OpenVpn,
++            OutboundKind::Tuic,
++            OutboundKind::Ssh,
++            OutboundKind::Mieru,
++            OutboundKind::AnyTls,
++            OutboundKind::ShadowQuic,
++            OutboundKind::Naive,
++            OutboundKind::TrustTunnel,
++        ];
++        for kind in proxy {
++            assert!(kind.is_proxy(), "{kind:?} must be classified as proxy");
++        }
++    }
++}
 diff --git a/crates/config/src/mitm/modules.rs b/crates/config/src/mitm/modules.rs
 index 653becc1..8105eb4f 100644
 --- a/crates/config/src/mitm/modules.rs
@@ -1718,18 +1955,40 @@ index fdadd777..78e4e2e3 100644
  fn a_disabled_dns_hands_out_no_fake_ips() {
      let mut cfg = fake_ip_config("udp://127.0.0.1:53".to_string());
 diff --git a/crates/engine/src/accepted.rs b/crates/engine/src/accepted.rs
-index 6a775788..4aacc746 100644
+index 6a775788..41b0562c 100644
 --- a/crates/engine/src/accepted.rs
 +++ b/crates/engine/src/accepted.rs
-@@ -353,6 +353,8 @@ struct SavedOptions {
+@@ -353,6 +353,10 @@ struct SavedOptions {
      memory_safety_margin: Option<u64>,
      #[serde(default, skip_serializing_if = "Option::is_none")]
      memory_report_only: Option<bool>,
 +    #[serde(default, skip_serializing_if = "Option::is_none")]
 +    reject_drop_pre_connect: Option<bool>,
++    #[serde(default, skip_serializing_if = "Option::is_none", with = "text")]
++    quic_block: Option<concord_common::QuicBlockMode>,
  }
  
  #[derive(Serialize, Deserialize)]
+diff --git a/crates/engine/src/accepted/text.rs b/crates/engine/src/accepted/text.rs
+index a871031a..2cfa655c 100644
+--- a/crates/engine/src/accepted/text.rs
++++ b/crates/engine/src/accepted/text.rs
+@@ -35,6 +35,15 @@ impl Text for concord_common::FindProcessMode {
+     }
+ }
+ 
++impl Text for concord_common::QuicBlockMode {
++    fn read(text: &str) -> Option<Self> {
++        Self::parse(text)
++    }
++    fn write(&self) -> String {
++        self.as_str().to_owned()
++    }
++}
++
+ impl Text for concord_common::TestUrl {
+     fn read(text: &str) -> Option<Self> {
+         Self::new(text)
 diff --git a/crates/engine/src/apply.rs b/crates/engine/src/apply.rs
 index a20ce18a..988cffc2 100644
 --- a/crates/engine/src/apply.rs
@@ -2074,27 +2333,136 @@ index f3ade74a..31899070 100644
          let engine = Arc::clone(self);
          let returned = Installed {
              warnings: built.warnings.read(),
+diff --git a/crates/engine/src/engine/tests.rs b/crates/engine/src/engine/tests.rs
+index 882764fa..5c112cf1 100644
+--- a/crates/engine/src/engine/tests.rs
++++ b/crates/engine/src/engine/tests.rs
+@@ -2841,3 +2841,89 @@ async fn memory_stats_follow_the_live_tun_generation() {
+     drop(state);
+     engine.shutdown().await;
+ }
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn quic_block_option_applies_hot_patches_and_preserves_other_options() {
++    let engine = Engine::new(quiet_config());
++    let dir = tempfile::tempdir().unwrap();
++    engine
++        .init_async(dir.path().to_str().unwrap(), 0)
++        .await
++        .unwrap();
++    let ticket = engine.life_ticket().unwrap();
++
++    // Apply with quic_block = Proxy and reject_drop_pre_connect = true.
++    let profile = b"rules:\n  - MATCH,DIRECT\n".to_vec();
++    engine
++        .setup(
++            ticket,
++            Origin::Host,
++            SetupRequest {
++                source: ProfileSource::Text(profile),
++                selected: BTreeMap::new(),
++                options: CoreOptions {
++                    quic_block: Some(concord_common::QuicBlockMode::Proxy),
++                    reject_drop_pre_connect: Some(true),
++                    ..CoreOptions::default()
++                },
++            },
++            None,
++            None,
++            PeerAdmission::default(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(
++        engine.env.tunnel.quic_block(),
++        concord_common::QuicBlockMode::Proxy
++    );
++    assert!(engine.env.tunnel.reject_drop_pre_connect());
++
++    // Patching only reject_drop_pre_connect leaves quic_block intact.
++    engine
++        .update_with(
++            ticket,
++            Origin::Host,
++            UpdateRequest {
++                options: Some(CoreOptions {
++                    reject_drop_pre_connect: Some(false),
++                    ..CoreOptions::default()
++                }),
++                ..UpdateRequest::default()
++            },
++            None,
++        )
++        .await
++        .unwrap();
++    assert_eq!(
++        engine.env.tunnel.quic_block(),
++        concord_common::QuicBlockMode::Proxy
++    );
++    assert!(!engine.env.tunnel.reject_drop_pre_connect());
++
++    // Patching quic_block to All and then Off hot-switches without clobbering reject_drop_pre_connect.
++    for mode in [
++        concord_common::QuicBlockMode::All,
++        concord_common::QuicBlockMode::Off,
++    ] {
++        engine
++            .update_with(
++                ticket,
++                Origin::Host,
++                UpdateRequest {
++                    options: Some(CoreOptions {
++                        quic_block: Some(mode),
++                        ..CoreOptions::default()
++                    }),
++                    ..UpdateRequest::default()
++                },
++                None,
++            )
++            .await
++            .unwrap();
++        assert_eq!(engine.env.tunnel.quic_block(), mode);
++        assert!(!engine.env.tunnel.reject_drop_pre_connect());
++    }
++
++    engine.shutdown().await;
++}
 diff --git a/crates/engine/src/engine/update.rs b/crates/engine/src/engine/update.rs
-index 586ff122..5da66e81 100644
+index 586ff122..654dea0e 100644
 --- a/crates/engine/src/engine/update.rs
 +++ b/crates/engine/src/engine/update.rs
-@@ -52,6 +52,9 @@ pub(crate) fn merge_onto(mut current: CoreOptions, options: &CoreOptions) -> Cor
+@@ -1,7 +1,7 @@
+ use std::net::SocketAddr;
+ use std::sync::Arc;
+ 
+-use concord_common::{Change, CoreOptions, Origin};
++use concord_common::{Change, CoreOptions, Origin, QuicBlockMode};
+ 
+ use super::{Engine, Exclusive, Outcome};
+ use crate::LifeTicket;
+@@ -52,6 +52,12 @@ pub(crate) fn merge_onto(mut current: CoreOptions, options: &CoreOptions) -> Cor
      if options.memory_report_only.is_some() {
          current.memory_report_only = options.memory_report_only;
      }
 +    if options.reject_drop_pre_connect.is_some() {
 +        current.reject_drop_pre_connect = options.reject_drop_pre_connect;
 +    }
++    if options.quic_block.is_some() {
++        current.quic_block = options.quic_block;
++    }
      current
  }
  
-@@ -70,6 +73,9 @@ impl Engine {
+@@ -70,6 +76,12 @@ impl Engine {
      /// Installs what an apply does not publish with its MITM section.
      pub(super) fn install_merged_options(&self, merged: concord_common::CoreOptions) {
          self.mitm.set_capture(merged.mitm_capture);
 +        self.env
 +            .tunnel
 +            .set_reject_drop_pre_connect(merged.reject_drop_pre_connect.unwrap_or(false));
++        self.env
++            .tunnel
++            .set_quic_block(merged.quic_block.unwrap_or(QuicBlockMode::Off));
          self.env.options.current.store(Arc::new(merged));
      }
  
@@ -3272,6 +3640,150 @@ index 238f8d1e..d9ba7e5b 100644
      };
      let own =
          json!({"enable": true, "hostname": ["example.test"], "skip-server-cert-verify": true});
+diff --git a/crates/netstack/src/icmp.rs b/crates/netstack/src/icmp.rs
+index aa96610c..88e1c05a 100644
+--- a/crates/netstack/src/icmp.rs
++++ b/crates/netstack/src/icmp.rs
+@@ -2,15 +2,17 @@ use std::io;
+ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+ 
+ use crate::wire::{
+-    IPV4_HEADER, IPV6_HEADER, IpView, PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, be16, be32, emit_ip,
+-    finish, fold, pseudo_header, put16, put32, sum_bytes,
++    IPV4_HEADER, IPV6_HEADER, IpView, PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP, UDP_HEADER,
++    be16, be32, emit_ip, finish, fold, pseudo_header, put16, put32, sum_bytes,
+ };
+ 
+ const V4_UNREACHABLE: u8 = 3;
++const V4_PORT_UNREACHABLE: u8 = 3;
+ const V4_FRAGMENTATION_NEEDED: u8 = 4;
+ const V4_TIME_EXCEEDED: u8 = 11;
+ const V4_PARAMETER_PROBLEM: u8 = 12;
+ const V6_UNREACHABLE: u8 = 1;
++const V6_PORT_UNREACHABLE: u8 = 4;
+ const V6_PACKET_TOO_BIG: u8 = 2;
+ const V6_TIME_EXCEEDED: u8 = 3;
+ const V6_PARAMETER_PROBLEM: u8 = 4;
+@@ -176,3 +178,52 @@ pub fn build_packet_too_big(out: &mut [u8], original: &[u8], mtu: usize) -> Opti
+     emit_ip(out, src, dst, proto, len)?;
+     Some(total)
+ }
++
++/// Builds an ICMPv4 (Type 3, Code 3) or ICMPv6 (Type 1, Code 4) Port Unreachable packet from
++/// `remote` back to `local`, quoting the inner IP and 8-byte UDP header of the original
++/// `local -> remote` datagram so connected UDP sockets (such as QUIC) fail fast with
++/// `ECONNREFUSED`.
++pub fn build_udp_port_unreachable(
++    out: &mut [u8],
++    local: SocketAddr,
++    remote: SocketAddr,
++) -> Option<usize> {
++    if local.is_ipv4() != remote.is_ipv4() {
++        return None;
++    }
++    let (proto, ip_len, icmp_type, icmp_code) = if local.is_ipv4() {
++        (PROTO_ICMP, IPV4_HEADER, V4_UNREACHABLE, V4_PORT_UNREACHABLE)
++    } else {
++        (
++            PROTO_ICMPV6,
++            IPV6_HEADER,
++            V6_UNREACHABLE,
++            V6_PORT_UNREACHABLE,
++        )
++    };
++    let quote_len = ip_len + UDP_HEADER;
++    let icmp_len = ERROR_HEADER + quote_len;
++    let total = ip_len + icmp_len;
++    let icmp = out.get_mut(ip_len..total)?;
++    icmp.fill(0);
++    *icmp.first_mut()? = icmp_type;
++    *icmp.get_mut(1)? = icmp_code;
++
++    let quote = icmp.get_mut(ERROR_HEADER..)?;
++    emit_ip(quote, local.ip(), remote.ip(), PROTO_UDP, UDP_HEADER)?;
++    let udp = quote.get_mut(ip_len..quote_len)?;
++    put16(udp, 0, local.port())?;
++    put16(udp, 2, remote.port())?;
++    put16(udp, 4, UDP_HEADER as u16)?;
++    put16(udp, 6, 0)?;
++
++    let pseudo = if local.is_ipv4() {
++        0
++    } else {
++        pseudo_header(remote.ip(), local.ip(), PROTO_ICMPV6, icmp_len)
++    };
++    let sum = finish(sum_bytes(pseudo, icmp));
++    put16(icmp, 2, sum)?;
++    emit_ip(out, remote.ip(), local.ip(), proto, icmp_len)?;
++    Some(total)
++}
+diff --git a/crates/netstack/src/tests/icmp.rs b/crates/netstack/src/tests/icmp.rs
+index 7328973e..12e183ed 100644
+--- a/crates/netstack/src/tests/icmp.rs
++++ b/crates/netstack/src/tests/icmp.rs
+@@ -1,7 +1,7 @@
+ use std::task::{Context, Poll, Waker};
+ 
+ use super::*;
+-use crate::icmp::{PACKET_TOO_BIG_MAX, build_packet_too_big};
++use crate::icmp::{PACKET_TOO_BIG_MAX, build_packet_too_big, build_udp_port_unreachable};
+ use crate::wire::{DropReason, L4Kind};
+ 
+ const PATH_MTU: usize = 1280;
+@@ -833,3 +833,53 @@ async fn a_closed_window_that_acks_everything_in_flight_ends_the_persist_probes(
+         probes.len()
+     );
+ }
++
++#[test]
++fn build_udp_port_unreachable_emits_valid_v4_and_v6_packets() {
++    use crate::wire::{IPV4_HEADER, IPV6_HEADER, PROTO_ICMPV6, PROTO_UDP, fold, pseudo_header};
++
++    // IPv4 Type 3 Code 3
++    let local_v4: SocketAddr = "172.19.0.1:54321".parse().unwrap();
++    let remote_v4: SocketAddr = "198.18.0.5:443".parse().unwrap();
++    let mut buf = [0u8; 128];
++    let len = build_udp_port_unreachable(&mut buf, local_v4, remote_v4).unwrap();
++    assert_eq!(len, IPV4_HEADER + 8 + IPV4_HEADER + 8);
++    let Ok(Parsed::Packet(view)) = parse_packet(&buf[..len]) else {
++        panic!("expected valid IPv4 ICMP packet");
++    };
++    assert_eq!(view.src, remote_v4.ip());
++    assert_eq!(view.dst, local_v4.ip());
++    assert_eq!(view.kind, L4Kind::Icmp);
++    assert_eq!(view.l4[0], 3);
++    assert_eq!(view.l4[1], 3);
++    assert_eq!(fold(sum_bytes(0, view.l4)), 0xffff);
++    let inner_v4 = &view.l4[8..];
++    assert_eq!(inner_v4[9], PROTO_UDP);
++    assert_eq!(u16::from_be_bytes([inner_v4[20], inner_v4[21]]), 54321);
++    assert_eq!(u16::from_be_bytes([inner_v4[22], inner_v4[23]]), 443);
++
++    // IPv6 Type 1 Code 4
++    let local_v6: SocketAddr = "[fdfe:dcba:9876::1]:54322".parse().unwrap();
++    let remote_v6: SocketAddr = "[2001:4860:4860::8888]:443".parse().unwrap();
++    let len = build_udp_port_unreachable(&mut buf, local_v6, remote_v6).unwrap();
++    assert_eq!(len, IPV6_HEADER + 8 + IPV6_HEADER + 8);
++    let Ok(Parsed::Packet(view)) = parse_packet(&buf[..len]) else {
++        panic!("expected valid IPv6 ICMPv6 packet");
++    };
++    assert_eq!(view.src, remote_v6.ip());
++    assert_eq!(view.dst, local_v6.ip());
++    assert_eq!(view.kind, L4Kind::Icmp);
++    assert_eq!(view.l4[0], 1);
++    assert_eq!(view.l4[1], 4);
++    let pseudo = pseudo_header(view.src, view.dst, PROTO_ICMPV6, view.l4.len());
++    assert_eq!(fold(sum_bytes(pseudo, view.l4)), 0xffff);
++    let inner_v6 = &view.l4[8..];
++    assert_eq!(inner_v6[6], PROTO_UDP);
++    assert_eq!(u16::from_be_bytes([inner_v6[40], inner_v6[41]]), 54322);
++    assert_eq!(u16::from_be_bytes([inner_v6[42], inner_v6[43]]), 443);
++
++    // Family mismatch and undersized buffer return None.
++    assert!(build_udp_port_unreachable(&mut buf, local_v4, remote_v6).is_none());
++    let mut small = [0u8; 32];
++    assert!(build_udp_port_unreachable(&mut small, local_v4, remote_v4).is_none());
++}
 diff --git a/crates/proto/src/registry.rs b/crates/proto/src/registry.rs
 index 235a4f9c..cdb5b40e 100644
 --- a/crates/proto/src/registry.rs
@@ -3308,7 +3820,7 @@ index 235a4f9c..cdb5b40e 100644
              { kind: unary, fun: mitm_certificate, name: "mitm.certificate", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::MitmCertificate, event: (), policy: None, cap: Mitm }
              { kind: unary, fun: mitm_generate_certificate, name: "mitm.generateCertificate", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::MitmCertificate, event: (), policy: None, cap: Mitm }
 diff --git a/crates/proto/src/types/config.rs b/crates/proto/src/types/config.rs
-index 985b36a8..81806ca9 100644
+index 985b36a8..f10a1d0d 100644
 --- a/crates/proto/src/types/config.rs
 +++ b/crates/proto/src/types/config.rs
 @@ -1,7 +1,7 @@
@@ -3320,7 +3832,7 @@ index 985b36a8..81806ca9 100644
  };
  
  dto! {
-@@ -126,6 +126,10 @@ dto! {
+@@ -126,6 +126,15 @@ dto! {
          /// override and falls back to CLI/profile settings; absent keeps what is in force.
          #[serde(default, skip_serializing_if = "Option::is_none")]
          pub memory_report_only: Option<bool>,
@@ -3328,10 +3840,15 @@ index 985b36a8..81806ca9 100644
 +        /// `REJECT-DROP`; `false` keeps the default post-handshake hold; absent keeps what is in force.
 +        #[serde(default, skip_serializing_if = "Option::is_none")]
 +        pub reject_drop_pre_connect: Option<bool>,
++        /// Policy for blocking UDP/443 (QUIC) flows: `"off"` disables extra blocking; `"proxy"`
++        /// blocks UDP/443 routed to proxy outbounds; `"all"` blocks all inbound UDP/443 except
++        /// core-owned flows and explicit `REJECT`/`REJECT-DROP` rules; absent keeps what is in force.
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        pub quic_block: Option<QuicBlockMode>,
      }
  
      pub struct ConfigApplyParams {
-@@ -285,12 +289,26 @@ dto! {
+@@ -285,12 +294,26 @@ dto! {
          pub options: Option<Options>,
      }
  
@@ -3360,10 +3877,21 @@ index 985b36a8..81806ca9 100644
      }
  
      pub struct ConfigDecryptParams {
-@@ -314,6 +332,15 @@ dto! {
+@@ -314,6 +337,26 @@ dto! {
      }
  }
  
++/// Policy for blocking UDP/443 (QUIC) flows to force fast fallback to TCP.
++#[derive(
++    Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
++)]
++#[serde(rename_all = "lowercase")]
++pub enum QuicBlockMode {
++    Off,
++    Proxy,
++    All,
++}
++
 +#[derive(
 +    Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
 +)]
@@ -4378,6 +4906,82 @@ index f40f91eb..f4cc33dd 100644
      #[cfg(linux_host)]
      #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
      async fn handler_dispatch_retains_the_callers_runtime() {
+diff --git a/crates/tun/src/stack/udp.rs b/crates/tun/src/stack/udp.rs
+index b0b8453a..ec535b38 100644
+--- a/crates/tun/src/stack/udp.rs
++++ b/crates/tun/src/stack/udp.rs
+@@ -84,6 +84,27 @@ impl UdpReply for UdpReplyHandle {
+             None => Err(source),
+         }
+     }
++
++    fn refuse_port_unreachable(&self, from: &Address) -> bool {
++        let Address::Socket(remote) = *from else {
++            return false;
++        };
++        let Some(mut slot) = self.pool.take_free() else {
++            return false;
++        };
++        match concord_netstack::icmp::build_udp_port_unreachable(&mut slot.buf, self.local, remote)
++        {
++            Some(len) if len <= self.mtu => {
++                slot.len = len;
++                self.pool.push_filled(slot);
++                true
++            }
++            _ => {
++                self.pool.release(slot);
++                false
++            }
++        }
++    }
+ }
+ 
+ fn write_reply(
+@@ -458,4 +479,43 @@ mod tests {
+         assert_eq!(table.recency.len(), 4);
+         assert!(Arc::ptr_eq(&reinserted, table.reply_for(reused)));
+     }
++
++    #[test]
++    fn refuse_port_unreachable_queues_icmp_v4_and_v6_and_never_leaks_slots() {
++        use concord_netstack::wire::{Parsed, parse_packet};
++        let (mut table, pool) = table(4);
++        let local_v4: SocketAddr = "10.0.0.2:41000".parse().unwrap();
++        let remote_v4: SocketAddr = "198.18.0.8:443".parse().unwrap();
++        let reply_v4 = Arc::clone(table.reply_for(local_v4));
++        assert!(reply_v4.refuse_port_unreachable(&Address::Socket(remote_v4)));
++        let slot = pool.pop_filled().expect("expected ICMPv4 packet");
++        let Ok(Parsed::Packet(view)) = parse_packet(slot.packet()) else {
++            panic!("invalid ICMPv4 packet");
++        };
++        assert_eq!(view.src, remote_v4.ip());
++        assert_eq!(view.dst, local_v4.ip());
++        assert_eq!(view.l4[0], 3);
++        assert_eq!(view.l4[1], 3);
++        pool.release(slot);
++
++        let local_v6: SocketAddr = "[fdfe:dcba:9876::2]:41001".parse().unwrap();
++        let remote_v6: SocketAddr = "[2001:4860:4860::8844]:443".parse().unwrap();
++        let reply_v6 = Arc::clone(table.reply_for(local_v6));
++        assert!(reply_v6.refuse_port_unreachable(&Address::Socket(remote_v6)));
++        let slot = pool.pop_filled().expect("expected ICMPv6 packet");
++        let Ok(Parsed::Packet(view)) = parse_packet(slot.packet()) else {
++            panic!("invalid ICMPv6 packet");
++        };
++        assert_eq!(view.src, remote_v6.ip());
++        assert_eq!(view.dst, local_v6.ip());
++        assert_eq!(view.l4[0], 1);
++        assert_eq!(view.l4[1], 4);
++        pool.release(slot);
++
++        // Domain target or family mismatch does not queue a packet or leak free slots.
++        assert!(!reply_v4.refuse_port_unreachable(&Address::new("example.com", 443)));
++        assert!(!reply_v4.refuse_port_unreachable(&Address::Socket(remote_v6)));
++        assert!(pool.pop_filled().is_none());
++        assert_eq!(pool.free_count(), 4);
++    }
+ }
 diff --git a/crates/tunnel/src/explain.rs b/crates/tunnel/src/explain.rs
 new file mode 100644
 index 00000000..70ca8f21
@@ -5605,7 +6209,7 @@ index 00000000..343c2b23
 +    }
 +}
 diff --git a/crates/tunnel/src/runtime.rs b/crates/tunnel/src/runtime.rs
-index 6f0eca8b..e5b11680 100644
+index 6f0eca8b..f6448a89 100644
 --- a/crates/tunnel/src/runtime.rs
 +++ b/crates/tunnel/src/runtime.rs
 @@ -2,7 +2,7 @@ use std::collections::HashMap;
@@ -5623,8 +6227,8 @@ index 6f0eca8b..e5b11680 100644
      Address, Answer, BoxStream, DialEnv, FindProcessMode, FlowHandler, FlowKey, FlowMeta,
 -    HostResolver, InboundKind, Initiator, IpVersion, LookupIps, ProcessInfo, Tasks, TunnelMode,
 -    UdpFlow, UdpPayload, UdpReply,
-+    FlowVerdict, HostResolver, InboundKind, Initiator, IpVersion, LookupIps, ProcessInfo, Tasks,
-+    TunnelMode, UdpFlow, UdpPayload, UdpReply,
++    FlowVerdict, HostResolver, InboundKind, Initiator, IpVersion, LookupIps, ProcessInfo,
++    QuicBlockMode, Tasks, TunnelMode, UdpFlow, UdpPayload, UdpReply,
  };
  use concord_dns::Resolver;
  use concord_group::{Outbounds, Touch};
@@ -5686,27 +6290,40 @@ index 6f0eca8b..e5b11680 100644
      pub(crate) fn dns_lookup<'a>(
          &'a self,
          flow: &FlowState,
-@@ -274,6 +291,9 @@ pub(crate) struct Inner {
+@@ -274,6 +291,10 @@ pub(crate) struct Inner {
      pub nat: UdpNat,
      pub tasks: Tasks,
      pub interceptor: ArcSwapOption<InterceptorSlot>,
 +    pub storm_shield: StormShield,
 +    pub reject_drop_pre_connect: AtomicBool,
++    pub quic_block: AtomicU8,
 +    pub syn_drop: SynDropTracker,
      runtime: ArcSwapOption<Runtime>,
      status: AtomicU8,
      status_changed: Notify,
-@@ -351,6 +371,9 @@ impl Tunnel {
+@@ -313,6 +334,10 @@ impl Inner {
+         status == TunnelStatus::Running as u8
+             || (status == TunnelStatus::Inner as u8 && kind == InboundKind::Inner)
+     }
++
++    pub(crate) fn quic_block(&self) -> QuicBlockMode {
++        QuicBlockMode::from_u8(self.quic_block.load(Ordering::Relaxed))
++    }
+ }
+ 
+ #[derive(Clone)]
+@@ -351,6 +376,10 @@ impl Tunnel {
                  nat,
                  tasks,
                  interceptor: ArcSwapOption::empty(),
 +                storm_shield: StormShield::default(),
 +                reject_drop_pre_connect: AtomicBool::new(false),
++                quic_block: AtomicU8::new(QuicBlockMode::Off as u8),
 +                syn_drop: SynDropTracker::default(),
                  runtime: ArcSwapOption::empty(),
                  status: AtomicU8::new(TunnelStatus::Suspended as u8),
                  status_changed: Notify::new(),
-@@ -381,6 +404,20 @@ impl Tunnel {
+@@ -381,6 +410,28 @@ impl Tunnel {
          self.inner.runtime.store(Some(runtime));
      }
  
@@ -5720,6 +6337,14 @@ index 6f0eca8b..e5b11680 100644
 +        self.inner.reject_drop_pre_connect.load(Ordering::Relaxed)
 +    }
 +
++    pub fn set_quic_block(&self, mode: QuicBlockMode) {
++        self.inner.quic_block.store(mode as u8, Ordering::Relaxed);
++    }
++
++    pub fn quic_block(&self) -> QuicBlockMode {
++        self.inner.quic_block()
++    }
++
 +    pub fn judge_tcp(&self, meta: FlowMeta) -> FlowVerdict {
 +        crate::syn_drop::judge_tcp(&self.inner, meta)
 +    }
@@ -5727,7 +6352,7 @@ index 6f0eca8b..e5b11680 100644
      pub fn clear(&self) {
          self.inner.runtime.store(None);
      }
-@@ -443,14 +480,16 @@ impl Tunnel {
+@@ -443,14 +494,16 @@ impl Tunnel {
  
      /// As `dial_inner`, with the chains the connection took (exit first, then the groups
      /// above it) and what `probe_route` has to repeat for an answer read over it to stand.
@@ -5745,7 +6370,7 @@ index 6f0eca8b..e5b11680 100644
      }
  
      /// The route `dial_probe` would take now, with nothing dialled.
-@@ -493,6 +532,10 @@ impl Tunnel {
+@@ -493,6 +546,10 @@ impl Tunnel {
  }
  
  impl FlowHandler for Tunnel {
@@ -7823,11 +8448,96 @@ index 00000000..12abb7f6
 +            .unwrap_or_default()
 +    }
 +}
+diff --git a/crates/tunnel/src/udp/mod.rs b/crates/tunnel/src/udp/mod.rs
+index a17e9d9a..f67df8d2 100644
+--- a/crates/tunnel/src/udp/mod.rs
++++ b/crates/tunnel/src/udp/mod.rs
+@@ -17,8 +17,8 @@ use concord_common::packet::{Datagram, PacketSession, RecvBatch, UdpTarget, is_g
+ use concord_common::sync::{lock, read, write};
+ use concord_common::task::until_cancelled;
+ use concord_common::{
+-    Address, ConnEnd, ConnStep, EndReason, FlowMeta, Outbound, PacketBuf, UdpFlow, UdpPayload,
+-    UdpReply,
++    Address, ConnEnd, ConnStep, EndReason, FlowMeta, Outbound, OutboundKind, PacketBuf,
++    QuicBlockMode, UdpFlow, UdpPayload, UdpReply,
+ };
+ use concord_group::Touch;
+ use dashmap::DashMap;
+diff --git a/crates/tunnel/src/udp/nat.rs b/crates/tunnel/src/udp/nat.rs
+index a87b3295..1a6b1f64 100644
+--- a/crates/tunnel/src/udp/nat.rs
++++ b/crates/tunnel/src/udp/nat.rs
+@@ -484,6 +484,29 @@ pub(super) fn bind_flow_to_session(
+     })
+ }
+ 
++pub(super) fn should_block_quic(
++    mode: QuicBlockMode,
++    state: &FlowState,
++    decision: &Decision,
++) -> bool {
++    if mode == QuicBlockMode::Off
++        || state.port != 443
++        || state.is_inner()
++        || state.meta.inbound.host
++    {
++        return false;
++    }
++    let kind = decision.leaf.info().kind;
++    match mode {
++        QuicBlockMode::Off => false,
++        QuicBlockMode::Proxy => kind.is_proxy() && decision.claim.is_none(),
++        QuicBlockMode::All => !matches!(
++            kind,
++            OutboundKind::Reject | OutboundKind::RejectDrop | OutboundKind::Dns
++        ),
++    }
++}
++
+ pub(super) async fn connect(inner: &Arc<Inner>, init: &mut FlowInit) -> io::Result<()> {
+     let live = init.runtime.live();
+     let mut decision = route(&mut init.state, &init.runtime, &live, Touch::Yes)
+@@ -492,6 +515,22 @@ pub(super) async fn connect(inner: &Arc<Inner>, init: &mut FlowInit) -> io::Resu
+             tracing::warn!("[UDP] Parse metadata failed: {err}");
+         })?;
+ 
++    let quic_mode = inner.quic_block();
++    if should_block_quic(quic_mode, &init.state, &decision) {
++        let icmp = init.reply.refuse_port_unreachable(&init.id.dst);
++        tracing::debug!(
++            "[UDP] {} --> {} QUIC blocked (mode={}, outbound={}, icmp={icmp})",
++            init.state.source_detail(),
++            init.state.remote_text(),
++            quic_mode.as_str(),
++            decision.leaf.info().kind.wire_name(),
++        );
++        return Err(io::Error::new(
++            io::ErrorKind::ConnectionRefused,
++            "QUIC blocked",
++        ));
++    }
++
+     let deadline = Instant::now() + ASSOCIATE_TIMEOUT;
+     let preparing = datagram_target(&init.runtime, &init.state, &mut decision, deadline);
+     let (target, queries) =
 diff --git a/crates/tunnel/src/udp/tests/lifecycle.rs b/crates/tunnel/src/udp/tests/lifecycle.rs
-index 04fcac37..53256413 100644
+index 04fcac37..ff423acc 100644
 --- a/crates/tunnel/src/udp/tests/lifecycle.rs
 +++ b/crates/tunnel/src/udp/tests/lifecycle.rs
-@@ -1196,6 +1196,7 @@ fn test_runtime_built(
+@@ -910,6 +910,12 @@ impl GateOutbound {
+         node.info.kind = OutboundKind::Direct;
+         Arc::new(node)
+     }
++
++    pub(crate) fn with_kind(name: &str, kind: OutboundKind) -> Arc<Self> {
++        let mut node = Arc::into_inner(Self::node(name, false)).unwrap();
++        node.info.kind = kind;
++        Arc::new(node)
++    }
+ }
+ 
+ #[async_trait]
+@@ -1196,6 +1202,7 @@ fn test_runtime_built(
              ..Default::default()
          },
          refuse_all: profile.refuse_all,
@@ -7835,7 +8545,7 @@ index 04fcac37..53256413 100644
      });
      tunnel.install(runtime.clone());
      tunnel.set_status(TunnelStatus::Running);
-@@ -4413,3 +4414,119 @@ async fn the_cores_own_udp_that_a_member_refuses_has_its_group_tested() {
+@@ -4413,3 +4420,119 @@ async fn the_cores_own_udp_that_a_member_refuses_has_its_group_tested() {
          .await
          .expect("the group was not tested");
  }
@@ -7955,6 +8665,260 @@ index 04fcac37..53256413 100644
 +    let closed = lock(&sink.closed);
 +    assert_eq!(*closed, [(conn_seq, expected_upload)]);
 +}
+diff --git a/crates/tunnel/src/udp/tests/quic_block.rs b/crates/tunnel/src/udp/tests/quic_block.rs
+index 52436bcc..a30d47f0 100644
+--- a/crates/tunnel/src/udp/tests/quic_block.rs
++++ b/crates/tunnel/src/udp/tests/quic_block.rs
+@@ -1,5 +1,6 @@
+ use async_trait::async_trait;
+-use concord_common::BoxStream;
++use concord_common::{BoxStream, TunnelMode};
++use crate::LiveOptions;
+ 
+ use super::lifecycle::{GateOutbound, profile_of, quic_dispatcher, test_runtime_with_profile};
+ use super::*;
+@@ -159,3 +160,241 @@ async fn without_a_quic_sniffer_the_decision_is_by_the_address() {
+     let seen = send_to(ADDRESS, off(), &[&first]).await;
+     assert_eq!(seen, blocked(ADDRESS, false));
+ }
++
++#[derive(Default)]
++struct RefusingReply {
++    refused: Mutex<Vec<Address>>,
++}
++
++impl UdpReply for RefusingReply {
++    fn poll_write_back(
++        &self,
++        _cx: &mut Context<'_>,
++        _payload: &[u8],
++        _from: &Address,
++    ) -> Poll<io::Result<()>> {
++        Poll::Ready(Ok(()))
++    }
++
++    fn refuse_port_unreachable(&self, from: &Address) -> bool {
++        lock(&self.refused).push(from.clone());
++        true
++    }
++}
++
++async fn run_policy_probe(
++    mode: QuicBlockMode,
++    kind: OutboundKind,
++    inbound_kind: InboundKind,
++    port: u16,
++    rounds: usize,
++) -> (usize, usize, usize, usize, usize) {
++    let (tunnel, inner) = inner();
++    tunnel.set_quic_block(mode);
++    let outbound = GateOutbound::with_kind("DIRECT", kind);
++    let _runtime = test_runtime_with_profile(
++        &tunnel,
++        &inner,
++        outbound.clone(),
++        Dispatcher::new(DispatcherConfig::default()),
++        profile_of("{}"),
++    );
++    let reply = Arc::new(RefusingReply::default());
++    let reply_dyn: Arc<dyn UdpReply> = reply.clone();
++    let inbound = InboundInfo::new(inbound_kind);
++    let dst = Address::Socket(SocketAddr::new(ADDRESS.parse().unwrap(), port));
++    for _ in 0..rounds {
++        let flow = UdpFlow {
++            inbound: &inbound,
++            src: source(),
++            conn: 0,
++            dst: dst.clone(),
++            dscp: 0,
++        };
++        // Non-QUIC payload verifies zero dependency on QUIC SNI sniffing.
++        handle(&inner, flow, UdpPayload::Borrowed(b"raw-udp-443"), &reply_dyn);
++        sleep(Duration::from_millis(20)).await;
++    }
++    (
++        outbound.dials.load(Ordering::SeqCst),
++        lock(&reply.refused).len(),
++        inner.nat.flows.len(),
++        inner.nat.slots.len(),
++        inner.table.snapshot().len(),
++    )
++}
++
++#[tokio::test(start_paused = true)]
++async fn quic_block_off_allows_proxy_and_direct_udp_443() {
++    for kind in [OutboundKind::Shadowsocks, OutboundKind::Direct] {
++        let (dials, refused, flows, slots, records) =
++            run_policy_probe(QuicBlockMode::Off, kind, InboundKind::Tun, 443, 1).await;
++        assert_eq!((dials, refused, flows, slots, records), (1, 0, 1, 1, 1), "{kind:?}");
++    }
++}
++
++#[tokio::test(start_paused = true)]
++async fn quic_block_proxy_blocks_only_proxy_udp_443_with_icmp_and_no_leaks() {
++    // Proxy outbound on UDP 443 is blocked immediately with ICMP refusal, 0 dials, 0 records, 0 NAT leaks.
++    for kind in [
++        OutboundKind::Shadowsocks,
++        OutboundKind::Vless,
++        OutboundKind::Trojan,
++        OutboundKind::Hysteria2,
++        OutboundKind::Tuic,
++    ] {
++        let (dials, refused, flows, slots, records) =
++            run_policy_probe(QuicBlockMode::Proxy, kind, InboundKind::Tun, 443, 1).await;
++        assert_eq!(
++            (dials, refused, flows, slots, records),
++            (0, 1, 0, 0, 0),
++            "{kind:?} must be blocked"
++        );
++    }
++
++    // Non-443 UDP to proxy is allowed.
++    let (dials, refused, flows, slots, records) = run_policy_probe(
++        QuicBlockMode::Proxy,
++        OutboundKind::Shadowsocks,
++        InboundKind::Tun,
++        8443,
++        1,
++    )
++    .await;
++    assert_eq!((dials, refused, flows, slots, records), (1, 0, 1, 1, 1));
++
++    // Direct, Compatible, Tailscale, EasyTier, Dns are all allowed on UDP 443 in Proxy mode.
++    for kind in [
++        OutboundKind::Direct,
++        OutboundKind::Compatible,
++        OutboundKind::Tailscale,
++        OutboundKind::EasyTier,
++        OutboundKind::Dns,
++    ] {
++        let (dials, refused, flows, slots, records) =
++            run_policy_probe(QuicBlockMode::Proxy, kind, InboundKind::Tun, 443, 1).await;
++        assert_eq!(
++            (dials, refused, flows, slots, records),
++            (1, 0, 1, 1, 1),
++            "{kind:?} must be allowed in proxy mode"
++        );
++    }
++
++    // Core's own InboundKind::Inner is never blocked even on proxy UDP 443.
++    let (dials, refused, flows, slots, records) = run_policy_probe(
++        QuicBlockMode::Proxy,
++        OutboundKind::Shadowsocks,
++        InboundKind::Inner,
++        443,
++        1,
++    )
++    .await;
++    assert_eq!((dials, refused, flows, slots, records), (1, 0, 1, 1, 1));
++}
++
++#[tokio::test(start_paused = true)]
++async fn quic_block_all_blocks_direct_and_proxy_but_preserves_inner_and_reject_drop() {
++    for kind in [OutboundKind::Direct, OutboundKind::Shadowsocks] {
++        let (dials, refused, flows, slots, records) =
++            run_policy_probe(QuicBlockMode::All, kind, InboundKind::Tun, 443, 1).await;
++        assert_eq!(
++            (dials, refused, flows, slots, records),
++            (0, 1, 0, 0, 0),
++            "{kind:?} must be blocked in all mode"
++        );
++    }
++
++    // Inner traffic is never blocked even in All mode.
++    let (dials, refused, flows, slots, records) = run_policy_probe(
++        QuicBlockMode::All,
++        OutboundKind::Direct,
++        InboundKind::Inner,
++        443,
++        1,
++    )
++    .await;
++    assert_eq!((dials, refused, flows, slots, records), (1, 0, 1, 1, 1));
++
++    // Explicit REJECT-DROP rule keeps its original DropBlackhole session behavior even in All mode.
++    let (tunnel, inner) = inner();
++    tunnel.set_quic_block(QuicBlockMode::All);
++    let reject_drop = concord_proxy::builtin::reject("REJECT-DROP", OutboundKind::RejectDrop);
++    let _runtime = test_runtime_with_profile(
++        &tunnel,
++        &inner,
++        reject_drop,
++        Dispatcher::new(DispatcherConfig::default()),
++        profile_of("rules: ['MATCH,REJECT-DROP']"),
++    );
++    tunnel.set_live(LiveOptions {
++        mode: TunnelMode::Rule,
++        ..Default::default()
++    });
++    let reply = Arc::new(RefusingReply::default());
++    let reply_dyn: Arc<dyn UdpReply> = reply.clone();
++    let inbound = InboundInfo::new(InboundKind::Tun);
++    let flow = UdpFlow {
++        inbound: &inbound,
++        src: source(),
++        conn: 0,
++        dst: Address::Socket(SocketAddr::new(ADDRESS.parse().unwrap(), 443)),
++        dscp: 0,
++    };
++    handle(&inner, flow, UdpPayload::Borrowed(b"quic-probe"), &reply_dyn);
++    sleep(Duration::from_millis(50)).await;
++    assert_eq!(lock(&reply.refused).len(), 0);
++    assert_eq!(inner.nat.flows.len(), 1);
++    assert_eq!(inner.nat.slots.len(), 1);
++    assert_eq!(inner.table.snapshot().len(), 1);
++}
++
++#[tokio::test(start_paused = true)]
++async fn quic_block_retransmissions_do_not_spam_connections_or_leak_nat_and_hot_switches() {
++    let (tunnel, inner) = inner();
++    tunnel.set_quic_block(QuicBlockMode::Proxy);
++    let outbound = GateOutbound::with_kind("DIRECT", OutboundKind::Shadowsocks);
++    let _runtime = test_runtime_with_profile(
++        &tunnel,
++        &inner,
++        outbound.clone(),
++        Dispatcher::new(DispatcherConfig::default()),
++        profile_of("{}"),
++    );
++    let reply = Arc::new(RefusingReply::default());
++    let reply_dyn: Arc<dyn UdpReply> = reply.clone();
++    let inbound = InboundInfo::new(InboundKind::Tun);
++    let dst = Address::Socket(SocketAddr::new(ADDRESS.parse().unwrap(), 443));
++
++    for _ in 0..5 {
++        let flow = UdpFlow {
++            inbound: &inbound,
++            src: source(),
++            conn: 0,
++            dst: dst.clone(),
++            dscp: 0,
++        };
++        handle(&inner, flow, UdpPayload::Borrowed(b"retransmit"), &reply_dyn);
++        sleep(Duration::from_millis(20)).await;
++    }
++    assert_eq!(outbound.dials.load(Ordering::SeqCst), 0);
++    assert_eq!(lock(&reply.refused).len(), 5);
++    assert_eq!(inner.nat.flows.len(), 0);
++    assert_eq!(inner.nat.slots.len(), 0);
++    assert_eq!(inner.table.snapshot().len(), 0);
++
++    // Hot-switch to Off: next packet connects immediately with no config reload.
++    tunnel.set_quic_block(QuicBlockMode::Off);
++    let flow = UdpFlow {
++        inbound: &inbound,
++        src: source(),
++        conn: 0,
++        dst,
++        dscp: 0,
++    };
++    handle(&inner, flow, UdpPayload::Borrowed(b"after-off"), &reply_dyn);
++    sleep(Duration::from_millis(20)).await;
++    assert_eq!(outbound.dials.load(Ordering::SeqCst), 1);
++    assert_eq!(inner.nat.flows.len(), 1);
++    assert_eq!(inner.nat.slots.len(), 1);
++    assert_eq!(inner.table.snapshot().len(), 1);
++}
 diff --git a/crates/tunnel/src/upstream.rs b/crates/tunnel/src/upstream.rs
 index 08afa1fc..f2f50895 100644
 --- a/crates/tunnel/src/upstream.rs
@@ -7969,7 +8933,7 @@ index 08afa1fc..f2f50895 100644
  
      fn record_closed(
 diff --git a/schema/api.json b/schema/api.json
-index f70b7db4..db36d946 100644
+index f70b7db4..772bde3d 100644
 --- a/schema/api.json
 +++ b/schema/api.json
 @@ -373,6 +373,39 @@
@@ -8066,7 +9030,7 @@ index f70b7db4..db36d946 100644
      {
        "name": "mitm.certificate",
        "kind": "unary",
-@@ -2212,6 +2278,13 @@
+@@ -2212,9 +2278,36 @@
              "null"
            ],
            "description": "Report-only mode override (publishes pressure and runs lossless pool/allocator release\nwithout closing active connections): `true` enables it; `false` clears the host\noverride and falls back to CLI/profile settings; absent keeps what is in force."
@@ -8077,10 +9041,33 @@ index f70b7db4..db36d946 100644
 +            "null"
 +          ],
 +          "description": "When `true`, drop TUN TCP SYN packets pre-connect if routing deterministically hits\n`REJECT-DROP`; `false` keeps the default post-handshake hold; absent keeps what is in force."
++        },
++        "quicBlock": {
++          "anyOf": [
++            {
++              "$ref": "#/$defs/QuicBlockMode"
++            },
++            {
++              "type": "null"
++            }
++          ],
++          "description": "Policy for blocking UDP/443 (QUIC) flows: `\"off\"` disables extra blocking; `\"proxy\"`\nblocks UDP/443 routed to proxy outbounds; `\"all\"` blocks all inbound UDP/443 except\ncore-owned flows and explicit `REJECT`/`REJECT-DROP` rules; absent keeps what is in force."
          }
        }
      },
-@@ -2865,12 +2938,23 @@
++    "QuicBlockMode": {
++      "type": "string",
++      "enum": [
++        "off",
++        "proxy",
++        "all"
++      ],
++      "description": "Policy for blocking UDP/443 (QUIC) flows to force fast fallback to TCP."
++    },
+     "HostSettings": {
+       "type": "object",
+       "properties": {
+@@ -2865,12 +2958,23 @@
        "type": "object",
        "properties": {
          "profile": {
@@ -8108,7 +9095,7 @@ index f70b7db4..db36d946 100644
      },
      "ProfileRef": {
        "type": "object",
-@@ -2887,20 +2971,27 @@
+@@ -2887,20 +2991,27 @@
      "ConfigValidateResult": {
        "type": "object",
        "properties": {
@@ -8138,7 +9125,7 @@ index f70b7db4..db36d946 100644
          "path": {
            "type": [
              "string",
-@@ -2928,9 +3019,17 @@
+@@ -2928,9 +3039,17 @@
          }
        },
        "required": [
@@ -8156,7 +9143,7 @@ index f70b7db4..db36d946 100644
      "ConfigDecryptParams": {
        "type": "object",
        "properties": {
-@@ -3874,6 +3973,292 @@
+@@ -3874,6 +3993,292 @@
        ],
        "description": "One rule of the main list in force, in match order."
      },
@@ -8449,7 +9436,7 @@ index f70b7db4..db36d946 100644
      "RuleSetDumpParams": {
        "type": "object",
        "properties": {
-@@ -3940,6 +4325,49 @@
+@@ -3940,6 +4345,49 @@
          "type"
        ]
      },
@@ -8499,7 +9486,7 @@ index f70b7db4..db36d946 100644
      "TrafficWatchParams": {
        "type": "object",
        "properties": {
-@@ -4390,6 +4818,22 @@
+@@ -4390,6 +4838,22 @@
              "minimum": 0
            },
            "description": "The `id`s, in no set order, of the `dns.watch` entries that gave out the destination's\naddress: every lookup the core made for it, for the rules and for a DIRECT dial (A and\nAAAA, cache hits included), or the client's query that a redir-host address maps back\nto. A fake-ip address, a `hosts` entry and a node's lookup of its own server have\nnone, and neither has a lookup made while nobody watched DNS."
@@ -8522,7 +9509,7 @@ index f70b7db4..db36d946 100644
          }
        },
        "required": [
-@@ -4406,13 +4850,6 @@
+@@ -4406,13 +4870,6 @@
          "download"
        ]
      },
@@ -8536,7 +9523,7 @@ index f70b7db4..db36d946 100644
      "ConnectionFailure": {
        "type": "object",
        "properties": {
-@@ -4611,6 +5048,15 @@
+@@ -4611,6 +5068,15 @@
          "message": {
            "type": "string",
            "description": "The error's text for `timeout`, `reset` and `error`, for display only."
@@ -8552,7 +9539,7 @@ index f70b7db4..db36d946 100644
          }
        },
        "required": [
-@@ -4809,6 +5255,87 @@
+@@ -4809,6 +5275,87 @@
        ],
        "description": "`data` is the record's data in presentation format."
      },
@@ -8640,7 +9627,7 @@ index f70b7db4..db36d946 100644
      "LogWatchParams": {
        "type": "object",
        "properties": {
-@@ -5978,6 +6505,118 @@
+@@ -5978,6 +6525,118 @@
          "version"
        ]
      },
@@ -8759,7 +9746,7 @@ index f70b7db4..db36d946 100644
      "MitmCertificate": {
        "type": "object",
        "properties": {
-@@ -8835,6 +9474,39 @@
+@@ -8835,6 +9494,39 @@
          }
        ],
        "description": "The stable part of an error. Clients branch on `kind`; `message` is for people."
