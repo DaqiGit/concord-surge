@@ -4,6 +4,7 @@ import io.concordsurge.core.observability.ObservabilityStore
 import io.concordsurge.core.rpc.JsonRpcClient
 import io.concordsurge.core.rpc.RpcException
 import io.concordsurge.core.rpc.StreamHandle
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -46,8 +47,11 @@ internal class WatchSubscriptionCoordinator(
     private val backgroundBatchMs: Int = BACKGROUND_BATCH_MS,
     private val maxEarlyResyncRetries: Int = DEFAULT_MAX_EARLY_RESYNC_RETRIES,
     private val resyncRetryBackoffMs: Long = DEFAULT_RESYNC_RETRY_BACKOFF_MS,
+    private val recoveryBackoffInitialMs: Long = DEFAULT_RECOVERY_BACKOFF_INITIAL_MS,
+    private val recoveryBackoffMaxMs: Long = DEFAULT_RECOVERY_BACKOFF_MAX_MS,
     private val debounceDelay: suspend (Long) -> Unit = { delay(it) },
     private val retryDelay: suspend (Long) -> Unit = { delay(it) },
+    private val recoveryDelay: suspend (Long) -> Unit = { delay(it) },
 ) {
     private val stateLock = Any()
     private val streamStateLock = Any()
@@ -77,6 +81,10 @@ internal class WatchSubscriptionCoordinator(
     @Volatile
     private var dnsStream: StreamHandle? = null
     private var dnsBatchMs: Int? = null
+
+    private var recoveryJob: Job? = null
+    private var recoveryClient: JsonRpcClient? = null
+    private var recoveryAttemptCount: Int = 0
 
     fun isUiVisibleNow(): Boolean = uiVisible
 
@@ -143,6 +151,7 @@ internal class WatchSubscriptionCoordinator(
     }
 
     fun resetSession() {
+        val jobToCancel: Job?
         synchronized(streamStateLock) {
             connectionStream = null
             connectionStreamAttempt = null
@@ -150,8 +159,56 @@ internal class WatchSubscriptionCoordinator(
             connectionBatchMs = null
             dnsStream = null
             dnsBatchMs = null
+            jobToCancel = recoveryJob
+            recoveryJob = null
+            recoveryClient = null
+            recoveryAttemptCount = 0
         }
+        jobToCancel?.cancel()
         observability.onWatchSessionReset()
+    }
+
+    private fun cancelRecoveryLocked(): Job? {
+        val job = recoveryJob
+        recoveryJob = null
+        recoveryClient = null
+        recoveryAttemptCount = 0
+        return job
+    }
+
+    private fun scheduleRecovery(client: JsonRpcClient) {
+        if (!client.isOpen()) return
+        var oldJobToCancel: Job? = null
+        synchronized(streamStateLock) {
+            if (recoveryClient === client && recoveryJob?.isActive == true) return
+            if (recoveryClient !== client) {
+                oldJobToCancel = recoveryJob
+                recoveryClient = client
+                recoveryAttemptCount = 0
+            }
+            val delayMs = (recoveryBackoffInitialMs.coerceAtLeast(0L) shl recoveryAttemptCount.coerceAtMost(5))
+                .coerceAtMost(recoveryBackoffMaxMs.coerceAtLeast(0L))
+            recoveryAttemptCount++
+            var launchedJob: Job? = null
+            launchedJob = scope.launch {
+                if (delayMs > 0L) recoveryDelay(delayMs)
+                val shouldRun = synchronized(streamStateLock) {
+                    if (recoveryClient !== client || recoveryJob !== launchedJob) {
+                        false
+                    } else {
+                        recoveryJob = null
+                        true
+                    }
+                }
+                if (!shouldRun || !client.isOpen()) return@launch
+                onResyncResubscribe(client) { liveClient ->
+                    runCatching { syncLocked(liveClient) }
+                        .onFailure { log("Watch recovery sync failed: ${it.message}") }
+                }
+            }
+            recoveryJob = launchedJob
+        }
+        oldJobToCancel?.cancel()
     }
 
     /**
@@ -202,16 +259,24 @@ internal class WatchSubscriptionCoordinator(
 
         try {
             if (connNeedsChange) {
-                val connHandoff = prepareConnectionWatchLocked(client, counters = wantCounters, batchMs = wantBatchMs)
-                oldConnStream = connHandoff?.oldStream
-                missingConnIds = connHandoff?.missingActiveIds ?: emptySet()
+                try {
+                    val connHandoff = prepareConnectionWatchLocked(client, counters = wantCounters, batchMs = wantBatchMs)
+                    oldConnStream = connHandoff?.oldStream
+                    missingConnIds = connHandoff?.missingActiveIds ?: emptySet()
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (t: Throwable) {
+                    firstError = t
+                }
             }
 
             if (dnsNeedsChange) {
                 try {
                     oldDnsStream = prepareDnsWatchLocked(client, batchMs = wantBatchMs)
+                } catch (c: CancellationException) {
+                    throw c
                 } catch (t: Throwable) {
-                    firstError = t
+                    if (firstError == null) firstError = t
                 }
             }
         } finally {
@@ -234,15 +299,26 @@ internal class WatchSubscriptionCoordinator(
                     }
                 } finally {
                     if (overlapStarted) {
-                        val anySwitched = oldConnStream != null || oldDnsStream != null
-                        observability.endWatchHandoffOverlap(
-                            retainMs = if (anySwitched) handoffDedupRetainMs else 0L,
-                        )
+                        // Always retain dedup records once overlap began (even if handoff failed) so
+                        // events delivered on one stream during overlap are not duplicated by the other.
+                        observability.endWatchHandoffOverlap(retainMs = handoffDedupRetainMs)
                     }
                 }
             }
         }
-        if (firstError != null) throw firstError
+        if (firstError != null) {
+            scheduleRecovery(client)
+            throw firstError
+        }
+        val toCancel = synchronized(streamStateLock) {
+            val allInSync = connectionStream?.isActive == true &&
+                connectionCountersEnabled == wantCounters &&
+                connectionBatchMs == wantBatchMs &&
+                dnsStream?.isActive == true &&
+                dnsBatchMs == wantBatchMs
+            if (allInSync) cancelRecoveryLocked() else null
+        }
+        toCancel?.cancel()
     }
 
     private data class ConnectionHandoff(
@@ -319,27 +395,34 @@ internal class WatchSubscriptionCoordinator(
                 },
             )
 
-            // Wait for any already-queued frame (such as an immediate $/resync sent back-to-back
-            // with the subscribe reply) before committing the handle as current.
-            client.drainInbox()
+            // Cancel newStream on ANY exception or cancellation before it is committed as current.
+            var committed = false
+            try {
+                // Wait for any already-queued frame (such as an immediate $/resync sent back-to-back
+                // with the subscribe reply) before committing the handle as current.
+                client.drainInbox()
 
-            val committed = synchronized(streamStateLock) {
-                if (attempt.resynced.get() || !newStream.isActive) {
-                    false
-                } else {
-                    connectionStream = newStream
-                    connectionStreamAttempt = attempt
-                    connectionCountersEnabled = counters
-                    connectionBatchMs = batchMs
-                    true
+                committed = synchronized(streamStateLock) {
+                    if (attempt.resynced.get() || !newStream.isActive) {
+                        false
+                    } else {
+                        connectionStream = newStream
+                        connectionStreamAttempt = attempt
+                        connectionCountersEnabled = counters
+                        connectionBatchMs = batchMs
+                        true
+                    }
+                }
+            } finally {
+                if (!committed) {
+                    runCatching { newStream.cancel() }
                 }
             }
             if (committed) {
                 return existing?.let { ConnectionHandoff(oldStream = it, missingActiveIds = capturedMissing) }
             }
 
-            // New stream died before commit: defensively cancel it, keep `existing` alive, and retry with backoff.
-            runCatching { newStream.cancel() }
+            // New stream died before commit: keep `existing` alive and retry with backoff.
             log("connection.watch received \$/resync before commit (attempt ${attemptIdx + 1}/$maxAttempts)")
             if (attemptIdx + 1 < maxAttempts) {
                 val backoffMs = (resyncRetryBackoffMs.coerceAtLeast(0L) shl attemptIdx.coerceAtMost(4))
@@ -375,9 +458,17 @@ internal class WatchSubscriptionCoordinator(
                 onCountsUpdated(observability.appendDnsEntries(events))
             },
         )
-        synchronized(streamStateLock) {
-            dnsStream = newStream
-            dnsBatchMs = batchMs
+        var committed = false
+        try {
+            synchronized(streamStateLock) {
+                dnsStream = newStream
+                dnsBatchMs = batchMs
+                committed = true
+            }
+        } finally {
+            if (!committed) {
+                runCatching { newStream.cancel() }
+            }
         }
         return existing
     }
@@ -388,5 +479,7 @@ internal class WatchSubscriptionCoordinator(
         const val BACKGROUND_BATCH_MS = 1_000
         const val DEFAULT_MAX_EARLY_RESYNC_RETRIES = 3
         const val DEFAULT_RESYNC_RETRY_BACKOFF_MS = 100L
+        const val DEFAULT_RECOVERY_BACKOFF_INITIAL_MS = 1_000L
+        const val DEFAULT_RECOVERY_BACKOFF_MAX_MS = 30_000L
     }
 }

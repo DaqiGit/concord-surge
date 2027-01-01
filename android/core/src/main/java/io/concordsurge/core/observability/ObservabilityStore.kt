@@ -33,6 +33,7 @@ class ObservabilityStore(
     private val maxExportRecords: Int = DEFAULT_MAX_EXPORT_RECORDS,
     val instanceId: String = UUID.randomUUID().toString(),
     private val clockMs: () -> Long = System::currentTimeMillis,
+    private val monotonicMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
     private val rwLock = ReentrantReadWriteLock(true)
 
@@ -42,15 +43,14 @@ class ObservabilityStore(
     // Last timestamp (ms) we observed a traffic counter sample for each active connection.
     private val lastCounterSampleMs = HashMap<Long, Long>()
 
-    private data class HandoffDedupEntry(val timestampMs: Long, val expiresAtMs: Long)
-
     // Bounded dedup maps for subscription handoff overlap + post-handoff retention (covering
     // delayed 1000 ms background batches). Keyed by (id -> beganMs/timeMs) so restarted IDs with
-    // different timestamps never collide; cleared immediately on onWatchSessionReset().
+    // different timestamps never collide; never expires by time while overlap is active, and
+    // expires uniformly via a single monotonic deadline starting when outermost overlap ends.
     private var handoffOverlapDepth: Int = 0
-    private var handoffDedupRetainUntilMs: Long = 0L
-    private var handoffClosedById: LinkedHashMap<Long, HandoffDedupEntry>? = null
-    private var handoffSeenDnsById: LinkedHashMap<Long, HandoffDedupEntry>? = null
+    private var handoffDedupExpiresAtMonoMs: Long = Long.MIN_VALUE
+    private var handoffClosedById: LinkedHashMap<Long, Long>? = null
+    private var handoffSeenDnsById: LinkedHashMap<Long, Long>? = null
 
     private class ClosedNode(
         var record: RequestRecord,
@@ -159,43 +159,37 @@ class ObservabilityStore(
 
     /** Activates or nests overlap deduplication while old and new watch streams coexist, preserving prior unexpired entries. */
     internal fun beginWatchHandoffOverlap() = rwLock.write {
-        val now = clockMs()
-        pruneExpiredHandoffDedupLocked(now)
+        if (handoffOverlapDepth == 0) {
+            clearExpiredHandoffDedupLocked(monotonicMs())
+        }
         handoffOverlapDepth++
+        // Do not expire entries by time while an overlap is in progress.
+        handoffDedupExpiresAtMonoMs = Long.MIN_VALUE
         if (handoffClosedById == null) handoffClosedById = LinkedHashMap()
         if (handoffSeenDnsById == null) handoffSeenDnsById = LinkedHashMap()
     }
 
     /**
-     * Ends active overlap recording and optionally retains existing dedup entries for [retainMs]
-     * so delayed background batches (e.g. 1000 ms `maxBatchMs`) delivered after old-stream cancel
-     * are still deduplicated. Pass `retainMs = 0L` when no stream switch occurred.
+     * Ends an overlap level. When the outermost overlap ends, starts a single monotonic [retainMs]
+     * retention window from that moment so delayed background batches are still deduplicated.
      */
     internal fun endWatchHandoffOverlap(retainMs: Long = DEFAULT_HANDOFF_DEDUP_RETAIN_MS) = rwLock.write {
         if (handoffOverlapDepth > 0) handoffOverlapDepth--
-        val now = clockMs()
-        if (retainMs > 0L) {
-            val retainUntil = now + retainMs
-            if (retainUntil > handoffDedupRetainUntilMs) {
-                handoffDedupRetainUntilMs = retainUntil
-            }
-        }
-        pruneExpiredHandoffDedupLocked(now)
-        if (handoffOverlapDepth == 0 &&
-            (handoffDedupRetainUntilMs <= now || ((handoffClosedById?.isEmpty() != false) && (handoffSeenDnsById?.isEmpty() != false)))
-        ) {
+        if (handoffOverlapDepth > 0) return@write
+        val hasEntries = (handoffClosedById?.isNotEmpty() == true) || (handoffSeenDnsById?.isNotEmpty() == true)
+        if (retainMs <= 0L || !hasEntries) {
             handoffClosedById = null
             handoffSeenDnsById = null
-            if (handoffDedupRetainUntilMs <= now) {
-                handoffDedupRetainUntilMs = 0L
-            }
+            handoffDedupExpiresAtMonoMs = Long.MIN_VALUE
+        } else {
+            handoffDedupExpiresAtMonoMs = monotonicMs() + retainMs
         }
     }
 
     /** Clears transient handoff overlap and retained dedup state immediately on RPC session reset. */
     internal fun onWatchSessionReset() = rwLock.write {
         handoffOverlapDepth = 0
-        handoffDedupRetainUntilMs = 0L
+        handoffDedupExpiresAtMonoMs = Long.MIN_VALUE
         handoffClosedById = null
         handoffSeenDnsById = null
     }
@@ -203,7 +197,7 @@ class ObservabilityStore(
     internal fun isWatchHandoffOverlapActive(): Boolean = rwLock.read { handoffOverlapDepth > 0 }
 
     internal fun handoffDedupEntryCount(): Int = rwLock.write {
-        pruneExpiredHandoffDedupLocked(clockMs())
+        clearExpiredHandoffDedupLocked(monotonicMs())
         (handoffClosedById?.size ?: 0) + (handoffSeenDnsById?.size ?: 0)
     }
 
@@ -1017,46 +1011,29 @@ class ObservabilityStore(
     private fun isSameConnection(a: RequestRecord, b: RequestRecord): Boolean =
         a.id == b.id && a.beganMs == b.beganMs
 
-    private fun pruneExpiredHandoffDedupLocked(now: Long) {
-        if (handoffOverlapDepth == 0 && (handoffDedupRetainUntilMs <= now || handoffDedupRetainUntilMs - now > MAX_HANDOFF_DEDUP_RETAIN_MS)) {
+    private fun clearExpiredHandoffDedupLocked(nowMono: Long) {
+        if (handoffOverlapDepth == 0 &&
+            handoffDedupExpiresAtMonoMs != Long.MIN_VALUE &&
+            nowMono >= handoffDedupExpiresAtMonoMs
+        ) {
             handoffClosedById = null
             handoffSeenDnsById = null
-            handoffDedupRetainUntilMs = 0L
-            return
-        }
-        pruneDedupMapLocked(handoffClosedById, now)
-        pruneDedupMapLocked(handoffSeenDnsById, now)
-    }
-
-    private fun pruneDedupMapLocked(map: LinkedHashMap<Long, HandoffDedupEntry>?, now: Long) {
-        if (map == null || map.isEmpty()) return
-        val it = map.entries.iterator()
-        while (it.hasNext()) {
-            val entry = it.next().value
-            if (entry.expiresAtMs <= now || entry.expiresAtMs - now > MAX_HANDOFF_DEDUP_RETAIN_MS) {
-                it.remove()
-            } else {
-                break
-            }
+            handoffDedupExpiresAtMonoMs = Long.MIN_VALUE
         }
     }
 
     private fun isClosedDuringOverlapLocked(id: Long, beganMs: Long): Boolean {
-        val map = handoffClosedById ?: return false
-        val now = clockMs()
-        pruneExpiredHandoffDedupLocked(now)
-        val entry = map[id] ?: return false
-        return entry.timestampMs == beganMs && entry.expiresAtMs > now
+        if (handoffClosedById == null) return false
+        clearExpiredHandoffDedupLocked(monotonicMs())
+        val recordedBegan = handoffClosedById?.get(id) ?: return false
+        return recordedBegan == beganMs
     }
 
     private fun recordClosedDuringOverlapLocked(id: Long, beganMs: Long) {
         if (handoffOverlapDepth <= 0) return
-        val map = handoffClosedById ?: LinkedHashMap<Long, HandoffDedupEntry>().also { handoffClosedById = it }
-        val now = clockMs()
-        pruneDedupMapLocked(map, now)
-        val expiresAt = maxOf(handoffDedupRetainUntilMs, now + DEFAULT_HANDOFF_DEDUP_RETAIN_MS)
+        val map = handoffClosedById ?: LinkedHashMap<Long, Long>().also { handoffClosedById = it }
         map.remove(id)
-        map[id] = HandoffDedupEntry(timestampMs = beganMs, expiresAtMs = expiresAt)
+        map[id] = beganMs
         while (map.size > MAX_HANDOFF_CLOSED_DEDUP_ENTRIES) {
             val it = map.entries.iterator()
             if (it.hasNext()) {
@@ -1070,20 +1047,18 @@ class ObservabilityStore(
 
     private fun acceptDnsDuringHandoffLocked(id: Long, timeMs: Long): Boolean {
         if (handoffOverlapDepth <= 0 && handoffSeenDnsById == null) return true
-        val now = clockMs()
-        pruneExpiredHandoffDedupLocked(now)
+        clearExpiredHandoffDedupLocked(monotonicMs())
         val map = handoffSeenDnsById
         if (map != null) {
             val existing = map[id]
-            if (existing != null && existing.timestampMs == timeMs && existing.expiresAtMs > now) {
+            if (existing != null && existing == timeMs) {
                 return false
             }
         }
         if (handoffOverlapDepth > 0) {
-            val target = map ?: LinkedHashMap<Long, HandoffDedupEntry>().also { handoffSeenDnsById = it }
-            val expiresAt = maxOf(handoffDedupRetainUntilMs, now + DEFAULT_HANDOFF_DEDUP_RETAIN_MS)
+            val target = map ?: LinkedHashMap<Long, Long>().also { handoffSeenDnsById = it }
             target.remove(id)
-            target[id] = HandoffDedupEntry(timestampMs = timeMs, expiresAtMs = expiresAt)
+            target[id] = timeMs
             while (target.size > MAX_HANDOFF_DNS_DEDUP_ENTRIES) {
                 val it = target.entries.iterator()
                 if (it.hasNext()) {
@@ -1348,7 +1323,6 @@ class ObservabilityStore(
         const val DEFAULT_EXPORT_LIMIT: Int = 200
         const val MAX_EXPORT_LIMIT: Int = 1000
         internal const val DEFAULT_HANDOFF_DEDUP_RETAIN_MS: Long = 5_000L
-        private const val MAX_HANDOFF_DEDUP_RETAIN_MS: Long = 60_000L
         private const val MAX_HANDOFF_CLOSED_DEDUP_ENTRIES: Int = 4_096
         private const val MAX_HANDOFF_DNS_DEDUP_ENTRIES: Int = 2_048
         private const val MAX_EXPORT_STREAM_GAPS: Int = 64

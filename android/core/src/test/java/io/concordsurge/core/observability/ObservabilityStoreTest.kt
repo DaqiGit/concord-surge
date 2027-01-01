@@ -906,7 +906,7 @@ class ObservabilityStoreTest {
     @Test
     fun overlapDuplicateOpenCloseDoesNotDoubleCountTrafficHistoryOrExport() {
         var nowMs = 1_000L
-        val store = ObservabilityStore(maxRequests = 50, maxDns = 50, clockMs = { nowMs })
+        val store = ObservabilityStore(maxRequests = 50, maxDns = 50, clockMs = { nowMs }, monotonicMs = { nowMs })
         store.setExportEnabled(true)
         val delta = json.parseToJsonElement(
             """
@@ -1376,5 +1376,46 @@ class ObservabilityStoreTest {
         )
         val hkAfterNew = store.policyStatsSummary().exitPolicies.first { it.name == "HK-01" }
         assertEquals("Renumbered new connection id=1 must be counted", 2L, hkAfterNew.hits)
+    }
+
+    @Test
+    fun handoffDedupDoesNotExpireDuringLongOverlapAndStartsTtlAtOutermostEnd() {
+        var nowMs = 100_000L
+        var monoMs = 10_000L
+        val store = ObservabilityStore(maxRequests = 50, maxDns = 50, clockMs = { nowMs }, monotonicMs = { monoMs })
+        store.setExportEnabled(true)
+        val delta = json.parseToJsonElement(
+            """
+            {
+              "opened": [{"id": 77, "start": 100000, "network": "tcp", "sourceIp": "10.0.0.1", "sourcePort": 40077, "destinationPort": 443, "host": "slow-handoff.test", "inboundType": "tun", "chains": ["HK-01", "PROXY"], "rule": "MATCH", "upload": 10, "download": 20}],
+              "ended": [{"id": 77, "reason": "finished", "endedAt": 100100}],
+              "closed": [77]
+            }
+            """.trimIndent(),
+        ).jsonObject
+
+        // Start overlap at mono=10s and record closed conn #77.
+        store.beginWatchHandoffOverlap()
+        store.applyConnectionDelta(delta)
+
+        // Simulate a slow handoff lasting 8,000 ms (> 5,000 ms retention TTL!) plus wall-clock jump:
+        // entry MUST NOT expire while overlap is still open!
+        nowMs -= 60_000L // wall clock jumps backwards; dedup uses monotonic clock only!
+        monoMs += 8_000L // mono=18s
+        assertEquals("Entry must not expire during active overlap", 1, store.handoffDedupEntryCount())
+        store.applyConnectionDelta(delta)
+        assertEquals(1, store.closedRecords().size)
+
+        // End outermost overlap at mono=18s -> 5s retention MUST start from mono=18s (expires at mono=23s)!
+        store.endWatchHandoffOverlap(retainMs = 5_000L)
+        monoMs += 4_000L // mono=22s (< 23s)
+        assertEquals("Entry must still be retained 4s after outermost end", 1, store.handoffDedupEntryCount())
+        store.applyConnectionDelta(delta)
+        assertEquals(1, store.closedRecords().size)
+        assertEquals(1, store.exportClosedConnections(0L, 10).items.size)
+
+        // Past mono=23s -> expires cleanly.
+        monoMs += 1_001L
+        assertEquals(0, store.handoffDedupEntryCount())
     }
 }

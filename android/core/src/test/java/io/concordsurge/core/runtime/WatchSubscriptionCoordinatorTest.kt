@@ -51,6 +51,8 @@ class WatchSubscriptionCoordinatorTest {
         @Volatile
         var failNextConnectionWatch: Boolean = false
         @Volatile
+        var onBeforeFailConnectionWatch: (() -> Unit)? = null
+        @Volatile
         var connectionSnapshotProvider: (Long) -> JsonObject = { buildJsonObject { put("connections", JsonArray(emptyList())) } }
         @Volatile
         var onFlushCredit: ((Long) -> Unit)? = null
@@ -85,6 +87,7 @@ class WatchSubscriptionCoordinatorTest {
                 "connection.watch" -> {
                     if (failNextConnectionWatch) {
                         failNextConnectionWatch = false
+                        onBeforeFailConnectionWatch?.invoke()
                         emit(buildJsonObject {
                             put("id", id!!)
                             put("error", buildJsonObject {
@@ -185,7 +188,7 @@ class WatchSubscriptionCoordinatorTest {
     @Test
     fun visibilitySwitchSubscribesBeforeCancelDeduplicatesOverlapAndSetsBatchParams() = runBlocking {
         var nowMs = 1_700_000_000_000L
-        val store = ObservabilityStore(maxRequests = 100, maxDns = 100, clockMs = { nowMs })
+        val store = ObservabilityStore(maxRequests = 100, maxDns = 100, clockMs = { nowMs }, monotonicMs = { nowMs })
         store.setExportEnabled(true)
         val transport = ScriptedWatchTransport()
         val client = JsonRpcClient(transport = transport, dispatcher = Dispatchers.Default)
@@ -766,7 +769,7 @@ class WatchSubscriptionCoordinatorTest {
     @Test
     fun f1b_delayedNewBackgroundBatchAfterOldCancelIsDeduplicatedAndSurvivesRapidSwitches() = runBlocking {
         var nowMs = 1_700_000_000_000L
-        val store = ObservabilityStore(maxRequests = 100, maxDns = 100, clockMs = { nowMs })
+        val store = ObservabilityStore(maxRequests = 100, maxDns = 100, clockMs = { nowMs }, monotonicMs = { nowMs })
         store.setExportEnabled(true)
         val transport = ScriptedWatchTransport()
         val client = JsonRpcClient(transport = transport, dispatcher = Dispatchers.Default)
@@ -866,6 +869,7 @@ class WatchSubscriptionCoordinatorTest {
         var resyncNextConnSubscribeCount = 1
         val nextSub = AtomicLong(1L)
         val activeSubs = CopyOnWriteArrayList<Long>()
+        val lastConnSub = AtomicLong(-1L)
         val receiverRef = java.util.concurrent.atomic.AtomicReference<ConcordFrameReceiver?>()
         val json = Json { ignoreUnknownKeys = true }
 
@@ -887,6 +891,7 @@ class WatchSubscriptionCoordinatorTest {
                     "core.hello" -> emit(buildJsonObject { put("id", id!!); put("result", buildJsonObject {}) })
                     "connection.watch" -> {
                         val sub = nextSub.getAndIncrement()
+                        lastConnSub.set(sub)
                         activeSubs.add(sub)
                         emit(buildJsonObject {
                             put("id", id!!)
@@ -965,7 +970,8 @@ class WatchSubscriptionCoordinatorTest {
             assertEquals(listOf(25L), retryBackoffs)
             assertEquals("Must have 2 live subscriptions (retried conn + dns)", 2, activeSubs.size)
             assertFalse("Old stream should now be cancelled after healthy replacement", initialConnSub in activeSubs)
-            val liveConnSub = activeSubs.first()
+            val liveConnSub = lastConnSub.get()
+            assertTrue("Latest connection.watch sub must be active", liveConnSub in activeSubs)
             customTransport.emit(buildJsonObject {
                 put("method", "$/event")
                 put("params", buildJsonObject {
@@ -981,6 +987,191 @@ class WatchSubscriptionCoordinatorTest {
             assertEquals(10L, hk.uploadBytes)
             assertEquals(200L, hk.downloadBytes)
         } finally {
+            client.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun g2a_cancelDuringPostSubscribeDrainCancelsNewStreamWithoutLeak() = runBlocking {
+        val store = ObservabilityStore(maxRequests = 50, maxDns = 50)
+        val enteredBlocker = java.util.concurrent.CountDownLatch(1)
+        val releaseBlocker = java.util.concurrent.CountDownLatch(1)
+        val nextSub = AtomicLong(1L)
+        val activeSubs = CopyOnWriteArrayList<Long>()
+        val receiverRef = java.util.concurrent.atomic.AtomicReference<ConcordFrameReceiver?>()
+        val json = Json { ignoreUnknownKeys = true }
+
+        val blockingTransport = object : ConcordTransport {
+            override fun start(): Int = 0
+            override fun setPlatformHost(host: ConcordPlatformHost?): Int = 0
+            override fun adoptFd(fd: Int): Long = 0L
+            override fun openCallback(receiver: ConcordFrameReceiver): Long {
+                receiverRef.set(receiver)
+                return 1L
+            }
+
+            override fun send(sessionId: Long, frame: ByteArray): Int {
+                val obj = json.parseToJsonElement(frame.toString(Charsets.UTF_8)).jsonObject
+                val id = obj["id"]?.jsonPrimitive?.longOrNull
+                val method = obj["method"]?.jsonPrimitive?.content ?: return 1
+                val params = obj["params"] as? JsonObject
+                when (method) {
+                    "core.hello" -> emit(buildJsonObject { put("id", id!!); put("result", buildJsonObject {}) })
+                    "connection.watch" -> {
+                        val sub = nextSub.getAndIncrement()
+                        activeSubs.add(sub)
+                        emit(buildJsonObject {
+                            put("id", id!!)
+                            put("result", buildJsonObject {
+                                put("sub", sub)
+                                put("snapshot", buildJsonObject { put("connections", JsonArray(emptyList())) })
+                            })
+                        })
+                        // Enqueue an event right after reply that pauses the frame loop so drainInbox() suspends!
+                        emit(buildJsonObject {
+                            put("method", "$/event")
+                            put("params", buildJsonObject {
+                                put("sub", sub)
+                                put("seq", 1)
+                                put("data", JsonArray(listOf(openCloseDelta(1L, 1000L, 1L, 2L))))
+                            })
+                        })
+                    }
+                    "$/cancel" -> {
+                        params?.get("sub")?.jsonPrimitive?.longOrNull?.let { activeSubs.remove(it) }
+                    }
+                }
+                return 1
+            }
+
+            override fun close(sessionId: Long) {
+                receiverRef.getAndSet(null)?.onClosed()
+            }
+
+            fun emit(obj: JsonObject) {
+                receiverRef.get()?.onFrame(obj.toString().toByteArray(Charsets.UTF_8))
+            }
+        }
+
+        val client = JsonRpcClient(transport = blockingTransport, dispatcher = Dispatchers.Default)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val firstUpdate = AtomicInteger(0)
+        val coordinator = WatchSubscriptionCoordinator(
+            scope = scope,
+            observability = store,
+            onCountsUpdated = {
+                // Pause on the event callback (2nd counts update, after snapshot) so drainInbox() suspends cleanly!
+                if (firstUpdate.incrementAndGet() == 2) {
+                    enteredBlocker.countDown()
+                    releaseBlocker.await(3, java.util.concurrent.TimeUnit.SECONDS)
+                }
+            },
+            onScheduleSync = {},
+            onResyncResubscribe = { _, _ -> },
+            backgroundDebounceMs = 0L,
+            handoffGraceMs = 10L,
+        )
+        try {
+            client.openAndHello()
+            val job = launch(Dispatchers.Default) { coordinator.syncLocked(client) }
+            assertTrue("Frame loop did not enter post-subscribe event", enteredBlocker.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            // Cancel syncLocked while it is suspended inside drainInbox() BEFORE committing newStream!
+            job.cancel()
+            job.join()
+            releaseBlocker.countDown()
+            client.drainInbox()
+
+            assertEquals("Uncommitted newStream must be cancelled on cancellation (no leaked sub)", 0, activeSubs.size)
+        } finally {
+            releaseBlocker.countDown()
+            client.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun g2b_g2c_failedConnectionSubscribeStillSubscribesDnsSchedulesRecoveryAndRetainsDedup() = runBlocking {
+        var nowMs = 1_700_000_000_000L
+        val store = ObservabilityStore(maxRequests = 50, maxDns = 50, clockMs = { nowMs }, monotonicMs = { nowMs })
+        store.setExportEnabled(true)
+        val transport = ScriptedWatchTransport()
+        val client = JsonRpcClient(transport = transport, dispatcher = Dispatchers.Default)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val mutex = Mutex()
+        val recovered = CompletableDeferred<Unit>()
+        val recoveryDelays = CopyOnWriteArrayList<Long>()
+        val recoveryGates = List(4) { CompletableDeferred<Unit>() to CompletableDeferred<Unit>() }
+        val recoveryIdx = AtomicInteger(0)
+        val coordinator = WatchSubscriptionCoordinator(
+            scope = scope,
+            observability = store,
+            onCountsUpdated = {},
+            onScheduleSync = {},
+            onResyncResubscribe = { liveClient, action ->
+                scope.launch {
+                    mutex.withLock {
+                        action(liveClient)
+                        if (transport.activeSubs.size == 2) recovered.complete(Unit)
+                    }
+                }
+            },
+            backgroundDebounceMs = 0L,
+            handoffGraceMs = 10L,
+            recoveryBackoffInitialMs = 250L,
+            recoveryBackoffMaxMs = 30_000L,
+            recoveryDelay = { ms ->
+                recoveryDelays.add(ms)
+                val (entered, release) = recoveryGates[recoveryIdx.getAndIncrement()]
+                entered.complete(Unit)
+                release.await()
+            },
+        )
+        try {
+            client.openAndHello()
+
+            // G2b Part 1: Initial connection.watch fails -> dns.watch MUST STILL subscribe!
+            transport.failNextConnectionWatch = true
+            val initialErr = runCatching { mutex.withLock { coordinator.syncLocked(client) } }.exceptionOrNull()
+            assertTrue("Expected initial connection.watch failure", initialErr != null)
+            assertEquals("dns.watch must still have subscribed despite connection.watch failure", 1, transport.activeSubs.size)
+
+            // Wait for recovery #0 to enter its delay gate, then release -> restores connection.watch!
+            recoveryGates[0].first.await()
+            recoveryGates[0].second.complete(Unit)
+            val gotRecovered = kotlinx.coroutines.withTimeoutOrNull(3_000L) { recovered.await(); true } ?: false
+            assertTrue("Recovery job must automatically restore connection.watch", gotRecovered)
+            assertEquals(listOf(250L), recoveryDelays)
+            assertEquals(2, transport.activeSubs.size)
+
+            // G2c: During handoff overlap (syncLocked is outermost), an event arrives while overlap is active,
+            // then connection.watch fails -> dedup MUST still be retained (not wiped with retainMs=0),
+            // AND recovery #1 is scheduled for the mismatched-params live old stream!
+            val oldConnSub = transport.activeSubs.last()
+            val overlapDelta = openCloseDelta(55L, nowMs + 10L, up = 50L, down = 500L)
+            transport.onBeforeFailConnectionWatch = {
+                transport.emitEvent(oldConnSub, listOf(overlapDelta))
+            }
+            transport.failNextConnectionWatch = true
+            coordinator.setUiVisible(true)
+            runCatching { mutex.withLock { coordinator.syncLocked(client) } }
+            client.drainInbox()
+            assertEquals(1, store.closedRecords().size)
+            assertTrue("Failed handoff must still retain overlap dedup entry", store.handoffDedupEntryCount() >= 1)
+            // Duplicate delivery right after failed handoff must be deduplicated!
+            transport.emitEvent(oldConnSub, listOf(overlapDelta))
+            client.drainInbox()
+            assertEquals("Duplicate after failed handoff must not double-record history", 1, store.closedRecords().size)
+            assertEquals("Duplicate after failed handoff must not double-export", 1, store.exportClosedConnections(0L, 10).items.size)
+            assertEquals("Old conn + new fg dns remain active after failed handoff", 2, transport.activeSubs.size)
+
+            // Verify recovery #1 entered its delay gate, and resetSession() cancels it cleanly!
+            recoveryGates[1].first.await()
+            coordinator.resetSession()
+            recoveryGates[1].second.complete(Unit)
+            assertEquals("resetSession must clear dedup state immediately", 0, store.handoffDedupEntryCount())
+        } finally {
+            recoveryGates.forEach { it.second.complete(Unit) }
             client.close()
             scope.cancel()
         }
