@@ -424,6 +424,7 @@ class ObservabilityStoreTest {
         id: Long,
         startMs: Long,
         endedAtMs: Long = startMs + 1_000L,
+        network: String = "tcp",
         host: String = "sdkconfig.ad.xiaomi.com",
         port: Int = 443,
         process: String? = "com.android.deskclock",
@@ -434,7 +435,7 @@ class ObservabilityStoreTest {
         close: Boolean = true,
     ) = json.parseToJsonElement(
         buildString {
-            append("""{"opened":[{"id":$id,"start":$startMs,"network":"tcp","sourceIp":"172.19.0.1","sourcePort":${40000 + id},"destinationPort":$port,"host":"$host","inboundType":"tun",""")
+            append("""{"opened":[{"id":$id,"start":$startMs,"network":"$network","sourceIp":"172.19.0.1","sourcePort":${40000 + id},"destinationPort":$port,"host":"$host","inboundType":"tun",""")
             if (process != null) append(""""process":"$process",""")
             if (uid != null) append(""""uid":$uid,""")
             append(""""chains":["$policy"],"rule":"DOMAIN","rulePayload":"$host","upload":$upload,"download":$download}]""")
@@ -739,5 +740,166 @@ class ObservabilityStoreTest {
         assertEquals(10200, page.items[1].uid)
         assertEquals(2, page.items[2].collapsedCount)
         assertEquals(1000, page.items[2].uid)
+    }
+
+    @Test
+    fun mergedOldIdResolvesToCurrentRepresentativeAndCleansUpOnEvictionAndClear() {
+        val store = ObservabilityStore(maxRequests = 3, maxDns = 5)
+        val t0 = 1_700_000_000_000L
+
+        // #5 closes; user opens detail screen holding requestId = 5.
+        store.applyConnectionDelta(rejectDropOpenCloseDelta(id = 5, startMs = t0))
+        assertEquals(5L, store.getRequestById(5L)?.id)
+
+        // #6 opens (same group, within 5m): detail for id=5 reflects active dropping state.
+        store.applyConnectionDelta(rejectDropOpenCloseDelta(id = 6, startMs = t0 + 5_000L, close = false))
+        val whileSixActive = store.getRequestById(5L)
+        assertNotNull(whileSixActive)
+        assertEquals(6L, whileSixActive!!.id)
+        assertTrue(whileSixActive.active)
+        assertTrue(whileSixActive.isDropping)
+        assertEquals(2, whileSixActive.collapsedCount)
+
+        // #6 closes and merges with #5 -> closedHistory only contains id=6.
+        store.applyConnectionDelta(
+            json.parseToJsonElement(
+                """{"ended":[{"id":6,"reason":"finished","endedAt":${t0 + 6_000L}}],"closed":[6]}""",
+            ).jsonObject,
+        )
+        val afterSixClosed = store.getRequestById(5L)
+        assertNotNull(afterSixClosed)
+        assertEquals(6L, afterSixClosed!!.id)
+        assertFalse(afterSixClosed.active)
+        assertEquals(2, afterSixClosed.collapsedCount)
+        assertEquals(1, store.mergedAliasCount())
+
+        // Transitive merge with #7: old id=5 and id=6 both resolve to id=7.
+        store.applyConnectionDelta(rejectDropOpenCloseDelta(id = 7, startMs = t0 + 10_000L))
+        assertEquals(7L, store.getRequestById(5L)?.id)
+        assertEquals(3, store.getRequestById(5L)?.collapsedCount)
+        assertEquals(7L, store.getRequestById(6L)?.id)
+        assertEquals(2, store.mergedAliasCount())
+
+        // Evict the bucket by pushing 3 normal closed records (maxRequests = 3).
+        for (id in 10L..12L) {
+            store.applyConnectionDelta(
+                rejectDropOpenCloseDelta(
+                    id = id,
+                    startMs = t0 + id * 1_000L,
+                    host = "normal-$id.example.com",
+                    policy = "DIRECT",
+                ),
+            )
+        }
+        assertEquals(0, store.mergedAliasCount())
+        assertEquals(null, store.getRequestById(5L))
+        assertEquals(null, store.getRequestById(6L))
+
+        // Verify clearHistory() also clears merged alias maps.
+        store.applyConnectionDelta(rejectDropOpenCloseDelta(id = 20, startMs = t0 + 30_000L))
+        store.applyConnectionDelta(rejectDropOpenCloseDelta(id = 21, startMs = t0 + 31_000L))
+        assertEquals(1, store.mergedAliasCount())
+        store.clearHistory()
+        assertEquals(0, store.mergedAliasCount())
+        assertEquals(null, store.getRequestById(20L))
+    }
+
+    @Test
+    fun mergedRejectDropPrefersActiveMemberAsRepresentativeOverNewerClosedPeer() {
+        val store = ObservabilityStore(maxRequests = 20, maxDns = 20)
+        val t0 = 1_700_000_000_000L
+
+        // #10 stays active (dropping), while newer #11 opens and closes quickly.
+        store.applyConnectionDelta(rejectDropOpenCloseDelta(id = 10, startMs = t0 + 1_000L, close = false))
+        store.applyConnectionDelta(rejectDropOpenCloseDelta(id = 11, startMs = t0 + 2_000L, close = true))
+
+        val page = store.queryRequestsFiltered(filterMode = RequestFilterMode.REJECT)
+        assertEquals(1, page.totalCount)
+        val merged = page.items.first()
+        assertEquals(10L, merged.id)
+        assertEquals(t0 + 1_000L, merged.beganMs)
+        assertTrue(merged.active)
+        assertTrue(merged.isDropping)
+        assertEquals(null, merged.end)
+        assertEquals(2, merged.collapsedCount)
+
+        // Both ids resolve to the active representative while #10 is dropping.
+        assertEquals(10L, store.getRequestById(10L)?.id)
+        assertEquals(10L, store.getRequestById(11L)?.id)
+
+        // Once #10 closes, it merges into #11 (max id) and id=10 aliases to #11.
+        store.applyConnectionDelta(
+            json.parseToJsonElement(
+                """{"ended":[{"id":10,"reason":"finished","endedAt":${t0 + 5_000L}}],"closed":[10]}""",
+            ).jsonObject,
+        )
+        val closed = store.getRequestById(10L)
+        assertNotNull(closed)
+        assertEquals(11L, closed!!.id)
+        assertFalse(closed.active)
+        assertEquals(2, closed.collapsedCount)
+    }
+
+    @Test
+    fun concurrentActiveRejectDropBurstDoesNotEvictNormalClosedHistory() {
+        val store = ObservabilityStore(maxRequests = 5, maxDns = 5)
+        val t0 = 1_700_000_000_000L
+
+        // Populate 3 normal closed requests.
+        for (id in 1L..3L) {
+            store.applyConnectionDelta(
+                rejectDropOpenCloseDelta(
+                    id = id,
+                    startMs = t0 + id * 1_000L,
+                    host = "normal-$id.example.com",
+                    process = "com.example.browser",
+                    policy = if (id == 2L) "DIRECT" else "HK-01",
+                ),
+            )
+        }
+
+        // Open 20 concurrent active REJECT-DROP connections for the same fold group.
+        val activeConnsJson = (101L..120L).joinToString(",") { id ->
+            """{"id":$id,"start":${t0 + id * 100L},"network":"tcp","sourceIp":"172.19.0.1","sourcePort":${40000 + id},"destinationPort":443,"host":"ads.xiaomi.com","inboundType":"tun","process":"com.android.deskclock","chains":["REJECT-DROP"],"rule":"DOMAIN","upload":517,"download":0}"""
+        }
+        store.applyConnectionSnapshot(json.parseToJsonElement("""{"connections":[$activeConnsJson]}"""))
+
+        // Also trigger eviction via a normal delta close while all 20 drops remain active.
+        store.applyConnectionDelta(
+            rejectDropOpenCloseDelta(
+                id = 4L,
+                startMs = t0 + 4_000L,
+                host = "normal-4.example.com",
+                process = "com.example.browser",
+                policy = "DIRECT",
+            ),
+        )
+
+        // maxRequests=5, 1 distinct active dropping group -> allowedClosed=4 -> all 4 normal closed survive!
+        val page = store.queryRequestsFiltered(filterMode = RequestFilterMode.ALL)
+        assertEquals(5, page.totalCount)
+        assertEquals(listOf(120L, 4L, 3L, 2L, 1L), page.items.map { it.id })
+        assertEquals(20, page.items.first().collapsedCount)
+        assertTrue(page.items.first().isDropping)
+        assertEquals(0, page.activeCount)
+    }
+
+    @Test
+    fun rejectDropFoldsTcpAndUdpSeparatelyOnSameHostAndPort() {
+        val store = ObservabilityStore(maxRequests = 50, maxDns = 50)
+        val t0 = 1_700_000_000_000L
+
+        store.applyConnectionDelta(rejectDropOpenCloseDelta(id = 1, startMs = t0, network = "tcp", port = 443))
+        store.applyConnectionDelta(rejectDropOpenCloseDelta(id = 2, startMs = t0 + 1_000L, network = "udp", port = 443))
+        store.applyConnectionDelta(rejectDropOpenCloseDelta(id = 3, startMs = t0 + 2_000L, network = "tcp", port = 443))
+        store.applyConnectionDelta(rejectDropOpenCloseDelta(id = 4, startMs = t0 + 3_000L, network = "UDP", port = 443))
+
+        val page = store.queryRequestsFiltered(filterMode = RequestFilterMode.REJECT)
+        assertEquals(2, page.totalCount)
+        assertEquals(listOf(4L, 3L), page.items.map { it.id })
+        assertEquals("UDP", page.items[0].network)
+        assertEquals(2, page.items[0].collapsedCount)
+        assertEquals("tcp", page.items[1].network)
+        assertEquals(2, page.items[1].collapsedCount)
     }
 }

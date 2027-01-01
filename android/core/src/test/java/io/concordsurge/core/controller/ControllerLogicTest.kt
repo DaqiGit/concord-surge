@@ -97,4 +97,38 @@ class ControllerLogicTest {
         assertEquals("other", classifyNetworkInterface("bridge0"))
         assertEquals("other", classifyNetworkInterface(""))
     }
+
+    @Test
+    fun connectionRecordToJsonEmitsCollapsedFieldsOnlyWhenFolded() {
+        val plain = io.concordsurge.shared.model.RequestRecord(
+            id = 1L,
+            startMs = 1_700_000_000_000L,
+            network = "tcp",
+            destinationPort = 443,
+            host = "ads.example",
+            chains = listOf("REJECT-DROP"),
+            active = false,
+            collapsedCount = 1,
+        )
+        val plainJson = connectionRecordToJson(plain)
+        assertFalse(plainJson.containsKey("collapsedCount"))
+        assertFalse(plainJson.containsKey("collapsedSince"))
+
+        val folded = plain.copy(
+            id = 5L,
+            collapsedCount = 4,
+            collapsedSinceMs = 1_699_999_800_000L,
+        )
+        val foldedJson = connectionRecordToJson(folded)
+        assertEquals("4", foldedJson["collapsedCount"].toString())
+        assertTrue(foldedJson["collapsedSince"] != null)
+
+        val foldedNoSince = folded.copy(collapsedSinceMs = 0L)
+        val foldedNoSinceJson = connectionRecordToJson(foldedNoSince)
+        assertEquals("4", foldedNoSinceJson["collapsedCount"].toString())
+        assertFalse(foldedNoSinceJson.containsKey("collapsedSince"))
+
+        val listConnectionsTool = controllerTools.first { it.name == "list_connections" }
+        assertTrue(listConnectionsTool.describe()["description"].toString().contains("collapsedCount"))
+    }
 }

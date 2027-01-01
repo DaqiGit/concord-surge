@@ -203,9 +203,25 @@ fun RequestDetailScreen(
                             .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        RequestMetricTile("下载", Formatters.formatBytes(record.download), MaterialTheme.colorScheme.onSurface, Modifier.weight(1f))
-                        RequestMetricTile("上传", Formatters.formatBytes(record.upload), MaterialTheme.colorScheme.onSurface, Modifier.weight(1f))
-                        RequestMetricTile("耗时", totalDurationText, MaterialTheme.colorScheme.onSurface, Modifier.weight(1f))
+                        val isCollapsed = record.collapsedCount > 1
+                        RequestMetricTile(
+                            if (isCollapsed) "累计下载" else "下载",
+                            Formatters.formatBytes(record.download),
+                            MaterialTheme.colorScheme.onSurface,
+                            Modifier.weight(1f),
+                        )
+                        RequestMetricTile(
+                            if (isCollapsed) "累计上传" else "上传",
+                            Formatters.formatBytes(record.upload),
+                            MaterialTheme.colorScheme.onSurface,
+                            Modifier.weight(1f),
+                        )
+                        RequestMetricTile(
+                            if (isCollapsed) "最近耗时" else "耗时",
+                            totalDurationText,
+                            MaterialTheme.colorScheme.onSurface,
+                            Modifier.weight(1f),
+                        )
                     }
 
                     SurgeIndentedDivider(start = 16.dp)
@@ -245,7 +261,7 @@ fun RequestDetailScreen(
                             color = MaterialTheme.colorScheme.error,
                         )
                     }
-                    if (record.active) {
+                    if (record.active && !(record.isDropping && record.collapsedCount > 1)) {
                         SurgeIndentedDivider(start = 16.dp)
                         Text(
                             text = "断开此连接",

@@ -533,33 +533,8 @@ internal class ControllerApi(
         return true
     }
 
-    private fun connectionToJson(rec: RequestRecord): JsonObject = buildMap<String, Any?> {
-        put("id", rec.id.toString())
-        put("active", rec.active)
-        put("start", formatIso(rec.beganMs))
-        put("network", rec.network)
-        put("sourceIp", rec.sourceIp)
-        put("sourcePort", rec.sourcePort)
-        put("destinationIp", rec.destinationIp)
-        put("destinationPort", rec.destinationPort)
-        put("host", rec.host)
-        put("sniffHost", rec.sniffHost)
-        put("process", rec.process)
-        put("uid", rec.uid)
-        put("packageName", rec.uid?.let(::packageOf))
-        put("rule", rec.rule)
-        put("rulePayload", rec.rulePayload)
-        put("chains", rec.chains)
-        put("upload", rec.upload)
-        put("download", rec.download)
-        if (rec.failure != null) {
-            put("failure", mapOf("kind" to rec.failure!!.kind, "message" to rec.failure!!.message))
-        }
-        if (!rec.active && rec.end != null) {
-            put("endedAt", formatIso(rec.end!!.endedAt))
-            put("endReason", rec.end!!.reason)
-        }
-    }.let(::jsonMap)
+    private fun connectionToJson(rec: RequestRecord): JsonObject =
+        connectionRecordToJson(rec, packageName = rec.uid?.let(::packageOf))
 
     suspend fun killConnection(args: ControllerArgs): JsonObject {
         val id = args.text("id")
@@ -1340,8 +1315,46 @@ internal class ControllerApi(
         warnings.map { w -> jsonOf("code" to w.code, "level" to w.level.name.lowercase(), "message" to w.message) }
 
     private fun formatIso(epochMs: Long): String? =
-        epochMs.takeIf { it > 0L }?.let { Instant.ofEpochMilli(it).toString() }
+        formatEpochIso(epochMs)
 }
+
+private fun formatEpochIso(epochMs: Long): String? =
+    epochMs.takeIf { it > 0L }?.let { Instant.ofEpochMilli(it).toString() }
+
+internal fun connectionRecordToJson(rec: RequestRecord, packageName: String? = null): JsonObject =
+    buildMap<String, Any?> {
+        put("id", rec.id.toString())
+        put("active", rec.active)
+        put("start", formatEpochIso(rec.beganMs))
+        put("network", rec.network)
+        put("sourceIp", rec.sourceIp)
+        put("sourcePort", rec.sourcePort)
+        put("destinationIp", rec.destinationIp)
+        put("destinationPort", rec.destinationPort)
+        put("host", rec.host)
+        put("sniffHost", rec.sniffHost)
+        put("process", rec.process)
+        put("uid", rec.uid)
+        put("packageName", packageName)
+        put("rule", rec.rule)
+        put("rulePayload", rec.rulePayload)
+        put("chains", rec.chains)
+        put("upload", rec.upload)
+        put("download", rec.download)
+        if (rec.failure != null) {
+            put("failure", mapOf("kind" to rec.failure!!.kind, "message" to rec.failure!!.message))
+        }
+        if (!rec.active && rec.end != null) {
+            put("endedAt", formatEpochIso(rec.end!!.endedAt))
+            put("endReason", rec.end!!.reason)
+        }
+        if (rec.collapsedCount > 1) {
+            put("collapsedCount", rec.collapsedCount)
+            if (rec.collapsedSinceMs > 0L) {
+                put("collapsedSince", formatEpochIso(rec.collapsedSinceMs))
+            }
+        }
+    }.let(::jsonMap)
 
 internal fun previewOf(bytes: ByteArray, truncated: Boolean, encoding: String? = null): JsonObject {
     val text = utf8Prefix(bytes, BODY_PREVIEW_BYTES)
