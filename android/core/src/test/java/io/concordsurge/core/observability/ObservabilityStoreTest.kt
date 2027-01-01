@@ -902,4 +902,297 @@ class ObservabilityStoreTest {
         assertEquals("tcp", page.items[1].network)
         assertEquals(2, page.items[1].collapsedCount)
     }
+
+    @Test
+    fun overlapDuplicateOpenCloseDoesNotDoubleCountTrafficHistoryOrExport() {
+        val store = ObservabilityStore(maxRequests = 50, maxDns = 50)
+        store.setExportEnabled(true)
+        val delta = json.parseToJsonElement(
+            """
+            {
+              "opened": [
+                {"id": 42, "start": 1000, "network": "tcp", "sourceIp": "10.0.0.1", "sourcePort": 40042, "destinationPort": 443, "host": "overlap.test", "inboundType": "tun", "chains": ["HK-01", "PROXY"], "rule": "MATCH", "upload": 0, "download": 0}
+              ],
+              "counters": [
+                {"id": 42, "upload": 1000, "download": 5000}
+              ],
+              "ended": [
+                {"id": 42, "reason": "finished", "endedAt": 2000}
+              ],
+              "closed": [42]
+            }
+            """.trimIndent(),
+        ).jsonObject
+
+        // Both old and new subscriptions deliver the same short-lived connection during handoff overlap.
+        store.applyConnectionDelta(delta)
+        store.applyConnectionDelta(delta)
+
+        val stats = store.policyStatsSummary()
+        val hk = stats.exitPolicies.first { it.name == "HK-01" }
+        assertEquals(1L, hk.hits)
+        assertEquals(1000L, hk.uploadBytes)
+        assertEquals(5000L, hk.downloadBytes)
+        assertEquals(1, store.closedRecords().size)
+        val exported = store.exportClosedConnections(cursor = 0L, limit = 10)
+        assertEquals(1, exported.items.size)
+        assertEquals(5000L, exported.items.first().record.download)
+    }
+
+    @Test
+    fun staleCounterFromOldSubscriptionDuringOverlapDoesNotRegressTraffic() {
+        val store = ObservabilityStore(maxRequests = 50, maxDns = 50)
+        val opened = json.parseToJsonElement(
+            """{"opened":[{"id":7,"start":1000,"network":"tcp","sourceIp":"10.0.0.1","sourcePort":40007,"destinationPort":443,"host":"mono.test","inboundType":"tun","chains":["HK-01","PROXY"],"rule":"MATCH","upload":1000,"download":50000}]}""",
+        ).jsonObject
+        val staleCounter = json.parseToJsonElement(
+            """{"counters":[{"id":7,"upload":500,"download":40000}]}""",
+        ).jsonObject
+        store.applyConnectionDelta(opened)
+        store.applyConnectionDelta(staleCounter)
+
+        val active = store.getRequestById(7L)
+        assertNotNull(active)
+        assertEquals(1000L, active!!.upload)
+        assertEquals(50000L, active.download)
+    }
+
+    @Test
+    fun returningToForegroundAfterBackgroundQuietPeriodAvoidsFakeSpeedSpike() {
+        val store = ObservabilityStore(maxRequests = 50, maxDns = 50)
+        val began = System.currentTimeMillis() - 30_000L
+        val openDelta = json.parseToJsonElement(
+            """{"opened":[{"id":9,"start":$began,"network":"tcp","sourceIp":"10.0.0.1","sourcePort":40009,"destinationPort":443,"host":"bg.test","inboundType":"tun","chains":["HK-01","PROXY"],"rule":"MATCH","upload":0,"download":0}]}""",
+        ).jsonObject
+        store.applyConnectionDelta(openDelta)
+
+        // Foreground snapshot arrives with unchanged 0/0 counters, followed immediately by first counter tick
+        // reporting 30 MB transferred over the 30-second background interval.
+        val snap = json.parseToJsonElement(
+            """{"connections":[{"id":9,"start":$began,"network":"tcp","sourceIp":"10.0.0.1","sourcePort":40009,"destinationPort":443,"host":"bg.test","inboundType":"tun","chains":["HK-01","PROXY"],"rule":"MATCH","upload":0,"download":0}]}""",
+        )
+        store.applyConnectionSnapshot(snap)
+
+        val firstCounter = json.parseToJsonElement(
+            """{"counters":[{"id":9,"upload":0,"download":30000000}]}""",
+        ).jsonObject
+        store.applyConnectionDelta(firstCounter)
+
+        val hk = store.policyStatsSummary().exitPolicies.first { it.name == "HK-01" }
+        // Real average speed over 30s is ~1 MB/s, must NOT spike to 30 MB/s.
+        assertTrue("Expected amortized peakDownloadBps <= 3_000_000, got ${hk.peakDownloadBps}", hk.peakDownloadBps <= 3_000_000L)
+    }
+
+    @Test
+    fun rejectDropIndexedMergeMatchesLegacyReferenceAlgorithmAcrossRandomSequences() {
+        // Verbatim reference implementation of the legacy ArrayDeque reverse-scan + removeAt algorithm.
+        data class RefKey(val process: String, val network: String, val host: String, val port: Int, val exitNode: String)
+        fun refKey(rec: io.concordsurge.shared.model.RequestRecord): RefKey {
+            val appKey = rec.process?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                ?: rec.uid?.let { "uid:$it" }.orEmpty()
+            return RefKey(appKey, rec.network.trim().lowercase(), rec.displayHost.trim().lowercase(), rec.destinationPort, rec.exitNode.uppercase())
+        }
+        fun refAnchor(rec: io.concordsurge.shared.model.RequestRecord): Long =
+            rec.beganMs.takeIf { it > 0L } ?: rec.end?.endedAt?.takeIf { it > 0L } ?: 0L
+        fun refStart(rec: io.concordsurge.shared.model.RequestRecord): Long {
+            val a = refAnchor(rec); val s = rec.collapsedSinceMs
+            return when { s > 0L && a > 0L -> minOf(s, a); s > 0L -> s; else -> a }
+        }
+        fun refWithin(a: io.concordsurge.shared.model.RequestRecord, b: io.concordsurge.shared.model.RequestRecord): Boolean {
+            val sa = refStart(a); val sb = refStart(b)
+            val minS = when { sa > 0L && sb > 0L -> minOf(sa, sb); sa > 0L -> sa; sb > 0L -> sb; else -> return true }
+            val maxE = maxOf(refAnchor(a), refAnchor(b), sa, sb)
+            return maxE - minS <= ObservabilityStore.REJECT_DROP_FOLD_WINDOW_MS
+        }
+        fun refMerge(first: io.concordsurge.shared.model.RequestRecord, second: io.concordsurge.shared.model.RequestRecord): io.concordsurge.shared.model.RequestRecord {
+            val rep = if (second.id >= first.id) second else first
+            val other = if (rep === first) second else first
+            val sf = refStart(first); val ss = refStart(second)
+            val ms = when { sf > 0L && ss > 0L -> minOf(sf, ss); sf > 0L -> sf; else -> ss }
+            return rep.copy(
+                active = false,
+                end = rep.end ?: other.end,
+                upload = first.upload + second.upload,
+                download = first.download + second.download,
+                collapsedCount = first.collapsedCount.coerceAtLeast(1) + second.collapsedCount.coerceAtLeast(1),
+                collapsedSinceMs = ms,
+                synCount = if (first.synCount != null || second.synCount != null) (first.synCount ?: 0) + (second.synCount ?: 0) else null,
+            )
+        }
+
+        val maxReq = 40
+        val store = ObservabilityStore(maxRequests = maxReq, maxDns = 20)
+        store.setExportEnabled(true)
+        val refHistory = ArrayDeque<io.concordsurge.shared.model.RequestRecord>()
+        val rng = kotlin.random.Random(20270102)
+        val hosts = listOf("Ads.Example.COM", "ads.example.com", " sdk.track.test ", "other.drop.net", "normal.ok.io")
+        val procs = listOf("com.app.One", " COM.APP.ONE ", "com.app.two", null, "")
+        val nets = listOf("tcp", "TCP", "udp", "UDP")
+        val ports = listOf(80, 443)
+        var ts = 1_700_000_000_000L
+        var nextId = 1L
+
+        for (step in 0 until 1_500) {
+            if (step == 750) {
+                store.clearHistory()
+                refHistory.clear()
+                assertEquals(0, store.rejectDropIndexSize())
+            }
+            ts += when {
+                rng.nextInt(25) == 0 -> ObservabilityStore.REJECT_DROP_FOLD_WINDOW_MS + 5_000L
+                else -> rng.nextLong(500L, 15_000L)
+            }
+            val id = nextId++
+            val isDrop = rng.nextInt(10) < 7
+            val policy = if (isDrop) "REJECT-DROP" else if (rng.nextBoolean()) "DIRECT" else "HK-01"
+            val host = hosts[rng.nextInt(hosts.size)]
+            val proc = procs[rng.nextInt(procs.size)]
+            val uid = if (proc.isNullOrBlank()) rng.nextInt(1000, 1003) else 10100
+            val net = nets[rng.nextInt(nets.size)]
+            val port = ports[rng.nextInt(ports.size)]
+            val up = rng.nextLong(0L, 1000L)
+            val syn = if (isDrop && rng.nextBoolean()) rng.nextInt(1, 5) else null
+
+            val delta = json.parseToJsonElement(
+                buildString {
+                    append("""{"opened":[{"id":$id,"start":$ts,"network":"$net","sourceIp":"172.19.0.1","sourcePort":${30000 + (id % 20000)},"destinationPort":$port,"host":"$host","inboundType":"tun",""")
+                    if (proc != null) append(""""process":"$proc",""")
+                    append(""""uid":$uid,"chains":["$policy"],"rule":"DOMAIN","upload":$up,"download":0}],""")
+                    append(""""ended":[{"id":$id,"reason":"finished","endedAt":${ts + 100L}""")
+                    if (syn != null) append(""","synCount":$syn""")
+                    append("""}],"closed":[$id]}""")
+                },
+            ).jsonObject
+            store.applyConnectionDelta(delta)
+
+            // Apply exact legacy reference logic
+            val refRec = io.concordsurge.shared.model.RequestRecord(
+                id = id,
+                startMs = ts,
+                network = net,
+                sourceIp = "172.19.0.1",
+                sourcePort = (30000 + (id % 20000)).toInt(),
+                destinationPort = port,
+                host = host,
+                inboundType = "tun",
+                uid = uid,
+                process = proc,
+                chains = listOf(policy),
+                rule = "DOMAIN",
+                upload = up,
+                download = 0L,
+                active = false,
+                end = io.concordsurge.shared.model.ConnectionEndInfo("finished", ts + 100L),
+                synCount = syn,
+            )
+            if (!refRec.isRejectDrop) {
+                refHistory.addLast(refRec)
+            } else {
+                val k = refKey(refRec)
+                var mergedDone = false
+                for (i in refHistory.lastIndex downTo 0) {
+                    val ex = refHistory[i]
+                    if (!ex.isRejectDrop) continue
+                    if (refKey(ex) != k) continue
+                    if (refWithin(ex, refRec)) {
+                        val m = refMerge(ex, refRec)
+                        refHistory.removeAt(i)
+                        refHistory.addLast(m)
+                        mergedDone = true
+                    }
+                    break
+                }
+                if (!mergedDone) refHistory.addLast(refRec)
+            }
+            while (refHistory.size > maxReq) refHistory.removeFirst()
+
+            if (step % 50 == 49) {
+                val actualClosed = store.closedRecords()
+                assertEquals("Step $step size mismatch", refHistory.size, actualClosed.size)
+                assertEquals("Step $step ids mismatch", refHistory.map { it.id }, actualClosed.map { it.id })
+                assertEquals("Step $step collapsedCount mismatch", refHistory.map { it.collapsedCount }, actualClosed.map { it.collapsedCount })
+                assertEquals("Step $step collapsedSinceMs mismatch", refHistory.map { it.collapsedSinceMs }, actualClosed.map { it.collapsedSinceMs })
+                assertEquals("Step $step synCount mismatch", refHistory.map { it.synCount }, actualClosed.map { it.synCount })
+                assertEquals("Step $step upload mismatch", refHistory.map { it.upload }, actualClosed.map { it.upload })
+                val distinctDropKeys = actualClosed.filter { it.isRejectDrop }.map { refKey(it) }.toSet().size
+                assertEquals("Step $step index size leak", distinctDropKeys, store.rejectDropIndexSize())
+            }
+        }
+
+        // Export seq must remain strictly monotonic and unaffected by folding (1500 raw closed records).
+        val exp = store.exportClosedConnections(cursor = 0L, limit = 1000)
+        assertEquals(1_500L, exp.latestSeq)
+
+        // Evict all REJECT-DROP entries with normal records -> index must shrink cleanly to 0.
+        for (i in 0 until maxReq) {
+            val id = nextId++
+            store.applyConnectionDelta(
+                rejectDropOpenCloseDelta(id = id, startMs = ts + i * 1000L, host = "flush-$i.ok", policy = "DIRECT"),
+            )
+        }
+        assertEquals(0, store.rejectDropIndexSize())
+    }
+
+    @Test
+    fun concurrentPolicyStatsSnapshotConsistencyUnderHeavyWrites() {
+        val store = ObservabilityStore(maxRequests = 500, maxDns = 500)
+        val errors = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+        val stop = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        val writer = Thread {
+            runCatching {
+                for (i in 1L..600L) {
+                    val policy = when ((i % 3L).toInt()) {
+                        0 -> "REJECT"
+                        1 -> "DIRECT"
+                        else -> "HK-01"
+                    }
+                    val delta = json.parseToJsonElement(
+                        """
+                        {
+                          "opened":[{"id":$i,"start":${1_700_000_000_000L + i * 100L},"network":"tcp","sourceIp":"10.0.0.1","sourcePort":${20000 + (i % 30000)},"destinationPort":443,"host":"h${i % 40}.test","inboundType":"tun","uid":10100,"process":"com.app.${i % 10}","chains":["$policy","Group-A"],"rule":"MATCH","upload":100,"download":200}],
+                          "counters":[{"id":$i,"upload":150,"download":350}],
+                          "ended":[{"id":$i,"reason":"finished","endedAt":${1_700_000_000_500L + i * 100L}}],
+                          "closed":[$i]
+                        }
+                        """.trimIndent(),
+                    ).jsonObject
+                    store.applyConnectionDelta(delta)
+                    if (i % 50L == 0L) {
+                        store.compactIdlePolicyStats((1_700_000_000_000L + i * 100L) / 1000L + 120L)
+                    }
+                }
+            }.onFailure(errors::add).also { stop.set(true) }
+        }
+        val readers = List(3) { idx ->
+            Thread {
+                runCatching {
+                    while (!stop.get()) {
+                        val snap = store.policyStatsSnapshot(includeDetails = idx != 0)
+                        assertEquals(
+                            "Inconsistent top-level hit totals: $snap",
+                            snap.totalHits,
+                            snap.rejectHits + snap.directHits + snap.proxyHits,
+                        )
+                        assertEquals(
+                            "Exit bucket hit sum must match totalHits",
+                            snap.totalHits,
+                            snap.exitPolicies.sumOf { it.hits },
+                        )
+                        assertTrue(snap.exitPolicies.all { it.uploadBytes >= 0L && it.downloadBytes >= 0L })
+                    }
+                }.onFailure(errors::add)
+            }
+        }
+        writer.start()
+        readers.forEach { it.start() }
+        writer.join(15_000L)
+        readers.forEach { it.join(15_000L) }
+        assertTrue("Concurrent snapshot errors: $errors", errors.isEmpty())
+        val finalSnap = store.policyStatsSnapshot(includeDetails = true)
+        assertEquals(600L, finalSnap.totalHits)
+        assertEquals(200L, finalSnap.rejectHits)
+        assertEquals(200L, finalSnap.directHits)
+        assertEquals(200L, finalSnap.proxyHits)
+    }
 }
