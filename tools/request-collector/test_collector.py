@@ -576,5 +576,155 @@ class CollectorTestCase(unittest.TestCase):
             server.server_close()
 
 
+class TermuxStartScriptTestCase(unittest.TestCase):
+    """Tests termux-start.sh wake-lock release, signal forwarding, and exit code passthrough."""
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmpdir.name)
+        self.fake_bin = self.root / "bin"
+        self.fake_bin.mkdir()
+        self.events_file = self.root / "events.log"
+        self.ready_file = self.root / "python.ready"
+        self.token_file = self.root / "token"
+        self.token_file.write_text("dummy-token\n", encoding="utf-8")
+        os.chmod(self.token_file, 0o600)
+
+        self._write_executable(
+            self.fake_bin / "termux-wake-lock",
+            f'#!/bin/sh\necho lock >> "{self.events_file}"\n',
+        )
+        self._write_executable(
+            self.fake_bin / "termux-wake-unlock",
+            f'#!/bin/sh\necho unlock >> "{self.events_file}"\n',
+        )
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    @staticmethod
+    def _write_executable(path: Path, content: str) -> None:
+        path.write_text(content, encoding="utf-8")
+        os.chmod(path, 0o755)
+
+    def _base_env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        env["PATH"] = f"{self.fake_bin}:{env.get('PATH', '/usr/bin:/bin')}"
+        env["CONCORD_TOKEN_FILE"] = str(self.token_file)
+        env["CONCORD_DATA_DIR"] = str(self.root / "data")
+        env["CONCORD_CONFIG_DIR"] = str(self.root / "config")
+        env["CONCORD_BASE_URL"] = "http://127.0.0.1:19091"
+        env["CONCORD_TERMUX_WAKE_LOCK"] = "1"
+        return env
+
+    def _read_events(self) -> list[str]:
+        if not self.events_file.exists():
+            return []
+        return [
+            line.strip()
+            for line in self.events_file.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    def test_normal_exit_releases_wake_lock_and_passes_exit_code(self) -> None:
+        # 1. Normal exit with code 0.
+        self._write_executable(
+            self.fake_bin / "python3",
+            f'#!/bin/sh\necho py_start >> "{self.events_file}"\necho py_exit_0 >> "{self.events_file}"\nexit 0\n',
+        )
+        res_ok = subprocess.run(
+            ["bash", str(SCRIPT_DIR / "termux-start.sh")],
+            env=self._base_env(),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        self.assertEqual(self._read_events(), ["lock", "py_start", "py_exit_0", "unlock"])
+
+        # 2. Non-zero exit code is preserved and wake-lock is still released.
+        self.events_file.unlink()
+        self._write_executable(
+            self.fake_bin / "python3",
+            f'#!/bin/sh\necho py_fail_7 >> "{self.events_file}"\nexit 7\n',
+        )
+        res_err = subprocess.run(
+            ["bash", str(SCRIPT_DIR / "termux-start.sh")],
+            env=self._base_env(),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(res_err.returncode, 7, res_err.stderr)
+        self.assertEqual(self._read_events(), ["lock", "py_fail_7", "unlock"])
+
+    def _assert_signal_forwarded(self, sig: signal.Signals, sig_label: str, child_exit_code: int) -> None:
+        if self.events_file.exists():
+            self.events_file.unlink()
+        if self.ready_file.exists():
+            self.ready_file.unlink()
+
+        self._write_executable(
+            self.fake_bin / "python3",
+            (
+                f"#!{sys.executable}\n"
+                "import pathlib, signal, sys, time\n"
+                f"events = pathlib.Path({str(self.events_file)!r})\n"
+                f"ready = pathlib.Path({str(self.ready_file)!r})\n"
+                "stopped = False\n"
+                "def on_sig(signum, _frame):\n"
+                "    global stopped\n"
+                "    with events.open('a', encoding='utf-8') as f:\n"
+                f"        f.write('py_got_{sig_label}\\n')\n"
+                "    stopped = True\n"
+                f"signal.signal(signal.{sig.name}, on_sig)\n"
+                "with events.open('a', encoding='utf-8') as f:\n"
+                "    f.write('py_ready\\n')\n"
+                "ready.write_text('ok', encoding='utf-8')\n"
+                "deadline = time.monotonic() + 10.0\n"
+                "while not stopped and time.monotonic() < deadline:\n"
+                "    time.sleep(0.02)\n"
+                "if not stopped:\n"
+                "    sys.exit(99)\n"
+                "time.sleep(0.15)\n"
+                "with events.open('a', encoding='utf-8') as f:\n"
+                "    f.write('py_clean_exit\\n')\n"
+                f"sys.exit({child_exit_code})\n"
+            ),
+        )
+
+        proc = subprocess.Popen(
+            ["bash", str(SCRIPT_DIR / "termux-start.sh")],
+            env=self._base_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not self.ready_file.exists():
+                time.sleep(0.02)
+            self.assertTrue(self.ready_file.exists(), "fake python3 never became ready")
+
+            proc.send_signal(sig)
+            stdout, stderr = proc.communicate(timeout=5.0)
+            self.assertEqual(proc.returncode, child_exit_code, f"stdout={stdout} stderr={stderr}")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=3.0)
+
+        self.assertEqual(
+            self._read_events(),
+            ["lock", "py_ready", f"py_got_{sig_label}", "py_clean_exit", "unlock"],
+        )
+
+    def test_sigterm_and_sigint_forwarded_wait_for_clean_exit_and_release_wake_lock(self) -> None:
+        self._assert_signal_forwarded(signal.SIGTERM, "sigterm", 0)
+        self._assert_signal_forwarded(signal.SIGINT, "sigint", 0)
+
+
 if __name__ == "__main__":
     unittest.main()

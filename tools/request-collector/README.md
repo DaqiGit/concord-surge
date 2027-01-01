@@ -25,7 +25,7 @@ chmod 600 ~/.config/concord-collector/token
 
 ```bash
 python3 tools/request-collector/collector.py \
-  --base-url http://100.64.0.10:19091 \
+  --base-url http://<被采集端-Tailscale-IP>:<端口> \
   --token-file ~/.config/concord-collector/token \
   --db ./requests.db \
   --interval 30 \
@@ -53,6 +53,47 @@ CONCORD_BASE_URL="http://127.0.0.1:19091" \
 CONCORD_TOKEN_FILE="$HOME/.config/concord-collector/token" \
   ./tools/request-collector/termux-start.sh
 ```
+
+## 双机部署（经 App 内置 Tailscale）
+
+适用于采集程序运行在**采集机（手机 B）的 Termux**，而**被采集机（手机 A）运行 Concord Surge** 并通过内置 Tailscale 提供只读导出接口的场景。`/api/v1/connections/export` 与现有 `/api/v1/*` 接口共用同一个控制器监听端口、同一套 Bearer / `X-Key` Token 鉴权以及 `READ_ONLY` 只读权限，开启内置 Tailscale 端口放行后即可直接访问。
+
+### 1. 被采集端（运行 Concord Surge 的手机）
+
+1. **远程控制设置**（`更多 → 远程控制 (MCP / CLI)`）：
+   - 开启 **启用远程控制**，建议开启 **后台保活**；
+   - **访问权限** 保持 **只读** 即可（无需切换完全控制）；
+   - 开启 **请求增量导出**；
+   - **监听范围** 设为 **局域网与 Tailscale (`0.0.0.0`)**；
+   - 记下访问令牌（Token）与监听端口（默认 `19091`，下文以 `<端口>` 表示）。
+2. **内置 Tailscale 设置**（`首页 → Tailscale`）：
+   - 开启内置 Tailscale 并登录到与采集端相同的 Tailnet；
+   - 在 **入站端口转发** 中开启 **自动放行 MCP 控制器端口**，确认 `<端口>` 已出现在生效入站 TCP 端口列表中；
+   - 记下被采集端的 Tailscale IPv4/IPv6 地址（下文以 `<被采集端-Tailscale-IP>` 表示，IPv6 请用方括号包裹，如 `http://[<被采集端-Tailscale-IPv6>]:<端口>`）。
+
+### 2. 采集端（运行 Termux 的另一台手机）
+
+1. 让采集端手机加入同一个 Tailnet（可通过采集端上 Concord Surge 的内置 Tailscale，或系统 Tailscale 客户端）。
+2. **VPN 分应用代理必须包含 Termux（`com.termux`）**：
+   - 若采集端通过 Concord Surge 的 VPN 与内置 Tailscale 访问被采集端，请检查 `配置 → 分应用代理`：
+     - **全部应用**：默认已包含 Termux；
+     - **绕过所选**：确保 **不要** 勾选 Termux；
+     - **仅代理所选**：必须 **勾选** Termux。
+   - 若 Termux 被排除在 VPN 之外，其流量不会经过内置 Tailscale，将无法连通 `<被采集端-Tailscale-IP>`。
+3. 在采集端 Termux 中准备 `600` 权限的 token 文件并启动：
+
+```bash
+mkdir -p ~/.config/concord-collector
+chmod 700 ~/.config/concord-collector
+printf '%s\n' '<被采集端控制器 Token>' > ~/.config/concord-collector/token
+chmod 600 ~/.config/concord-collector/token
+
+CONCORD_BASE_URL="http://<被采集端-Tailscale-IP>:<端口>" \
+CONCORD_TOKEN_FILE="$HOME/.config/concord-collector/token" \
+  ./tools/request-collector/termux-start.sh
+```
+
+> 退出或收到 `SIGTERM` / `SIGINT` 时，`termux-start.sh` 会将信号转发给 `collector.py`、等待其干净提交并关闭数据库，随后自动调用 `termux-wake-unlock` 释放唤醒锁并透传退出码。
 
 可通过环境变量调整参数：
 
