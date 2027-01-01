@@ -15,7 +15,6 @@ private const val SPARSE_INITIAL_CAP = 4
 private const val SPARSE_COUNT_MASK = 0x03FF_FFFF
 private const val SPARSE_AGE_SHIFT = 26
 private const val COMPACT_INTERVAL_SEC = 60L
-private const val CLOCK_ROLLBACK_THRESHOLD_SEC = 300L
 private const val EMPTY_RING_SEC_OFFSET = Int.MIN_VALUE
 
 private const val MAX_SEEN_IDS = 8_192
@@ -55,6 +54,7 @@ internal class PolicyStatsTracker(
     private var dnsFailedHits: Long = 0L
     private val dnsRate = SlidingMinuteCounter()
     private var dnsPeakPerMinute: Int = 0
+    private var lastClockSec: Long = Long.MIN_VALUE
     private var lastCompactSec: Long = Long.MIN_VALUE
 
     // Dedup guard for snapshot resyncs and duplicate `opened` deltas: id -> beganMs.
@@ -71,9 +71,13 @@ internal class PolicyStatsTracker(
 
     fun recordOpened(rec: RequestRecord) {
         if (!markSeen(rec.id, rec.beganMs)) return
-        val nowMs = rec.beganMs.takeIf { it > 0L } ?: clockMs()
-        val nowSec = nowMs / 1000L
-        maybeCompactIdle(nowSec)
+        val clockNowMs = clockMs()
+        val clockSec = observeSystemClock(clockNowMs)
+        val rawEventMs = rec.beganMs.takeIf { it > 0L } ?: clockNowMs
+        // Clamp future timestamps to current system clock so skewed events cannot push windows forward.
+        val eventMs = minOf(rawEventMs, clockNowMs)
+        val eventSec = eventMs / 1000L
+        val inWindow = eventSec > clockSec - WINDOW_SECONDS
 
         val exitName = rec.exitNode.ifBlank { "UNKNOWN" }
         val category = classifyPolicy(exitName)
@@ -81,8 +85,10 @@ internal class PolicyStatsTracker(
         when (category) {
             PolicyCategory.REJECT -> {
                 rejectHits++
-                val recent = rejectRate.increment(nowSec)
-                if (recent > rejectPeakPerMinute) rejectPeakPerMinute = recent
+                if (inWindow) {
+                    val recent = rejectRate.increment(eventSec)
+                    if (recent > rejectPeakPerMinute) rejectPeakPerMinute = recent
+                }
             }
             PolicyCategory.DIRECT -> directHits++
             PolicyCategory.PROXY -> proxyHits++
@@ -92,7 +98,7 @@ internal class PolicyStatsTracker(
         val appKey = rec.process?.takeIf { it.isNotBlank() } ?: rec.uid?.let { "uid:$it" }
 
         val exitBucket = exitBuckets.getOrPut(exitName) { PolicyBucket(exitName, category, isGroup = false) }
-        exitBucket.recordHit(nowMs, nowSec, hostKey, appKey, rec.uid)
+        exitBucket.recordHit(eventMs, eventSec, inWindow, hostKey, appKey, rec.uid)
 
         // Concord chains are leaf-first: chains[0] is exit node, chains[1..] are policy groups.
         forEachDistinctGroup(rec.chains) { groupName ->
@@ -100,21 +106,21 @@ internal class PolicyStatsTracker(
             val bucket = groupBuckets.getOrPut(groupName) {
                 PolicyBucket(groupName, groupCategory, isGroup = true)
             }
-            bucket.recordHit(nowMs, nowSec, hostKey, appKey, rec.uid)
+            bucket.recordHit(eventMs, eventSec, inWindow, hostKey, appKey, rec.uid)
         }
 
         if (category == PolicyCategory.REJECT) {
             if (hostKey != null) {
                 val tb = rejectHostBuckets.getOrPut(hostKey) { TargetBucket(hostKey, uid = null, policy = exitName) }
                 tb.policy = exitName
-                tb.recordHit(nowMs, nowSec)
+                tb.recordHit(eventMs, eventSec, inWindow)
                 pruneTargetsIfNeeded(rejectHostBuckets, MAX_HOSTS_PER_POLICY)
             }
             if (appKey != null) {
                 val tb = rejectAppBuckets.getOrPut(appKey) { TargetBucket(appKey, uid = rec.uid, policy = exitName) }
                 tb.policy = exitName
                 if (tb.uid == null && rec.uid != null) tb.uid = rec.uid
-                tb.recordHit(nowMs, nowSec)
+                tb.recordHit(eventMs, eventSec, inWindow)
                 pruneTargetsIfNeeded(rejectAppBuckets, MAX_APPS_PER_POLICY)
             }
         }
@@ -132,8 +138,7 @@ internal class PolicyStatsTracker(
         if (up == 0L && down == 0L) return
 
         val nowMs = clockMs()
-        val rawSec = nowMs / 1000L
-        maybeCompactIdle(rawSec)
+        val rawSec = observeSystemClock(nowMs)
         val prevSec = if (prevSampleMs > 0L) prevSampleMs / 1000L else Long.MIN_VALUE
         // Avoid double-bucketing when a 1s periodic tick jitters slightly under 1000 ms within the same wall-clock second.
         val bucketSec = if (elapsedMs >= 500L && rawSec == prevSec) rawSec + 1L else rawSec
@@ -182,17 +187,22 @@ internal class PolicyStatsTracker(
     fun recordDns(rec: DnsRecord) {
         val domain = rec.domain.trim().trimEnd('.')
         if (domain.isEmpty()) return
-        val nowMs = rec.timeMs.takeIf { it > 0L } ?: clockMs()
-        val nowSec = nowMs / 1000L
-        maybeCompactIdle(nowSec)
+        val clockNowMs = clockMs()
+        val clockSec = observeSystemClock(clockNowMs)
+        val rawEventMs = rec.timeMs.takeIf { it > 0L } ?: clockNowMs
+        val eventMs = minOf(rawEventMs, clockNowMs)
+        val eventSec = eventMs / 1000L
+        val inWindow = eventSec > clockSec - WINDOW_SECONDS
 
         dnsTotalHits++
         if (rec.isFailed) dnsFailedHits++
-        val recent = dnsRate.increment(nowSec)
-        if (recent > dnsPeakPerMinute) dnsPeakPerMinute = recent
+        if (inWindow) {
+            val recent = dnsRate.increment(eventSec)
+            if (recent > dnsPeakPerMinute) dnsPeakPerMinute = recent
+        }
 
         val bucket = dnsDomainBuckets.getOrPut(domain) { DnsDomainBucket(domain) }
-        bucket.recordHit(nowMs, nowSec, failed = rec.isFailed, cached = rec.cached)
+        bucket.recordHit(eventMs, eventSec, inWindow, failed = rec.isFailed, cached = rec.cached)
         pruneDnsDomainsIfNeeded(dnsDomainBuckets, MAX_DNS_DOMAINS)
     }
 
@@ -212,14 +222,44 @@ internal class PolicyStatsTracker(
         compactDnsMap(dnsDomainBuckets, nowSec)
     }
 
+    /**
+     * Detects real system wall-clock rollbacks using ONLY [clockMs] (never event timestamps like
+     * `rec.beganMs`), resetting all sliding windows uniformly when the system clock moves back
+     * by >= 1 minute while preserving all cumulative metrics.
+     */
+    private fun observeSystemClock(clockNowMs: Long): Long {
+        val clockSec = clockNowMs / 1000L
+        val prevClock = lastClockSec
+        if (prevClock != Long.MIN_VALUE && clockSec < prevClock) {
+            if (prevClock - clockSec >= WINDOW_SECONDS) {
+                resetAllWindows(clockSec)
+            } else if (lastCompactSec != Long.MIN_VALUE && clockSec < lastCompactSec) {
+                lastCompactSec = clockSec
+            }
+        } else {
+            maybeCompactIdle(clockSec)
+        }
+        lastClockSec = clockSec
+        return clockSec
+    }
+
+    private fun resetAllWindows(nowSec: Long) {
+        lastCompactSec = nowSec
+        rejectRate.clear()
+        dnsRate.clear()
+        for (b in exitBuckets.values) b.clearWindow()
+        for (b in groupBuckets.values) b.clearWindow()
+        for (tb in rejectHostBuckets.values) tb.clearWindow()
+        for (tb in rejectAppBuckets.values) tb.clearWindow()
+        for (db in dnsDomainBuckets.values) db.clearWindow()
+    }
+
     private fun maybeCompactIdle(nowSec: Long) {
         if (lastCompactSec == Long.MIN_VALUE) {
             lastCompactSec = nowSec
             return
         }
-        if (nowSec - lastCompactSec >= COMPACT_INTERVAL_SEC ||
-            lastCompactSec - nowSec > CLOCK_ROLLBACK_THRESHOLD_SEC
-        ) {
+        if (nowSec - lastCompactSec >= COMPACT_INTERVAL_SEC) {
             compactIdle(nowSec)
         }
     }
@@ -256,6 +296,7 @@ internal class PolicyStatsTracker(
         dnsFailedHits = 0L
         dnsRate.clear()
         dnsPeakPerMinute = 0
+        lastClockSec = Long.MIN_VALUE
         lastCompactSec = Long.MIN_VALUE
         exitBuckets.clear()
         groupBuckets.clear()
@@ -534,21 +575,29 @@ internal class PolicyStatsTracker(
             if (rateSecDown > peakDownloadBps) peakDownloadBps = rateSecDown
         }
 
-        fun recordHit(nowMs: Long, nowSec: Long, hostKey: String?, appKey: String?, uid: Int?) {
+        fun clearWindow() {
+            rate.clear()
+            for (tb in hosts.values) tb.clearWindow()
+            for (tb in apps.values) tb.clearWindow()
+        }
+
+        fun recordHit(nowMs: Long, nowSec: Long, inWindow: Boolean, hostKey: String?, appKey: String?, uid: Int?) {
             hits++
             if (nowMs > lastHitMs) lastHitMs = nowMs
-            val recent = rate.increment(nowSec)
-            if (recent > peakPerMinute) peakPerMinute = recent
+            if (inWindow) {
+                val recent = rate.increment(nowSec)
+                if (recent > peakPerMinute) peakPerMinute = recent
+            }
 
             if (hostKey != null) {
                 val tb = hosts.getOrPut(hostKey) { TargetBucket(hostKey, uid = null, policy = name) }
-                tb.recordHit(nowMs, nowSec)
+                tb.recordHit(nowMs, nowSec, inWindow)
                 pruneTargetsIfNeeded(hosts, MAX_HOSTS_PER_POLICY)
             }
             if (appKey != null) {
                 val tb = apps.getOrPut(appKey) { TargetBucket(appKey, uid = uid, policy = name) }
                 if (tb.uid == null && uid != null) tb.uid = uid
-                tb.recordHit(nowMs, nowSec)
+                tb.recordHit(nowMs, nowSec, inWindow)
                 pruneTargetsIfNeeded(apps, MAX_APPS_PER_POLICY)
             }
         }
@@ -607,9 +656,16 @@ internal class PolicyStatsTracker(
         private var inlineCount: Int = 0
         private var rate: SlidingMinuteCounter? = null
 
-        fun recordHit(nowMs: Long, nowSec: Long) {
+        fun clearWindow() {
+            rate = null
+            inlineSec = Long.MIN_VALUE
+            inlineCount = 0
+        }
+
+        fun recordHit(nowMs: Long, nowSec: Long, inWindow: Boolean) {
             hits++
             if (nowMs > lastHitMs) lastHitMs = nowMs
+            if (!inWindow) return
             val counter = rate
             if (counter != null) {
                 counter.incrementOnly(nowSec)
@@ -622,7 +678,7 @@ internal class PolicyStatsTracker(
                 return
             }
             val curSec = inlineSec
-            if (curSec == Long.MIN_VALUE || nowSec >= curSec + WINDOW_SECONDS || curSec - nowSec > CLOCK_ROLLBACK_THRESHOLD_SEC) {
+            if (curSec == Long.MIN_VALUE || nowSec >= curSec + WINDOW_SECONDS) {
                 inlineSec = nowSec
                 inlineCount = 1
             } else if (nowSec == curSec) {
@@ -655,9 +711,7 @@ internal class PolicyStatsTracker(
                     inlineSec = Long.MIN_VALUE
                     inlineCount = 0
                 }
-            } else if (inlineSec != Long.MIN_VALUE &&
-                (nowSec >= inlineSec + WINDOW_SECONDS || inlineSec - nowSec > CLOCK_ROLLBACK_THRESHOLD_SEC)
-            ) {
+            } else if (inlineSec != Long.MIN_VALUE && nowSec >= inlineSec + WINDOW_SECONDS) {
                 inlineSec = Long.MIN_VALUE
                 inlineCount = 0
             }
@@ -708,11 +762,18 @@ internal class PolicyStatsTracker(
         private var inlineCount: Int = 0
         private var rate: SlidingMinuteCounter? = null
 
-        fun recordHit(nowMs: Long, nowSec: Long, failed: Boolean, cached: Boolean) {
+        fun clearWindow() {
+            rate = null
+            inlineSec = Long.MIN_VALUE
+            inlineCount = 0
+        }
+
+        fun recordHit(nowMs: Long, nowSec: Long, inWindow: Boolean, failed: Boolean, cached: Boolean) {
             hits++
             if (failed) failedHits++
             if (cached) cachedHits++
             if (nowMs > lastHitMs) lastHitMs = nowMs
+            if (!inWindow) return
             val counter = rate
             if (counter != null) {
                 counter.incrementOnly(nowSec)
@@ -724,7 +785,7 @@ internal class PolicyStatsTracker(
                 return
             }
             val curSec = inlineSec
-            if (curSec == Long.MIN_VALUE || nowSec >= curSec + WINDOW_SECONDS || curSec - nowSec > CLOCK_ROLLBACK_THRESHOLD_SEC) {
+            if (curSec == Long.MIN_VALUE || nowSec >= curSec + WINDOW_SECONDS) {
                 inlineSec = nowSec
                 inlineCount = 1
             } else if (nowSec == curSec) {
@@ -756,9 +817,7 @@ internal class PolicyStatsTracker(
                     inlineSec = Long.MIN_VALUE
                     inlineCount = 0
                 }
-            } else if (inlineSec != Long.MIN_VALUE &&
-                (nowSec >= inlineSec + WINDOW_SECONDS || inlineSec - nowSec > CLOCK_ROLLBACK_THRESHOLD_SEC)
-            ) {
+            } else if (inlineSec != Long.MIN_VALUE && nowSec >= inlineSec + WINDOW_SECONDS) {
                 inlineSec = Long.MIN_VALUE
                 inlineCount = 0
             }
@@ -836,9 +895,7 @@ internal class PolicyStatsTracker(
 
         fun compact(nowSec: Long) {
             val h = headSec
-            if (h != Long.MIN_VALUE &&
-                (nowSec >= h + WINDOW_SECONDS || h - nowSec > CLOCK_ROLLBACK_THRESHOLD_SEC)
-            ) {
+            if (h != Long.MIN_VALUE && nowSec >= h + WINDOW_SECONDS) {
                 clear()
             }
         }
@@ -863,8 +920,8 @@ internal class PolicyStatsTracker(
                 return
             }
 
-            // Large system clock rollback (> 5 min) or forward jump past full 60s window: re-anchor cleanly.
-            if (nowSec >= h + WINDOW_SECONDS || h - nowSec > CLOCK_ROLLBACK_THRESHOLD_SEC) {
+            // Forward jump past full 60s window: collapse back to 0-array single-second mode.
+            if (nowSec >= h + WINDOW_SECONDS) {
                 clear()
                 headSec = nowSec
                 headCount = 1
@@ -872,7 +929,8 @@ internal class PolicyStatsTracker(
                 return
             }
 
-            // Slightly late out-of-order event strictly older than the 60s window ending at h: ignore.
+            // Late event strictly older than the 60s window ending at h: ignore without touching slots.
+            // System clock rollbacks are detected externally from clockMs() via resetAllWindows().
             if (h - nowSec >= WINDOW_SECONDS) {
                 return
             }

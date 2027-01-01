@@ -493,21 +493,14 @@ class PolicyStatsTrackerTest {
         assertEquals("Late event outside window must not overwrite valid slot", 9, lateCounter.sum(128L))
         assertEquals("Slot for sec 128 must still have count 1", 1, lateCounter.sum(187L))
 
-        // F2c: large system clock rollback in single-second and sparse modes must re-anchor rather than ignoring new hits.
-        val singleRollback = PolicyStatsTracker.SlidingMinuteCounter()
-        singleRollback.increment(10_000L)
-        assertEquals(1, singleRollback.increment(5_000L))
-        assertEquals(1, singleRollback.sum(5_000L))
+        // Counter itself never guesses rollback on old timestamps (even 5000s old -> ignored without wiping window).
+        val oldIgnored = PolicyStatsTracker.SlidingMinuteCounter()
+        oldIgnored.increment(10_000L)
+        oldIgnored.increment(5_000L)
+        assertEquals(1, oldIgnored.sum(10_000L))
+        assertEquals(0, oldIgnored.sum(5_000L))
 
-        val sparseRollback = PolicyStatsTracker.SlidingMinuteCounter()
-        sparseRollback.increment(10_000L)
-        sparseRollback.increment(10_002L)
-        sparseRollback.increment(10_005L)
-        assertEquals(1, sparseRollback.increment(5_000L))
-        assertEquals(2, sparseRollback.increment(5_001L))
-        assertEquals(2, sparseRollback.sum(5_001L))
-
-        // F2c: maybeCompactIdle recovers after clock rollback (lastCompactSec does not block compaction).
+        // System clock rollback is detected solely from clockMs() in PolicyStatsTracker -> resets windows & frees arrays.
         var clockMs = 10_000_000L
         val tracker = PolicyStatsTracker { clockMs }
         for (i in 1..10) {
@@ -517,31 +510,33 @@ class PolicyStatsTrackerTest {
             clockMs += 1_000L
         }
         assertTrue(tracker.allocatedCounterArrayCountForTest() > 0)
-        // Roll clock back by 1 hour: next hit should trigger compaction and clear stale pre-rollback arrays.
+        // Roll system clock back by 1 hour: next hit resets stale windows and counts immediately.
         clockMs = 6_400_000L
         val afterRollback = record(100L, listOf("DIRECT"), host = "after-rb.test", startMs = clockMs)
         tracker.recordOpened(afterRollback)
         tracker.recordClosed(afterRollback)
         assertEquals(0, tracker.allocatedCounterArrayCountForTest())
+        assertEquals(1, tracker.snapshot(emptyList()).exitPolicies.first { it.name == "DIRECT" }.recentMinuteHits)
     }
 
     @Test
     fun slidingMinuteCounterMatchesNaiveOracleAcrossLongSequenceGapsOutOfOrderAndRollbacks() {
-        // Naive reference implementation with the exact same window/late/rollback contract.
+        // Naive reference matching G4 model: counter ignores events strictly older than [headSec - 59],
+        // and external system clock rollback invokes clear() on both SUT and oracle.
         class NaiveOracle {
             var headSec: Long = Long.MIN_VALUE
             val counts = HashMap<Long, Int>()
 
             fun increment(nowSec: Long): Int {
                 val h = headSec
-                if (h == Long.MIN_VALUE || nowSec >= h + 60L || h - nowSec > 300L) {
+                if (h == Long.MIN_VALUE || nowSec >= h + 60L) {
                     counts.clear()
                     headSec = nowSec
                     counts[nowSec] = 1
                     return 1
                 }
                 if (h - nowSec >= 60L) {
-                    return sum(nowSec)
+                    return sum(headSec)
                 }
                 counts[nowSec] = (counts[nowSec] ?: 0) + 1
                 if (nowSec > h) {
@@ -565,10 +560,14 @@ class PolicyStatsTrackerTest {
 
             fun compact(nowSec: Long) {
                 val h = headSec
-                if (h != Long.MIN_VALUE && (nowSec >= h + 60L || h - nowSec > 300L)) {
-                    counts.clear()
-                    headSec = Long.MIN_VALUE
+                if (h != Long.MIN_VALUE && nowSec >= h + 60L) {
+                    clear()
                 }
+            }
+
+            fun clear() {
+                counts.clear()
+                headSec = Long.MIN_VALUE
             }
         }
 
@@ -576,9 +575,9 @@ class PolicyStatsTrackerTest {
         val sut = PolicyStatsTracker.SlidingMinuteCounter()
         val oracle = NaiveOracle()
 
-        // Phase 1: > 130 minutes (> 7,800s) monotonic/out-of-order/gap progression (no rollbacks) so
-        // the counter is guaranteed to traverse > 125 minutes across single, sparse, and ring modes.
-        // Phase 2: additional 2,000 steps mixing gaps, out-of-order, late events, and large rollbacks.
+        // Phase 1: > 130 minutes (> 7,800s) monotonic/out-of-order/gap progression (no rollbacks).
+        // Phase 2: additional 2,000 steps mixing gaps, out-of-order, ancient events (ignored), and
+        // external system clock rollbacks (resetting counter via clear() just like PolicyStatsTracker).
         var curSec = 10_000L
         var maxSecReached = curSec
         var sawSingle = false
@@ -590,40 +589,37 @@ class PolicyStatsTrackerTest {
             val roll = rng.nextInt(100)
             val eventSec: Long = when {
                 roll < 10 -> {
-                    // Dense 1s progression to guarantee ring promotion and long ring retention.
                     curSec += 1L
                     curSec
                 }
                 roll < 58 -> {
-                    // Forward progression 0..6s (easily spans > 130 min over 3000 steps).
                     curSec += rng.nextInt(7).toLong()
                     curSec
                 }
                 roll < 72 -> {
-                    // In-window out-of-order (1..59s behind curSec).
                     curSec - (1 + rng.nextInt(59)).toLong()
                 }
                 roll < 84 -> {
-                    // Late event outside 60s window (60..240s behind curSec): must be ignored.
-                    curSec - (60 + rng.nextInt(181)).toLong()
+                    // Late or very old event (60..2000s behind curSec): must be ignored without wiping window.
+                    curSec - (60 + rng.nextInt(1941)).toLong()
                 }
                 roll < 93 || !allowRollback -> {
-                    // Idle gap (>= 60s forward) collapsing back to single-second mode.
                     curSec += (60 + rng.nextInt(120)).toLong()
                     curSec
                 }
                 else -> {
-                    // Large clock rollback (> 300s backwards: 400..3600s).
+                    // System clock rollback detected by clockMs(): clears windows before recording new clock time.
                     curSec -= (400 + rng.nextInt(3200)).toLong()
+                    sut.clear()
+                    oracle.clear()
                     curSec
                 }
             }
             if (curSec > maxSecReached) maxSecReached = curSec
 
-            // Periodically inject compact() on gaps or rollbacks.
             if (step % 73 == 0) {
-                sut.compact(eventSec)
-                oracle.compact(eventSec)
+                sut.compact(curSec)
+                oracle.compact(curSec)
             }
 
             val actualInc = sut.increment(eventSec)
@@ -632,7 +628,6 @@ class PolicyStatsTrackerTest {
                 assertEquals("Mismatch on head increment at step=$step eventSec=$eventSec", expectedHeadSum, actualInc)
             }
 
-            // Verify sum() and deferred captureForSnapshot().sum() across the active window [headSec..headSec+65].
             val head = oracle.headSec
             if (head != Long.MIN_VALUE) {
                 for (q in longArrayOf(head, head + 15L, head + 65L)) {
@@ -650,5 +645,57 @@ class PolicyStatsTrackerTest {
         assertTrue("Random test must exercise single-second mode", sawSingle)
         assertTrue("Random test must exercise sparse mode", sawSparse)
         assertTrue("Random test must exercise ring mode", sawRing)
+    }
+
+    @Test
+    fun unseenOldConnectionDoesNotTriggerClockRollbackAndRealRollbackResetsWindows() {
+        var nowMs = 10_000_000L // 10,000s
+        val tracker = PolicyStatsTracker { nowMs }
+
+        // Populate multiple policies and DNS within the last minute.
+        for (i in 1..5) {
+            val rej = record(i.toLong(), listOf("REJECT", "AdBlock"), host = "ads.test", startMs = nowMs)
+            tracker.recordOpened(rej)
+            tracker.recordClosed(rej)
+            val proxy = record(100L + i, listOf("HK-01", "Proxy"), host = "api.test", startMs = nowMs)
+            tracker.recordOpened(proxy)
+            tracker.recordClosed(proxy)
+            tracker.recordDns(DnsRecord(id = i.toLong(), domain = "dns.test", cached = false, rcode = "NOERROR", timeMs = nowMs))
+            nowMs += 1_000L
+        }
+        val before = tracker.snapshot(emptyList(), includeDetails = true)
+        assertEquals(5, before.rejectRecentMinute)
+        assertEquals(5, before.dnsRecentMinute)
+        assertEquals(5, before.exitPolicies.first { it.name == "HK-01" }.recentMinuteHits)
+
+        // System clock stays unchanged; an unseen long-lived connection that began 1,000 seconds ago arrives in snapshot!
+        val ancientConn = record(999L, listOf("DIRECT"), host = "ancient.test", startMs = nowMs - 1_000_000L)
+        tracker.recordOpened(ancientConn)
+
+        // All existing recent-minute stats across policies & DNS MUST remain intact, while cumulative hit increments!
+        val afterAncient = tracker.snapshot(listOf(ancientConn), includeDetails = true)
+        assertEquals(11L, afterAncient.totalHits)
+        assertEquals(1L, afterAncient.directHits)
+        assertEquals("Ancient connection must NOT wipe REJECT recent-minute rate", 5, afterAncient.rejectRecentMinute)
+        assertEquals("Ancient connection must NOT wipe DNS recent-minute rate", 5, afterAncient.dnsRecentMinute)
+        assertEquals("Ancient connection must NOT wipe HK-01 recent-minute rate", 5, afterAncient.exitPolicies.first { it.name == "HK-01" }.recentMinuteHits)
+        assertEquals("Ancient connection outside 60s window should have 0 recent hits", 0, afterAncient.exitPolicies.first { it.name == "DIRECT" }.recentMinuteHits)
+
+        // Future-timestamped event must be clamped to current clockMs() (never push windows into the future).
+        val futureConn = record(1000L, listOf("DIRECT"), host = "future.test", startMs = nowMs + 600_000L)
+        tracker.recordOpened(futureConn)
+        val afterFuture = tracker.snapshot(listOf(ancientConn, futureConn), includeDetails = true)
+        assertEquals("Clamped future event must appear in current minute", 1, afterFuture.exitPolicies.first { it.name == "DIRECT" }.recentMinuteHits)
+        nowMs += 65_000L
+        val afterWindowPassed = tracker.snapshot(emptyList(), includeDetails = true)
+        assertEquals("Clamped future event must expire after 65s, not stay pinned in future", 0, afterWindowPassed.exitPolicies.first { it.name == "DIRECT" }.recentMinuteHits)
+
+        // Real system clock rollback by 1 hour: new hits must immediately count in the rolled-back window!
+        nowMs -= 3_600_000L
+        val postRollback = record(1001L, listOf("REJECT"), host = "post-rb.test", startMs = nowMs)
+        tracker.recordOpened(postRollback)
+        val afterRollback = tracker.snapshot(listOf(postRollback), includeDetails = true)
+        assertEquals(1, afterRollback.rejectRecentMinute)
+        assertEquals(1, afterRollback.exitPolicies.first { it.name == "REJECT" }.recentMinuteHits)
     }
 }
