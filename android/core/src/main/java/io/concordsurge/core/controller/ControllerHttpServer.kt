@@ -16,6 +16,7 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.net.URLDecoder
 import java.security.MessageDigest
 import java.util.concurrent.RejectedExecutionException
@@ -29,12 +30,17 @@ private const val MAX_BODY_BYTES = 16 * 1024 * 1024
 private const val MAX_TOTAL_BODY_BYTES = 32L * 1024 * 1024
 private const val BODY_READ_CHUNK_BYTES = 8 * 1024
 private const val MAX_HEADER_LINE_BYTES = 16 * 1024
+private const val MAX_TOTAL_HEADER_BYTES = 64 * 1024
 private const val MAX_HEADERS = 128
 private const val MAX_CLIENTS = 32
 private const val SOCKET_TIMEOUT_MS = 30_000
+private const val HEADER_READ_TIMEOUT_MS = 10_000L
+private const val ERROR_DRAIN_MAX_BYTES = 64 * 1024
+private const val ERROR_DRAIN_TIMEOUT_MS = 500L
+private const val ERROR_DRAIN_BUFFER_BYTES = 4 * 1024
 private const val ACCEPT_BACKOFF_INITIAL_MS = 50L
-private const val ACCEPT_BACKOFF_MAX_MS = 1_000L
-private const val MAX_CONSECUTIVE_ACCEPT_ERRORS = 10
+private const val ACCEPT_BACKOFF_MAX_MS = 5_000L
+private const val ACCEPT_ERROR_LOG_INTERVAL_MS = 30_000L
 private const val JSON_TYPE = "application/json; charset=utf-8"
 private const val PARSE_ERROR = -32700
 private const val INTERNAL_ERROR = -32603
@@ -52,9 +58,11 @@ internal class ControllerHttpServer(
     private val accessMode: () -> ControllerAccessMode = { ControllerAccessMode.FULL_CONTROL },
     private val maxBodyBytes: Int = MAX_BODY_BYTES,
     private val maxTotalBodyBytes: Long = MAX_TOTAL_BODY_BYTES,
+    private val maxTotalHeaderBytes: Int = MAX_TOTAL_HEADER_BYTES,
+    private val headerReadTimeoutMs: Long = HEADER_READ_TIMEOUT_MS,
     private val acceptBackoffInitialMs: Long = ACCEPT_BACKOFF_INITIAL_MS,
     private val acceptBackoffMaxMs: Long = ACCEPT_BACKOFF_MAX_MS,
-    private val maxConsecutiveAcceptErrors: Int = MAX_CONSECUTIVE_ACCEPT_ERRORS,
+    private val acceptErrorLogIntervalMs: Long = ACCEPT_ERROR_LOG_INTERVAL_MS,
     private val serverSocketFactory: (String, Int) -> ServerSocket = { host, p ->
         ServerSocket(p, 50, InetAddress.getByName(host)).apply { reuseAddress = true }
     },
@@ -109,21 +117,36 @@ internal class ControllerHttpServer(
 
     private fun acceptLoop(server: ServerSocket) {
         var consecutiveErrors = 0
+        var suppressedLogs = 0
+        var lastLogNs = 0L
+        val logIntervalNs = TimeUnit.MILLISECONDS.toNanos(acceptErrorLogIntervalMs.coerceAtLeast(0L))
         try {
             while (running.get() && !server.isClosed) {
                 val client = try {
                     val accepted = server.accept()
-                    consecutiveErrors = 0
+                    if (consecutiveErrors > 0) {
+                        log("accept recovered after $consecutiveErrors errors")
+                        consecutiveErrors = 0
+                        suppressedLogs = 0
+                        lastLogNs = 0L
+                    }
                     accepted
                 } catch (e: IOException) {
-                    if (!running.get() || server.isClosed || !server.isBound) {
+                    if (!running.get() || isFatalAcceptError(server, e)) {
+                        if (running.get()) {
+                            log("accept stopped on invalid listening socket: ${e.message}")
+                        }
                         break
                     }
                     consecutiveErrors++
-                    log("accept failed (#$consecutiveErrors): ${e.message}")
-                    if (consecutiveErrors >= maxConsecutiveAcceptErrors) {
-                        log("accept failed $consecutiveErrors times consecutively; stopping listener")
-                        break
+                    val nowNs = System.nanoTime()
+                    if (consecutiveErrors == 1 || nowNs - lastLogNs >= logIntervalNs) {
+                        val suffix = if (suppressedLogs > 0) " (suppressed $suppressedLogs)" else ""
+                        log("accept failed (#$consecutiveErrors)$suffix: ${e.message}")
+                        lastLogNs = nowNs
+                        suppressedLogs = 0
+                    } else {
+                        suppressedLogs++
                     }
                     val shift = (consecutiveErrors - 1).coerceAtMost(10)
                     val delayMs = (acceptBackoffInitialMs shl shift).coerceAtMost(acceptBackoffMaxMs)
@@ -146,6 +169,12 @@ internal class ControllerHttpServer(
                 runCatching { server.close() }
             }
         }
+    }
+
+    private fun isFatalAcceptError(server: ServerSocket, error: IOException): Boolean {
+        if (server.isClosed || !server.isBound) return true
+        val msg = error.message?.lowercase().orEmpty()
+        return "socket closed" in msg || "bad file descriptor" in msg || "ebadf" in msg
     }
 
     private inner class BodyQuotaLease : AutoCloseable {
@@ -181,16 +210,23 @@ internal class ControllerHttpServer(
             conn.soTimeout = SOCKET_TIMEOUT_MS
             val input = BufferedInputStream(conn.getInputStream(), 8192)
             val output = conn.getOutputStream()
+            var bodyConsumed = false
+            var shouldDrainAfterError = false
             BodyQuotaLease().use { lease ->
                 try {
-                    val head = readRequestHead(input) ?: return
+                    val head = readRequestHead(conn, input) ?: return
+                    conn.soTimeout = SOCKET_TIMEOUT_MS
                     val response = if (head.path == "/api/v1/ping" && head.method == "GET") {
+                        shouldDrainAfterError =
+                            head.header("transfer-encoding") != null ||
+                            (head.header("content-length")?.toLongOrNull() ?: 0L) > 0L
                         pingResponse()
                     } else {
                         if (!isAuthorized(head.header("authorization"), head.header("x-key"), token())) {
                             throw ControllerException(401, "unauthorized", "Invalid or missing controller token")
                         }
                         val body = readRequestBody(input, head, lease)
+                        bodyConsumed = true
                         val request = HttpRequest(
                             method = head.method,
                             path = head.path,
@@ -210,6 +246,14 @@ internal class ControllerHttpServer(
                     writeResponse(output, response)
                 } catch (error: ControllerException) {
                     runCatching { writeResponse(output, rejected(error)) }
+                    if (!bodyConsumed) shouldDrainAfterError = true
+                } catch (_: SocketTimeoutException) {
+                    runCatching {
+                        writeResponse(
+                            output,
+                            rejected(ControllerException(408, "request_timeout", "Timed out reading HTTP request")),
+                        )
+                    }
                 } catch (_: EOFException) {
                     // Client disconnected before finishing request.
                 } catch (_: SocketException) {
@@ -218,6 +262,29 @@ internal class ControllerHttpServer(
                     log("connection error: ${error.message}")
                     runCatching { writeResponse(output, rejected(internalError(error))) }
                 }
+            }
+            if (shouldDrainAfterError) {
+                gracefulCloseAfterEarlyResponse(conn, input)
+            }
+        }
+    }
+
+    private fun gracefulCloseAfterEarlyResponse(conn: Socket, input: BufferedInputStream) {
+        runCatching { conn.shutdownOutput() }
+        val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(ERROR_DRAIN_TIMEOUT_MS)
+        val discard = ByteArray(ERROR_DRAIN_BUFFER_BYTES)
+        var drained = 0
+        while (drained < ERROR_DRAIN_MAX_BYTES) {
+            val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
+            if (remainingMs <= 0L) break
+            try {
+                conn.soTimeout = remainingMs.coerceIn(1L, ERROR_DRAIN_TIMEOUT_MS).toInt()
+                val toRead = minOf(discard.size, ERROR_DRAIN_MAX_BYTES - drained)
+                val n = input.read(discard, 0, toRead)
+                if (n < 0) break
+                drained += n
+            } catch (_: IOException) {
+                break
             }
         }
     }
@@ -259,8 +326,10 @@ internal class ControllerHttpServer(
         val extraHeaders: Map<String, String> = emptyMap(),
     )
 
-    private fun readRequestHead(input: BufferedInputStream): HttpRequestHead? {
-        val requestLine = readLineCrlf(input) ?: return null
+    private fun readRequestHead(conn: Socket, input: BufferedInputStream): HttpRequestHead? {
+        val headerDeadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(headerReadTimeoutMs.coerceAtLeast(1L))
+        val totalHeaderBytes = IntArray(1)
+        val requestLine = readLineCrlf(conn, input, headerDeadlineNs, totalHeaderBytes) ?: return null
         if (requestLine.isEmpty()) return null
         val parts = requestLine.split(' ')
         if (parts.size < 2) throw ControllerException(400, "bad_request", "Malformed HTTP request line")
@@ -274,7 +343,7 @@ internal class ControllerHttpServer(
         val headers = LinkedHashMap<String, String>()
         var count = 0
         while (true) {
-            val line = readLineCrlf(input) ?: break
+            val line = readLineCrlf(conn, input, headerDeadlineNs, totalHeaderBytes) ?: break
             if (line.isEmpty()) break
             if (++count > MAX_HEADERS) throw ControllerException(431, "headers_too_large", "Too many HTTP headers")
             val colon = line.indexOf(':')
@@ -355,11 +424,26 @@ internal class ControllerHttpServer(
         return String(combined, Charsets.UTF_8)
     }
 
-    private fun readLineCrlf(input: BufferedInputStream): String? {
+    private fun readLineCrlf(
+        conn: Socket,
+        input: BufferedInputStream,
+        deadlineNs: Long,
+        totalHeaderBytes: IntArray,
+    ): String? {
         val out = ByteArrayOutputStream(128)
         while (true) {
+            if (input.available() == 0) {
+                val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
+                if (remainingMs <= 0L) {
+                    throw SocketTimeoutException("Timed out reading HTTP request headers")
+                }
+                conn.soTimeout = remainingMs.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+            }
             val b = input.read()
             if (b == -1) return if (out.size() == 0) null else out.toString(Charsets.UTF_8.name())
+            if (++totalHeaderBytes[0] > maxTotalHeaderBytes) {
+                throw ControllerException(431, "headers_too_large", "HTTP headers exceed $maxTotalHeaderBytes bytes")
+            }
             if (b == '\n'.code) {
                 val bytes = out.toByteArray()
                 val len = if (bytes.isNotEmpty() && bytes.last() == '\r'.code.toByte()) bytes.size - 1 else bytes.size
@@ -503,6 +587,7 @@ internal class ControllerHttpServer(
         403 -> "Forbidden"
         404 -> "Not Found"
         405 -> "Method Not Allowed"
+        408 -> "Request Timeout"
         409 -> "Conflict"
         411 -> "Length Required"
         413 -> "Payload Too Large"

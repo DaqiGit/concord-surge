@@ -443,7 +443,6 @@ class ControllerHttpServerTest {
             log = {},
             acceptBackoffInitialMs = 40L,
             acceptBackoffMaxMs = 200L,
-            maxConsecutiveAcceptErrors = 5,
             serverSocketFactory = { host, p ->
                 object : ServerSocket(p, 50, InetAddress.getByName(host)) {
                     init {
@@ -483,7 +482,7 @@ class ControllerHttpServerTest {
 
     @Test
     fun acceptLoopMarksNotAliveWhenListeningSocketDies() {
-        // Case 1: Listening socket keeps failing even though isClosed stays false.
+        // Case 1: Listening socket becomes invalid (Bad file descriptor) even if isClosed wasn't flipped.
         val brokenServer = ControllerHttpServer(
             bindAddress = "127.0.0.1",
             port = 0,
@@ -491,11 +490,10 @@ class ControllerHttpServerTest {
             log = {},
             acceptBackoffInitialMs = 10L,
             acceptBackoffMaxMs = 20L,
-            maxConsecutiveAcceptErrors = 3,
             serverSocketFactory = { host, p ->
                 object : ServerSocket(p, 50, InetAddress.getByName(host)) {
                     override fun accept(): Socket {
-                        throw IOException("bad file descriptor")
+                        throw IOException("Bad file descriptor")
                     }
                 }
             },
@@ -550,7 +548,6 @@ class ControllerHttpServerTest {
             log = {},
             acceptBackoffInitialMs = 10_000L,
             acceptBackoffMaxMs = 10_000L,
-            maxConsecutiveAcceptErrors = 5,
             serverSocketFactory = { host, p ->
                 object : ServerSocket(p, 50, InetAddress.getByName(host)) {
                     override fun accept(): Socket {
@@ -576,6 +573,156 @@ class ControllerHttpServerTest {
             assertTrue("stop() + accept thread exit took too long: ${stopMs}ms", stopMs < 1_000L)
         } finally {
             slowBackoffServer.stop()
+        }
+    }
+
+    @Test
+    fun acceptLoopRecoversAfterMoreThanTenConsecutiveTransientFailuresAndRateLimitsLogs() {
+        val acceptAttempts = AtomicInteger(0)
+        val logs = CopyOnWriteArrayList<String>()
+        val flakyServer = ControllerHttpServer(
+            bindAddress = "127.0.0.1",
+            port = 0,
+            token = { token },
+            log = { logs.add(it) },
+            acceptBackoffInitialMs = 5L,
+            acceptBackoffMaxMs = 20L,
+            serverSocketFactory = { host, p ->
+                object : ServerSocket(p, 50, InetAddress.getByName(host)) {
+                    init {
+                        reuseAddress = true
+                    }
+
+                    override fun accept(): Socket {
+                        val n = acceptAttempts.incrementAndGet()
+                        if (n <= 12) {
+                            throw IOException("Too many open files (#$n)")
+                        }
+                        return super.accept()
+                    }
+                }
+            },
+            run = { _, _ -> jsonOf("ok" to true) },
+        )
+        flakyServer.start()
+        try {
+            assertTrue(
+                "Expected server to keep retrying past 12 transient accept errors (got ${acceptAttempts.get()})",
+                awaitCondition(3_000L) { acceptAttempts.get() >= 13 },
+            )
+            val ping = requestPort(flakyServer.listeningPort, "GET", "/api/v1/ping", headers = emptyMap(), timeoutMs = 2_000)
+            assertEquals(200, ping.status)
+            assertTrue("Server must remain alive after recovering from 12 transient errors", flakyServer.isAlive)
+            assertTrue(
+                "Expected rate-limited accept error logs (<= 4), got ${logs.size}: $logs",
+                logs.size <= 4,
+            )
+        } finally {
+            flakyServer.stop()
+        }
+    }
+
+    @Test
+    fun oversizedTotalHeadersReturn431BeforeAuth() {
+        // 8 headers * 10 KiB = 80 KiB total (> 64 KiB cap), each under 16 KiB line cap and < 128 headers.
+        val value10k = "a".repeat(10 * 1024)
+        val rawRequest = buildString {
+            append("GET /api/v1/status HTTP/1.1\r\n")
+            append("Host: 127.0.0.1\r\n")
+            for (i in 1..8) {
+                append("X-Pad-$i: ").append(value10k).append("\r\n")
+            }
+            append("\r\n")
+        }
+        Socket("127.0.0.1", server.listeningPort).use { sock ->
+            sock.soTimeout = 2_000
+            val out = sock.getOutputStream()
+            out.write(rawRequest.toByteArray(Charsets.US_ASCII))
+            out.flush()
+            val response = sock.getInputStream().bufferedReader(Charsets.UTF_8).readText()
+            assertTrue("Expected 431 response for oversized total headers, got: $response", response.startsWith("HTTP/1.1 431 "))
+        }
+    }
+
+    @Test
+    fun slowDripHeadersExceedingTotalDeadlineCloseConnectionPromptly() {
+        val fastDeadlineServer = ControllerHttpServer(
+            bindAddress = "127.0.0.1",
+            port = 0,
+            token = { token },
+            log = {},
+            headerReadTimeoutMs = 220L,
+            run = { _, _ -> jsonOf("ok" to true) },
+        )
+        fastDeadlineServer.start()
+        try {
+            val startNs = System.nanoTime()
+            Socket("127.0.0.1", fastDeadlineServer.listeningPort).use { sock ->
+                sock.tcpNoDelay = true
+                sock.soTimeout = 2_000
+                val out = sock.getOutputStream()
+                out.write("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: ".toByteArray(Charsets.US_ASCII))
+                out.flush()
+                // Drip 1 byte every 40ms so individual read gaps stay well below 220ms,
+                // while total header read time exceeds the 220ms overall deadline.
+                val dripThread = Thread {
+                    runCatching {
+                        repeat(20) {
+                            Thread.sleep(40L)
+                            out.write('a'.code)
+                            out.flush()
+                        }
+                    }
+                }.apply {
+                    isDaemon = true
+                    start()
+                }
+                val response = sock.getInputStream().bufferedReader(Charsets.UTF_8).readText()
+                val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs)
+                dripThread.interrupt()
+                assertTrue("Expected 408 response on slow-drip headers, got: $response", response.startsWith("HTTP/1.1 408 "))
+                assertTrue("Expected slow-drip header read to abort promptly (< 1000ms), took ${elapsedMs}ms", elapsedMs < 1_000L)
+            }
+        } finally {
+            fastDeadlineServer.stop()
+        }
+    }
+
+    @Test
+    fun early401DrainsDelayedBodySoClientReadsCompleteJsonWithoutReset() {
+        // Repeat several times to catch TCP RST races reliably when headers and body arrive in separate packets.
+        val bodyBytes = """{"jsonrpc":"2.0","id":1,"method":"tools/list","pad":"${"x".repeat(16 * 1024)}"}"""
+            .toByteArray(Charsets.UTF_8)
+        repeat(5) { attempt ->
+            Socket("127.0.0.1", server.listeningPort).use { sock ->
+                sock.tcpNoDelay = true
+                sock.soTimeout = 3_000
+                val out = sock.getOutputStream()
+                val headers = (
+                    "POST /mcp HTTP/1.1\r\n" +
+                        "Host: 127.0.0.1\r\n" +
+                        "Authorization: Bearer wrong-token\r\n" +
+                        "Content-Type: application/json\r\n" +
+                        "Content-Length: ${bodyBytes.size}\r\n" +
+                        "\r\n"
+                    ).toByteArray(Charsets.US_ASCII)
+                out.write(headers)
+                out.flush()
+                // Let the server process headers, emit 401, and enter graceful drain before body arrives.
+                Thread.sleep(40L)
+                out.write(bodyBytes)
+                out.flush()
+                val rawResponse = sock.getInputStream().bufferedReader(Charsets.UTF_8).readText()
+                assertTrue(
+                    "Attempt $attempt: expected HTTP 401 response, got: $rawResponse",
+                    rawResponse.startsWith("HTTP/1.1 401 "),
+                )
+                val bodyStart = rawResponse.indexOf("\r\n\r\n")
+                assertTrue("Attempt $attempt: missing HTTP header/body separator", bodyStart > 0)
+                val json = controllerJson.parseToJsonElement(rawResponse.substring(bodyStart + 4)).jsonObject
+                assertEquals(false, json.flag("ok"))
+                assertEquals("unauthorized", json.objectAt("error")?.text("code"))
+            }
         }
     }
 }
