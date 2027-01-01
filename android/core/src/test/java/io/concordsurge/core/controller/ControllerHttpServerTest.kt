@@ -728,43 +728,57 @@ class ControllerHttpServerTest {
 
     @Test
     fun chunkedBodyHandlesTinySegmentsAndUtf8AcrossChunkBoundariesAndReleasesQuota() {
-        // Place 4-byte emoji right across the 8192-byte chunk boundary and deliver in small 13-byte writes.
-        val prefix = "a".repeat(8170)
-        val multiByte = "香港🇭🇰测试🚀"
-        val suffix = "b".repeat(8300)
-        val expectedContent = prefix + multiByte + suffix
-        val bodyBytes = """{"section":"rules","content":"$expectedContent"}""".toByteArray(Charsets.UTF_8)
-        assertTrue("Body must span multiple 8 KiB chunks", bodyBytes.size > 16 * 1024)
+        val jsonPrefix = """{"section":"rules","content":""""
+        val prefixByteLen = jsonPrefix.toByteArray(Charsets.UTF_8).size
+        val fourByteEmoji = "🚀"
+        val emojiBytes = fourByteEmoji.toByteArray(Charsets.UTF_8)
+        assertEquals(4, emojiBytes.size)
 
-        Socket("127.0.0.1", server.listeningPort).use { sock ->
-            sock.tcpNoDelay = true
-            sock.soTimeout = 5_000
-            val out = sock.getOutputStream()
-            val headers = (
-                "POST /api/v1/profiles/section HTTP/1.1\r\n" +
-                    "Host: 127.0.0.1\r\n" +
-                    "Authorization: Bearer $token\r\n" +
-                    "Content-Type: application/json; charset=utf-8\r\n" +
-                    "Content-Length: ${bodyBytes.size}\r\n" +
-                    "\r\n"
-                ).toByteArray(Charsets.US_ASCII)
-            out.write(headers)
-            var offset = 0
-            while (offset < bodyBytes.size) {
-                val n = minOf(13, bodyBytes.size - offset)
-                out.write(bodyBytes, offset, n)
-                offset += n
+        // Test all 3 split offsets across the 8192-byte chunk boundary: 1, 2, and 3 bytes before 8192.
+        for (bytesBeforeBoundary in listOf(1, 2, 3)) {
+            val fillerLen = 8192 - prefixByteLen - bytesBeforeBoundary
+            val expectedContent = "a".repeat(fillerLen) + fourByteEmoji + "香港🇭🇰" + "b".repeat(8300)
+            val bodyBytes = """$jsonPrefix$expectedContent"}""".toByteArray(Charsets.UTF_8)
+            val boundaryStart = 8192 - bytesBeforeBoundary
+            assertTrue(
+                "4-byte emoji must genuinely straddle byte 8192 at offset -$bytesBeforeBoundary",
+                bodyBytes.copyOfRange(boundaryStart, boundaryStart + 4).contentEquals(emojiBytes),
+            )
+            assertTrue("Body must span multiple 8 KiB chunks", bodyBytes.size > 16 * 1024)
+
+            Socket("127.0.0.1", server.listeningPort).use { sock ->
+                sock.tcpNoDelay = true
+                sock.soTimeout = 5_000
+                val out = sock.getOutputStream()
+                val headers = (
+                    "POST /api/v1/profiles/section HTTP/1.1\r\n" +
+                        "Host: 127.0.0.1\r\n" +
+                        "Authorization: Bearer $token\r\n" +
+                        "Content-Type: application/json; charset=utf-8\r\n" +
+                        "Content-Length: ${bodyBytes.size}\r\n" +
+                        "\r\n"
+                    ).toByteArray(Charsets.US_ASCII)
+                out.write(headers)
+                var offset = 0
+                while (offset < bodyBytes.size) {
+                    val n = minOf(13, bodyBytes.size - offset)
+                    out.write(bodyBytes, offset, n)
+                    offset += n
+                }
+                out.flush()
+
+                val rawResponse = sock.getInputStream().bufferedReader(Charsets.UTF_8).readText()
+                assertTrue(
+                    "Offset -$bytesBeforeBoundary: expected 200 OK, got: ${rawResponse.take(200)}",
+                    rawResponse.startsWith("HTTP/1.1 200 "),
+                )
             }
-            out.flush()
-
-            val rawResponse = sock.getInputStream().bufferedReader(Charsets.UTF_8).readText()
-            assertTrue("Expected 200 OK, got: ${rawResponse.take(200)}", rawResponse.startsWith("HTTP/1.1 200 "))
+            assertEquals("Decoded content mismatch at split -$bytesBeforeBoundary", expectedContent, lastArgs?.text("content"))
+            assertTrue(
+                "Expected body quota to return to 0 after chunked read, was ${server.currentBodyBytes}",
+                awaitCondition { server.currentBodyBytes == 0L },
+            )
         }
-        assertEquals(expectedContent, lastArgs?.text("content"))
-        assertTrue(
-            "Expected body quota to return to 0 after chunked read, was ${server.currentBodyBytes}",
-            awaitCondition { server.currentBodyBytes == 0L },
-        )
     }
 
     @Test
