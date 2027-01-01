@@ -38,6 +38,7 @@ import io.concordsurge.shared.model.ProviderListResult
 import io.concordsurge.shared.model.ProxyGroupEditData
 import io.concordsurge.shared.model.ProxyMode
 import io.concordsurge.shared.model.ProxyOverview
+import io.concordsurge.shared.model.QuicBlockMode
 import io.concordsurge.shared.model.RejectDropMode
 import io.concordsurge.shared.model.RequestFilterMode
 import io.concordsurge.shared.model.RpcCallResult
@@ -531,6 +532,9 @@ class CoreIpcService : Service() {
 
         override fun setRejectDropMode(mode: String): String =
             operation { CoreRuntime.setRejectDropMode(RejectDropMode.fromWire(mode)) }
+
+        override fun setQuicBlockMode(mode: String): String =
+            operation { CoreRuntime.setQuicBlockMode(QuicBlockMode.fromWire(mode)) }
 
         override fun setThemeMode(mode: String): String =
             operation { CoreRuntime.setThemeMode(ThemeMode.valueOf(mode)) }

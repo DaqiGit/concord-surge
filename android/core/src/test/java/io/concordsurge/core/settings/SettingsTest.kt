@@ -5,6 +5,7 @@ import io.concordsurge.shared.model.Ipv6Mode
 import io.concordsurge.shared.model.MemoryBudget
 import io.concordsurge.shared.model.PerAppConfig
 import io.concordsurge.shared.model.PerAppMode
+import io.concordsurge.shared.model.QuicBlockMode
 import io.concordsurge.shared.model.RejectDropMode
 import io.concordsurge.shared.model.ThemeMode
 import io.concordsurge.shared.model.ThemePalette
@@ -127,5 +128,33 @@ class SettingsTest {
         assertEquals(RejectDropMode.PRE_CONNECT_DROP, RejectDropMode.fromWire("pre_connect_drop"))
         assertEquals(RejectDropMode.POST_HANDSHAKE_HOLD, RejectDropMode.fromWire("post_handshake_hold"))
         assertEquals(RejectDropMode.POST_HANDSHAKE_HOLD, RejectDropMode.fromWire("unknown"))
+    }
+
+    @Test
+    fun quicBlockModeDefaultsToProxyPersistsAndHandlesLegacyFiles() {
+        val file = File(folder.root, "quicblock/settings.json")
+        assertEquals(QuicBlockMode.PROXY, SettingsStore(file).get().quicBlockMode)
+
+        SettingsStore(file).update { it.copy(quicBlockMode = QuicBlockMode.ALL) }
+        assertEquals(QuicBlockMode.ALL, SettingsStore(file).get().quicBlockMode)
+
+        SettingsStore(file).update { it.copy(quicBlockMode = QuicBlockMode.OFF) }
+        assertEquals(QuicBlockMode.OFF, SettingsStore(file).get().quicBlockMode)
+
+        // Legacy settings.json without quicBlockMode must default to PROXY.
+        val legacy = File(folder.root, "quicblock-legacy/settings.json").apply {
+            parentFile?.mkdirs()
+            writeText("""{"memoryBudget":"BALANCED","maxRequests":500,"ipv6Mode":"FORCE_ON"}""")
+        }
+        val loaded = SettingsStore(legacy).get()
+        assertEquals(QuicBlockMode.PROXY, loaded.quicBlockMode)
+        assertEquals(Ipv6Mode.FORCE_ON, loaded.ipv6Mode)
+
+        assertEquals(QuicBlockMode.OFF, QuicBlockMode.fromWire("off"))
+        assertEquals(QuicBlockMode.PROXY, QuicBlockMode.fromWire("proxy"))
+        assertEquals(QuicBlockMode.ALL, QuicBlockMode.fromWire("all"))
+        assertEquals(QuicBlockMode.ALL, QuicBlockMode.fromWire(" ALL "))
+        assertEquals(QuicBlockMode.PROXY, QuicBlockMode.fromWire("unknown"))
+        assertEquals(QuicBlockMode.PROXY, QuicBlockMode.fromWire(null))
     }
 }

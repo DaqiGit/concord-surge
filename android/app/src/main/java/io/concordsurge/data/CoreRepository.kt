@@ -54,6 +54,7 @@ import io.concordsurge.shared.model.ProxyGroupDraft
 import io.concordsurge.shared.model.ProxyGroupEditData
 import io.concordsurge.shared.model.ProxyMode
 import io.concordsurge.shared.model.ProxyOverview
+import io.concordsurge.shared.model.QuicBlockMode
 import io.concordsurge.shared.model.RejectDropMode
 import io.concordsurge.shared.model.RequestFilterMode
 import io.concordsurge.shared.model.RequestPage
@@ -1189,6 +1190,10 @@ class CoreRepository(private val appContext: Context) {
 
     suspend fun setRejectDropMode(mode: RejectDropMode): OperationResult = withContext(Dispatchers.IO) {
         decodeOpResult(runCatching { service?.setRejectDropMode(mode.wireValue) }.getOrNull())
+    }
+
+    suspend fun setQuicBlockMode(mode: QuicBlockMode): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.setQuicBlockMode(mode.wireValue) }.getOrNull())
     }
 
     suspend fun setThemeMode(mode: ThemeMode): OperationResult = withContext(Dispatchers.IO) {

@@ -81,6 +81,7 @@ import io.concordsurge.shared.model.ProxyGroupDraft
 import io.concordsurge.shared.model.ProxyGroupEditData
 import io.concordsurge.shared.model.ProxyMode
 import io.concordsurge.shared.model.ProxyOverview
+import io.concordsurge.shared.model.QuicBlockMode
 import io.concordsurge.shared.model.RejectDropMode
 import io.concordsurge.shared.model.RpcCallResult
 import io.concordsurge.shared.model.RulesOverview
@@ -2007,6 +2008,35 @@ object CoreRuntime {
         )
     }
 
+    suspend fun setQuicBlockMode(mode: QuicBlockMode): OperationResult = lifecycleMutex.withLock {
+        val previous = settings().quicBlockMode
+        requireSettingsStore().update { it.copy(quicBlockMode = mode) }
+        if (previous != mode && configRunning) {
+            val client = runningRpcOrNull()
+            if (client != null) {
+                try {
+                    val patch = buildJsonObject {
+                        put(
+                            "options",
+                            buildJsonObject {
+                                mitmOptions().toJson().forEach { (key, value) -> put(key, value) }
+                                put("quicBlock", mode.wireValue)
+                            },
+                        )
+                    }
+                    client.call("config.patch", patch)
+                } catch (t: Throwable) {
+                    requireSettingsStore().update { it.copy(quicBlockMode = previous) }
+                    throw t
+                }
+            }
+        }
+        OperationResult(
+            ok = true,
+            message = "屏蔽 QUIC 已设为「${mode.label}」",
+        )
+    }
+
     fun setHistoryLimits(maxRequests: Int, maxDns: Int): OperationResult {
         val saved = requireSettingsStore().update { it.copy(maxRequests = maxRequests, maxDns = maxDns) }
         updateCounts(observability.setLimits(saved.maxRequests, saved.maxDns))
@@ -3009,6 +3039,7 @@ object CoreRuntime {
                         put("memoryLimit", YamlMemoryGuard.watchdogLimitBytes(settings.memoryBudget, baselineRssBytes))
                         put("memorySafetyMargin", YamlMemoryGuard.watchdogMarginBytes(settings.memoryBudget))
                         put("rejectDropPreConnect", settings.rejectDropMode == RejectDropMode.PRE_CONNECT_DROP)
+                        put("quicBlock", settings.quicBlockMode.wireValue)
                     })
                 })
             })

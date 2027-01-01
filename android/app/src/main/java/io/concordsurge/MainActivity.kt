@@ -804,6 +804,7 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                                         onOpenLogs = viewModel::openLogs,
                                         onSelectIpv6Mode = viewModel::setIpv6Mode,
                                         onSelectRejectDropMode = viewModel::setRejectDropMode,
+                                        onSelectQuicBlockMode = viewModel::setQuicBlockMode,
                                         onSetSmartUrlTest = viewModel::setSmartUrlTest,
                                         onOpenControllerSettings = viewModel::openControllerSettings,
                                         onOpenVpnSettings = ::openVpnSettings,
