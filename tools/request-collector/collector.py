@@ -596,14 +596,56 @@ class RequestCollector:
             dropped_count = int(data.get("droppedCount") or 0)
             oldest_seq = data.get("oldestSeq")
             latest_seq = int(data.get("latestSeq") or 0)
-            items = data.get("connections") or []
+            if "connections" not in data:
+                raise ValueError("接口响应缺少 connections 字段")
+            items = data["connections"]
             if not isinstance(items, list):
-                raise TransientFetchError("接口响应 connections 不是列表")
+                raise TypeError("接口响应 connections 必须为列表")
+            if next_cursor < 0:
+                raise ValueError(f"接口响应 nextCursor 非法: {next_cursor}")
 
             # Defensive check: if server changed instanceId without setting gap, record it anyway.
-            if prev_instance_id is not None and resp_instance_id != prev_instance_id and not gap:
+            instance_changed = prev_instance_id is not None and resp_instance_id != prev_instance_id
+            if instance_changed and not gap:
                 gap = True
                 gap_reason = gap_reason or "instance_changed"
+
+            # Validate pagination semantics against ObservabilityStore.exportClosedConnections:
+            # - Without a gap, an empty page must never advance the cursor.
+            if len(items) == 0 and not gap and next_cursor != cursor:
+                raise ValueError(
+                    f"无 gap 的空页不得推进游标: cursor={cursor} nextCursor={next_cursor}"
+                )
+            # - A non-empty page's last item seq must equal nextCursor.
+            if len(items) > 0:
+                last_item = items[-1]
+                if not isinstance(last_item, dict) or "seq" not in last_item:
+                    raise ValueError("接口响应非空页末条记录缺少 seq 字段")
+                raw_last_seq = last_item["seq"]
+                if isinstance(raw_last_seq, bool):
+                    raise TypeError("接口响应记录 seq 不能为布尔值")
+                last_seq = int(raw_last_seq)
+                if last_seq != next_cursor:
+                    raise ValueError(
+                        f"非空页末条 seq ({last_seq}) 与 nextCursor ({next_cursor}) 不一致"
+                    )
+
+            # Without gap or instance change, cursor must never regress, and hasMore=true requires
+            # strictly advancing cursor (otherwise stop this cycle and trigger backoff).
+            if not gap and not instance_changed:
+                if next_cursor < cursor:
+                    raise ValueError(
+                        f"无 gap 且实例未变更时游标回退: cursor={cursor} nextCursor={next_cursor}"
+                    )
+                if has_more and next_cursor <= cursor:
+                    LOG.warning(
+                        "服务端声明 hasMore=true 但游标未严格推进 (cursor=%d nextCursor=%d)，结束本轮并退避",
+                        cursor,
+                        next_cursor,
+                    )
+                    raise TransientFetchError(
+                        f"服务端声明 hasMore=true 但游标未严格推进 (cursor={cursor}, nextCursor={next_cursor})"
+                    )
 
             inserted = self.store.commit_page(
                 prev_instance_id=prev_instance_id,
@@ -636,7 +678,6 @@ class RequestCollector:
                 len(items) == 0
                 and next_cursor == cursor
                 and resp_instance_id == prev_instance_id
-                and not gap
             )
             prev_instance_id = resp_instance_id
             current_instance_id = resp_instance_id
@@ -645,8 +686,10 @@ class RequestCollector:
             if not has_more:
                 break
             if no_progress:
-                LOG.warning("服务端声明 hasMore=true 但游标无推进，停止本轮翻页")
-                break
+                LOG.warning("服务端声明 hasMore=true 但游标无推进，结束本轮并退避")
+                raise TransientFetchError(
+                    f"服务端声明 hasMore=true 但游标无推进 (cursor={cursor}, nextCursor={next_cursor})"
+                )
 
         self._maybe_prune()
         return PollResult(
