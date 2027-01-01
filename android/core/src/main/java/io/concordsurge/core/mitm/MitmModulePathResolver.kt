@@ -3,6 +3,7 @@ package io.concordsurge.core.mitm
 import io.concordsurge.core.config.YamlConfigEditor
 import io.concordsurge.shared.model.OperationResult
 import java.io.File
+import java.nio.file.Files
 
 /**
  * Resolves MITM module file paths strictly inside `<mitmDir>/modules/` using canonical paths
@@ -37,10 +38,22 @@ internal object MitmModulePathResolver {
             throw SecurityException("非法模块路径（禁止绝对路径或反斜杠）: $rawPath")
         }
 
-        val modulesRoot = File(mitmDir, "modules").apply { mkdirs() }.canonicalFile
+        val canonicalMitmDir = mitmDir.canonicalFile
+        val expectedModulesDir = File(canonicalMitmDir, "modules")
+        if (Files.isSymbolicLink(expectedModulesDir.toPath())) {
+            throw SecurityException("非法模块根目录（modules 不能为符号链接）")
+        }
+        if (!expectedModulesDir.exists()) {
+            expectedModulesDir.mkdirs()
+        }
+        val modulesRoot = expectedModulesDir.canonicalFile
+        val mitmPrefix = canonicalMitmDir.path + File.separator
+        if (modulesRoot != expectedModulesDir || !modulesRoot.path.startsWith(mitmPrefix)) {
+            throw SecurityException("非法模块根目录（越出 mitm 目录）")
+        }
         val rootPrefix = modulesRoot.path + File.separator
 
-        val canonicalModule = File(mitmDir, trimmed).canonicalFile
+        val canonicalModule = File(canonicalMitmDir, trimmed).canonicalFile
         if (!canonicalModule.path.startsWith(rootPrefix)) {
             throw SecurityException("非法模块路径（越出 modules 目录）: $rawPath")
         }

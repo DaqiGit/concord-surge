@@ -196,4 +196,26 @@ class MitmModulePathResolverTest {
         assertFalse(urlSidecar.exists())
         assertFalse(customSidecar.exists())
     }
+
+    @Test
+    fun rejectsSymlinkedModulesRootPointingOutsideMitmDir() = withTempMitmDir { mitmDir ->
+        val outsideDir = Files.createTempDirectory("concord-outside-modules-root").toFile()
+        val outsideVictim = File(outsideDir, "victim.sgmodule").apply { writeText("#!name=Outside\n") }
+        try {
+            val modulesSymlink = File(mitmDir, "modules")
+            Files.createSymbolicLink(modulesSymlink.toPath(), outsideDir.toPath())
+
+            try {
+                MitmModulePathResolver.resolveModuleFiles(mitmDir, "modules/victim.sgmodule")
+                fail("Expected SecurityException when mitm/modules itself symlinks outside mitmDir")
+            } catch (_: SecurityException) {
+                // expected
+            }
+            assertNull(MitmModulePathResolver.resolveModuleFilesOrNull(mitmDir, "modules/victim.sgmodule"))
+            assertTrue(outsideVictim.exists())
+            assertEquals("#!name=Outside\n", outsideVictim.readText())
+        } finally {
+            outsideDir.deleteRecursively()
+        }
+    }
 }
