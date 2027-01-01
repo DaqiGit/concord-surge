@@ -34,6 +34,7 @@ import io.concordsurge.core.logs.LogBuffer
 import io.concordsurge.core.mitm.MitmHostOptions
 import io.concordsurge.core.mitm.MitmModuleArguments
 import io.concordsurge.core.mitm.MitmModuleIconStore
+import io.concordsurge.core.mitm.MitmModulePathResolver
 import io.concordsurge.core.mitm.MitmTrustChecker
 import io.concordsurge.core.mitm.MitmTrustStateTracker
 import io.concordsurge.core.observability.ObservabilityStore
@@ -1159,19 +1160,25 @@ object CoreRuntime {
         val inlineTexts = metadata.mitmModuleInlineTexts
         val iconsDir = mitmIconsDir()
         val enriched = parsed.map { item ->
-            val file = if (item.path.isNotBlank()) File(mitmDir(), item.path) else null
-            val urlFile = if (file != null) File("${file.absolutePath}.url") else null
+            val resolvedFiles = if (item.path.isNotBlank()) {
+                MitmModulePathResolver.resolveModuleFilesOrNull(mitmDir(), item.path)
+            } else {
+                null
+            }
+            val file = resolvedFiles?.moduleFile
+            val urlFile = resolvedFiles?.urlSidecar
             val sourceUrl = if (urlFile != null && urlFile.isFile) urlFile.readText().trim() else ""
             val rawText = when {
                 file != null && file.isFile -> runCatching { file.readText() }.getOrNull()
-                else -> inlineTexts[item.name]
+                item.path.isBlank() -> inlineTexts[item.name]
+                else -> null
             }
             val meta = if (!rawText.isNullOrBlank()) {
                 MitmModuleHeaderParser.parse(rawText, sourceUrl)
             } else {
                 MitmModuleHeaderMeta()
             }
-            val customNameFile = if (file != null) File("${file.absolutePath}.customname") else null
+            val customNameFile = resolvedFiles?.customNameSidecar
             val hasCustomName = customNameFile != null && customNameFile.isFile
             val resolvedTitle = if (hasCustomName) item.name else meta.title.ifBlank { item.name }
             val (resolvedIconUrl, resolvedIconPath) = resolveModuleIconFields(iconsDir, meta.iconUrl)
@@ -1236,13 +1243,14 @@ object CoreRuntime {
             val replacedLegacyNames = if (cleanSourceUrl.isNotEmpty() && explicitCustomName.isEmpty()) {
                 existingModules.filter { mod ->
                     mod.name != resolvedName &&
-                        mod.path.startsWith("modules/") &&
+                        mod.path.isNotBlank() &&
                         run {
-                            val modFile = File(mitmDir(), mod.path)
-                            val modUrl = File("${modFile.absolutePath}.url")
+                            val resolved = MitmModulePathResolver.resolveModuleFilesOrNull(mitmDir(), mod.path)
+                                ?: return@run false
+                            val modUrl = resolved.urlSidecar
                                 .takeIf { it.isFile }
                                 ?.let { runCatching { it.readText().trim() }.getOrNull() }
-                            val isCustomNamed = File("${modFile.absolutePath}.customname").isFile
+                            val isCustomNamed = resolved.customNameSidecar.isFile
                             !isCustomNamed && modUrl == cleanSourceUrl
                         }
                 }
@@ -1254,18 +1262,20 @@ object CoreRuntime {
                 resolvedName = resolvedName,
                 existing = existingModules.filterNot { it.name in replacedNamesSet },
             )
-            val targetFile = File(mitmDir(), relPath)
-            targetFile.parentFile?.mkdirs()
-            targetFile.writeAtomically((cleanText + "\n").toByteArray(Charsets.UTF_8))
+            val initialResolved = MitmModulePathResolver.resolveModuleFiles(mitmDir(), relPath)
+            initialResolved.moduleFile.parentFile?.mkdirs()
+            // Re-verify canonical path after creating parent directories in case of symlink races.
+            val resolvedTarget = MitmModulePathResolver.resolveModuleFiles(mitmDir(), relPath)
+            resolvedTarget.moduleFile.writeAtomically((cleanText + "\n").toByteArray(Charsets.UTF_8))
 
-            val urlSidecar = File("${targetFile.absolutePath}.url")
+            val urlSidecar = resolvedTarget.urlSidecar
             if (cleanSourceUrl.isNotEmpty()) {
                 urlSidecar.writeAtomically(cleanSourceUrl.toByteArray(Charsets.UTF_8))
             } else if (urlSidecar.exists()) {
                 urlSidecar.delete()
             }
 
-            val customNameSidecar = File("${targetFile.absolutePath}.customname")
+            val customNameSidecar = resolvedTarget.customNameSidecar
             if (explicitCustomName.isNotEmpty() && explicitCustomName != meta.title) {
                 customNameSidecar.writeAtomically("1".toByteArray(Charsets.UTF_8))
             } else if (customNameSidecar.exists()) {
@@ -1300,11 +1310,13 @@ object CoreRuntime {
             }
 
             replacedLegacyNames.forEach { legacy ->
-                if (legacy.path != relPath && legacy.path.startsWith("modules/")) {
-                    val oldFile = File(mitmDir(), legacy.path)
-                    runCatching { oldFile.delete() }
-                    runCatching { File("${oldFile.absolutePath}.url").delete() }
-                    runCatching { File("${oldFile.absolutePath}.customname").delete() }
+                if (legacy.path != relPath && legacy.path.isNotBlank()) {
+                    val resolvedOld = MitmModulePathResolver.resolveModuleFilesOrNull(mitmDir(), legacy.path)
+                    if (resolvedOld != null) {
+                        runCatching { resolvedOld.moduleFile.delete() }
+                        runCatching { resolvedOld.urlSidecar.delete() }
+                        runCatching { resolvedOld.customNameSidecar.delete() }
+                    }
                 }
             }
 
@@ -1345,13 +1357,19 @@ object CoreRuntime {
             ?: return@withContext OperationResult(ok = false, message = "未找到模块「$name」")
         var latestTitle = item.displayTitle
         if (item.sourceUrl.isNotBlank()) {
+            // Validate module path BEFORE downloading or writing any file.
+            val preValidated = if (item.path.isNotBlank()) {
+                MitmModulePathResolver.resolveModuleFiles(mitmDir(), item.path)
+            } else {
+                null
+            }
             val download = downloadThroughActiveProxy(item.sourceUrl, "Surge/5", isModule = true)
             val cleanText = download.body.trim()
-            if (item.path.isNotBlank()) {
-                val targetFile = File(mitmDir(), item.path)
-                targetFile.parentFile?.mkdirs()
-                targetFile.writeAtomically((cleanText + "\n").toByteArray(Charsets.UTF_8))
-                val hasCustomName = File("${targetFile.absolutePath}.customname").isFile
+            if (preValidated != null) {
+                preValidated.moduleFile.parentFile?.mkdirs()
+                val verified = MitmModulePathResolver.resolveModuleFiles(mitmDir(), item.path)
+                verified.moduleFile.writeAtomically((cleanText + "\n").toByteArray(Charsets.UTF_8))
+                val hasCustomName = verified.customNameSidecar.isFile
                 val meta = MitmModuleHeaderParser.parse(cleanText, item.sourceUrl)
                 if (!hasCustomName && meta.title.isNotBlank()) latestTitle = meta.title
                 if (meta.iconUrl.isNotBlank()) {
@@ -1407,17 +1425,22 @@ object CoreRuntime {
         }.getOrNull()
         val label = existing?.displayTitle?.ifBlank { name } ?: name
 
+        val resolvedToDelete = if (existing != null && existing.path.isNotBlank()) {
+            MitmModulePathResolver.resolveModuleFiles(mitmDir(), existing.path)
+        } else {
+            null
+        }
+
         editActiveProfile(source = source) { yaml ->
             val current = YamlConfigEditor.parseMitmModules(yaml)
             val updated = current.filterNot { it.name == name }
             YamlConfigEditor.updateMitmModulesInYaml(yaml, updated)
         }
 
-        if (existing != null && existing.path.startsWith("modules/")) {
-            val file = File(mitmDir(), existing.path)
-            runCatching { file.delete() }
-            runCatching { File("${file.absolutePath}.url").delete() }
-            runCatching { File("${file.absolutePath}.customname").delete() }
+        if (resolvedToDelete != null) {
+            runCatching { resolvedToDelete.moduleFile.delete() }
+            runCatching { resolvedToDelete.urlSidecar.delete() }
+            runCatching { resolvedToDelete.customNameSidecar.delete() }
         }
 
         runCatching { pruneUnusedModuleIcons() }
@@ -1425,7 +1448,14 @@ object CoreRuntime {
     }
 
     suspend fun readMitmModuleArguments(name: String): MitmModuleArgumentsState = withContext(Dispatchers.IO) {
-        val loaded = loadModuleEntryAndText(name)
+        val loaded = try {
+            loadModuleEntryAndText(name)
+        } catch (err: SecurityException) {
+            return@withContext MitmModuleArgumentsState(
+                moduleName = name,
+                error = err.message ?: "非法模块路径",
+            )
+        }
             ?: return@withContext MitmModuleArgumentsState(
                 moduleName = name,
                 error = "未找到模块或模块内容不可读",
@@ -1488,7 +1518,7 @@ object CoreRuntime {
             .firstOrNull { it.name == name }
             ?: return null
         val rawText = if (item.path.isNotBlank()) {
-            val file = File(mitmDir(), item.path)
+            val file = MitmModulePathResolver.resolveModuleFiles(mitmDir(), item.path).moduleFile
             if (file.isFile) runCatching { file.readText() }.getOrNull() else null
         } else {
             runCatching { YamlConfigEditor.parseMitmModuleInlineTexts(yaml)[name] }.getOrNull()
@@ -1507,7 +1537,11 @@ object CoreRuntime {
         }.getOrNull()
 
     private fun chooseModuleRelPath(resolvedName: String, existing: List<MitmModuleItem>): String {
-        existing.firstOrNull { it.name == resolvedName && it.path.startsWith("modules/") }
+        existing.firstOrNull {
+            it.name == resolvedName &&
+                it.path.isNotBlank() &&
+                MitmModulePathResolver.resolveModuleFilesOrNull(mitmDir(), it.path) != null
+        }
             ?.path
             ?.takeIf { it.isNotBlank() }
             ?.let { return it }
@@ -1572,12 +1606,18 @@ object CoreRuntime {
             val modules = runCatching { YamlConfigEditor.parseMitmModules(yaml) }.getOrDefault(emptyList())
             val inlineTexts = runCatching { YamlConfigEditor.parseMitmModuleInlineTexts(yaml) }.getOrDefault(emptyMap())
             for (mod in modules) {
-                val file = if (mod.path.isNotBlank()) File(mitmDir(), mod.path) else null
-                val urlFile = if (file != null) File("${file.absolutePath}.url") else null
+                val resolved = if (mod.path.isNotBlank()) {
+                    MitmModulePathResolver.resolveModuleFilesOrNull(mitmDir(), mod.path)
+                } else {
+                    null
+                }
+                val file = resolved?.moduleFile
+                val urlFile = resolved?.urlSidecar
                 val sourceUrl = if (urlFile != null && urlFile.isFile) runCatching { urlFile.readText().trim() }.getOrDefault("") else ""
                 val rawText = when {
                     file != null && file.isFile -> runCatching { file.readText() }.getOrNull()
-                    else -> inlineTexts[mod.name]
+                    mod.path.isBlank() -> inlineTexts[mod.name]
+                    else -> null
                 }
                 if (!rawText.isNullOrBlank()) {
                     val icon = MitmModuleHeaderParser.parse(rawText, sourceUrl).iconUrl
