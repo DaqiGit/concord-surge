@@ -153,4 +153,32 @@ class RequestRecordTest {
             RequestFilterMode.decodeFilterSpec(encoded),
         )
     }
+
+    @Test
+    fun requestRecordJsonDefaultsCollapsedCountToOneWhenOmitted() {
+        val legacyJson = """
+            {
+              "id": 42,
+              "startMs": 1700000000000,
+              "network": "tcp",
+              "destinationPort": 443,
+              "host": "sdkconfig.ad.xiaomi.com",
+              "chains": ["REJECT-DROP"],
+              "active": false
+            }
+        """.trimIndent()
+        val decoded = SharedJson.codec.decodeFromString<RequestRecord>(legacyJson)
+        assertEquals(42L, decoded.id)
+        assertEquals(1, decoded.collapsedCount)
+        assertEquals(0L, decoded.collapsedSinceMs)
+        assertTrue(decoded.isRejectDrop)
+
+        val encoded = SharedJson.codec.encodeToString(
+            RequestRecord.serializer(),
+            decoded.copy(collapsedCount = 7, collapsedSinceMs = 1_699_999_800_000L),
+        )
+        val roundTripped = SharedJson.codec.decodeFromString<RequestRecord>(encoded)
+        assertEquals(7, roundTripped.collapsedCount)
+        assertEquals(1_699_999_800_000L, roundTripped.collapsedSinceMs)
+    }
 }

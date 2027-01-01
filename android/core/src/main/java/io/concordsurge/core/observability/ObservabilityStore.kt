@@ -41,6 +41,11 @@ class ObservabilityStore(
     // Closed historical requests ordered oldest -> newest, capped at maxRequests.
     private val closedHistory = ArrayDeque<RequestRecord>()
 
+    // Bounded alias index for closed REJECT-DROP entries merged into a newer representative id:
+    // oldId -> currentRepresentativeId, plus reverse mapping for O(k) cleanup on eviction/clear.
+    private val mergedIntoId = HashMap<Long, Long>()
+    private val mergedAliasesByTarget = HashMap<Long, ArrayDeque<Long>>()
+
     // DNS query entries ordered oldest -> newest, capped at maxDns.
     private val dnsHistory = ArrayDeque<DnsRecord>()
 
@@ -122,8 +127,8 @@ class ObservabilityStore(
             if (id in active) continue
             lastCounterSampleMs.remove(id)
             val closedRecord = record.copy(active = false, end = record.end ?: ConnectionEndInfo(endedAt = now))
-            closedHistory.addLast(closedRecord)
             policyStats.recordClosed(closedRecord)
+            appendClosedLocked(closedRecord)
         }
         evictClosedLocked()
         changedLocked(requestsChanged = true, statsChanged = true)
@@ -264,8 +269,8 @@ class ObservabilityStore(
                     endedAt = now,
                 )
                 val closedRecord = rec.copy(active = false, end = endInfo)
-                closedHistory.addLast(closedRecord)
                 policyStats.recordClosed(closedRecord)
+                appendClosedLocked(closedRecord)
                 mutated = true
                 anyClosed = true
             }
@@ -292,13 +297,55 @@ class ObservabilityStore(
     }
 
     fun getRequestById(id: Long): RequestRecord? = rwLock.read {
-        active[id]?.let { return it }
-        for (i in closedHistory.indices.reversed()) {
-            val rec = closedHistory[i]
-            if (rec.id == id) return rec
+        val resolvedId = resolveMergedIdLocked(id)
+        var target: RequestRecord? = active[resolvedId]
+        if (target == null) {
+            for (i in closedHistory.indices.reversed()) {
+                val rec = closedHistory[i]
+                if (rec.id == resolvedId) {
+                    target = rec
+                    break
+                }
+            }
         }
-        null
+        val found = target ?: return@read null
+        if (!found.isRejectDrop) return@read found
+
+        val key = rejectDropFoldKey(found)
+        val peers = ArrayList<RequestRecord>(4)
+        for (rec in active.values) {
+            if (rec.isRejectDrop && rejectDropFoldKey(rec) == key) {
+                peers.add(rec)
+            }
+        }
+        for (rec in closedHistory) {
+            if (rec.isRejectDrop && rejectDropFoldKey(rec) == key) {
+                peers.add(rec)
+            }
+        }
+        if (peers.size <= 1) return@read found
+        peers.sortByDescending { it.id }
+
+        var currentBucket: RequestRecord? = null
+        var currentContainsTarget = false
+        for (rec in peers) {
+            val cur = currentBucket
+            if (cur == null) {
+                currentBucket = rec
+                currentContainsTarget = (rec.id == resolvedId)
+            } else if (withinFoldWindow(cur, rec)) {
+                currentBucket = mergeRejectDropRecords(cur, rec)
+                if (rec.id == resolvedId) currentContainsTarget = true
+            } else {
+                if (currentContainsTarget) return@read cur
+                currentBucket = rec
+                currentContainsTarget = (rec.id == resolvedId)
+            }
+        }
+        if (currentContainsTarget) currentBucket else found
     }
+
+    internal fun mergedAliasCount(): Int = rwLock.read { mergedIntoId.size }
 
     fun getDnsByIds(ids: LongArray): List<DnsRecord> = rwLock.read {
         if (ids.isEmpty()) return emptyList()
@@ -357,15 +404,18 @@ class ObservabilityStore(
         }
         val filtered = ArrayList<RequestRecord>(estimatedCapacity)
         var effectiveActiveCount = 0
+        var hasRejectDrop = false
         for (rec in activeSnapshot) {
             if (rec.isEffectiveActive) effectiveActiveCount++
             if (matchesFilter(rec, filterMode, excludedModes) && (!hasNeedle || matchesRequest(rec, needle, asciiNeedle))) {
+                if (rec.isRejectDrop) hasRejectDrop = true
                 filtered.add(rec)
             }
         }
         if (closedSnapshot != null) {
             for (rec in closedSnapshot) {
                 if (matchesFilter(rec, filterMode, excludedModes) && (!hasNeedle || matchesRequest(rec, needle, asciiNeedle))) {
+                    if (rec.isRejectDrop) hasRejectDrop = true
                     filtered.add(rec)
                 }
             }
@@ -373,19 +423,20 @@ class ObservabilityStore(
         // Newest first by id, which Concord counts up. Neither a snapshot nor the order in which
         // connections end says anything about when they began, and a row should not jump on ending.
         filtered.sortByDescending { it.id }
+        val folded = if (hasRejectDrop) foldRejectDropDescending(filtered) else filtered
 
-        val safeOffset = offset.coerceAtLeast(0).coerceAtMost(filtered.size)
+        val safeOffset = offset.coerceAtLeast(0).coerceAtMost(folded.size)
         val safeLimit = limit.coerceIn(1, 500)
-        val end = (safeOffset + safeLimit).coerceAtMost(filtered.size)
-        val pageItems = if (safeOffset == 0 && end == filtered.size) {
-            filtered
+        val end = (safeOffset + safeLimit).coerceAtMost(folded.size)
+        val pageItems = if (safeOffset == 0 && end == folded.size) {
+            folded
         } else {
-            ArrayList(filtered.subList(safeOffset, end))
+            ArrayList(folded.subList(safeOffset, end))
         }
         return RequestPage(
             items = pageItems,
             activeCount = effectiveActiveCount,
-            totalCount = filtered.size,
+            totalCount = folded.size,
         )
     }
 
@@ -435,8 +486,168 @@ class ObservabilityStore(
 
     fun clearHistory(): Counts = rwLock.write {
         closedHistory.clear()
+        mergedIntoId.clear()
+        mergedAliasesByTarget.clear()
         dnsHistory.clear()
         changedLocked(requestsChanged = true, dnsChanged = true)
+    }
+
+    private data class RejectDropFoldKey(
+        val process: String,
+        val network: String,
+        val host: String,
+        val port: Int,
+        val exitNode: String,
+    )
+
+    private fun rejectDropFoldKey(rec: RequestRecord): RejectDropFoldKey {
+        val appKey = rec.process?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            ?: rec.uid?.let { "uid:$it" }.orEmpty()
+        return RejectDropFoldKey(
+            process = appKey,
+            network = rec.network.trim().lowercase(),
+            host = rec.displayHost.trim().lowercase(),
+            port = rec.destinationPort,
+            exitNode = rec.exitNode.uppercase(),
+        )
+    }
+
+    private fun foldAnchorMs(rec: RequestRecord): Long =
+        rec.beganMs.takeIf { it > 0L } ?: rec.end?.endedAt?.takeIf { it > 0L } ?: 0L
+
+    private fun bucketStartMs(rec: RequestRecord): Long {
+        val anchor = foldAnchorMs(rec)
+        val since = rec.collapsedSinceMs
+        return when {
+            since > 0L && anchor > 0L -> minOf(since, anchor)
+            since > 0L -> since
+            else -> anchor
+        }
+    }
+
+    private fun withinFoldWindow(a: RequestRecord, b: RequestRecord): Boolean {
+        val startA = bucketStartMs(a)
+        val startB = bucketStartMs(b)
+        val minStart = when {
+            startA > 0L && startB > 0L -> minOf(startA, startB)
+            startA > 0L -> startA
+            startB > 0L -> startB
+            else -> return true
+        }
+        val maxEnd = maxOf(foldAnchorMs(a), foldAnchorMs(b), startA, startB)
+        return maxEnd - minStart <= REJECT_DROP_FOLD_WINDOW_MS
+    }
+
+    private fun mergeRejectDropRecords(first: RequestRecord, second: RequestRecord): RequestRecord {
+        val anyActive = first.active || second.active
+        val representative = when {
+            first.active && !second.active -> first
+            second.active && !first.active -> second
+            second.id >= first.id -> second
+            else -> first
+        }
+        val other = if (representative === first) second else first
+        val startFirst = bucketStartMs(first)
+        val startSecond = bucketStartMs(second)
+        val mergedSinceMs = when {
+            startFirst > 0L && startSecond > 0L -> minOf(startFirst, startSecond)
+            startFirst > 0L -> startFirst
+            else -> startSecond
+        }
+        return representative.copy(
+            active = anyActive,
+            end = if (anyActive) null else representative.end ?: other.end,
+            upload = first.upload + second.upload,
+            download = first.download + second.download,
+            collapsedCount = first.collapsedCount.coerceAtLeast(1) + second.collapsedCount.coerceAtLeast(1),
+            collapsedSinceMs = mergedSinceMs,
+        )
+    }
+
+    private fun resolveMergedIdLocked(id: Long): Long {
+        var cur = id
+        var hops = 0
+        while (hops < MAX_ALIAS_RESOLVE_HOPS) {
+            val next = mergedIntoId[cur] ?: break
+            if (next == cur) break
+            cur = next
+            hops++
+        }
+        return cur
+    }
+
+    private fun recordMergedAliasLocked(fromId: Long, toId: Long) {
+        if (fromId == toId) return
+        val targetAliases = mergedAliasesByTarget.getOrPut(toId) { ArrayDeque() }
+        val transferred = mergedAliasesByTarget.remove(fromId)
+        if (transferred != null) {
+            for (oldId in transferred) {
+                if (oldId != toId) {
+                    mergedIntoId[oldId] = toId
+                    targetAliases.addLast(oldId)
+                }
+            }
+        }
+        mergedIntoId[fromId] = toId
+        targetAliases.addLast(fromId)
+        while (targetAliases.size > MAX_ALIASES_PER_BUCKET) {
+            val dropped = targetAliases.removeFirst()
+            mergedIntoId.remove(dropped)
+        }
+    }
+
+    private fun clearMergedAliasesForLocked(representativeId: Long) {
+        val aliases = mergedAliasesByTarget.remove(representativeId) ?: return
+        for (oldId in aliases) {
+            mergedIntoId.remove(oldId)
+        }
+    }
+
+    private fun appendClosedLocked(closedRecord: RequestRecord) {
+        if (!closedRecord.isRejectDrop) {
+            closedHistory.addLast(closedRecord)
+            return
+        }
+        val key = rejectDropFoldKey(closedRecord)
+        for (i in closedHistory.lastIndex downTo 0) {
+            val existing = closedHistory[i]
+            if (!existing.isRejectDrop) continue
+            if (rejectDropFoldKey(existing) != key) continue
+            if (withinFoldWindow(existing, closedRecord)) {
+                val merged = mergeRejectDropRecords(existing, closedRecord)
+                val loserId = if (merged.id == existing.id) closedRecord.id else existing.id
+                closedHistory.removeAt(i)
+                closedHistory.addLast(merged)
+                recordMergedAliasLocked(fromId = loserId, toId = merged.id)
+                return
+            }
+            break
+        }
+        closedHistory.addLast(closedRecord)
+    }
+
+    private fun foldRejectDropDescending(sortedDesc: List<RequestRecord>): ArrayList<RequestRecord> {
+        val result = ArrayList<RequestRecord>(sortedDesc.size)
+        var latestBucketByKey: HashMap<RejectDropFoldKey, Int>? = null
+        for (rec in sortedDesc) {
+            if (!rec.isRejectDrop) {
+                result.add(rec)
+                continue
+            }
+            val map = latestBucketByKey ?: HashMap<RejectDropFoldKey, Int>().also { latestBucketByKey = it }
+            val key = rejectDropFoldKey(rec)
+            val existingIdx = map[key]
+            if (existingIdx != null) {
+                val existing = result[existingIdx]
+                if (withinFoldWindow(existing, rec)) {
+                    result[existingIdx] = mergeRejectDropRecords(existing, rec)
+                    continue
+                }
+            }
+            map[key] = result.size
+            result.add(rec)
+        }
+        return result
     }
 
     private fun evictDnsLocked() {
@@ -444,9 +655,21 @@ class ObservabilityStore(
     }
 
     private fun evictClosedLocked() {
-        val allowedClosed = (maxRequests - active.size).coerceAtLeast(0)
+        var nonDroppingActive = 0
+        var activeDroppingKeys: HashSet<RejectDropFoldKey>? = null
+        for (rec in active.values) {
+            if (rec.isDropping) {
+                val keys = activeDroppingKeys ?: HashSet<RejectDropFoldKey>().also { activeDroppingKeys = it }
+                keys.add(rejectDropFoldKey(rec))
+            } else {
+                nonDroppingActive++
+            }
+        }
+        val effectiveActiveSlots = nonDroppingActive + (activeDroppingKeys?.size ?: 0)
+        val allowedClosed = (maxRequests - effectiveActiveSlots).coerceAtLeast(0)
         while (closedHistory.size > allowedClosed) {
-            closedHistory.removeFirst()
+            val evicted = closedHistory.removeFirst()
+            clearMergedAliasesForLocked(evicted.id)
         }
     }
 
@@ -565,6 +788,9 @@ class ObservabilityStore(
     }
 
     companion object {
+        const val REJECT_DROP_FOLD_WINDOW_MS: Long = 300_000L
+        private const val MAX_ALIAS_RESOLVE_HOPS: Int = 16
+        private const val MAX_ALIASES_PER_BUCKET: Int = 512
 
         fun parseConnectionInfo(obj: JsonObject, isActive: Boolean): RequestRecord? {
             val id = obj.long("id") ?: return null

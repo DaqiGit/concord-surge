@@ -262,7 +262,8 @@ internal val controllerTools = listOf(
         "/api/v1/connections",
         READ_ONLY,
         "List active and recently closed connections with their app, matched rule, outbound chain, " +
-            "traffic, and failure. Filters combine; use them because a busy device has many connections.",
+            "traffic, and failure. Closed REJECT-DROP entries are folded per 5-minute window and include " +
+            "collapsedCount (and collapsedSince) when > 1. Filters combine; use them because a busy device has many connections.",
         ControllerApi::connections,
         Param("state", "string", "Which connections to list.", options = listOf("active", "closed", "all")),
         Param("keyword", "string", "Text to find in the connection, such as a host or IP."),
