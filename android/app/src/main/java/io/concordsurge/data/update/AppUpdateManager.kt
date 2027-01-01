@@ -387,49 +387,111 @@ class AppUpdateManager(
         accept: String,
         bearerToken: String?,
         proxy: Proxy?,
-    ): HttpURLConnection {
-        var currentUrl = initialUrl
-        val initialHost = runCatching { URL(initialUrl).host }.getOrNull()
-        for (hop in 0..MAX_REDIRECTS) {
-            val parsedUrl = URL(currentUrl)
-            val rawConn = if (proxy != null && !isLoopbackHost(parsedUrl.host)) {
-                parsedUrl.openConnection(proxy)
-            } else {
-                parsedUrl.openConnection()
-            }
-            val conn = (rawConn as HttpURLConnection).apply {
-                instanceFollowRedirects = false
-                requestMethod = "GET"
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                setRequestProperty("User-Agent", userAgent)
-                setRequestProperty("Accept", accept)
-                if (bearerToken != null && parsedUrl.host.equals(initialHost, ignoreCase = true)) {
-                    setRequestProperty("Authorization", "Bearer $bearerToken")
-                }
-            }
-            val code = conn.responseCode
-            if (code in 301..303 || code == 307 || code == 308) {
-                val location = conn.getHeaderField("Location")
-                conn.disconnect()
-                if (location.isNullOrBlank()) throw HttpStatusException(code, "重定向响应缺少 Location")
-                currentUrl = UpdateParsers.resolveUrl(currentUrl, location)
-                continue
-            }
-            if (code !in 200..299) {
-                val detail = runCatching { conn.errorStream?.bufferedReader()?.readText()?.take(200) }.getOrNull()
-                conn.disconnect()
-                throw HttpStatusException(code, detail ?: "HTTP $code")
-            }
-            return conn
-        }
-        throw IOException("重定向次数过多")
-    }
-
-    private fun isLoopbackHost(host: String?): Boolean {
-        val h = host?.trim()?.lowercase()?.removePrefix("[")?.removeSuffix("]") ?: return false
-        return h == "localhost" || h == "::1" || h == "0:0:0:0:0:0:0:1" || h == "127.0.0.1" || h.startsWith("127.")
-    }
+    ): HttpURLConnection = openFollowingRedirectsInternal(
+        initialUrl = initialUrl,
+        accept = accept,
+        bearerToken = bearerToken,
+        proxy = proxy,
+        userAgent = userAgent,
+    )
 
     class HttpStatusException(val code: Int, detail: String) : IOException("请求失败 (HTTP $code): $detail")
+
+    companion object {
+        internal fun effectivePort(url: URL): Int = when {
+            url.port > 0 -> url.port
+            url.protocol.equals("https", ignoreCase = true) -> 443
+            url.protocol.equals("http", ignoreCase = true) -> 80
+            else -> -1
+        }
+
+        /**
+         * Returns true only when [targetUrl] has the exact same scheme, host, and effective port
+         * as [initialUrl], preventing Bearer token leakage across cross-host, cross-port, or
+         * `https -> http` scheme-downgrade redirects.
+         */
+        internal fun shouldAttachBearerToken(initialUrl: URL, targetUrl: URL): Boolean {
+            if (!initialUrl.protocol.equals(targetUrl.protocol, ignoreCase = true)) return false
+            if (!initialUrl.host.equals(targetUrl.host, ignoreCase = true)) return false
+            return effectivePort(initialUrl) == effectivePort(targetUrl)
+        }
+
+        /**
+         * Validates a redirect hop from [fromUrl] to [toUrl]:
+         * - Only `http` and `https` schemes are allowed.
+         * - Any `https -> http` downgrade (same-host or cross-host) is rejected.
+         */
+        internal fun validateRedirectHop(fromUrl: URL, toUrl: URL) {
+            val fromScheme = fromUrl.protocol.lowercase()
+            val toScheme = toUrl.protocol.lowercase()
+            if (toScheme != "http" && toScheme != "https") {
+                throw IOException("不支持的重定向协议: $toScheme")
+            }
+            if (fromScheme == "https" && toScheme == "http") {
+                throw IOException("拒绝从 HTTPS 降级重定向到非加密 HTTP: ${toUrl.host}")
+            }
+        }
+
+        internal fun openFollowingRedirectsInternal(
+            initialUrl: String,
+            accept: String,
+            bearerToken: String?,
+            proxy: Proxy?,
+            userAgent: String,
+        ): HttpURLConnection {
+            var currentUrl = initialUrl
+            val parsedInitial = URL(initialUrl)
+            val initialScheme = parsedInitial.protocol.lowercase()
+            if (initialScheme != "http" && initialScheme != "https") {
+                throw IOException("不支持的协议: $initialScheme")
+            }
+            var previousUrl = parsedInitial
+            for (hop in 0..MAX_REDIRECTS) {
+                val parsedUrl = URL(currentUrl)
+                if (hop > 0) {
+                    validateRedirectHop(previousUrl, parsedUrl)
+                }
+                val rawConn = if (proxy != null && !isLoopbackHostStatic(parsedUrl.host)) {
+                    parsedUrl.openConnection(proxy)
+                } else {
+                    parsedUrl.openConnection()
+                }
+                val conn = (rawConn as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    requestMethod = "GET"
+                    connectTimeout = CONNECT_TIMEOUT_MS
+                    readTimeout = READ_TIMEOUT_MS
+                    setRequestProperty("User-Agent", userAgent)
+                    setRequestProperty("Accept", accept)
+                    if (bearerToken != null && shouldAttachBearerToken(parsedInitial, parsedUrl)) {
+                        setRequestProperty("Authorization", "Bearer $bearerToken")
+                    }
+                }
+                val code = conn.responseCode
+                if (code in 301..303 || code == 307 || code == 308) {
+                    val location = conn.getHeaderField("Location")
+                    conn.disconnect()
+                    if (location.isNullOrBlank()) throw HttpStatusException(code, "重定向响应缺少 Location")
+                    val nextUrlStr = UpdateParsers.resolveUrl(currentUrl, location)
+                    val nextUrl = URL(nextUrlStr)
+                    validateRedirectHop(parsedUrl, nextUrl)
+                    previousUrl = parsedUrl
+                    currentUrl = nextUrlStr
+                    continue
+                }
+                if (code !in 200..299) {
+                    val detail = runCatching { conn.errorStream?.bufferedReader()?.readText()?.take(200) }.getOrNull()
+                    conn.disconnect()
+                    throw HttpStatusException(code, detail ?: "HTTP $code")
+                }
+                return conn
+            }
+            throw IOException("重定向次数过多")
+        }
+
+        private fun isLoopbackHostStatic(host: String?): Boolean {
+            val h = host?.trim()?.lowercase()?.removePrefix("[")?.removeSuffix("]") ?: return false
+            return h == "localhost" || h == "::1" || h == "0:0:0:0:0:0:0:1" || h == "127.0.0.1" || h.startsWith("127.")
+        }
+    }
 }
