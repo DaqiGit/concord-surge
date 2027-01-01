@@ -5,6 +5,7 @@ import io.concordsurge.core.jni.ConcordPlatformHost
 import io.concordsurge.core.jni.ConcordTransport
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -220,6 +221,95 @@ class JsonRpcClientTest {
         while (System.currentTimeMillis() < deadline) {
             if (predicate()) return
             delay(10L)
+        }
+    }
+
+    @Test
+    fun abandonedSubscribeCancelsLateReplyAndInFlightRegistrationWithoutApplyingSnapshot() = runBlocking {
+        val pendingReqIds = CopyOnWriteArrayList<Long>()
+        val transport = FakeTransport { fake, req ->
+            val id = req["id"]?.jsonPrimitive?.content?.toLongOrNull() ?: return@FakeTransport
+            when (req["method"]?.jsonPrimitive?.content) {
+                "core.hello" -> fake.emit("""{"id":$id,"result":{"protocol":1}}""")
+                "connection.watch" -> pendingReqIds.add(id)
+            }
+        }
+        val client = JsonRpcClient(transport, dispatcher = Dispatchers.Default)
+        try {
+            client.openAndHello()
+
+            // Case 1: subscribe times out BEFORE server reply arrives; late reply must NOT apply snapshot and MUST send $/cancel.
+            val snapshotCalled = AtomicBoolean(false)
+            val err = runCatching {
+                client.subscribe(
+                    method = "connection.watch",
+                    onSnapshot = { snapshotCalled.set(true) },
+                    onEvents = { _, _ -> },
+                    timeoutMs = 50L,
+                )
+            }.exceptionOrNull()
+            assertTrue("Expected timeout RpcException, got $err", err is RpcException && err.kind == "timeout")
+            val timedOutId = pendingReqIds.removeAt(0)
+
+            // Server sends late reply after timeout!
+            transport.emit("""{"id":$timedOutId,"result":{"sub":99,"snapshot":{"connections":[{"id":1}]}}}""")
+            client.drainInbox()
+
+            assertTrue("Snapshot must NOT be applied after caller timed out", !snapshotCalled.get())
+            assertTrue(
+                "Late reply for abandoned subscribe must send \$/cancel(99)",
+                transport.sentFrames.any {
+                    it["method"]?.jsonPrimitive?.content == "$/cancel" &&
+                        it["params"]?.jsonObject?.get("sub")?.jsonPrimitive?.int == 99
+                },
+            )
+
+            // Case 2: caller cancels WHILE frame loop is executing onSnapshot -> must cancel stream 100 and never replenish credit.
+            val enteredSnapshot = java.util.concurrent.CountDownLatch(1)
+            val releaseSnapshot = java.util.concurrent.CountDownLatch(1)
+            val eventsOnAbandoned = CopyOnWriteArrayList<JsonElement>()
+            val job = kotlinx.coroutines.CoroutineScope(Dispatchers.Default).launch {
+                client.subscribe(
+                    method = "connection.watch",
+                    onSnapshot = {
+                        enteredSnapshot.countDown()
+                        releaseSnapshot.await(2, java.util.concurrent.TimeUnit.SECONDS)
+                    },
+                    onEvents = { events, _ -> eventsOnAbandoned.addAll(events) },
+                    timeoutMs = 5_000L,
+                )
+            }
+            waitUntil { pendingReqIds.isNotEmpty() }
+            val inflightId = pendingReqIds.removeAt(0)
+            transport.emit("""{"id":$inflightId,"result":{"sub":100,"snapshot":{"connections":[]}}}""")
+            assertTrue("Frame loop did not enter onSnapshot", enteredSnapshot.await(2, java.util.concurrent.TimeUnit.SECONDS))
+
+            // Cancel caller while frame loop is paused inside onSnapshot.
+            job.cancel()
+            job.join()
+            releaseSnapshot.countDown()
+
+            // Push an event on sub 100 after snapshot completes: must be ignored and no $/credit sent.
+            transport.emit("""{"method":"$/event","params":{"sub":100,"seq":1,"data":[{"opened":[{"id":5}]}]}}""")
+            client.drainInbox()
+
+            assertTrue(
+                "Stream abandoned mid-registration must send \$/cancel(100)",
+                transport.sentFrames.any {
+                    it["method"]?.jsonPrimitive?.content == "$/cancel" &&
+                        it["params"]?.jsonObject?.get("sub")?.jsonPrimitive?.int == 100
+                },
+            )
+            assertTrue("Abandoned stream must not deliver subsequent events", eventsOnAbandoned.isEmpty())
+            assertTrue(
+                "Abandoned stream must not replenish credit",
+                transport.sentFrames.none {
+                    it["method"]?.jsonPrimitive?.content == "$/credit" &&
+                        it["params"]?.jsonObject?.get("sub")?.jsonPrimitive?.int == 100
+                },
+            )
+        } finally {
+            client.close()
         }
     }
 }

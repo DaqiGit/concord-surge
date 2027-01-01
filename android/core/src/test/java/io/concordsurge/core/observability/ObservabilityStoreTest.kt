@@ -905,7 +905,8 @@ class ObservabilityStoreTest {
 
     @Test
     fun overlapDuplicateOpenCloseDoesNotDoubleCountTrafficHistoryOrExport() {
-        val store = ObservabilityStore(maxRequests = 50, maxDns = 50)
+        var nowMs = 1_000L
+        val store = ObservabilityStore(maxRequests = 50, maxDns = 50, clockMs = { nowMs })
         store.setExportEnabled(true)
         val delta = json.parseToJsonElement(
             """
@@ -934,6 +935,11 @@ class ObservabilityStoreTest {
             store.endWatchHandoffOverlap()
         }
         assertFalse(store.isWatchHandoffOverlapActive())
+        // Bounded retention stays active after handoff to catch delayed 1000 ms background batches.
+        nowMs += 1_000L
+        store.applyConnectionDelta(delta)
+        // Once the retention TTL elapses, dedup entries are cleared automatically.
+        nowMs += ObservabilityStore.DEFAULT_HANDOFF_DEDUP_RETAIN_MS + 1L
         assertEquals(0, store.handoffDedupEntryCount())
 
         val stats = store.policyStatsSummary()
