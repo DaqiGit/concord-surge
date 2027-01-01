@@ -199,6 +199,8 @@ data class RequestRecord(
     val dnsQueries: List<Long> = emptyList(),
     val collapsedCount: Int = 1,
     val collapsedSinceMs: Long = 0L,
+    val interceptMode: String? = null,
+    val synCount: Int? = null,
 ) {
     val displayHost: String
         get() = sniffHost?.takeIf { it.isNotBlank() }
@@ -217,6 +219,13 @@ data class RequestRecord(
 
     val isRejectDrop: Boolean
         get() = exitNode.equals("REJECT-DROP", ignoreCase = true)
+
+    val effectiveInterceptMode: String?
+        get() = interceptMode?.takeIf { it.isNotBlank() } ?: when {
+            isRejectDrop -> "post_handshake_hold"
+            isReject -> "reject"
+            else -> null
+        }
 
     val isDropping: Boolean
         get() = active && isRejectDrop

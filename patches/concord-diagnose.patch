@@ -12,6 +12,119 @@ index 4f9df49a..93e3d663 100644
                  })
                  .await
                  .unwrap()
+diff --git a/crates/api/src/bus.rs b/crates/api/src/bus.rs
+index e24c8c34..464edab1 100644
+--- a/crates/api/src/bus.rs
++++ b/crates/api/src/bus.rs
+@@ -141,6 +141,7 @@ impl<T> QueueSub<T> {
+ struct Closed {
+     totals: (u64, u64),
+     end: ConnEnd,
++    syn_count: Option<u32>,
+ }
+ 
+ #[derive(Default)]
+@@ -168,13 +169,20 @@ impl ConnPending {
+         self.opened.push(record);
+     }
+ 
+-    fn record_closed(&mut self, seq: u64, totals: (u64, u64), end: &ConnEnd) {
++    fn record_closed(
++        &mut self,
++        seq: u64,
++        totals: (u64, u64),
++        end: &ConnEnd,
++        syn_count: Option<u32>,
++    ) {
+         self.counters.remove(&seq);
+         self.closed.insert(
+             seq,
+             Closed {
+                 totals,
+                 end: end.clone(),
++                syn_count,
+             },
+         );
+     }
+@@ -234,15 +242,21 @@ impl ConnSub {
+         self.change(|pending| pending.record_opened(record, self.counters));
+     }
+ 
+-    fn closed(&self, seq: u64, totals: (u64, u64), end: &ConnEnd) {
+-        self.change(|pending| pending.record_closed(seq, totals, end));
++    fn closed(&self, seq: u64, totals: (u64, u64), end: &ConnEnd, syn_count: Option<u32>) {
++        self.change(|pending| pending.record_closed(seq, totals, end, syn_count));
+     }
+ 
+-    fn failed(&self, record: Arc<ConnRecord>, totals: (u64, u64), end: &ConnEnd) {
++    fn failed(
++        &self,
++        record: Arc<ConnRecord>,
++        totals: (u64, u64),
++        end: &ConnEnd,
++        syn_count: Option<u32>,
++    ) {
+         self.change(|pending| {
+             let seq = record.seq;
+             pending.record_opened(record, self.counters);
+-            pending.record_closed(seq, totals, end);
++            pending.record_closed(seq, totals, end, syn_count);
+         });
+     }
+ 
+@@ -293,7 +307,7 @@ impl ConnSub {
+         counters.extend(closed.iter().map(|(id, closed)| (*id, closed.totals)));
+         let mut ended: Vec<_> = closed
+             .iter()
+-            .map(|(id, closed)| convert::connection_end(*id, &closed.end))
++            .map(|(id, closed)| convert::connection_end(*id, &closed.end, closed.syn_count))
+             .collect();
+         ended.sort_unstable_by_key(|end| end.id);
+         let mut closed: Vec<u64> = closed.into_keys().collect();
+@@ -600,14 +614,14 @@ impl EventSink for EventBus {
+     }
+ 
+     fn closed(&self, record: &ConnRecord) {
+-        self.settled(record, |sub, totals, end| {
+-            sub.closed(record.seq, totals, end)
++        self.settled(record, |sub, totals, end, syn_count| {
++            sub.closed(record.seq, totals, end, syn_count)
+         });
+     }
+ 
+     fn failed(&self, record: Arc<ConnRecord>) {
+-        self.settled(&record, |sub, totals, end| {
+-            sub.failed(record.clone(), totals, end);
++        self.settled(&record, |sub, totals, end, syn_count| {
++            sub.failed(record.clone(), totals, end, syn_count);
+         });
+     }
+ }
+@@ -621,14 +635,22 @@ fn delay_event(result: concord_common::DelayResult) -> CoreEvent {
+ }
+ 
+ impl EventBus {
+-    fn settled(&self, record: &ConnRecord, notify: impl Fn(&ConnSub, (u64, u64), &ConnEnd)) {
++    fn settled(
++        &self,
++        record: &ConnRecord,
++        notify: impl Fn(&ConnSub, (u64, u64), &ConnEnd, Option<u32>),
++    ) {
+         if self.conn.active() {
+             let totals = (
+                 record.upload.load(Ordering::Relaxed),
+                 record.download.load(Ordering::Relaxed),
+             );
+             let end = record.settle_end();
+-            self.conn.each(|sub| notify(sub, totals, end));
++            let syn_count = record
++                .syn_count
++                .as_ref()
++                .map(|count| count.load(Ordering::Relaxed));
++            self.conn.each(|sub| notify(sub, totals, end, syn_count));
+         }
+     }
+ 
 diff --git a/crates/api/src/control.rs b/crates/api/src/control.rs
 index 467fd66a..91d7a9e7 100644
 --- a/crates/api/src/control.rs
@@ -25,10 +138,18 @@ index 467fd66a..91d7a9e7 100644
  pub(crate) mod mesh;
  mod mitm;
 diff --git a/crates/api/src/control/config.rs b/crates/api/src/control/config.rs
-index 05f7415b..df52532e 100644
+index 05f7415b..24772c0c 100644
 --- a/crates/api/src/control/config.rs
 +++ b/crates/api/src/control/config.rs
-@@ -355,13 +355,16 @@ impl Control {
+@@ -51,6 +51,7 @@ fn core_options(options: Options) -> CoreOptions {
+         memory_limit: options.memory_limit,
+         memory_safety_margin: options.memory_safety_margin,
+         memory_report_only: options.memory_report_only,
++        reject_drop_pre_connect: options.reject_drop_pre_connect,
+     }
+ }
+ 
+@@ -355,13 +356,16 @@ impl Control {
          &self,
          params: ConfigValidateParams,
      ) -> Result<ConfigValidateResult, ApiError> {
@@ -168,7 +289,7 @@ index 00000000..a8d8e329
 +    }
 +}
 diff --git a/crates/api/src/convert.rs b/crates/api/src/convert.rs
-index b12534b4..1c1f2643 100644
+index b12534b4..a68f13c2 100644
 --- a/crates/api/src/convert.rs
 +++ b/crates/api/src/convert.rs
 @@ -46,6 +46,7 @@ macro_rules! project_enum {
@@ -189,6 +310,92 @@ index b12534b4..1c1f2643 100644
  pub use self::mesh::{mesh_ping, mesh_status};
  
  pub use self::module::{module_status, module_view};
+@@ -289,6 +293,11 @@ pub fn connection_info(record: &ConnRecord) -> ConnectionInfo {
+         failure: record.failure.get().map(connection_failure),
+         timing: connection_timing(&record.timing),
+         dns_queries: record.dns_queries.to_vec(),
++        intercept_mode: record.intercept_mode.map(str::to_string),
++        syn_count: record
++            .syn_count
++            .as_ref()
++            .map(|count| count.load(Ordering::Relaxed)),
+     }
+ }
+ 
+@@ -307,7 +316,7 @@ fn connection_timing(timing: &ConnTiming) -> Option<ConnectionTiming> {
+     })
+ }
+ 
+-pub fn connection_end(id: u64, end: &ConnEnd) -> ConnectionEnd {
++pub fn connection_end(id: u64, end: &ConnEnd, syn_count: Option<u32>) -> ConnectionEnd {
+     ConnectionEnd {
+         id,
+         reason: match end.reason {
+@@ -322,6 +331,7 @@ pub fn connection_end(id: u64, end: &ConnEnd) -> ConnectionEnd {
+         },
+         ended_at: unix_millis(end.at),
+         message: end.message.clone(),
++        syn_count,
+     }
+ }
+ 
+@@ -859,4 +869,56 @@ mod tests {
+         let at = UNIX_EPOCH + std::time::Duration::from_secs(1_793_491_200);
+         assert_eq!(updated_at(Some(at)), Some(1_793_491_200_000));
+     }
++
++    #[test]
++    fn connection_info_and_end_carry_intercept_mode_and_syn_count() {
++        use std::sync::Arc;
++        use std::sync::atomic::AtomicU32;
++
++        use concord_common::{ConnMeta, Host, InboundInfo, InboundKind};
++
++        let mut record = ConnRecord::new(
++            ConnMeta {
++                network: concord_common::Network::Tcp,
++                inbound: InboundInfo::new(InboundKind::Tun),
++                src: "172.19.0.1:45000".parse().unwrap(),
++                dst_ip: Some("1.2.3.4".parse().unwrap()),
++                dst_port: 443,
++                host: Host::const_new("ads.test"),
++                sniff_host: Host::default(),
++                dns_mode: None,
++                uid: None,
++                process: String::new(),
++                process_path: String::new(),
++                remote_destination: String::new(),
++                src_geoip: None,
++                dst_geoip: None,
++                src_asn: String::new(),
++                dst_asn: String::new(),
++                rematch_name: String::new(),
++                special_rules: String::new(),
++                special_proxy: String::new(),
++            },
++            Box::new([Arc::from("REJECT-DROP")]),
++            Box::new([]),
++            Arc::from("DOMAIN"),
++            Arc::from("ads.test"),
++            false,
++            0,
++        );
++        record.intercept_mode = Some("pre_connect_drop");
++        record.syn_count = Some(Arc::new(AtomicU32::new(3)));
++
++        let info = connection_info(&record);
++        assert_eq!(info.intercept_mode.as_deref(), Some("pre_connect_drop"));
++        assert_eq!(info.syn_count, Some(3));
++        let info_json = serde_json::to_value(&info).unwrap();
++        assert_eq!(info_json["interceptMode"], "pre_connect_drop");
++        assert_eq!(info_json["synCount"], 3);
++
++        let end = connection_end(record.seq, &ConnEnd::new(EndReason::Finished), Some(4));
++        assert_eq!(end.syn_count, Some(4));
++        let end_json = serde_json::to_value(&end).unwrap();
++        assert_eq!(end_json["synCount"], 4);
++    }
+ }
 diff --git a/crates/api/src/convert/diagnose.rs b/crates/api/src/convert/diagnose.rs
 new file mode 100644
 index 00000000..f6e76028
@@ -942,6 +1149,111 @@ index 507339ec..09c60abb 100644
              .await
              .unwrap()
              .issues;
+diff --git a/crates/common/src/conn.rs b/crates/common/src/conn.rs
+index cfa90f81..906455ae 100644
+--- a/crates/common/src/conn.rs
++++ b/crates/common/src/conn.rs
+@@ -1,6 +1,6 @@
+ use std::io;
+ use std::net::{IpAddr, SocketAddr};
+-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+ use std::sync::{Arc, OnceLock};
+ use std::time::SystemTime;
+ 
+@@ -69,6 +69,10 @@ pub struct ConnRecord {
+     pub mitm_refused: AtomicBool,
+     /// Set on a connection listed only to report that its dial failed.
+     pub failure: OnceLock<ConnFailure>,
++    /// Interception mode label when a connection was rejected/dropped (`pre_connect_drop` or `post_handshake_hold`).
++    pub intercept_mode: Option<&'static str>,
++    /// Shared TCP SYN packet counter for a pre-connect dropped attempt (`None` otherwise).
++    pub syn_count: Option<Arc<AtomicU32>>,
+     end: OnceLock<ConnEnd>,
+     closed: AtomicBool,
+ }
+@@ -209,6 +213,8 @@ impl ConnRecord {
+             mitm: AtomicBool::new(false),
+             mitm_refused: AtomicBool::new(false),
+             failure: OnceLock::new(),
++            intercept_mode: None,
++            syn_count: None,
+             end: OnceLock::new(),
+             closed: AtomicBool::new(false),
+         }
+diff --git a/crates/common/src/flow.rs b/crates/common/src/flow.rs
+index 5a04c21e..be883e04 100644
+--- a/crates/common/src/flow.rs
++++ b/crates/common/src/flow.rs
+@@ -11,7 +11,22 @@ use crate::meta::{FlowMeta, UdpFlow};
+ use crate::packet::{SendFuture, UdpPayload};
+ use crate::stream::BoxStream;
+ 
++/// Synchronous verdict returned by [`FlowHandler::judge_tcp`] on an arriving TCP SYN.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum FlowVerdict {
++    #[default]
++    Accept,
++    Reject,
++    Drop,
++}
++
+ pub trait FlowHandler: Send + Sync + 'static {
++    /// Synchronous pre-judgment on an arriving TCP SYN (TUN inbound only).
++    /// Must never block or have routing side effects; defaults to [`FlowVerdict::Accept`].
++    fn judge_tcp(&self, _meta: FlowMeta) -> FlowVerdict {
++        FlowVerdict::Accept
++    }
++
+     fn handle_tcp(&self, meta: FlowMeta, stream: BoxStream);
+ 
+     /// [`handle_tcp`](Self::handle_tcp) for a flow that serves one request: it is routed and
+diff --git a/crates/common/src/intercept.rs b/crates/common/src/intercept.rs
+index 492216e9..e571b0e2 100644
+--- a/crates/common/src/intercept.rs
++++ b/crates/common/src/intercept.rs
+@@ -135,6 +135,12 @@ pub trait ConnInterceptor: Send + Sync {
+     async fn offer(&self, flow: &InterceptFlow, stream: BoxStream, head: Vec<u8>) -> Offer;
+ 
+     fn drop_quic(&self, flow: &InterceptFlow) -> bool;
++
++    /// Whether this interceptor might take or inspect `flow` on TCP.
++    /// Defaults conservatively to `true` so pre-connect judges fall back to the full path.
++    fn may_intercept_tcp(&self, _flow: &InterceptFlow) -> bool {
++        true
++    }
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+diff --git a/crates/common/src/lib.rs b/crates/common/src/lib.rs
+index 9211e3a5..5c08bf89 100644
+--- a/crates/common/src/lib.rs
++++ b/crates/common/src/lib.rs
+@@ -113,8 +113,8 @@ pub use event::{
+ };
+ #[cfg(feature = "io")]
+ pub use flow::{
+-    Answer, FlowHandler, IcmpAnswer, Replies, ReplyOut, ReplySource, SocketWatch, SocketWatcher,
+-    UdpAssoc, UdpReply, open_udp_assoc,
++    Answer, FlowHandler, FlowVerdict, IcmpAnswer, Replies, ReplyOut, ReplySource, SocketWatch,
++    SocketWatcher, UdpAssoc, UdpReply, open_udp_assoc,
+ };
+ #[cfg(feature = "io")]
+ pub use outbound::{
+diff --git a/crates/common/src/options.rs b/crates/common/src/options.rs
+index 51e28430..1b99c2cd 100644
+--- a/crates/common/src/options.rs
++++ b/crates/common/src/options.rs
+@@ -40,6 +40,9 @@ pub struct CoreOptions {
+     pub memory_limit: Option<u64>,
+     pub memory_safety_margin: Option<u64>,
+     pub memory_report_only: Option<bool>,
++    /// When `Some(true)`, synchronously drop TUN TCP SYN packets whose route deterministically
++    /// resolves to `REJECT-DROP` without completing the TCP handshake.
++    pub reject_drop_pre_connect: Option<bool>,
+ }
+ 
+ impl CoreOptions {
 diff --git a/crates/common/src/outbound_kind.rs b/crates/common/src/outbound_kind.rs
 index b3a8f5d6..0474221d 100644
 --- a/crates/common/src/outbound_kind.rs
@@ -1405,6 +1717,19 @@ index fdadd777..78e4e2e3 100644
  #[test]
  fn a_disabled_dns_hands_out_no_fake_ips() {
      let mut cfg = fake_ip_config("udp://127.0.0.1:53".to_string());
+diff --git a/crates/engine/src/accepted.rs b/crates/engine/src/accepted.rs
+index 6a775788..4aacc746 100644
+--- a/crates/engine/src/accepted.rs
++++ b/crates/engine/src/accepted.rs
+@@ -353,6 +353,8 @@ struct SavedOptions {
+     memory_safety_margin: Option<u64>,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     memory_report_only: Option<bool>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    reject_drop_pre_connect: Option<bool>,
+ }
+ 
+ #[derive(Serialize, Deserialize)]
 diff --git a/crates/engine/src/apply.rs b/crates/engine/src/apply.rs
 index a20ce18a..988cffc2 100644
 --- a/crates/engine/src/apply.rs
@@ -1749,6 +2074,30 @@ index f3ade74a..31899070 100644
          let engine = Arc::clone(self);
          let returned = Installed {
              warnings: built.warnings.read(),
+diff --git a/crates/engine/src/engine/update.rs b/crates/engine/src/engine/update.rs
+index 586ff122..5da66e81 100644
+--- a/crates/engine/src/engine/update.rs
++++ b/crates/engine/src/engine/update.rs
+@@ -52,6 +52,9 @@ pub(crate) fn merge_onto(mut current: CoreOptions, options: &CoreOptions) -> Cor
+     if options.memory_report_only.is_some() {
+         current.memory_report_only = options.memory_report_only;
+     }
++    if options.reject_drop_pre_connect.is_some() {
++        current.reject_drop_pre_connect = options.reject_drop_pre_connect;
++    }
+     current
+ }
+ 
+@@ -70,6 +73,9 @@ impl Engine {
+     /// Installs what an apply does not publish with its MITM section.
+     pub(super) fn install_merged_options(&self, merged: concord_common::CoreOptions) {
+         self.mitm.set_capture(merged.mitm_capture);
++        self.env
++            .tunnel
++            .set_reject_drop_pre_connect(merged.reject_drop_pre_connect.unwrap_or(false));
+         self.env.options.current.store(Arc::new(merged));
+     }
+ 
 diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
 index 60e3390b..e3c66b72 100644
 --- a/crates/engine/src/lib.rs
@@ -2481,6 +2830,32 @@ index 961e3bf9..1b4864e2 100644
          Ok(Dialed {
              stream,
              chains: chains.iter().map(ToString::to_string).collect(),
+diff --git a/crates/engine/src/tun.rs b/crates/engine/src/tun.rs
+index 73d2eb01..584bb5b7 100644
+--- a/crates/engine/src/tun.rs
++++ b/crates/engine/src/tun.rs
+@@ -4,8 +4,8 @@ use std::time::Duration;
+ 
+ use concord_common::cidr::IpCidrSet;
+ use concord_common::{
+-    BoxStream, FlowHandler, FlowMeta, IcmpAnswer, Origin, SockOpts, Tasks, UdpFlow, UdpPayload,
+-    UdpReply,
++    BoxStream, FlowHandler, FlowMeta, FlowVerdict, IcmpAnswer, Origin, SockOpts, Tasks, UdpFlow,
++    UdpPayload, UdpReply,
+ };
+ use concord_config::net::IpCidr;
+ use concord_config::tun::TunConfig;
+@@ -91,6 +91,10 @@ fn device_set(prefixes: impl IntoIterator<Item = Prefix>) -> IpCidrSet {
+ }
+ 
+ impl FlowHandler for TunFlows {
++    fn judge_tcp(&self, meta: FlowMeta) -> FlowVerdict {
++        self.tunnel.judge_tcp(meta)
++    }
++
+     fn handle_tcp(&self, meta: FlowMeta, stream: BoxStream) {
+         self.tunnel.handle_tcp(meta, stream);
+     }
 diff --git a/crates/engine/tests/profile_read_bound.rs b/crates/engine/tests/profile_read_bound.rs
 index abf44885..f8dd5e30 100644
 --- a/crates/engine/tests/profile_read_bound.rs
@@ -2677,6 +3052,34 @@ index 00000000..9b88aa13
 +        Policy::LoadBalance(Strategy::StickySessions { .. }) => "sticky-sessions",
 +    }
 +}
+diff --git a/crates/group/src/outbounds/smart.rs b/crates/group/src/outbounds/smart.rs
+index a762344c..27598afe 100644
+--- a/crates/group/src/outbounds/smart.rs
++++ b/crates/group/src/outbounds/smart.rs
+@@ -87,6 +87,23 @@ impl Outbounds {
+         self.smart_on(chain).next().is_some()
+     }
+ 
++    /// True if any group on `chain` (outside the leaf) mutates per-request selection state
++    /// (`Smart` or `LoadBalance`), so a `Touch::No` preview might diverge from a real dial.
++    pub fn has_stateful_group(&self, chain: &[Arc<str>]) -> bool {
++        chain.iter().skip(1).any(|name| {
++            matches!(
++                self.table().get(name).and_then(|entry| match entry {
++                    crate::outbounds::Entry::Group(group) => Some(group.kind()),
++                    _ => None,
++                }),
++                Some(
++                    concord_config::group::GroupKind::Smart
++                        | concord_config::group::GroupKind::LoadBalance
++                )
++            )
++        })
++    }
++
+     pub fn network_epoch(&self) -> u64 {
+         self.shared.network.current()
+     }
 diff --git a/crates/group/src/strategy.rs b/crates/group/src/strategy.rs
 index 023520e3..842309ff 100644
 --- a/crates/group/src/strategy.rs
@@ -2800,6 +3203,39 @@ index 023520e3..842309ff 100644
      #[test]
      fn sticky_sessions_evict_the_least_recently_used_entry() {
          let mut cache = Sticky::default();
+diff --git a/crates/mitm/src/engine.rs b/crates/mitm/src/engine.rs
+index e3e0376b..b7418bad 100644
+--- a/crates/mitm/src/engine.rs
++++ b/crates/mitm/src/engine.rs
+@@ -654,6 +654,10 @@ impl ConnInterceptor for MitmEngine {
+     fn drop_quic(&self, flow: &InterceptFlow) -> bool {
+         self.core.drop_quic(flow)
+     }
++
++    fn may_intercept_tcp(&self, flow: &InterceptFlow) -> bool {
++        self.core.match_tcp(flow)
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/mitm/src/facade.rs b/crates/mitm/src/facade.rs
+index b2efe724..b1904b37 100644
+--- a/crates/mitm/src/facade.rs
++++ b/crates/mitm/src/facade.rs
+@@ -174,6 +174,13 @@ impl ConnInterceptor for Router {
+             .as_ref()
+             .is_some_and(|engine| engine.drop_quic(flow))
+     }
++
++    fn may_intercept_tcp(&self, flow: &InterceptFlow) -> bool {
++        self.current
++            .load()
++            .as_ref()
++            .is_some_and(|engine| engine.may_intercept_tcp(flow))
++    }
+ }
+ 
+ fn lock(mutex: &Mutex<State>) -> MutexGuard<'_, State> {
 diff --git a/crates/mitm/src/reload_tests.rs b/crates/mitm/src/reload_tests.rs
 index 8b061e4a..67ea12ac 100644
 --- a/crates/mitm/src/reload_tests.rs
@@ -2872,7 +3308,7 @@ index 235a4f9c..cdb5b40e 100644
              { kind: unary, fun: mitm_certificate, name: "mitm.certificate", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::MitmCertificate, event: (), policy: None, cap: Mitm }
              { kind: unary, fun: mitm_generate_certificate, name: "mitm.generateCertificate", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::MitmCertificate, event: (), policy: None, cap: Mitm }
 diff --git a/crates/proto/src/types/config.rs b/crates/proto/src/types/config.rs
-index 985b36a8..2cf946a4 100644
+index 985b36a8..81806ca9 100644
 --- a/crates/proto/src/types/config.rs
 +++ b/crates/proto/src/types/config.rs
 @@ -1,7 +1,7 @@
@@ -2884,7 +3320,18 @@ index 985b36a8..2cf946a4 100644
  };
  
  dto! {
-@@ -285,12 +285,26 @@ dto! {
+@@ -126,6 +126,10 @@ dto! {
+         /// override and falls back to CLI/profile settings; absent keeps what is in force.
+         #[serde(default, skip_serializing_if = "Option::is_none")]
+         pub memory_report_only: Option<bool>,
++        /// When `true`, drop TUN TCP SYN packets pre-connect if routing deterministically hits
++        /// `REJECT-DROP`; `false` keeps the default post-handshake hold; absent keeps what is in force.
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        pub reject_drop_pre_connect: Option<bool>,
+     }
+ 
+     pub struct ConfigApplyParams {
+@@ -285,12 +289,26 @@ dto! {
          pub options: Option<Options>,
      }
  
@@ -2913,7 +3360,7 @@ index 985b36a8..2cf946a4 100644
      }
  
      pub struct ConfigDecryptParams {
-@@ -314,6 +328,15 @@ dto! {
+@@ -314,6 +332,15 @@ dto! {
      }
  }
  
@@ -3094,6 +3541,33 @@ index 00000000..d4431dd1
 +        pub error: Option<String>,
 +    }
 +}
+diff --git a/crates/proto/src/types/live.rs b/crates/proto/src/types/live.rs
+index 0044c3ec..8d5c2b11 100644
+--- a/crates/proto/src/types/live.rs
++++ b/crates/proto/src/types/live.rs
+@@ -165,6 +165,12 @@ dto! {
+         /// none, and neither has a lookup made while nobody watched DNS.
+         #[serde(default, skip_serializing_if = "Vec::is_empty")]
+         pub dns_queries: Vec<u64>,
++        /// How `REJECT-DROP` intercepted this connection (`pre_connect_drop` or `post_handshake_hold`).
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        pub intercept_mode: Option<String>,
++        /// Number of TCP SYN packets observed for a pre-connect dropped attempt.
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        pub syn_count: Option<u32>,
+     }
+ 
+     /// When each step of setting the connection up happened, in microseconds after `accepted`.
+@@ -223,6 +229,9 @@ dto! {
+         /// The error's text for `timeout`, `reset` and `error`, for display only.
+         #[serde(default, skip_serializing_if = "String::is_empty")]
+         pub message: String,
++        /// Final TCP SYN packet count when a pre-connect dropped attempt settles.
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        pub syn_count: Option<u32>,
+     }
+ 
+     /// An `opened` entry that a client already has is a repeat and replaces it.
 diff --git a/crates/proto/src/types/mod.rs b/crates/proto/src/types/mod.rs
 index 3a207478..a7241510 100644
 --- a/crates/proto/src/types/mod.rs
@@ -3115,7 +3589,7 @@ index 3a207478..a7241510 100644
  pub use mesh::*;
  pub use mitm::*;
 diff --git a/crates/proxy/src/reject.rs b/crates/proxy/src/reject.rs
-index 7ef3866b..9243acf7 100644
+index 7ef3866b..9e8f590c 100644
 --- a/crates/proxy/src/reject.rs
 +++ b/crates/proxy/src/reject.rs
 @@ -1,11 +1,13 @@
@@ -3175,7 +3649,7 @@ index 7ef3866b..9243acf7 100644
      }
  
      async fn resolve_udp(&self, _cx: &DialCx<'_>, _host: &str) -> Option<io::Result<UdpIp>> {
-@@ -56,9 +66,109 @@ impl Outbound for Reject {
+@@ -56,9 +66,105 @@ impl Outbound for Reject {
      }
  }
  
@@ -3277,17 +3751,13 @@ index 7ef3866b..9243acf7 100644
 +
 +    fn drop_until(deadline: Instant) -> Self {
 +        Closed {
-+            drop: Some(DropState::new(
-+                deadline,
-+                0,
-+                Arc::new(ShutdownSignal::new()),
-+            )),
++            drop: Some(DropState::new(deadline, 0, Arc::new(ShutdownSignal::new()))),
 +        }
 +    }
  }
  
  impl AsyncRead for Closed {
-@@ -67,9 +177,18 @@ impl AsyncRead for Closed {
+@@ -67,9 +173,18 @@ impl AsyncRead for Closed {
          cx: &mut Context<'_>,
          _buf: &mut ReadBuf<'_>,
      ) -> Poll<io::Result<()>> {
@@ -3309,7 +3779,7 @@ index 7ef3866b..9243acf7 100644
          }
      }
  }
-@@ -77,10 +196,28 @@ impl AsyncRead for Closed {
+@@ -77,10 +192,28 @@ impl AsyncRead for Closed {
  impl AsyncWrite for Closed {
      fn poll_write(
          self: Pin<&mut Self>,
@@ -3341,7 +3811,7 @@ index 7ef3866b..9243acf7 100644
      }
  
      fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-@@ -88,6 +225,9 @@ impl AsyncWrite for Closed {
+@@ -88,6 +221,9 @@ impl AsyncWrite for Closed {
      }
  
      fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -3351,7 +3821,7 @@ index 7ef3866b..9243acf7 100644
          Poll::Ready(Ok(()))
      }
  }
-@@ -97,7 +237,17 @@ impl Stream for Closed {
+@@ -97,7 +233,17 @@ impl Stream for Closed {
          default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, tcp, peer_addr, needs_handshake, direct, into_tcp);
  
      fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
@@ -3370,7 +3840,7 @@ index 7ef3866b..9243acf7 100644
      }
  }
  
-@@ -119,6 +269,61 @@ impl PacketSession for Blackhole {
+@@ -119,6 +265,61 @@ impl PacketSession for Blackhole {
      }
  }
  
@@ -3432,7 +3902,7 @@ index 7ef3866b..9243acf7 100644
  #[cfg(test)]
  mod tests {
      use concord_common::{Initiator, send_packet};
-@@ -172,6 +377,197 @@ mod tests {
+@@ -172,6 +373,207 @@ mod tests {
          assert_eq!(stream.read(&mut buf).await.unwrap(), 0);
      }
  
@@ -3505,7 +3975,10 @@ index 7ef3866b..9243acf7 100644
 +        });
 +
 +        // Client sends TLS ClientHello, waits 1s, then times out and sends FIN.
-+        client.write_all(b"\x16\x03\x01\x00\x05hello").await.unwrap();
++        client
++            .write_all(b"\x16\x03\x01\x00\x05hello")
++            .await
++            .unwrap();
 +        tokio::time::advance(Duration::from_secs(1)).await;
 +        client.shutdown().await.unwrap();
 +
@@ -3564,7 +4037,10 @@ index 7ef3866b..9243acf7 100644
 +            let cancel = cancel.clone();
 +            async move { concord_net::relay(Box::new(local), remote, &NullMeter, &cancel).await }
 +        });
-+        client.write_all(b"\x16\x03\x01\x00\x05hello").await.unwrap();
++        client
++            .write_all(b"\x16\x03\x01\x00\x05hello")
++            .await
++            .unwrap();
 +        tokio::time::advance(Duration::from_secs(1)).await;
 +        cancel.cancel();
 +        let outcome = tokio::time::timeout(Duration::from_millis(100), relay_task)
@@ -3580,8 +4056,12 @@ index 7ef3866b..9243acf7 100644
 +            .unwrap();
 +        let chunk = vec![0x41u8; DROP_WRITE_CAP];
 +        capped.write_all(&chunk).await.unwrap();
-+        let blocked = tokio::time::timeout(Duration::from_secs(30), capped.write_all(b"more")).await;
-+        assert!(blocked.is_err(), "writes past cap should block until DROP_TIME");
++        let blocked =
++            tokio::time::timeout(Duration::from_secs(30), capped.write_all(b"more")).await;
++        assert!(
++            blocked.is_err(),
++            "writes past cap should block until DROP_TIME"
++        );
 +        assert!(capped.write_all(b"more").await.is_err());
 +    }
 +
@@ -3630,7 +4110,7 @@ index 7ef3866b..9243acf7 100644
      #[tokio::test]
      async fn reject_resolves_udp_names_without_a_lookup() {
          let env = test_env();
-@@ -202,4 +598,87 @@ mod tests {
+@@ -202,4 +604,87 @@ mod tests {
              .unwrap();
          assert!(concord_common::recv_packet(session.as_ref()).await.is_err());
      }
@@ -3830,6 +4310,74 @@ index 893c810c..050d814e 100644
      /// The main list in match order, each rule with its target.
      pub fn rules(&self) -> impl Iterator<Item = (RuleInfo<'_>, &str)> {
          let main = self.progs.first();
+diff --git a/crates/tun/src/stack/mod.rs b/crates/tun/src/stack/mod.rs
+index f40f91eb..f4cc33dd 100644
+--- a/crates/tun/src/stack/mod.rs
++++ b/crates/tun/src/stack/mod.rs
+@@ -14,8 +14,8 @@ use std::sync::Arc;
+ use std::time::Duration;
+ 
+ use concord_common::{
+-    Address, BoxStream, FlowHandler, FlowKey, FlowMeta, IcmpAnswer, InboundInfo, InboundKind,
+-    Network, Tasks, UdpFlow, UdpPayload, UdpReply,
++    Address, BoxStream, FlowHandler, FlowKey, FlowMeta, FlowVerdict, IcmpAnswer, InboundInfo,
++    InboundKind, Network, Tasks, UdpFlow, UdpPayload, UdpReply,
+ };
+ use tokio_util::sync::CancellationToken;
+ 
+@@ -94,6 +94,18 @@ impl HandlerSink {
+ }
+ 
+ impl FlowSink for HandlerSink {
++    fn judge(&self, flow: &FlowKey, _first: &[u8]) -> Verdict {
++        if flow.network != Network::Tcp {
++            return Verdict::Accept;
++        }
++        let _owner = self.tasks.enter();
++        match self.handler.judge_tcp(self.meta(flow)) {
++            FlowVerdict::Accept => Verdict::Accept,
++            FlowVerdict::Reject => Verdict::Reject,
++            FlowVerdict::Drop => Verdict::Drop,
++        }
++    }
++
+     fn tcp(&self, flow: FlowKey, stream: BoxStream) {
+         let _owner = self.tasks.enter();
+         self.handler.handle_tcp(self.meta(&flow), stream);
+@@ -259,6 +271,33 @@ mod tests {
+         assert_eq!(sink.meta(&key(Network::Udp)).inbound.addr, None);
+     }
+ 
++    #[tokio::test]
++    async fn handler_sink_judge_delegates_tcp_and_accepts_udp() {
++        struct DropTcp;
++        impl FlowHandler for DropTcp {
++            fn judge_tcp(&self, meta: FlowMeta) -> FlowVerdict {
++                assert_eq!(meta.network, Network::Tcp);
++                assert_eq!(meta.inbound.kind, InboundKind::Tun);
++                FlowVerdict::Drop
++            }
++            fn handle_tcp(&self, _meta: FlowMeta, _stream: BoxStream) {}
++            fn handle_udp(
++                &self,
++                _flow: UdpFlow<'_>,
++                _payload: UdpPayload<'_>,
++                _reply: &Arc<dyn UdpReply>,
++            ) {
++            }
++        }
++        let sink = HandlerSink::new(
++            Arc::new(DropTcp),
++            "tun",
++            Tasks::current(Default::default(), Default::default()),
++        );
++        assert_eq!(sink.judge(&key(Network::Tcp), b""), Verdict::Drop);
++        assert_eq!(sink.judge(&key(Network::Udp), b""), Verdict::Accept);
++    }
++
+     #[cfg(linux_host)]
+     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+     async fn handler_dispatch_retains_the_callers_runtime() {
 diff --git a/crates/tunnel/src/explain.rs b/crates/tunnel/src/explain.rs
 new file mode 100644
 index 00000000..70ca8f21
@@ -4342,7 +4890,7 @@ index 00000000..891e295d
 +    assert_eq!(of(3), None);
 +}
 diff --git a/crates/tunnel/src/flow.rs b/crates/tunnel/src/flow.rs
-index b57421bf..4ea955c4 100644
+index b57421bf..9c7b4ee9 100644
 --- a/crates/tunnel/src/flow.rs
 +++ b/crates/tunnel/src/flow.rs
 @@ -65,6 +65,25 @@ pub(crate) struct FlowState {
@@ -4379,13 +4927,25 @@ index b57421bf..4ea955c4 100644
          }
      }
  
-@@ -326,8 +346,12 @@ impl FlowState {
+@@ -326,8 +346,24 @@ impl FlowState {
  
  /// `preHandleMetadata`. An error means a fake-ip with no record behind it.
  pub(crate) fn pre_handle(flow: &mut FlowState, dns: &Resolver) -> Result<(), String> {
-+    let answer_by_ip = |ip| match flow.trail {
-+        Some(_) => dns.peek_answer_by_ip(ip),
-+        None => dns.find_answer_by_ip(ip),
++    pre_handle_with(flow, dns, flow.trail.is_some())
++}
++
++/// Read-only variant of [`pre_handle`] that never updates DNS/fake-ip recency state.
++pub(crate) fn pre_handle_peek(flow: &mut FlowState, dns: &Resolver) -> Result<(), String> {
++    pre_handle_with(flow, dns, true)
++}
++
++fn pre_handle_with(flow: &mut FlowState, dns: &Resolver, peek: bool) -> Result<(), String> {
++    let answer_by_ip = |ip| {
++        if peek {
++            dns.peek_answer_by_ip(ip)
++        } else {
++            dns.find_answer_by_ip(ip)
++        }
 +    };
      if let (true, None, Some(ip)) = (dns.mapping_enabled(), &flow.host, flow.dst_ip) {
 -        if let Some((host, query)) = dns.find_answer_by_ip(ip) {
@@ -4454,7 +5014,7 @@ index e277f4d0..e713d9e4 100644
      let registration = inner
          .table
 diff --git a/crates/tunnel/src/lib.rs b/crates/tunnel/src/lib.rs
-index 890e17f0..5e76416e 100644
+index 890e17f0..16a8f6e4 100644
 --- a/crates/tunnel/src/lib.rs
 +++ b/crates/tunnel/src/lib.rs
 @@ -2,6 +2,7 @@
@@ -4465,11 +5025,12 @@ index 890e17f0..5e76416e 100644
  mod fixed;
  mod flow;
  mod inner;
-@@ -10,9 +11,11 @@ mod route;
+@@ -10,9 +11,12 @@ mod route;
  mod runtime;
  mod smart;
  pub mod sniff;
 +mod storm;
++mod syn_drop;
  pub mod table;
  mod target;
  mod tcp;
@@ -4477,7 +5038,7 @@ index 890e17f0..5e76416e 100644
  mod udp;
  mod upstream;
  mod usage;
-@@ -20,9 +23,11 @@ mod usage;
+@@ -20,9 +24,11 @@ mod usage;
  use concord_common::intercept;
  
  pub use dns_upstream::DnsUpstreams;
@@ -4490,17 +5051,23 @@ index 890e17f0..5e76416e 100644
  pub use usage::{SLOT_SECONDS, UsageBytes, UsageKey};
  
 diff --git a/crates/tunnel/src/route.rs b/crates/tunnel/src/route.rs
-index dbaecc94..d17cb7a4 100644
+index dbaecc94..aaadd4d6 100644
 --- a/crates/tunnel/src/route.rs
 +++ b/crates/tunnel/src/route.rs
-@@ -1,3 +1,6 @@
+@@ -1,9 +1,11 @@
 +mod list;
 +mod rematch;
 +
  use std::io;
  use std::net::{IpAddr, SocketAddr};
  use std::sync::{Arc, OnceLock};
-@@ -15,10 +18,12 @@ use concord_common::{
+ use std::time::{Duration, Instant};
+ 
+-#[cfg(test)]
+ use concord_common::mesh::NameClaim;
+ use concord_common::mesh::{
+     MeshClaims, NameClaimOutcome, Refused, TAILSCALE, resolve_name_claim, same_name,
+@@ -15,10 +17,12 @@ use concord_common::{
      NameAnswer, Network, Outbound, OutboundKind, RouteState, TunnelMode, Underlay,
  };
  use concord_group::{Outbounds, Resolved, Route, Touch};
@@ -4514,7 +5081,7 @@ index dbaecc94..d17cb7a4 100644
  use crate::flow::FlowState;
  use crate::runtime::{LiveOptions, Runtime};
  
-@@ -437,11 +442,14 @@ fn mesh_decision(
+@@ -437,11 +441,14 @@ fn mesh_decision(
  
  fn resolve_named(
      runtime: &Runtime,
@@ -4530,7 +5097,7 @@ index dbaecc94..d17cb7a4 100644
      let resolved = runtime.outbounds.resolve(name, &flow.meta, host_key, touch);
      Decision::of(&runtime.outbounds, name, resolved, None)
  }
-@@ -452,49 +460,90 @@ async fn match_rules(
+@@ -452,49 +459,90 @@ async fn match_rules(
      touch: Touch,
      host_key: Option<&str>,
  ) -> io::Result<Decision> {
@@ -4634,7 +5201,7 @@ index dbaecc94..d17cb7a4 100644
                  }
              }
              Step::NeedProcess => {
-@@ -504,7 +553,12 @@ async fn walk_rules<'a>(
+@@ -504,7 +552,12 @@ async fn walk_rules<'a>(
              }
              Step::NeedScript { id, name } => {
                  if flow.cached_only {
@@ -4648,7 +5215,7 @@ index dbaecc94..d17cb7a4 100644
                  }
                  let matched = ask_script(flow, &state, runtime, name).await;
                  state.scripts.push((id, matched));
-@@ -518,20 +572,25 @@ async fn walk_rules<'a>(
+@@ -518,20 +571,25 @@ async fn walk_rules<'a>(
                          .outbounds
                          .resolve(name, &flow.meta, host_key, Touch::No),
                  };
@@ -4677,7 +5244,7 @@ index dbaecc94..d17cb7a4 100644
                      }
                      Resolved::Unknown | Resolved::Pass => {
                          run.skip();
-@@ -557,48 +616,14 @@ async fn walk_rules<'a>(
+@@ -557,45 +615,231 @@ async fn walk_rules<'a>(
                  } else {
                      candidate
                  };
@@ -4696,18 +5263,105 @@ index dbaecc94..d17cb7a4 100644
 -        type_name: program.shared_type_name(rule),
 -        payload: Arc::from(program.rule_at(rule).payload),
 -        index: rule.main_index(),
--    }
--}
--
++/// Synchronous, side-effect-free pre-judgment for TCP SYN pre-connect drop.
++/// Returns `Some(Decision)` ONLY when routing deterministically resolves to `REJECT-DROP`
++/// without requiring DNS resolution, process lookup, scripts, HTTP facts, mesh claims,
++/// or stateful policy groups (`Smart` / `LoadBalance`). Otherwise returns `None` so the
++/// caller falls back to `Accept`.
++pub(crate) fn judge_reject_drop_sync(
++    flow: &mut FlowState,
++    runtime: &Runtime,
++    live: &LiveOptions,
++) -> Option<Decision> {
++    let host_key = flow.host.clone();
++    let host_key = host_key.as_deref();
++    if runtime.refuses(flow.meta.inbound.kind) {
++        return None;
++    }
++    if flow.special_proxy.is_some() {
++        return None;
++    }
++    if let Some(host) = host_key
++        && let Some(ip) = runtime
++            .dns
++            .hosts()
++            .resolve(host)
++            .and_then(|hosted| hosted.rand_ip())
++    {
++        flow.dst_ip = Some(ip);
++        flow.ip_resolved = true;
++    }
++    if live.find_process_mode == FindProcessMode::Off {
++        flow.process_looked_up = true;
++    }
++    if let Some(mesh) = runtime.mesh_for(flow) {
++        if let Some(host) = flow.rule_host()
++            && mesh.name(host) != NameClaim::No
++        {
++            return None;
++        }
++        if flow
++            .dst_ip
++            .is_some_and(|ip| mesh.addr(ip).is_some() || mesh.subnet(ip).is_some())
++        {
++            return None;
++        }
+     }
++    let decision = match live.mode {
++        TunnelMode::Direct => return None,
++        TunnelMode::Global => {
++            let resolved = runtime
++                .outbounds
++                .resolve("GLOBAL", &flow.meta, host_key, Touch::No);
++            Decision::of(&runtime.outbounds, "GLOBAL", resolved, None).ok()?
++        }
++        TunnelMode::Rule => match_rules_sync(flow, runtime, host_key)?,
++    };
++    if decision.leaf.info().kind == OutboundKind::RejectDrop
++        && !runtime.outbounds.has_stateful_group(&decision.chain)
++    {
++        Some(decision)
++    } else {
++        None
++    }
++}
++
++enum SyncWalk {
++    Matched(Decision),
++    NoMatch,
++    Uncertain,
+ }
+ 
 -fn rematch(
--    flow: &mut FlowState,
++fn match_rules_sync(
+     flow: &mut FlowState,
 -    state: &mut concord_common::RouteState,
 -    leaf: &dyn Outbound,
 -    chain: &mut Vec<Arc<str>>,
 -) -> bool {
 -    let Some(update) = leaf.rematch() else {
 -        return false;
--    };
++    runtime: &Runtime,
++    host_key: Option<&str>,
++) -> Option<Decision> {
++    let mut rematch_chain = Vec::new();
++    if let Some(rules) = runtime.temporary.load_full() {
++        let list = RuleList {
++            program: rules.program(),
++            temporary: true,
++        };
++        let run = list.program.start_uncounted();
++        match walk_rules_sync(run, list, flow, runtime, host_key, &mut rematch_chain) {
++            SyncWalk::Matched(decision) => return Some(decision),
++            SyncWalk::Uncertain => return None,
++            SyncWalk::NoMatch => {}
++        }
++    }
++    let run = runtime.program.start_uncounted();
++    let list = RuleList {
++        program: &runtime.program,
++        temporary: false,
+     };
 -    let cycle = chain.contains(&leaf.info().name);
 -    if let Some(name) = &update.name {
 -        state.rematch_name = Some(name.clone());
@@ -4723,13 +5377,135 @@ index dbaecc94..d17cb7a4 100644
 -    } else {
 -        chain.push(leaf.info().name.clone());
 -        true
--    }
--}
--
- fn pick_ip(ips: &LookupIps) -> Option<IpAddr> {
-     let pool = if ips.v4.is_empty() { &ips.v6 } else { &ips.v4 };
-     pool.choose(&mut rand::rng()).copied()
-@@ -616,7 +641,15 @@ async fn resolve_rule_ip(flow: &mut FlowState, runtime: &Runtime) -> io::Result<
++    match walk_rules_sync(run, list, flow, runtime, host_key, &mut rematch_chain) {
++        SyncWalk::Matched(decision) => Some(decision),
++        SyncWalk::NoMatch | SyncWalk::Uncertain => None,
++    }
++}
++
++fn walk_rules_sync<'a>(
++    mut run: Run<'a>,
++    list: RuleList<'a>,
++    flow: &mut FlowState,
++    runtime: &Runtime,
++    host_key: Option<&str>,
++    rematch_chain: &mut Vec<Arc<str>>,
++) -> SyncWalk {
++    let ctx = MatchCtx {
++        geo: &runtime.geo,
++        dscp: flow.dscp,
++    };
++    let mut state = flow.route_state();
++    if state.special_rules.is_some() && !list.temporary {
++        run.restart(state.special_rules.as_deref());
++    }
++    loop {
++        match run.step(&flow.meta, &state, &ctx) {
++            Step::Done => {
++                let (observed, http_pending) = run.finish();
++                flow.observed = observed;
++                return if http_pending {
++                    SyncWalk::Uncertain
++                } else {
++                    SyncWalk::NoMatch
++                };
++            }
++            Step::NeedIp | Step::NeedProcess | Step::NeedScript { .. } => {
++                let _ = run.finish();
++                return SyncWalk::Uncertain;
++            }
++            Step::Candidate { target, rule } => {
++                let candidate = runtime
++                    .outbounds
++                    .resolve(target, &flow.meta, host_key, Touch::No);
++                match candidate {
++                    Resolved::Rematch(route) => {
++                        if rematch(flow, &mut state, route.leaf.as_ref(), rematch_chain) {
++                            if list.temporary {
++                                let (observed, http_pending) = run.finish();
++                                flow.observed = observed;
++                                return if http_pending {
++                                    SyncWalk::Uncertain
++                                } else {
++                                    SyncWalk::NoMatch
++                                };
++                            }
++                            run.restart(state.special_rules.as_deref());
++                            continue;
++                        }
++                        let (observed, http_pending) = run.finish();
++                        flow.observed = observed;
++                        if http_pending {
++                            return SyncWalk::Uncertain;
++                        }
++                        let name = route.leaf.info().name.clone();
++                        return match Decision::of(
++                            &runtime.outbounds,
++                            &name,
++                            Resolved::Rematch(route),
++                            Some(list.matched(rule)),
++                        ) {
++                            Ok(mut decision) => {
++                                decision.rematched = !rematch_chain.is_empty();
++                                SyncWalk::Matched(decision)
++                            }
++                            Err(_) => SyncWalk::Uncertain,
++                        };
++                    }
++                    Resolved::Unknown | Resolved::Pass => {
++                        run.skip();
++                        continue;
++                    }
++                    Resolved::PassRule if run.in_sub_rule() => {
++                        run.skip_pass_rule();
++                        continue;
++                    }
++                    Resolved::PassRule => {
++                        let (observed, http_pending) = run.finish();
++                        flow.observed = observed;
++                        if http_pending {
++                            return SyncWalk::Uncertain;
++                        }
++                        let resolved =
++                            runtime
++                                .outbounds
++                                .resolve("REJECT", &flow.meta, host_key, Touch::No);
++                        return match Decision::of(
++                            &runtime.outbounds,
++                            "REJECT",
++                            resolved,
++                            Some(list.matched(rule)),
++                        ) {
++                            Ok(decision) => SyncWalk::Matched(decision),
++                            Err(_) => SyncWalk::Uncertain,
++                        };
++                    }
++                    candidate => {
++                        let (observed, http_pending) = run.finish();
++                        flow.observed = observed;
++                        if http_pending {
++                            return SyncWalk::Uncertain;
++                        }
++                        return match Decision::of(
++                            &runtime.outbounds,
++                            target,
++                            candidate,
++                            Some(list.matched(rule)),
++                        ) {
++                            Ok(mut decision) => {
++                                decision.rematched = !rematch_chain.is_empty();
++                                SyncWalk::Matched(decision)
++                            }
++                            Err(_) => SyncWalk::Uncertain,
++                        };
++                    }
++                }
++            }
++        }
+     }
+ }
+ 
+@@ -616,7 +860,15 @@ async fn resolve_rule_ip(flow: &mut FlowState, runtime: &Runtime) -> io::Result<
      flow.timing.mark(ConnStep::DnsStart);
      let found = if flow.cached_only {
          let held = runtime.dns_cached(flow, &host, IpVersion::Dual, Initiator::Rule);
@@ -4829,21 +5605,42 @@ index 00000000..343c2b23
 +    }
 +}
 diff --git a/crates/tunnel/src/runtime.rs b/crates/tunnel/src/runtime.rs
-index 6f0eca8b..b11fb9ac 100644
+index 6f0eca8b..e5b11680 100644
 --- a/crates/tunnel/src/runtime.rs
 +++ b/crates/tunnel/src/runtime.rs
-@@ -31,8 +31,10 @@ use crate::inner;
+@@ -2,7 +2,7 @@ use std::collections::HashMap;
+ use std::io;
+ use std::num::NonZeroUsize;
+ use std::pin::pin;
+-use std::sync::atomic::{AtomicU8, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+ use std::sync::{Arc, Mutex, Weak};
+ use std::time::{Duration, Instant};
+ 
+@@ -13,8 +13,8 @@ use concord_common::packet::PacketSession;
+ use concord_common::scripts::ScriptHooks;
+ use concord_common::{
+     Address, Answer, BoxStream, DialEnv, FindProcessMode, FlowHandler, FlowKey, FlowMeta,
+-    HostResolver, InboundKind, Initiator, IpVersion, LookupIps, ProcessInfo, Tasks, TunnelMode,
+-    UdpFlow, UdpPayload, UdpReply,
++    FlowVerdict, HostResolver, InboundKind, Initiator, IpVersion, LookupIps, ProcessInfo, Tasks,
++    TunnelMode, UdpFlow, UdpPayload, UdpReply,
+ };
+ use concord_dns::Resolver;
+ use concord_group::{Outbounds, Touch};
+@@ -31,8 +31,11 @@ use crate::inner;
  use crate::intercept::{ConnInterceptor, UpstreamDialer};
  use crate::route::route;
  use crate::sniff::Dispatcher;
 +use crate::storm::StormShield;
++use crate::syn_drop::SynDropTracker;
  use crate::table::ConnTable;
  use crate::tcp;
 +use crate::temporary::TemporaryRules;
  use crate::udp::UdpNat;
  use crate::upstream::TunnelUpstream;
  
-@@ -57,6 +59,8 @@ pub struct Runtime {
+@@ -57,6 +60,8 @@ pub struct Runtime {
      live: ArcSwap<LiveOptions>,
      pub(crate) owner_cache: OwnerCache,
      refuse_all: bool,
@@ -4852,7 +5649,7 @@ index 6f0eca8b..b11fb9ac 100644
  }
  
  pub struct Parts {
-@@ -73,6 +77,7 @@ pub struct Parts {
+@@ -73,6 +78,7 @@ pub struct Parts {
      pub live: LiveOptions,
      /// Whether every flow but the core's own is refused.
      pub refuse_all: bool,
@@ -4860,7 +5657,7 @@ index 6f0eca8b..b11fb9ac 100644
  }
  
  impl Runtime {
-@@ -98,6 +103,8 @@ impl Runtime {
+@@ -98,6 +104,8 @@ impl Runtime {
              live: ArcSwap::from_pointee(parts.live),
              owner_cache: OwnerCache::default(),
              refuse_all: parts.refuse_all,
@@ -4869,7 +5666,7 @@ index 6f0eca8b..b11fb9ac 100644
          }
      }
  
-@@ -106,10 +113,19 @@ impl Runtime {
+@@ -106,10 +114,19 @@ impl Runtime {
          self.refuse_all && kind != InboundKind::Inner
      }
  
@@ -4889,23 +5686,48 @@ index 6f0eca8b..b11fb9ac 100644
      pub(crate) fn dns_lookup<'a>(
          &'a self,
          flow: &FlowState,
-@@ -274,6 +290,7 @@ pub(crate) struct Inner {
+@@ -274,6 +291,9 @@ pub(crate) struct Inner {
      pub nat: UdpNat,
      pub tasks: Tasks,
      pub interceptor: ArcSwapOption<InterceptorSlot>,
 +    pub storm_shield: StormShield,
++    pub reject_drop_pre_connect: AtomicBool,
++    pub syn_drop: SynDropTracker,
      runtime: ArcSwapOption<Runtime>,
      status: AtomicU8,
      status_changed: Notify,
-@@ -351,6 +368,7 @@ impl Tunnel {
+@@ -351,6 +371,9 @@ impl Tunnel {
                  nat,
                  tasks,
                  interceptor: ArcSwapOption::empty(),
 +                storm_shield: StormShield::default(),
++                reject_drop_pre_connect: AtomicBool::new(false),
++                syn_drop: SynDropTracker::default(),
                  runtime: ArcSwapOption::empty(),
                  status: AtomicU8::new(TunnelStatus::Suspended as u8),
                  status_changed: Notify::new(),
-@@ -443,14 +461,16 @@ impl Tunnel {
+@@ -381,6 +404,20 @@ impl Tunnel {
+         self.inner.runtime.store(Some(runtime));
+     }
+ 
++    pub fn set_reject_drop_pre_connect(&self, enabled: bool) {
++        self.inner
++            .reject_drop_pre_connect
++            .store(enabled, Ordering::Relaxed);
++    }
++
++    pub fn reject_drop_pre_connect(&self) -> bool {
++        self.inner.reject_drop_pre_connect.load(Ordering::Relaxed)
++    }
++
++    pub fn judge_tcp(&self, meta: FlowMeta) -> FlowVerdict {
++        crate::syn_drop::judge_tcp(&self.inner, meta)
++    }
++
+     pub fn clear(&self) {
+         self.inner.runtime.store(None);
+     }
+@@ -443,14 +480,16 @@ impl Tunnel {
  
      /// As `dial_inner`, with the chains the connection took (exit first, then the groups
      /// above it) and what `probe_route` has to repeat for an answer read over it to stand.
@@ -4923,6 +5745,17 @@ index 6f0eca8b..b11fb9ac 100644
      }
  
      /// The route `dial_probe` would take now, with nothing dialled.
+@@ -493,6 +532,10 @@ impl Tunnel {
+ }
+ 
+ impl FlowHandler for Tunnel {
++    fn judge_tcp(&self, meta: FlowMeta) -> FlowVerdict {
++        Tunnel::judge_tcp(self, meta)
++    }
++
+     fn handle_tcp(&self, meta: FlowMeta, stream: BoxStream) {
+         self.inner
+             .tasks
 diff --git a/crates/tunnel/src/smart.rs b/crates/tunnel/src/smart.rs
 index ecbb7eaa..ebdb551a 100644
 --- a/crates/tunnel/src/smart.rs
@@ -4947,12 +5780,30 @@ index ecbb7eaa..ebdb551a 100644
      #[tokio::test(start_paused = true)]
      async fn a_dial_still_pending_at_network_change_cannot_lend_its_reply_to_the_new_site() {
          let (send, mut pending) = mpsc::unbounded_channel();
+diff --git a/crates/tunnel/src/sniff/dispatcher.rs b/crates/tunnel/src/sniff/dispatcher.rs
+index 99e3d418..8cee75c4 100644
+--- a/crates/tunnel/src/sniff/dispatcher.rs
++++ b/crates/tunnel/src/sniff/dispatcher.rs
+@@ -328,6 +328,13 @@ impl Dispatcher {
+         self.enable
+     }
+ 
++    /// Read-only check whether `sniff_tcp` could inspect `target` (never touches skip_list or I/O).
++    pub fn may_sniff_tcp(&self, target: &SniffTarget<'_>) -> bool {
++        self.enable
++            && self.tcp_candidates(target.dst_port).next().is_some()
++            && !matches!(self.policy.eligibility(target), Eligibility::Skip)
++    }
++
+     fn tcp_candidates(&self, dst_port: u16) -> impl Iterator<Item = Candidate<'_>> {
+         self.sniffers
+             .iter()
 diff --git a/crates/tunnel/src/storm.rs b/crates/tunnel/src/storm.rs
 new file mode 100644
-index 00000000..a8531cdf
+index 00000000..d701791d
 --- /dev/null
 +++ b/crates/tunnel/src/storm.rs
-@@ -0,0 +1,901 @@
+@@ -0,0 +1,914 @@
 +//! Surge-style Smart REJECT Storm Shield.
 +//!
 +//! Mobile ad and analytics SDKs often retry `REJECT`ed connections in tight loops
@@ -5099,7 +5950,12 @@ index 00000000..a8531cdf
 +
 +impl Default for StormShield {
 +    fn default() -> Self {
-+        Self::with_limits(STORM_WINDOW, STORM_HOLD_TIME, MAX_STORM_KEYS, MAX_STORM_HOLD)
++        Self::with_limits(
++            STORM_WINDOW,
++            STORM_HOLD_TIME,
++            MAX_STORM_KEYS,
++            MAX_STORM_HOLD,
++        )
 +    }
 +}
 +
@@ -5126,7 +5982,11 @@ index 00000000..a8531cdf
 +
 +    /// Returns `Some(stream)` when `decision` is an escalatable `REJECT` policy whose
 +    /// `(uid, target)` has exceeded the storm threshold and a hold slot is available.
-+    pub(crate) fn maybe_escalate(&self, flow: &FlowState, decision: &Decision) -> Option<BoxStream> {
++    pub(crate) fn maybe_escalate(
++        &self,
++        flow: &FlowState,
++        decision: &Decision,
++    ) -> Option<BoxStream> {
 +        if !is_escalatable(decision) {
 +            return None;
 +        }
@@ -5606,7 +6466,10 @@ index 00000000..a8531cdf
 +            async move { concord_net::relay(Box::new(local), remote, &NullMeter, &cancel).await }
 +        });
 +
-+        client.write_all(b"\x16\x03\x01\x00\x05hello").await.unwrap();
++        client
++            .write_all(b"\x16\x03\x01\x00\x05hello")
++            .await
++            .unwrap();
 +        tokio::time::advance(Duration::from_secs(1)).await;
 +        client.shutdown().await.unwrap();
 +
@@ -5815,7 +6678,8 @@ index 00000000..a8531cdf
 +                    tokio::spawn(crate::tcp::handle(inner, meta, Box::new(local), None, None));
 +                let _ = client.write_all(b"GET / HTTP/1.1\r\n\r\n").await;
 +                let mut buf = [0u8; 8];
-+                let read = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf)).await;
++                let read =
++                    tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf)).await;
 +                (read, client, handle_task)
 +            }
 +        };
@@ -5854,6 +6718,917 @@ index 00000000..a8531cdf
 +        assert_eq!(tunnel.inner().storm_shield.active_holds(), 0);
 +    }
 +}
+diff --git a/crates/tunnel/src/syn_drop.rs b/crates/tunnel/src/syn_drop.rs
+new file mode 100644
+index 00000000..f4e4bdf6
+--- /dev/null
++++ b/crates/tunnel/src/syn_drop.rs
+@@ -0,0 +1,905 @@
++use std::collections::{HashMap, VecDeque};
++use std::net::{IpAddr, Ipv4Addr, SocketAddr};
++use std::sync::atomic::{AtomicU32, Ordering};
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use concord_common::sync::lock;
++use concord_common::{
++    ConnEnd, ConnStep, EndReason, FindProcessMode, FlowMeta, FlowVerdict, InboundKind, Network,
++};
++use tokio::sync::Notify;
++use tokio::time::Instant;
++use tokio_util::sync::CancellationToken;
++
++use crate::flow::{FlowState, pre_handle_peek};
++use crate::route::{Decision, judge_reject_drop_sync, lookup_process};
++use crate::runtime::{Inner, LiveOptions, Runtime};
++use crate::tcp::new_record;
++
++pub(crate) const INTERCEPT_PRE_CONNECT_DROP: &str = "pre_connect_drop";
++pub(crate) const INTERCEPT_POST_HANDSHAKE_HOLD: &str = "post_handshake_hold";
++
++pub(crate) const SYN_DROP_CAPACITY: usize = 1024;
++pub(crate) const SYN_DROP_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
++pub(crate) const SYN_DROP_MAX_LIFETIME: Duration = Duration::from_secs(60);
++const PROCESS_LOOKUP_TIMEOUT: Duration = Duration::from_millis(500);
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub(crate) struct SynDropKey {
++    src: SocketAddr,
++    dst: SocketAddr,
++}
++
++struct SynDropEntry {
++    id: u64,
++    syn_count: Arc<AtomicU32>,
++    started: Instant,
++    last_syn: Instant,
++    wake: Arc<Notify>,
++    evict: CancellationToken,
++}
++
++struct SynDropState {
++    next_id: u64,
++    entries: HashMap<SynDropKey, SynDropEntry>,
++    order: VecDeque<(SynDropKey, u64)>,
++}
++
++pub(crate) struct SynDropHandle {
++    pub(crate) id: u64,
++    pub(crate) key: SynDropKey,
++    pub(crate) syn_count: Arc<AtomicU32>,
++    pub(crate) started: Instant,
++    pub(crate) wake: Arc<Notify>,
++    pub(crate) evict: CancellationToken,
++}
++
++pub(crate) enum SynDropAction {
++    New(SynDropHandle),
++    Duplicate,
++}
++
++/// Bounded per-5-tuple SYN retransmission deduplicator for TCP pre-connect `REJECT-DROP`.
++pub(crate) struct SynDropTracker {
++    capacity: usize,
++    idle_timeout: Duration,
++    max_lifetime: Duration,
++    state: Mutex<SynDropState>,
++}
++
++impl Default for SynDropTracker {
++    fn default() -> Self {
++        Self::with_limits(
++            SYN_DROP_CAPACITY,
++            SYN_DROP_IDLE_TIMEOUT,
++            SYN_DROP_MAX_LIFETIME,
++        )
++    }
++}
++
++impl SynDropTracker {
++    pub(crate) fn with_limits(
++        capacity: usize,
++        idle_timeout: Duration,
++        max_lifetime: Duration,
++    ) -> Self {
++        SynDropTracker {
++            capacity: capacity.max(1),
++            idle_timeout,
++            max_lifetime,
++            state: Mutex::new(SynDropState {
++                next_id: 1,
++                entries: HashMap::new(),
++                order: VecDeque::new(),
++            }),
++        }
++    }
++
++    pub(crate) fn idle_timeout(&self) -> Duration {
++        self.idle_timeout
++    }
++
++    pub(crate) fn max_lifetime(&self) -> Duration {
++        self.max_lifetime
++    }
++
++    #[cfg(test)]
++    pub(crate) fn len(&self) -> usize {
++        lock(&self.state).entries.len()
++    }
++
++    pub(crate) fn on_syn(&self, key: SynDropKey, now: Instant) -> SynDropAction {
++        let mut evicted_tokens: Vec<CancellationToken> = Vec::new();
++        let action = {
++            let mut state = lock(&self.state);
++            if let Some(entry) = state.entries.get_mut(&key) {
++                let expired = now.saturating_duration_since(entry.last_syn) >= self.idle_timeout
++                    || now.saturating_duration_since(entry.started) >= self.max_lifetime;
++                if !expired {
++                    entry.syn_count.fetch_add(1, Ordering::Relaxed);
++                    entry.last_syn = now;
++                    let wake = Arc::clone(&entry.wake);
++                    drop(state);
++                    wake.notify_one();
++                    return SynDropAction::Duplicate;
++                }
++                if let Some(old) = state.entries.remove(&key) {
++                    evicted_tokens.push(old.evict);
++                }
++            }
++
++            // Evict oldest live entries until we are below capacity.
++            while state.entries.len() >= self.capacity {
++                let Some((oldest_key, oldest_id)) = state.order.pop_front() else {
++                    break;
++                };
++                if state
++                    .entries
++                    .get(&oldest_key)
++                    .is_some_and(|entry| entry.id == oldest_id)
++                    && let Some(removed) = state.entries.remove(&oldest_key)
++                {
++                    evicted_tokens.push(removed.evict);
++                }
++            }
++
++            // Prune stale tombstones from the front of the order queue so it stays bounded.
++            while let Some((front_key, front_id)) = state.order.front().copied() {
++                if state
++                    .entries
++                    .get(&front_key)
++                    .is_some_and(|entry| entry.id == front_id)
++                {
++                    break;
++                }
++                state.order.pop_front();
++            }
++
++            let id = state.next_id;
++            state.next_id = state.next_id.wrapping_add(1);
++            let syn_count = Arc::new(AtomicU32::new(1));
++            let wake = Arc::new(Notify::new());
++            let evict = CancellationToken::new();
++            state.entries.insert(
++                key,
++                SynDropEntry {
++                    id,
++                    syn_count: Arc::clone(&syn_count),
++                    started: now,
++                    last_syn: now,
++                    wake: Arc::clone(&wake),
++                    evict: evict.clone(),
++                },
++            );
++            state.order.push_back((key, id));
++            SynDropAction::New(SynDropHandle {
++                id,
++                key,
++                syn_count,
++                started: now,
++                wake,
++                evict,
++            })
++        };
++        for token in evicted_tokens {
++            token.cancel();
++        }
++        action
++    }
++
++    pub(crate) fn last_syn(&self, key: SynDropKey, id: u64) -> Option<Instant> {
++        let state = lock(&self.state);
++        state
++            .entries
++            .get(&key)
++            .filter(|entry| entry.id == id)
++            .map(|entry| entry.last_syn)
++    }
++
++    pub(crate) fn remove(&self, key: SynDropKey, id: u64) {
++        let mut state = lock(&self.state);
++        if state.entries.get(&key).is_some_and(|entry| entry.id == id) {
++            state.entries.remove(&key);
++        }
++        while let Some((front_key, front_id)) = state.order.front().copied() {
++            if state
++                .entries
++                .get(&front_key)
++                .is_some_and(|entry| entry.id == front_id)
++            {
++                break;
++            }
++            state.order.pop_front();
++        }
++    }
++}
++
++pub(crate) fn judge_tcp(inner: &Arc<Inner>, meta: FlowMeta) -> FlowVerdict {
++    if !inner.reject_drop_pre_connect.load(Ordering::Relaxed) {
++        return FlowVerdict::Accept;
++    }
++    if meta.network != Network::Tcp || meta.inbound.kind != InboundKind::Tun {
++        return FlowVerdict::Accept;
++    }
++    let Some((runtime, closing)) = inner.enter(meta.inbound.kind) else {
++        return FlowVerdict::Accept;
++    };
++    let mut flow = FlowState::new(meta);
++    if !flow.valid() {
++        return FlowVerdict::Accept;
++    }
++    if pre_handle_peek(&mut flow, &runtime.dns).is_err() {
++        return FlowVerdict::Accept;
++    }
++    if runtime.sniffer.may_sniff_tcp(&flow.sniff_target()) {
++        return FlowVerdict::Accept;
++    }
++    if inner
++        .interceptor
++        .load()
++        .as_ref()
++        .is_some_and(|slot| slot.0.may_intercept_tcp(&flow.intercept()))
++    {
++        return FlowVerdict::Accept;
++    }
++    let live = runtime.live();
++    let Some(decision) = judge_reject_drop_sync(&mut flow, &runtime, &live) else {
++        return FlowVerdict::Accept;
++    };
++    flow.timing.mark(ConnStep::Routed);
++
++    let key = SynDropKey {
++        src: flow.meta.src,
++        dst: flow.meta.arrived_at().unwrap_or_else(|| {
++            SocketAddr::new(
++                flow.dst_ip.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
++                flow.port,
++            )
++        }),
++    };
++    let now = Instant::now();
++    match inner.syn_drop.on_syn(key, now) {
++        SynDropAction::Duplicate => {}
++        SynDropAction::New(handle) => {
++            let task_inner = Arc::clone(inner);
++            inner.tasks.spawn_to_end(async move {
++                run_syn_drop(task_inner, runtime, closing, flow, decision, live, handle).await;
++            });
++        }
++    }
++    FlowVerdict::Drop
++}
++
++async fn run_syn_drop(
++    inner: Arc<Inner>,
++    runtime: Arc<Runtime>,
++    closing: CancellationToken,
++    mut flow: FlowState,
++    decision: Decision,
++    live: LiveOptions,
++    handle: SynDropHandle,
++) {
++    if live.find_process_mode == FindProcessMode::Always && !flow.process_looked_up {
++        let _ =
++            tokio::time::timeout(PROCESS_LOOKUP_TIMEOUT, lookup_process(&mut flow, &runtime)).await;
++    }
++    tracing::info!("{}", decision.match_text(&flow, &live));
++    let mut record = new_record(&flow, &decision, String::new(), None);
++    if let Some(rec) = Arc::get_mut(&mut record) {
++        rec.intercept_mode = Some(INTERCEPT_PRE_CONNECT_DROP);
++        rec.syn_count = Some(Arc::clone(&handle.syn_count));
++    }
++    let Some(registration) = inner.table.register_under(record, &closing) else {
++        inner.syn_drop.remove(handle.key, handle.id);
++        return;
++    };
++    drop(runtime);
++
++    let max_deadline = handle.started + inner.syn_drop.max_lifetime();
++    let record_cancel = registration.tracked().record.cancel.clone();
++    loop {
++        let last_syn = inner
++            .syn_drop
++            .last_syn(handle.key, handle.id)
++            .unwrap_or(handle.started);
++        let idle_deadline = (last_syn + inner.syn_drop.idle_timeout()).min(max_deadline);
++        let notified = handle.wake.notified();
++        tokio::select! {
++            biased;
++            () = closing.cancelled() => break,
++            () = handle.evict.cancelled() => break,
++            () = record_cancel.cancelled() => break,
++            () = tokio::time::sleep_until(idle_deadline) => {
++                let latest = inner.syn_drop.last_syn(handle.key, handle.id);
++                if latest.is_none_or(|t| (t + inner.syn_drop.idle_timeout()).min(max_deadline) <= Instant::now()) {
++                    break;
++                }
++            }
++            () = notified => {}
++        }
++    }
++    inner.syn_drop.remove(handle.key, handle.id);
++    registration
++        .tracked()
++        .record
++        .set_end(ConnEnd::new(EndReason::Finished));
++    drop(registration);
++}
++
++#[cfg(test)]
++#[allow(clippy::unwrap_used, reason = "test setup and assertions")]
++mod tests {
++    use std::net::Ipv4Addr;
++
++    use async_trait::async_trait;
++    use concord_common::intercept::{ConnInterceptor, InterceptFlow, Offer};
++    use concord_common::scripts::ScriptSlot;
++    use concord_common::{
++        Address, BoxStream, ConnRecord, CoreEvent, DialEnv, EventSink, InboundInfo, InboundKind,
++        NullSink, Outbound, OutboundKind, SockOpts, Tasks, TunnelMode,
++    };
++    use concord_download::{FetchError, FetchErrorKind, FetchHead, FetchRequest, Fetcher};
++    use concord_group::{
++        BuildFailure, Built, Builtin, GroupDeps, NoDefaults, NodeFactory, Outbounds, RouteMoved,
++        SelectionStore,
++    };
++    use concord_net::LoopbackGuard;
++    use concord_platform::{HomeDir, NativePlatform, Platform};
++    use concord_rules::geo::GeoStore;
++    use concord_rules::{CompileEnv, RouteProgram, RuleSetStore};
++    use tokio::io::AsyncWrite;
++
++    use super::*;
++    use crate::dns_upstream::DnsUpstreams;
++    use crate::runtime::{LiveOptions, Parts, Tunnel, TunnelStatus};
++    use crate::sniff::{Dispatcher, DispatcherConfig, SnifferEntry, SnifferKind};
++    use crate::table::ConnTable;
++    use crate::temporary::TemporaryRules;
++    use crate::udp::tests::lifecycle::{GateOutbound, joined_runtime, profile_of};
++
++    #[derive(Default)]
++    struct RecordingSink {
++        opened: Mutex<Vec<Arc<ConnRecord>>>,
++        closed: Mutex<Vec<(u64, u64, u64, Option<&'static str>, Option<u32>)>>,
++    }
++
++    impl EventSink for RecordingSink {
++        fn enabled(&self) -> bool {
++            true
++        }
++
++        fn publish(&self, event: CoreEvent) {
++            if let CoreEvent::Request(rec) = event {
++                lock(&self.opened).push(rec);
++            }
++        }
++
++        fn offer(&self, event: CoreEvent) -> bool {
++            self.publish(event);
++            true
++        }
++
++        fn closed(&self, record: &ConnRecord) {
++            lock(&self.closed).push((
++                record.seq,
++                record.upload.load(Ordering::Relaxed),
++                record.download.load(Ordering::Relaxed),
++                record.intercept_mode,
++                record.syn_count.as_ref().map(|c| c.load(Ordering::Relaxed)),
++            ));
++        }
++    }
++
++    struct FixedInterceptor(bool);
++
++    #[async_trait]
++    impl ConnInterceptor for FixedInterceptor {
++        async fn offer(&self, _flow: &InterceptFlow, stream: BoxStream, head: Vec<u8>) -> Offer {
++            Offer::Declined {
++                stream,
++                head: head.into(),
++            }
++        }
++
++        fn drop_quic(&self, _flow: &InterceptFlow) -> bool {
++            false
++        }
++
++        fn may_intercept_tcp(&self, _flow: &InterceptFlow) -> bool {
++            self.0
++        }
++    }
++
++    struct NoFetcher;
++
++    #[async_trait]
++    impl Fetcher for NoFetcher {
++        async fn get_into(
++            &self,
++            _request: FetchRequest,
++            _sink: &mut (dyn AsyncWrite + Send + Unpin),
++        ) -> Result<FetchHead, FetchError> {
++            Err(FetchError::new(FetchErrorKind::Other, "unused in test"))
++        }
++    }
++
++    struct NoMoved;
++
++    impl RouteMoved for NoMoved {
++        fn moved(&self) {}
++    }
++
++    struct RealBuiltinFactory;
++
++    impl NodeFactory for RealBuiltinFactory {
++        fn builtin(&self, which: Builtin) -> Arc<dyn Outbound> {
++            match which {
++                Builtin::RejectDrop => {
++                    concord_proxy::builtin::reject("REJECT-DROP", OutboundKind::RejectDrop)
++                }
++                Builtin::Reject | Builtin::RejectReply(_) => {
++                    concord_proxy::builtin::reject(which.name(), OutboundKind::Reject)
++                }
++                Builtin::Pass => concord_proxy::builtin::reject("PASS", OutboundKind::Pass),
++                Builtin::PassRule => {
++                    concord_proxy::builtin::reject("PASS-RULE", OutboundKind::PassRule)
++                }
++                _ => GateOutbound::node(which.name(), which == Builtin::Direct),
++            }
++        }
++
++        fn build_def(
++            &self,
++            def: &concord_config::proxy::ProxyDef,
++        ) -> Result<Arc<dyn Outbound>, BuildFailure> {
++            Ok(GateOutbound::node(&def.name, false))
++        }
++
++        fn build_map(
++            &self,
++            map: &serde_json::Map<String, serde_json::Value>,
++            _parsed: &mut dyn FnMut(&mut concord_config::proxy::ProxyDef),
++        ) -> Result<Built, String> {
++            let name = map.get("name").and_then(|n| n.as_str()).unwrap_or("node");
++            Ok(Built::Node(GateOutbound::node(name, false)))
++        }
++    }
++
++    fn setup(yaml: &str, sniffer: Dispatcher) -> (Tunnel, Arc<Runtime>, Arc<RecordingSink>) {
++        let sink = Arc::new(RecordingSink::default());
++        let tasks = crate::test_tasks();
++        let table = ConnTable::new(sink.clone(), tasks.clone());
++        let tunnel = Tunnel::with_udp_flows(table, LoopbackGuard::new(false), tasks.clone(), None);
++        let mut profile = profile_of(yaml);
++        let platform: Arc<dyn Platform> = Arc::new(NativePlatform::new());
++        let sockets = Arc::new(concord_net::Sockets::new(platform.clone()));
++        let trust = concord_tls::TrustStore::new(&[], Vec::new());
++        let scripts: Arc<dyn concord_common::scripts::ScriptHooks> =
++            Arc::new(ScriptSlot::default());
++        let upstreams = DnsUpstreams::new(tunnel.inner());
++        let dns = concord_dns::Resolver::new(
++            &profile.dns,
++            &profile.hosts,
++            concord_dns::ResolverDeps {
++                sockets: sockets.clone(),
++                trust: trust.clone(),
++                events: Arc::new(NullSink),
++                platform: platform.clone(),
++                rules: Arc::new(concord_dns::NoRules),
++                dialer: upstreams.general(),
++                sock_opts: SockOpts::default(),
++                ipv6: true,
++                store_fake_ip: false,
++                cache_entries: None,
++                tasks: Tasks::current(Default::default(), Default::default()),
++                scripts: scripts.clone(),
++                mesh: None,
++                own_dialer: upstreams.own(),
++            },
++        )
++        .unwrap();
++        let env_sockets = sockets.clone();
++        let env_dns: Arc<dyn concord_common::HostResolver> = dns.clone();
++        let outbounds = Outbounds::build(
++            &mut profile,
++            GroupDeps {
++                selections: Arc::new(SelectionStore::new()),
++                env: Arc::new(move |nodes| DialEnv {
++                    sockets: env_sockets.clone(),
++                    resolver: env_dns.clone(),
++                    nodes,
++                    events: Arc::new(NullSink),
++                    sock_opts: SockOpts::default(),
++                    tcp_concurrent: false,
++                    ipv6: true,
++                    mesh: None,
++                }),
++                fetcher: Arc::new(NoFetcher),
++                events: Arc::new(NullSink),
++                route: Arc::new(NoMoved),
++                options: Arc::new(NoDefaults),
++                default_url: Default::default(),
++                home: Arc::new(HomeDir::new(std::env::temp_dir())),
++                trust,
++                factory: Arc::new(RealBuiltinFactory),
++                extra_builtins: Vec::new(),
++                tasks: Tasks::current(Default::default(), Default::default()),
++                etag_support: true,
++            },
++        )
++        .unwrap();
++        let geo = Arc::new(GeoStore::new(std::env::temp_dir()));
++        let program = RouteProgram::compile_lines(
++            &profile.rules,
++            &profile.sub_rules,
++            &CompileEnv::new(geo.clone(), Arc::new(RuleSetStore::default())),
++        )
++        .unwrap();
++        let runtime = Runtime::new(Parts {
++            program,
++            outbounds,
++            dns,
++            sniffer: Arc::new(sniffer),
++            geo,
++            platform,
++            scripts,
++            upstreams,
++            live: LiveOptions {
++                mode: TunnelMode::Rule,
++                find_process_mode: FindProcessMode::Strict,
++            },
++            refuse_all: profile.refuse_all,
++            module_rules: Vec::new(),
++        });
++        tunnel.install(runtime.clone());
++        tunnel.set_status(TunnelStatus::Running);
++        (tunnel, runtime, sink)
++    }
++
++    fn tun_tcp_socket(src_port: u16, dst_ip: Ipv4Addr, dst_port: u16) -> FlowMeta {
++        let dst = SocketAddr::from((dst_ip, dst_port));
++        let mut inbound = InboundInfo::new(InboundKind::Tun);
++        inbound.addr = Some(dst);
++        FlowMeta {
++            dscp: 0,
++            network: Network::Tcp,
++            inbound,
++            src: SocketAddr::from((Ipv4Addr::new(172, 19, 0, 1), src_port)),
++            dst: Address::Socket(dst),
++        }
++    }
++
++    fn tun_tcp_domain(src_port: u16, domain: &str, dst_port: u16) -> FlowMeta {
++        let mut inbound = InboundInfo::new(InboundKind::Tun);
++        inbound.addr = Some(SocketAddr::from((Ipv4Addr::new(198, 18, 0, 5), dst_port)));
++        FlowMeta {
++            dscp: 0,
++            network: Network::Tcp,
++            inbound,
++            src: SocketAddr::from((Ipv4Addr::new(172, 19, 0, 1), src_port)),
++            dst: Address::new(domain, dst_port),
++        }
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn default_mode_keeps_existing_post_handshake_behavior() {
++        let (tunnel, _rt, sink) = setup(
++            "rules: ['DOMAIN,ads.test,REJECT-DROP', 'MATCH,DIRECT']",
++            Dispatcher::new(DispatcherConfig::default()),
++        );
++        assert!(!tunnel.reject_drop_pre_connect());
++        assert_eq!(
++            tunnel.judge_tcp(tun_tcp_domain(40001, "ads.test", 443)),
++            FlowVerdict::Accept
++        );
++        tokio::task::yield_now().await;
++        assert!(lock(&sink.opened).is_empty());
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn matches_reject_drop_respects_preceding_direct_groups_temp_rules_modes_and_udp() {
++        let yaml = "
++proxy-groups:
++  - {name: AD, type: select, proxies: [REJECT-DROP, DIRECT]}
++  - {name: LB, type: load-balance, strategy: round-robin, proxies: [REJECT-DROP, DIRECT]}
++rules:
++  - DOMAIN,good.ads.test,DIRECT
++  - DOMAIN-SUFFIX,ads.test,REJECT-DROP
++  - DOMAIN,grouped.test,AD
++  - DOMAIN,lb.test,LB
++  - DOMAIN,plain-reject.test,REJECT
++  - IP-CIDR,203.0.113.0/24,REJECT-DROP,no-resolve
++  - MATCH,DIRECT
++";
++        let (tunnel, runtime, _sink) = setup(yaml, Dispatcher::new(DispatcherConfig::default()));
++        tunnel.set_reject_drop_pre_connect(true);
++
++        // Preceding DIRECT rule is never mis-killed.
++        assert_eq!(
++            tunnel.judge_tcp(tun_tcp_domain(40001, "good.ads.test", 443)),
++            FlowVerdict::Accept
++        );
++        // Subsequent REJECT-DROP rule drops immediately.
++        assert_eq!(
++            tunnel.judge_tcp(tun_tcp_domain(40002, "bad.ads.test", 443)),
++            FlowVerdict::Drop
++        );
++        // Select group pointing to REJECT-DROP drops.
++        assert_eq!(
++            tunnel.judge_tcp(tun_tcp_domain(40003, "grouped.test", 443)),
++            FlowVerdict::Drop
++        );
++        // Stateful load-balance group falls back to Accept without mutating state.
++        assert_eq!(
++            tunnel.judge_tcp(tun_tcp_domain(40004, "lb.test", 443)),
++            FlowVerdict::Accept
++        );
++        // Ordinary REJECT is untouched (Accept -> post-handshake immediate close).
++        assert_eq!(
++            tunnel.judge_tcp(tun_tcp_domain(40005, "plain-reject.test", 443)),
++            FlowVerdict::Accept
++        );
++        // IP-CIDR REJECT-DROP drops.
++        assert_eq!(
++            tunnel.judge_tcp(tun_tcp_socket(40006, Ipv4Addr::new(203, 0, 113, 9), 443)),
++            FlowVerdict::Drop
++        );
++
++        // UDP and non-TUN inbounds are untouched.
++        let mut udp_meta = tun_tcp_domain(40007, "bad.ads.test", 443);
++        udp_meta.network = Network::Udp;
++        assert_eq!(tunnel.judge_tcp(udp_meta), FlowVerdict::Accept);
++
++        let mut socks_meta = tun_tcp_domain(40008, "bad.ads.test", 443);
++        socks_meta.inbound = InboundInfo::new(InboundKind::Socks5);
++        assert_eq!(tunnel.judge_tcp(socks_meta), FlowVerdict::Accept);
++
++        // Temporary rules take precedence over main rules in both directions.
++        runtime.set_temporary_rules(
++            TemporaryRules::compile(
++                vec![
++                    "DOMAIN,bad.ads.test,DIRECT".to_string(),
++                    "DOMAIN,temp-drop.test,REJECT-DROP".to_string(),
++                ],
++                &runtime,
++            )
++            .unwrap(),
++        );
++        assert_eq!(
++            tunnel.judge_tcp(tun_tcp_domain(40009, "bad.ads.test", 443)),
++            FlowVerdict::Accept
++        );
++        assert_eq!(
++            tunnel.judge_tcp(tun_tcp_domain(40010, "temp-drop.test", 443)),
++            FlowVerdict::Drop
++        );
++
++        // DIRECT tunnel mode never drops.
++        tunnel.set_live(LiveOptions {
++            mode: TunnelMode::Direct,
++            find_process_mode: FindProcessMode::Strict,
++        });
++        assert_eq!(
++            tunnel.judge_tcp(tun_tcp_domain(40011, "temp-drop.test", 443)),
++            FlowVerdict::Accept
++        );
++
++        // GLOBAL mode drops when GLOBAL selects REJECT-DROP, and accepts when GLOBAL selects DIRECT.
++        let (global_tunnel, _grt, _gsink) = setup(
++            "proxy-groups:\n  - {name: GLOBAL, type: select, proxies: [REJECT-DROP, DIRECT]}\nrules: ['MATCH,DIRECT']",
++            Dispatcher::new(DispatcherConfig::default()),
++        );
++        global_tunnel.set_reject_drop_pre_connect(true);
++        global_tunnel.set_live(LiveOptions {
++            mode: TunnelMode::Global,
++            find_process_mode: FindProcessMode::Strict,
++        });
++        assert_eq!(
++            global_tunnel.judge_tcp(tun_tcp_domain(40012, "anything.test", 443)),
++            FlowVerdict::Drop
++        );
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn falls_back_on_sniffer_mitm_dns_process_http_and_mesh_uncertainty() {
++        // 1. Sniffer eligible on pure IP:443 -> Accept; non-sniffer port 8443 -> Drop.
++        let sniffer = Dispatcher::new(DispatcherConfig {
++            enable: true,
++            parse_pure_ip: true,
++            sniffers: vec![SnifferEntry {
++                kind: SnifferKind::Tls,
++                ports: vec![(443, 443)],
++                override_dest: true,
++            }],
++            ..DispatcherConfig::default()
++        });
++        let (tunnel, _rt, _sink) = setup(
++            "rules: ['IP-CIDR,203.0.113.0/24,REJECT-DROP,no-resolve', 'MATCH,DIRECT']",
++            sniffer,
++        );
++        tunnel.set_reject_drop_pre_connect(true);
++        assert_eq!(
++            tunnel.judge_tcp(tun_tcp_socket(41001, Ipv4Addr::new(203, 0, 113, 5), 443)),
++            FlowVerdict::Accept
++        );
++        assert_eq!(
++            tunnel.judge_tcp(tun_tcp_socket(41002, Ipv4Addr::new(203, 0, 113, 5), 8443)),
++            FlowVerdict::Drop
++        );
++
++        // 2. MITM interceptor may_intercept_tcp == true -> Accept; false -> Drop.
++        let (tunnel, _rt, _sink) = setup(
++            "rules: ['DOMAIN,ads.test,REJECT-DROP', 'MATCH,DIRECT']",
++            Dispatcher::new(DispatcherConfig::default()),
++        );
++        tunnel.set_reject_drop_pre_connect(true);
++        tunnel.set_interceptor(Arc::new(FixedInterceptor(true)));
++        assert_eq!(
++            tunnel.judge_tcp(tun_tcp_domain(41003, "ads.test", 443)),
++            FlowVerdict::Accept
++        );
++        tunnel.set_interceptor(Arc::new(FixedInterceptor(false)));
++        assert_eq!(
++            tunnel.judge_tcp(tun_tcp_domain(41004, "ads.test", 443)),
++            FlowVerdict::Drop
++        );
++
++        // 3. Rule ahead needs DNS resolution (IP-CIDR without no-resolve on domain-only flow) -> Accept.
++        let (tunnel, _rt, _sink) = setup(
++            "rules: ['IP-CIDR,1.2.3.0/24,DIRECT', 'DOMAIN,ads.test,REJECT-DROP', 'MATCH,DIRECT']",
++            Dispatcher::new(DispatcherConfig::default()),
++        );
++        tunnel.set_reject_drop_pre_connect(true);
++        assert_eq!(
++            tunnel.judge_tcp(tun_tcp_domain(41005, "ads.test", 443)),
++            FlowVerdict::Accept
++        );
++
++        // 4. Rule ahead needs process lookup (PROCESS-NAME) -> Accept.
++        let (tunnel, _rt, _sink) = setup(
++            "rules: ['PROCESS-NAME,goodapp,DIRECT', 'DOMAIN,ads.test,REJECT-DROP', 'MATCH,DIRECT']",
++            Dispatcher::new(DispatcherConfig::default()),
++        );
++        tunnel.set_reject_drop_pre_connect(true);
++        assert_eq!(
++            tunnel.judge_tcp(tun_tcp_domain(41006, "ads.test", 443)),
++            FlowVerdict::Accept
++        );
++
++        // 5. Rule ahead needs HTTP facts (URL-REGEX) -> Accept.
++        let (tunnel, _rt, _sink) = setup(
++            "rules: ['URL-REGEX,^https://ads.test/ok,DIRECT', 'DOMAIN,ads.test,REJECT-DROP', 'MATCH,DIRECT']",
++            Dispatcher::new(DispatcherConfig::default()),
++        );
++        tunnel.set_reject_drop_pre_connect(true);
++        assert_eq!(
++            tunnel.judge_tcp(tun_tcp_domain(41007, "ads.test", 443)),
++            FlowVerdict::Accept
++        );
++
++        // 5b. Rule ahead needs rule script (SCRIPT) -> Accept.
++        let (tunnel, _rt, _sink) = setup(
++            "rules: ['SCRIPT,check,DIRECT', 'DOMAIN,ads.test,REJECT-DROP', 'MATCH,DIRECT']",
++            Dispatcher::new(DispatcherConfig::default()),
++        );
++        tunnel.set_reject_drop_pre_connect(true);
++        assert_eq!(
++            tunnel.judge_tcp(tun_tcp_domain(41017, "ads.test", 443)),
++            FlowVerdict::Accept
++        );
++
++        // 5c. Fake-IP mapped domain drops even when sniffer has parse_pure_ip=true;
++        // unmapped Fake-IP falls back to Accept.
++        let sniffer_fake_ip = Dispatcher::new(DispatcherConfig {
++            enable: true,
++            parse_pure_ip: true,
++            sniffers: vec![SnifferEntry {
++                kind: SnifferKind::Tls,
++                ports: vec![(443, 443)],
++                override_dest: true,
++            }],
++            ..DispatcherConfig::default()
++        });
++        let (fake_tunnel, fake_rt, _fake_sink) = setup(
++            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\nrules:\n  - DOMAIN,ads.test,REJECT-DROP\n  - MATCH,DIRECT\n",
++            sniffer_fake_ip,
++        );
++        fake_tunnel.set_reject_drop_pre_connect(true);
++        fake_rt
++            .dns
++            .insert_host_by_ip(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 10)), "ads.test");
++        assert_eq!(
++            fake_tunnel.judge_tcp(tun_tcp_socket(41018, Ipv4Addr::new(198, 18, 0, 10), 443)),
++            FlowVerdict::Drop
++        );
++        assert_eq!(
++            fake_tunnel.judge_tcp(tun_tcp_socket(41019, Ipv4Addr::new(198, 18, 0, 99), 443)),
++            FlowVerdict::Accept
++        );
++
++        // 6. Mesh (Tailscale) claims peer IP/name -> Accept.
++        let (mesh_tunnel, mesh_inner) = crate::udp::tests::inner();
++        let _mesh_rt = joined_runtime(
++            &mesh_tunnel,
++            &mesh_inner,
++            true,
++            "rules: ['MATCH,REJECT-DROP']",
++        );
++        mesh_tunnel.set_status(TunnelStatus::Running);
++        mesh_tunnel.set_live(LiveOptions {
++            mode: TunnelMode::Rule,
++            find_process_mode: FindProcessMode::Off,
++        });
++        mesh_tunnel.set_reject_drop_pre_connect(true);
++        assert_eq!(
++            mesh_tunnel.judge_tcp(tun_tcp_socket(41008, Ipv4Addr::new(100, 64, 0, 2), 443)),
++            FlowVerdict::Accept
++        );
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn deduplicates_syn_retransmissions_records_zero_bytes_and_bounds_tracker() {
++        let (tunnel, _rt, sink) = setup(
++            "rules: ['DOMAIN,ads.test,REJECT-DROP', 'MATCH,DIRECT']",
++            Dispatcher::new(DispatcherConfig::default()),
++        );
++        tunnel.set_reject_drop_pre_connect(true);
++
++        // 4 SYN packets on the exact same 5-tuple count as 1 attempt with syn_count == 4.
++        for _ in 0..4 {
++            assert_eq!(
++                tunnel.judge_tcp(tun_tcp_domain(42001, "ads.test", 443)),
++                FlowVerdict::Drop
++            );
++            tokio::time::advance(Duration::from_secs(1)).await;
++        }
++        assert_eq!(tunnel.inner().syn_drop.len(), 1);
++        assert_eq!(lock(&sink.opened).len(), 1);
++        assert!(lock(&sink.closed).is_empty());
++
++        // Different source port creates a distinct attempt.
++        assert_eq!(
++            tunnel.judge_tcp(tun_tcp_domain(42002, "ads.test", 443)),
++            FlowVerdict::Drop
++        );
++        tokio::task::yield_now().await;
++        assert_eq!(tunnel.inner().syn_drop.len(), 2);
++        assert_eq!(lock(&sink.opened).len(), 2);
++
++        // Advance past idle timeout -> both settle and close with 0 B and exact syn_count.
++        tokio::time::advance(SYN_DROP_IDLE_TIMEOUT + Duration::from_secs(1)).await;
++        tokio::task::yield_now().await;
++        assert_eq!(tunnel.inner().syn_drop.len(), 0);
++        let closed = lock(&sink.closed).clone();
++        assert_eq!(closed.len(), 2);
++        let syn_counts: Vec<(u64, u64, Option<&'static str>, Option<u32>)> = closed
++            .iter()
++            .map(|&(_, up, down, mode, syn)| (up, down, mode, syn))
++            .collect();
++        assert!(syn_counts.contains(&(0, 0, Some(INTERCEPT_PRE_CONNECT_DROP), Some(4))));
++        assert!(syn_counts.contains(&(0, 0, Some(INTERCEPT_PRE_CONNECT_DROP), Some(1))));
++
++        // Bounded tracker unit check: capacity=3 evicts oldest when 5 distinct 5-tuples arrive.
++        let bounded =
++            SynDropTracker::with_limits(3, Duration::from_secs(10), Duration::from_secs(30));
++        let now = Instant::now();
++        let mut handles = Vec::new();
++        for port in 50000..50005u16 {
++            let key = SynDropKey {
++                src: SocketAddr::from((Ipv4Addr::new(10, 0, 0, 1), port)),
++                dst: SocketAddr::from((Ipv4Addr::new(198, 18, 0, 5), 443)),
++            };
++            match bounded.on_syn(key, now) {
++                SynDropAction::New(h) => handles.push(h),
++                SynDropAction::Duplicate => panic!("expected distinct attempt"),
++            }
++        }
++        assert_eq!(bounded.len(), 3);
++        assert!(handles[0].evict.is_cancelled());
++        assert!(handles[1].evict.is_cancelled());
++        assert!(!handles[2].evict.is_cancelled());
++        assert!(!handles[3].evict.is_cancelled());
++        assert!(!handles[4].evict.is_cancelled());
++    }
++}
 diff --git a/crates/tunnel/src/tcp.rs b/crates/tunnel/src/tcp.rs
 index fbd13c83..c77558b3 100644
 --- a/crates/tunnel/src/tcp.rs
@@ -5880,6 +7655,29 @@ index fbd13c83..c77558b3 100644
          }
      })
      .await;
+diff --git a/crates/tunnel/src/tcp/record.rs b/crates/tunnel/src/tcp/record.rs
+index 07b58df5..0017799c 100644
+--- a/crates/tunnel/src/tcp/record.rs
++++ b/crates/tunnel/src/tcp/record.rs
+@@ -2,7 +2,7 @@ use std::io;
+ use std::net::IpAddr;
+ use std::sync::Arc;
+ 
+-use concord_common::{BoxStream, ConnFailure, ConnMeta, ConnRecord};
++use concord_common::{BoxStream, ConnFailure, ConnMeta, ConnRecord, OutboundKind};
+ 
+ use crate::flow::FlowState;
+ use crate::route::Decision;
+@@ -58,6 +58,9 @@ pub(crate) fn new_record(
+     record.rule_index = decision.rule.as_ref().and_then(|rule| rule.index);
+     record.timing = flow.timing.clone();
+     record.dns_queries = flow.dns_queries.clone().into();
++    if decision.leaf.info().kind == OutboundKind::RejectDrop {
++        record.intercept_mode = Some(crate::syn_drop::INTERCEPT_POST_HANDSHAKE_HOLD);
++    }
+     Arc::new(record)
+ }
+ 
 diff --git a/crates/tunnel/src/temporary.rs b/crates/tunnel/src/temporary.rs
 new file mode 100644
 index 00000000..12abb7f6
@@ -6171,7 +7969,7 @@ index 08afa1fc..f2f50895 100644
  
      fn record_closed(
 diff --git a/schema/api.json b/schema/api.json
-index f70b7db4..0fb4cead 100644
+index f70b7db4..db36d946 100644
 --- a/schema/api.json
 +++ b/schema/api.json
 @@ -373,6 +373,39 @@
@@ -6268,7 +8066,21 @@ index f70b7db4..0fb4cead 100644
      {
        "name": "mitm.certificate",
        "kind": "unary",
-@@ -2865,12 +2931,23 @@
+@@ -2212,6 +2278,13 @@
+             "null"
+           ],
+           "description": "Report-only mode override (publishes pressure and runs lossless pool/allocator release\nwithout closing active connections): `true` enables it; `false` clears the host\noverride and falls back to CLI/profile settings; absent keeps what is in force."
++        },
++        "rejectDropPreConnect": {
++          "type": [
++            "boolean",
++            "null"
++          ],
++          "description": "When `true`, drop TUN TCP SYN packets pre-connect if routing deterministically hits\n`REJECT-DROP`; `false` keeps the default post-handshake hold; absent keeps what is in force."
+         }
+       }
+     },
+@@ -2865,12 +2938,23 @@
        "type": "object",
        "properties": {
          "profile": {
@@ -6296,7 +8108,7 @@ index f70b7db4..0fb4cead 100644
      },
      "ProfileRef": {
        "type": "object",
-@@ -2887,20 +2964,27 @@
+@@ -2887,20 +2971,27 @@
      "ConfigValidateResult": {
        "type": "object",
        "properties": {
@@ -6326,7 +8138,7 @@ index f70b7db4..0fb4cead 100644
          "path": {
            "type": [
              "string",
-@@ -2928,9 +3012,17 @@
+@@ -2928,9 +3019,17 @@
          }
        },
        "required": [
@@ -6344,23 +8156,10 @@ index f70b7db4..0fb4cead 100644
      "ConfigDecryptParams": {
        "type": "object",
        "properties": {
-@@ -3863,16 +3955,302 @@
-         "payload": {
-           "type": "string"
-         },
--        "target": {
--          "type": "string"
-+        "target": {
-+          "type": "string"
-+        }
-+      },
-+      "required": [
-+        "type",
-+        "payload",
-+        "target"
-+      ],
-+      "description": "One rule of the main list in force, in match order."
-+    },
+@@ -3874,6 +3973,292 @@
+       ],
+       "description": "One rule of the main list in force, in match order."
+     },
 +    "RuleMatchParams": {
 +      "type": "object",
 +      "properties": {
@@ -6639,22 +8438,18 @@ index f70b7db4..0fb4cead 100644
 +          "items": {
 +            "type": "string"
 +          }
-         }
-       },
-       "required": [
--        "type",
--        "payload",
--        "target"
--      ],
--      "description": "One rule of the main list in force, in match order."
++        }
++      },
++      "required": [
 +        "rules",
 +        "count",
 +        "warnings"
 +      ]
-     },
++    },
      "RuleSetDumpParams": {
        "type": "object",
-@@ -3940,6 +4318,49 @@
+       "properties": {
+@@ -3940,6 +4325,49 @@
          "type"
        ]
      },
@@ -6704,7 +8499,30 @@ index f70b7db4..0fb4cead 100644
      "TrafficWatchParams": {
        "type": "object",
        "properties": {
-@@ -4406,13 +4827,6 @@
+@@ -4390,6 +4818,22 @@
+             "minimum": 0
+           },
+           "description": "The `id`s, in no set order, of the `dns.watch` entries that gave out the destination's\naddress: every lookup the core made for it, for the rules and for a DIRECT dial (A and\nAAAA, cache hits included), or the client's query that a redir-host address maps back\nto. A fake-ip address, a `hosts` entry and a node's lookup of its own server have\nnone, and neither has a lookup made while nobody watched DNS."
++        },
++        "interceptMode": {
++          "type": [
++            "string",
++            "null"
++          ],
++          "description": "How `REJECT-DROP` intercepted this connection (`pre_connect_drop` or `post_handshake_hold`)."
++        },
++        "synCount": {
++          "type": [
++            "integer",
++            "null"
++          ],
++          "format": "uint32",
++          "minimum": 0,
++          "description": "Number of TCP SYN packets observed for a pre-connect dropped attempt."
+         }
+       },
+       "required": [
+@@ -4406,13 +4850,6 @@
          "download"
        ]
      },
@@ -6718,7 +8536,23 @@ index f70b7db4..0fb4cead 100644
      "ConnectionFailure": {
        "type": "object",
        "properties": {
-@@ -4809,6 +5223,87 @@
+@@ -4611,6 +5048,15 @@
+         "message": {
+           "type": "string",
+           "description": "The error's text for `timeout`, `reset` and `error`, for display only."
++        },
++        "synCount": {
++          "type": [
++            "integer",
++            "null"
++          ],
++          "format": "uint32",
++          "minimum": 0,
++          "description": "Final TCP SYN packet count when a pre-connect dropped attempt settles."
+         }
+       },
+       "required": [
+@@ -4809,6 +5255,87 @@
        ],
        "description": "`data` is the record's data in presentation format."
      },
@@ -6806,7 +8640,7 @@ index f70b7db4..0fb4cead 100644
      "LogWatchParams": {
        "type": "object",
        "properties": {
-@@ -5978,6 +6473,118 @@
+@@ -5978,6 +6505,118 @@
          "version"
        ]
      },
@@ -6925,7 +8759,7 @@ index f70b7db4..0fb4cead 100644
      "MitmCertificate": {
        "type": "object",
        "properties": {
-@@ -8835,6 +9442,39 @@
+@@ -8835,6 +9474,39 @@
          }
        ],
        "description": "The stable part of an error. Clients branch on `kind`; `message` is for people."

@@ -71,6 +71,7 @@ import io.concordsurge.shared.model.ProxyGroupDraft
 import io.concordsurge.shared.model.ProxyGroupEditData
 import io.concordsurge.shared.model.ProxyMode
 import io.concordsurge.shared.model.ProxyOverview
+import io.concordsurge.shared.model.RejectDropMode
 import io.concordsurge.shared.model.RequestFilterMode
 import io.concordsurge.shared.model.RequestPage
 import io.concordsurge.shared.model.RequestRecord
@@ -1648,6 +1649,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         keepAliveInBackground: Boolean? = null,
         accessMode: ControllerAccessMode? = null,
         redactSecrets: Boolean? = null,
+        requestExportEnabled: Boolean? = null,
     ) {
         viewModelScope.launch {
             _uiState.update { it.copy(controllerBusy = true) }
@@ -1658,6 +1660,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 keepAliveInBackground = keepAliveInBackground,
                 accessMode = accessMode,
                 redactSecrets = redactSecrets,
+                requestExportEnabled = requestExportEnabled,
             )
             res.onSuccess { st ->
                 _uiState.update { it.copy(controllerState = st) }
@@ -1716,6 +1719,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setMemoryBudget(budget: MemoryBudget) = changeSetting { repository.setMemoryBudget(budget) }
 
     fun setIpv6Mode(mode: Ipv6Mode) = changeSetting { repository.setIpv6Mode(mode) }
+
+    fun setRejectDropMode(mode: RejectDropMode) = changeSetting { repository.setRejectDropMode(mode) }
 
     fun setSmartUrlTest(enabled: Boolean) {
         viewModelScope.launch {

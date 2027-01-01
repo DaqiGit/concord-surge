@@ -57,6 +57,30 @@ enum class Ipv6Mode(val label: String, val summary: String) {
     }
 }
 
+/** How TCP `REJECT-DROP` connections are intercepted. */
+@Serializable
+enum class RejectDropMode(val wireValue: String, val label: String, val summary: String) {
+    POST_HANDSHAKE_HOLD(
+        "post_handshake_hold",
+        "握手后挂起",
+        "默认行为，建立连接后静默挂起等待客户端超时，与现有行为完全一致",
+    ),
+    PRE_CONNECT_DROP(
+        "pre_connect_drop",
+        "连接前丢弃",
+        "仅对无需嗅探、DNS 解析或应用查询即可确定命中 REJECT-DROP 的 TCP 连接直接丢弃 SYN，不确定时自动回退",
+    ),
+    ;
+
+    companion object {
+        fun fromWire(raw: String?): RejectDropMode =
+            entries.firstOrNull {
+                it.wireValue.equals(raw?.trim(), ignoreCase = true) ||
+                    it.name.equals(raw?.trim(), ignoreCase = true)
+            } ?: POST_HANDSHAKE_HOLD
+    }
+}
+
 @Serializable
 enum class ThemeMode(val label: String) { SYSTEM("跟随系统"), DARK("深色"), LIGHT("浅色") }
 
@@ -77,6 +101,8 @@ data class CoreSettings(
     val ipv6Mode: Ipv6Mode = Ipv6Mode.FOLLOW_PROFILE,
     /** Runtime-only option: run `url-test` proxy groups as `smart` without modifying stored YAML. */
     val smartUrlTest: Boolean = false,
+    /** How TCP `REJECT-DROP` connections are intercepted (applies to new connections). */
+    val rejectDropMode: RejectDropMode = RejectDropMode.POST_HANDSHAKE_HOLD,
     /** Kept so that capturing goes on after the system killed and restarted `:core`. */
     val mitmCapture: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,

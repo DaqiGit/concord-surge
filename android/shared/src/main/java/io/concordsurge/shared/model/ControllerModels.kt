@@ -47,6 +47,7 @@ data class ControllerConfig(
     val keepAliveInBackground: Boolean = true,
     val accessMode: ControllerAccessMode = ControllerAccessMode.READ_ONLY,
     val redactSecrets: Boolean = true,
+    val requestExportEnabled: Boolean = false,
 ) {
     val isLan: Boolean
         get() = bindAddress == CONTROLLER_ANY_ADDRESS

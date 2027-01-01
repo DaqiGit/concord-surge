@@ -11,6 +11,7 @@ import io.concordsurge.shared.model.PolicyStatsSnapshot
 import io.concordsurge.shared.model.RequestFilterMode
 import io.concordsurge.shared.model.RequestPage
 import io.concordsurge.shared.model.RequestRecord
+import java.util.UUID
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
 import kotlin.concurrent.write
@@ -29,6 +30,8 @@ import kotlinx.serialization.json.longOrNull
 class ObservabilityStore(
     private var maxRequests: Int = CoreSettings.DEFAULT_HISTORY,
     private var maxDns: Int = CoreSettings.DEFAULT_HISTORY,
+    private val maxExportRecords: Int = DEFAULT_MAX_EXPORT_RECORDS,
+    val instanceId: String = UUID.randomUUID().toString(),
 ) {
     private val rwLock = ReentrantReadWriteLock(true)
 
@@ -41,6 +44,17 @@ class ObservabilityStore(
     // Closed historical requests ordered oldest -> newest, capped at maxRequests.
     private val closedHistory = ArrayDeque<RequestRecord>()
 
+    // Bounded raw closed-connection ring buffer for incremental export (unfolded).
+    // Empty and unused when exportEnabledFlag is false.
+    private val exportBuffer = ArrayDeque<ExportConnectionRecord>()
+    private val exportStreamGaps = ArrayDeque<ExportStreamGap>()
+    private var exportSeq: Long = 0L
+    private var evictedThroughSeq: Long = 0L
+    private var exportEverEnabled: Boolean = false
+
+    @Volatile
+    private var exportEnabledFlag: Boolean = false
+
     // Bounded alias index for closed REJECT-DROP entries merged into a newer representative id:
     // oldId -> currentRepresentativeId, plus reverse mapping for O(k) cleanup on eviction/clear.
     private val mergedIntoId = HashMap<Long, Long>()
@@ -51,6 +65,32 @@ class ObservabilityStore(
 
     // Unbounded session counters + 60s rolling storm detector per policy / host / app.
     private val policyStats = PolicyStatsTracker()
+
+    data class ExportConnectionRecord(
+        val seq: Long,
+        val record: RequestRecord,
+    )
+
+    private data class ExportStreamGap(
+        val afterSeq: Long,
+        val droppedCount: Long,
+        val reason: String,
+    )
+
+    data class ExportConnectionsPage(
+        val instanceId: String,
+        val cursor: Long,
+        val nextCursor: Long,
+        val hasMore: Boolean,
+        val gap: Boolean,
+        val gapReason: String?,
+        val droppedCount: Long,
+        val oldestSeq: Long?,
+        val latestSeq: Long,
+        val bufferedCount: Int,
+        val bufferCapacity: Int,
+        val items: List<ExportConnectionRecord>,
+    )
 
     data class Counts(
         val activeConnections: Int,
@@ -86,6 +126,123 @@ class ObservabilityStore(
     fun resetPolicyStats(): Counts = rwLock.write {
         policyStats.reset()
         changedLocked(statsChanged = true)
+    }
+
+    fun isExportEnabled(): Boolean = exportEnabledFlag
+
+    fun setExportEnabled(enabled: Boolean) {
+        if (exportEnabledFlag == enabled) return
+        rwLock.write {
+            if (exportEnabledFlag == enabled) return@write
+            exportEnabledFlag = enabled
+            if (enabled) {
+                exportEverEnabled = true
+            } else {
+                if (exportBuffer.isNotEmpty()) {
+                    evictedThroughSeq = maxOf(evictedThroughSeq, exportBuffer.last().seq)
+                    exportBuffer.clear()
+                }
+                exportStreamGaps.clear()
+            }
+        }
+    }
+
+    fun recordExportStreamGap(droppedCount: Long, reason: String = "stream_dropped") {
+        if (!exportEnabledFlag) return
+        rwLock.write {
+            if (!exportEnabledFlag) return@write
+            val safeDropped = droppedCount.coerceAtLeast(1L)
+            exportStreamGaps.addLast(ExportStreamGap(afterSeq = exportSeq, droppedCount = safeDropped, reason = reason))
+            while (exportStreamGaps.size > MAX_EXPORT_STREAM_GAPS) {
+                exportStreamGaps.removeFirst()
+            }
+        }
+    }
+
+    fun exportClosedConnections(
+        cursor: Long = 0L,
+        limit: Int = DEFAULT_EXPORT_LIMIT,
+        expectedInstanceId: String? = null,
+    ): ExportConnectionsPage = rwLock.read {
+        val safeCursor = cursor.coerceAtLeast(0L)
+        val safeLimit = limit.coerceIn(1, MAX_EXPORT_LIMIT)
+
+        var gap = false
+        var gapReason: String? = null
+        var droppedCount = 0L
+        var effectiveCursor = safeCursor
+
+        val instanceChanged = !expectedInstanceId.isNullOrBlank() && expectedInstanceId != instanceId
+        if (instanceChanged) {
+            gap = true
+            gapReason = "instance_changed"
+            effectiveCursor = 0L
+            droppedCount = evictedThroughSeq
+        } else if (safeCursor > exportSeq) {
+            gap = true
+            gapReason = "cursor_ahead"
+            effectiveCursor = 0L
+            droppedCount = evictedThroughSeq
+        } else if (safeCursor < evictedThroughSeq) {
+            gap = true
+            gapReason = "cursor_expired"
+            droppedCount = evictedThroughSeq - safeCursor
+            effectiveCursor = evictedThroughSeq
+        }
+
+        // Binary search for first buffered entry with seq > effectiveCursor.
+        var lo = 0
+        var hi = exportBuffer.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (exportBuffer[mid].seq <= effectiveCursor) {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        val startIdx = lo
+        val endIdx = minOf(startIdx + safeLimit, exportBuffer.size)
+        val pageItems = if (startIdx < endIdx) {
+            ArrayList<ExportConnectionRecord>(endIdx - startIdx).apply {
+                for (i in startIdx until endIdx) {
+                    add(exportBuffer[i])
+                }
+            }
+        } else {
+            emptyList()
+        }
+        val hasMore = endIdx < exportBuffer.size
+        val nextCursor = when {
+            pageItems.isNotEmpty() -> pageItems.last().seq
+            gap -> exportSeq
+            else -> effectiveCursor
+        }
+
+        // Include any upstream watch-stream drops strictly crossed by this page.
+        val streamGapStart = if (instanceChanged || safeCursor > exportSeq) 0L else safeCursor
+        for (sg in exportStreamGaps) {
+            if (sg.afterSeq in streamGapStart until nextCursor) {
+                gap = true
+                if (gapReason == null) gapReason = sg.reason
+                droppedCount += sg.droppedCount
+            }
+        }
+
+        ExportConnectionsPage(
+            instanceId = instanceId,
+            cursor = safeCursor,
+            nextCursor = nextCursor,
+            hasMore = hasMore,
+            gap = gap,
+            gapReason = gapReason,
+            droppedCount = droppedCount,
+            oldestSeq = exportBuffer.firstOrNull()?.seq,
+            latestSeq = exportSeq,
+            bufferedCount = exportBuffer.size,
+            bufferCapacity = maxExportRecords,
+            items = pageItems,
+        )
     }
 
     fun setLimits(maxRequests: Int, maxDns: Int): Counts = rwLock.write {
@@ -128,6 +285,7 @@ class ObservabilityStore(
             lastCounterSampleMs.remove(id)
             val closedRecord = record.copy(active = false, end = record.end ?: ConnectionEndInfo(endedAt = now))
             policyStats.recordClosed(closedRecord)
+            appendExportLocked(closedRecord)
             appendClosedLocked(closedRecord)
         }
         evictClosedLocked()
@@ -242,6 +400,7 @@ class ObservabilityStore(
         }
 
         val ended = deltaObj["ended"] as? JsonArray
+        var endedSynCountById: HashMap<Long, Int>? = null
         val endedById: HashMap<Long, ConnectionEndInfo>? = if (ended != null && ended.isNotEmpty()) {
             (reusableEnded ?: HashMap(ended.size)).also { map ->
                 for (elem in ended) {
@@ -252,6 +411,10 @@ class ObservabilityStore(
                         endedAt = obj.long("endedAt") ?: 0L,
                         message = obj.str("message") ?: "",
                     )
+                    val synCount = obj.int("synCount")
+                    if (synCount != null) {
+                        (endedSynCountById ?: HashMap<Long, Int>().also { endedSynCountById = it })[id] = synCount
+                    }
                 }
             }
         } else {
@@ -268,8 +431,10 @@ class ObservabilityStore(
                     reason = if (rec.failure != null) "failed" else "finished",
                     endedAt = now,
                 )
-                val closedRecord = rec.copy(active = false, end = endInfo)
+                val finalSynCount = endedSynCountById?.get(id) ?: rec.synCount
+                val closedRecord = rec.copy(active = false, end = endInfo, synCount = finalSynCount)
                 policyStats.recordClosed(closedRecord)
+                appendExportLocked(closedRecord)
                 appendClosedLocked(closedRecord)
                 mutated = true
                 anyClosed = true
@@ -561,6 +726,11 @@ class ObservabilityStore(
             download = first.download + second.download,
             collapsedCount = first.collapsedCount.coerceAtLeast(1) + second.collapsedCount.coerceAtLeast(1),
             collapsedSinceMs = mergedSinceMs,
+            synCount = when {
+                first.synCount != null || second.synCount != null ->
+                    (first.synCount ?: 0) + (second.synCount ?: 0)
+                else -> null
+            },
         )
     }
 
@@ -600,6 +770,26 @@ class ObservabilityStore(
         val aliases = mergedAliasesByTarget.remove(representativeId) ?: return
         for (oldId in aliases) {
             mergedIntoId.remove(oldId)
+        }
+    }
+
+    private fun appendExportLocked(closedRecord: RequestRecord) {
+        if (!exportEnabledFlag) {
+            if (exportEverEnabled) {
+                exportSeq++
+                evictedThroughSeq = exportSeq
+            }
+            return
+        }
+        val cap = maxExportRecords.coerceAtLeast(1)
+        val seq = ++exportSeq
+        exportBuffer.addLast(ExportConnectionRecord(seq = seq, record = closedRecord))
+        while (exportBuffer.size > cap) {
+            val evicted = exportBuffer.removeFirst()
+            evictedThroughSeq = maxOf(evictedThroughSeq, evicted.seq)
+        }
+        while (exportStreamGaps.isNotEmpty() && exportStreamGaps.first().afterSeq < evictedThroughSeq) {
+            exportStreamGaps.removeFirst()
         }
     }
 
@@ -789,6 +979,10 @@ class ObservabilityStore(
 
     companion object {
         const val REJECT_DROP_FOLD_WINDOW_MS: Long = 300_000L
+        const val DEFAULT_MAX_EXPORT_RECORDS: Int = 4096
+        const val DEFAULT_EXPORT_LIMIT: Int = 200
+        const val MAX_EXPORT_LIMIT: Int = 1000
+        private const val MAX_EXPORT_STREAM_GAPS: Int = 64
         private const val MAX_ALIAS_RESOLVE_HOPS: Int = 16
         private const val MAX_ALIASES_PER_BUCKET: Int = 512
 
@@ -843,6 +1037,8 @@ class ObservabilityStore(
                 timing = timing,
                 failure = failure,
                 dnsQueries = obj.longList("dnsQueries"),
+                interceptMode = obj.str("interceptMode"),
+                synCount = obj.int("synCount"),
             )
         }
 

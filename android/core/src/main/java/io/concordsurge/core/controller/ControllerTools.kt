@@ -274,6 +274,19 @@ internal val controllerTools = listOf(
         Param("limit", "integer", "Maximum connections to return.", min = 1, max = 200, default = 50),
     ),
     ControllerTool(
+        "export_connections",
+        "GET",
+        "/api/v1/connections/export",
+        READ_ONLY,
+        "Incrementally export unfolded raw closed connections ordered by a monotonic sequence cursor. " +
+            "Reports nextCursor, hasMore, instanceId (changes on core restart), and gap/droppedCount when " +
+            "the cursor expires, the core restarts, or upstream watch events drop. Requires request export to be enabled in Remote Control settings.",
+        ControllerApi::exportConnections,
+        Param("cursor", "integer", "Last exported sequence number (0 or omit to start from oldest buffered).", min = 0L, default = 0),
+        Param("limit", "integer", "Maximum connections to return in this page.", min = 1, max = 1000, default = 200),
+        Param("instance_id", "string", "Optional previous instanceId to detect core restarts explicitly."),
+    ),
+    ControllerTool(
         "kill_connection",
         "POST",
         "/api/v1/connections/close",

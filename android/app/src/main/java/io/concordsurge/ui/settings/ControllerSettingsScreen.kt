@@ -218,6 +218,7 @@ fun ControllerSettingsScreen(
         keepAlive: Boolean?,
         accessMode: ControllerAccessMode?,
         redactSecrets: Boolean?,
+        requestExportEnabled: Boolean?,
     ) -> Unit,
     onRegenerateToken: () -> Unit,
     onOpenTailscale: () -> Unit,
@@ -313,7 +314,7 @@ fun ControllerSettingsScreen(
                         title = "启用远程控制",
                         checked = config.enabled,
                         enabled = !busy,
-                        onCheckedChange = { onUpdateConfig(it, null, null, null, null, null) },
+                        onCheckedChange = { onUpdateConfig(it, null, null, null, null, null, null) },
                     )
                     SurgeIndentedDivider(start = 16.dp, end = 16.dp)
                     Row(
@@ -351,7 +352,7 @@ fun ControllerSettingsScreen(
                         subtitle = "独立于 VPN 保持监听，应用退到后台或停止 VPN 后仍可远程操作。",
                         checked = config.keepAliveInBackground,
                         enabled = !busy,
-                        onCheckedChange = { onUpdateConfig(null, null, null, it, null, null) },
+                        onCheckedChange = { onUpdateConfig(null, null, null, it, null, null, null) },
                     )
                 }
             }
@@ -373,7 +374,7 @@ fun ControllerSettingsScreen(
                         enabled = !busy,
                         onSelect = { mode ->
                             if (mode != config.accessMode) {
-                                onUpdateConfig(null, null, null, null, mode, null)
+                                onUpdateConfig(null, null, null, null, mode, null, null)
                             }
                         },
                     )
@@ -383,7 +384,15 @@ fun ControllerSettingsScreen(
                         subtitle = "隐藏密码、私钥、订阅链接与认证头，并在回写配置时自动保护原密钥。",
                         checked = config.redactSecrets,
                         enabled = !busy,
-                        onCheckedChange = { onUpdateConfig(null, null, null, null, null, it) },
+                        onCheckedChange = { onUpdateConfig(null, null, null, null, null, it, null) },
+                    )
+                    SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                    SurgeFormSwitchRow(
+                        title = "请求增量导出",
+                        subtitle = "开启后允许通过只读导出接口拉取未折叠的完整上网记录（含应用、域名、IP、规则与拦截方式）；关闭时不缓存原始事件。",
+                        checked = config.requestExportEnabled,
+                        enabled = !busy,
+                        onCheckedChange = { onUpdateConfig(null, null, null, null, null, null, it) },
                     )
                 }
             }
@@ -405,7 +414,7 @@ fun ControllerSettingsScreen(
                         enabled = !busy,
                         onSelect = {
                             persistedFallbackNotice = null
-                            onUpdateConfig(null, it.first, null, null, null, null)
+                            onUpdateConfig(null, it.first, null, null, null, null, null)
                         },
                     )
                     SurgeIndentedDivider(start = 16.dp, end = 16.dp)
@@ -638,7 +647,7 @@ fun ControllerSettingsScreen(
                     onClick = {
                         portDialogOpen = false
                         if (parsed != null && parsed != state.config.port) {
-                            onUpdateConfig(null, null, parsed, null, null, null)
+                            onUpdateConfig(null, null, parsed, null, null, null, null)
                         }
                     },
                 )

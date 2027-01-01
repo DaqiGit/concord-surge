@@ -54,6 +54,7 @@ import io.concordsurge.shared.model.ProxyGroupDraft
 import io.concordsurge.shared.model.ProxyGroupEditData
 import io.concordsurge.shared.model.ProxyMode
 import io.concordsurge.shared.model.ProxyOverview
+import io.concordsurge.shared.model.RejectDropMode
 import io.concordsurge.shared.model.RequestFilterMode
 import io.concordsurge.shared.model.RequestPage
 import io.concordsurge.shared.model.RequestRecord
@@ -1186,6 +1187,10 @@ class CoreRepository(private val appContext: Context) {
         decodeOpResult(runCatching { service?.setSmartUrlTest(enabled) }.getOrNull())
     }
 
+    suspend fun setRejectDropMode(mode: RejectDropMode): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.setRejectDropMode(mode.wireValue) }.getOrNull())
+    }
+
     suspend fun setThemeMode(mode: ThemeMode): OperationResult = withContext(Dispatchers.IO) {
         decodeOpResult(runCatching { service?.setThemeMode(mode.name) }.getOrNull())
     }
@@ -1240,6 +1245,7 @@ class CoreRepository(private val appContext: Context) {
         keepAliveInBackground: Boolean? = null,
         accessMode: ControllerAccessMode? = null,
         redactSecrets: Boolean? = null,
+        requestExportEnabled: Boolean? = null,
     ): Result<ControllerState> = withContext(Dispatchers.IO) {
         val patch = buildJsonObject {
             enabled?.let { put("enabled", it) }
@@ -1248,6 +1254,7 @@ class CoreRepository(private val appContext: Context) {
             keepAliveInBackground?.let { put("keepAliveInBackground", it) }
             accessMode?.let { put("accessMode", it.wireValue) }
             redactSecrets?.let { put("redactSecrets", it) }
+            requestExportEnabled?.let { put("requestExportEnabled", it) }
         }
         val raw = runCatching { service?.updateControllerConfigJson(patch.toString()) }.getOrNull()
             ?: return@withContext Result.failure(IllegalStateException(NOT_CONNECTED))
