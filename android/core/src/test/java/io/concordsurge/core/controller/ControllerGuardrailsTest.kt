@@ -35,6 +35,7 @@ class ControllerGuardrailsTest {
             "http_probe",
             "get_policy_stats",
             "list_connections",
+            "export_connections",
             "get_logs",
             "list_mitm_exchanges",
             "get_mitm_exchange",

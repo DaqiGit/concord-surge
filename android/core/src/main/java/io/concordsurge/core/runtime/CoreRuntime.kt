@@ -280,6 +280,7 @@ object CoreRuntime {
             requireProfileStore()
             val settings = settings()
             observability.setLimits(settings.maxRequests, settings.maxDns)
+            observability.setExportEnabled(ControllerSettings.get(app).requestExportEnabled)
             _status.update { it.copy(profileName = getProfileMeta().name, mitmCapture = settings.mitmCapture) }
             MemoryPressureMonitor.start(app, scope)
             io.concordsurge.core.controller.ControllerRuntime.attach(app)
@@ -2994,11 +2995,15 @@ object CoreRuntime {
             onSnapshot = { snapshot ->
                 updateCounts(observability.applyConnectionSnapshot(snapshot))
             },
-            onEvents = { events, _ ->
+            onEvents = { events, dropped ->
+                if (dropped > 0) {
+                    observability.recordExportStreamGap(dropped.toLong(), reason = "stream_dropped")
+                }
                 updateCounts(observability.applyConnectionDeltas(events))
             },
             onResync = {
                 Log.w(TAG, "connection.watch requested resync; resubscribing")
+                observability.recordExportStreamGap(1L, reason = "stream_resync")
                 scope.launch {
                     lifecycleMutex.withLock {
                         // A newer subscription may already have replaced the one that fell behind.

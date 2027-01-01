@@ -69,7 +69,8 @@ internal object ControllerRuntime {
 
     fun updateConfig(context: Context, patch: JsonObject): ControllerState {
         attach(context)
-        ControllerSettings.update(context, patch)
+        val updated = ControllerSettings.update(context, patch)
+        CoreRuntime.observability.setExportEnabled(updated.requestExportEnabled)
         reconcileNow()
         CoreRuntime.onControllerConfigChangedAsync()
         return stateSnapshot(context)

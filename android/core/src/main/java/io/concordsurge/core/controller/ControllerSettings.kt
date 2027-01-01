@@ -155,6 +155,7 @@ internal object ControllerSettings {
     private const val KEEP_ALIVE = "keepAliveInBackground"
     private const val ACCESS_MODE = "accessMode"
     private const val REDACT_SECRETS = "redactSecrets"
+    private const val REQUEST_EXPORT_ENABLED = "requestExportEnabled"
 
     private fun preferences(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
@@ -175,6 +176,7 @@ internal object ControllerSettings {
             keepAliveInBackground = stored.getBoolean(KEEP_ALIVE, true),
             accessMode = accessMode,
             redactSecrets = stored.getBoolean(REDACT_SECRETS, true),
+            requestExportEnabled = stored.getBoolean(REQUEST_EXPORT_ENABLED, false),
         )
     }
 
@@ -208,6 +210,7 @@ internal object ControllerSettings {
                 putString(ACCESS_MODE, mode.wireValue)
             }
             (patch[REDACT_SECRETS] as? JsonPrimitive)?.booleanOrNull?.let { putBoolean(REDACT_SECRETS, it) }
+            (patch[REQUEST_EXPORT_ENABLED] as? JsonPrimitive)?.booleanOrNull?.let { putBoolean(REQUEST_EXPORT_ENABLED, it) }
         }.commit()
         return get(context)
     }
