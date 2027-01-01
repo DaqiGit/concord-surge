@@ -23,12 +23,18 @@ import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 private const val MAX_BODY_BYTES = 16 * 1024 * 1024
+private const val MAX_TOTAL_BODY_BYTES = 32L * 1024 * 1024
+private const val BODY_READ_CHUNK_BYTES = 8 * 1024
 private const val MAX_HEADER_LINE_BYTES = 16 * 1024
 private const val MAX_HEADERS = 128
 private const val MAX_CLIENTS = 32
 private const val SOCKET_TIMEOUT_MS = 30_000
+private const val ACCEPT_BACKOFF_INITIAL_MS = 50L
+private const val ACCEPT_BACKOFF_MAX_MS = 1_000L
+private const val MAX_CONSECUTIVE_ACCEPT_ERRORS = 10
 private const val JSON_TYPE = "application/json; charset=utf-8"
 private const val PARSE_ERROR = -32700
 private const val INTERNAL_ERROR = -32603
@@ -44,12 +50,25 @@ internal class ControllerHttpServer(
     private val log: (String) -> Unit,
     private val tools: List<ControllerTool> = controllerTools,
     private val accessMode: () -> ControllerAccessMode = { ControllerAccessMode.FULL_CONTROL },
+    private val maxBodyBytes: Int = MAX_BODY_BYTES,
+    private val maxTotalBodyBytes: Long = MAX_TOTAL_BODY_BYTES,
+    private val acceptBackoffInitialMs: Long = ACCEPT_BACKOFF_INITIAL_MS,
+    private val acceptBackoffMaxMs: Long = ACCEPT_BACKOFF_MAX_MS,
+    private val maxConsecutiveAcceptErrors: Int = MAX_CONSECUTIVE_ACCEPT_ERRORS,
+    private val serverSocketFactory: (String, Int) -> ServerSocket = { host, p ->
+        ServerSocket(p, 50, InetAddress.getByName(host)).apply { reuseAddress = true }
+    },
     private val run: suspend (ControllerTool, ControllerArgs) -> JsonElement,
 ) {
     private val mcp = ControllerMcp(tools, ::runLogged)
     private val running = AtomicBoolean(false)
+    private val activeBodyBytes = AtomicLong(0L)
+    @Volatile
     private var serverSocket: ServerSocket? = null
+    @Volatile
     private var acceptThread: Thread? = null
+    internal val currentBodyBytes: Long
+        get() = activeBodyBytes.get()
     private val executor = ThreadPoolExecutor(
         0,
         MAX_CLIENTS,
@@ -61,46 +80,99 @@ internal class ControllerHttpServer(
     }
 
     val isAlive: Boolean
-        get() = running.get() && serverSocket?.isClosed == false
+        get() = running.get() && serverSocket?.isClosed == false && acceptThread?.isAlive == true
 
     val listeningPort: Int
         get() = serverSocket?.localPort ?: port
 
     fun start() {
-        val socket = ServerSocket(port, 50, InetAddress.getByName(bindAddress)).apply {
-            reuseAddress = true
-        }
+        val socket = serverSocketFactory(bindAddress, port)
         serverSocket = socket
         running.set(true)
-        acceptThread = Thread({ acceptLoop(socket) }, "concord-controller-accept").apply {
+        val thread = Thread({ acceptLoop(socket) }, "concord-controller-accept").apply {
             isDaemon = true
-            start()
         }
+        acceptThread = thread
+        thread.start()
     }
 
     fun stop() {
         running.set(false)
-        runCatching { serverSocket?.close() }
+        val socket = serverSocket
+        val thread = acceptThread
         serverSocket = null
         acceptThread = null
+        runCatching { socket?.close() }
+        thread?.interrupt()
         executor.shutdownNow()
     }
 
     private fun acceptLoop(server: ServerSocket) {
-        while (running.get() && !server.isClosed) {
-            val client = try {
-                server.accept()
-            } catch (_: SocketException) {
-                break
-            } catch (e: IOException) {
-                if (running.get()) log("accept failed: ${e.message}")
-                break
+        var consecutiveErrors = 0
+        try {
+            while (running.get() && !server.isClosed) {
+                val client = try {
+                    val accepted = server.accept()
+                    consecutiveErrors = 0
+                    accepted
+                } catch (e: IOException) {
+                    if (!running.get() || server.isClosed || !server.isBound) {
+                        break
+                    }
+                    consecutiveErrors++
+                    log("accept failed (#$consecutiveErrors): ${e.message}")
+                    if (consecutiveErrors >= maxConsecutiveAcceptErrors) {
+                        log("accept failed $consecutiveErrors times consecutively; stopping listener")
+                        break
+                    }
+                    val shift = (consecutiveErrors - 1).coerceAtMost(10)
+                    val delayMs = (acceptBackoffInitialMs shl shift).coerceAtMost(acceptBackoffMaxMs)
+                    try {
+                        Thread.sleep(delayMs)
+                    } catch (_: InterruptedException) {
+                        if (!running.get()) break
+                    }
+                    continue
+                }
+                try {
+                    executor.execute { handleConnection(client) }
+                } catch (_: RejectedExecutionException) {
+                    runCatching { client.close() }
+                }
             }
-            try {
-                executor.execute { handleConnection(client) }
-            } catch (_: RejectedExecutionException) {
-                runCatching { client.close() }
+        } finally {
+            if (serverSocket === server) {
+                running.set(false)
+                runCatching { server.close() }
             }
+        }
+    }
+
+    private inner class BodyQuotaLease : AutoCloseable {
+        private var reserved = 0L
+
+        fun tryAcquire(bytes: Long): Boolean {
+            if (bytes <= 0L) return true
+            if (!tryReserveBodyQuota(bytes)) return false
+            reserved += bytes
+            return true
+        }
+
+        override fun close() {
+            val toRelease = reserved
+            if (toRelease > 0L) {
+                reserved = 0L
+                activeBodyBytes.addAndGet(-toRelease)
+            }
+        }
+    }
+
+    private fun tryReserveBodyQuota(bytes: Long): Boolean {
+        while (true) {
+            val current = activeBodyBytes.get()
+            val next = current + bytes
+            if (next > maxTotalBodyBytes) return false
+            if (activeBodyBytes.compareAndSet(current, next)) return true
         }
     }
 
@@ -109,28 +181,54 @@ internal class ControllerHttpServer(
             conn.soTimeout = SOCKET_TIMEOUT_MS
             val input = BufferedInputStream(conn.getInputStream(), 8192)
             val output = conn.getOutputStream()
-            try {
-                val request = readRequest(input) ?: return
-                val response = try {
-                    route(request)
+            BodyQuotaLease().use { lease ->
+                try {
+                    val head = readRequestHead(input) ?: return
+                    val response = if (head.path == "/api/v1/ping" && head.method == "GET") {
+                        pingResponse()
+                    } else {
+                        if (!isAuthorized(head.header("authorization"), head.header("x-key"), token())) {
+                            throw ControllerException(401, "unauthorized", "Invalid or missing controller token")
+                        }
+                        val body = readRequestBody(input, head, lease)
+                        val request = HttpRequest(
+                            method = head.method,
+                            path = head.path,
+                            query = head.query,
+                            headers = head.headers,
+                            body = body,
+                        )
+                        try {
+                            routeAuthorized(request)
+                        } catch (error: ControllerException) {
+                            rejected(error)
+                        } catch (error: Exception) {
+                            log("${request.path} failed: $error")
+                            rejected(internalError(error))
+                        }
+                    }
+                    writeResponse(output, response)
                 } catch (error: ControllerException) {
-                    rejected(error)
+                    runCatching { writeResponse(output, rejected(error)) }
+                } catch (_: EOFException) {
+                    // Client disconnected before finishing request.
+                } catch (_: SocketException) {
+                    // Socket closed or timed out.
                 } catch (error: Exception) {
-                    log("${request.path} failed: $error")
-                    rejected(internalError(error))
+                    log("connection error: ${error.message}")
+                    runCatching { writeResponse(output, rejected(internalError(error))) }
                 }
-                writeResponse(output, response)
-            } catch (error: ControllerException) {
-                runCatching { writeResponse(output, rejected(error)) }
-            } catch (_: EOFException) {
-                // Client disconnected before finishing request.
-            } catch (_: SocketException) {
-                // Socket closed or timed out.
-            } catch (error: Exception) {
-                log("connection error: ${error.message}")
-                runCatching { writeResponse(output, rejected(internalError(error))) }
             }
         }
+    }
+
+    private data class HttpRequestHead(
+        val method: String,
+        val path: String,
+        val query: JsonObject,
+        val headers: Map<String, String>,
+    ) {
+        fun header(name: String): String? = headers[name.lowercase()]
     }
 
     private data class HttpRequest(
@@ -161,7 +259,7 @@ internal class ControllerHttpServer(
         val extraHeaders: Map<String, String> = emptyMap(),
     )
 
-    private fun readRequest(input: BufferedInputStream): HttpRequest? {
+    private fun readRequestHead(input: BufferedInputStream): HttpRequestHead? {
         val requestLine = readLineCrlf(input) ?: return null
         if (requestLine.isEmpty()) return null
         val parts = requestLine.split(' ')
@@ -183,30 +281,78 @@ internal class ControllerHttpServer(
             if (colon <= 0) continue
             val name = line.substring(0, colon).trim().lowercase()
             val value = line.substring(colon + 1).trim()
+            if (name == "content-length" && headers.containsKey(name) && headers[name] != value) {
+                throw ControllerException(400, "bad_request", "Conflicting Content-Length headers")
+            }
             headers[name] = value
         }
 
-        if (headers["transfer-encoding"] != null) {
-            throw ControllerException(411, "length_required", "Send the body with a Content-Length")
-        }
-        val length = headers["content-length"]?.toLongOrNull() ?: 0L
-        if (length !in 0L..MAX_BODY_BYTES) {
-            throw ControllerException(413, "payload_too_large", "The body is over $MAX_BODY_BYTES bytes")
-        }
-        val bodyBytes = ByteArray(length.toInt())
-        var read = 0
-        while (read < bodyBytes.size) {
-            val n = input.read(bodyBytes, read, bodyBytes.size - read)
-            if (n < 0) throw EOFException("The body ended early")
-            read += n
-        }
-        return HttpRequest(
+        return HttpRequestHead(
             method = method,
             path = path,
             query = parseQuery(rawQuery),
             headers = headers,
-            body = bodyBytes.toString(Charsets.UTF_8),
         )
+    }
+
+    private fun readRequestBody(
+        input: BufferedInputStream,
+        head: HttpRequestHead,
+        lease: BodyQuotaLease,
+    ): String {
+        if (head.header("transfer-encoding") != null) {
+            throw ControllerException(411, "length_required", "Send the body with a Content-Length")
+        }
+        val contentLengthHeader = head.header("content-length")
+        val length = if (contentLengthHeader == null) {
+            0L
+        } else {
+            val parsed = contentLengthHeader.toLongOrNull()
+            if (parsed == null) {
+                if (contentLengthHeader.isNotEmpty() && contentLengthHeader.all { it.isDigit() }) {
+                    throw ControllerException(413, "payload_too_large", "The body is over $maxBodyBytes bytes")
+                }
+                throw ControllerException(400, "bad_request", "Invalid Content-Length header")
+            }
+            if (parsed < 0L) {
+                throw ControllerException(400, "bad_request", "Invalid Content-Length header")
+            }
+            parsed
+        }
+        if (length > maxBodyBytes) {
+            throw ControllerException(413, "payload_too_large", "The body is over $maxBodyBytes bytes")
+        }
+        if (length == 0L) return ""
+
+        val scratch = ByteArray(minOf(length.toInt(), BODY_READ_CHUNK_BYTES))
+        val chunks = ArrayList<ByteArray>()
+        var remaining = length
+        var totalRead = 0
+        while (remaining > 0L) {
+            val toRead = minOf(remaining, scratch.size.toLong()).toInt()
+            val n = input.read(scratch, 0, toRead)
+            if (n < 0) throw EOFException("The body ended early")
+            if (n == 0) continue
+            if (!lease.tryAcquire(n.toLong())) {
+                throw ControllerException(
+                    503,
+                    "body_memory_limit_exceeded",
+                    "Concurrent request body memory limit exceeded",
+                )
+            }
+            chunks.add(scratch.copyOf(n))
+            remaining -= n
+            totalRead += n
+        }
+        if (chunks.isEmpty()) return ""
+        if (chunks.size == 1) return String(chunks[0], Charsets.UTF_8)
+        val combined = ByteArray(totalRead)
+        var offset = 0
+        for (chunk in chunks) {
+            System.arraycopy(chunk, 0, combined, offset, chunk.size)
+            offset += chunk.size
+        }
+        return String(combined, Charsets.UTF_8)
     }
 
     private fun readLineCrlf(input: BufferedInputStream): String? {
@@ -244,20 +390,17 @@ internal class ControllerHttpServer(
     private fun urlDecode(value: String): String =
         runCatching { URLDecoder.decode(value, "UTF-8") }.getOrDefault(value)
 
-    private fun route(request: HttpRequest): HttpResponse {
+    private fun pingResponse(): HttpResponse =
+        succeeded(
+            jsonOf(
+                "service" to "concord-surge-mcp",
+                "version" to CONTROLLER_VERSION,
+                "authRequired" to true,
+            ),
+        )
+
+    private fun routeAuthorized(request: HttpRequest): HttpResponse {
         val path = request.path
-        if (path == "/api/v1/ping" && request.method == "GET") {
-            return succeeded(
-                jsonOf(
-                    "service" to "concord-surge-mcp",
-                    "version" to CONTROLLER_VERSION,
-                    "authRequired" to true,
-                ),
-            )
-        }
-        if (!isAuthorized(request.header("authorization"), request.header("x-key"), token())) {
-            throw ControllerException(401, "unauthorized", "Invalid or missing controller token")
-        }
         if (path == "/mcp") return serveMcp(request)
 
         val matching = tools.filter { it.path == path }
@@ -365,6 +508,7 @@ internal class ControllerHttpServer(
         413 -> "Payload Too Large"
         431 -> "Request Header Fields Too Large"
         500 -> "Internal Server Error"
+        503 -> "Service Unavailable"
         504 -> "Gateway Timeout"
         else -> "Error"
     }

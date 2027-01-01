@@ -13,9 +13,19 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.IOException
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketException
 import java.net.URL
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class ControllerHttpServerTest {
     private val token = "0123456789abcdef0123456789abcdef"
@@ -207,5 +217,365 @@ class ControllerHttpServerTest {
         val badJson = request("POST", "/mcp", "{not-json")
         assertEquals(400, badJson.status)
         assertEquals(-32700, badJson.json().objectAt("error")?.present("code")?.jsonPrimitive?.intOrNull)
+    }
+
+    private fun requestPort(
+        port: Int,
+        method: String,
+        path: String,
+        body: String? = null,
+        headers: Map<String, String> = mapOf("Authorization" to "Bearer $token"),
+        timeoutMs: Int = 5_000,
+    ): Reply {
+        val conn = URL("http://127.0.0.1:$port$path").openConnection() as HttpURLConnection
+        conn.requestMethod = method
+        conn.connectTimeout = timeoutMs
+        conn.readTimeout = timeoutMs
+        headers.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+        if (body != null) {
+            val bytes = body.toByteArray(Charsets.UTF_8)
+            conn.doOutput = true
+            conn.setFixedLengthStreamingMode(bytes.size)
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            conn.outputStream.use { it.write(bytes) }
+        }
+        val status = conn.responseCode
+        val stream = if (status < 400) conn.inputStream else conn.errorStream
+        val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+        return Reply(status, text, conn.getHeaderField("Allow"))
+    }
+
+    private fun awaitCondition(timeoutMs: Long = 2_000L, predicate: () -> Boolean): Boolean {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        while (System.nanoTime() < deadline) {
+            if (predicate()) return true
+            Thread.sleep(15L)
+        }
+        return predicate()
+    }
+
+    @Test
+    fun unauthenticatedLargeContentLengthWithoutBodyReturns401Immediately() {
+        val startNs = System.nanoTime()
+        Socket("127.0.0.1", server.listeningPort).use { sock ->
+            sock.soTimeout = 2_000
+            val out = sock.getOutputStream()
+            out.write(
+                (
+                    "POST /mcp HTTP/1.1\r\n" +
+                        "Host: 127.0.0.1\r\n" +
+                        "Content-Length: 16777216\r\n" +
+                        "\r\n"
+                    ).toByteArray(Charsets.US_ASCII),
+            )
+            out.flush()
+            val response = sock.getInputStream().bufferedReader(Charsets.UTF_8).readText()
+            val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs)
+            assertTrue("Expected 401 response, got: $response", response.startsWith("HTTP/1.1 401 "))
+            assertTrue("Expected fast 401 without waiting for body, took ${elapsedMs}ms", elapsedMs < 1_500)
+        }
+        assertEquals(0L, server.currentBodyBytes)
+
+        // Also check huge Content-Length (> 16 MiB) with wrong token still yields 401 before payload checks.
+        Socket("127.0.0.1", server.listeningPort).use { sock ->
+            sock.soTimeout = 2_000
+            val out = sock.getOutputStream()
+            out.write(
+                (
+                    "POST /api/v1/mode HTTP/1.1\r\n" +
+                        "Host: 127.0.0.1\r\n" +
+                        "Authorization: Bearer wrong-token\r\n" +
+                        "Content-Length: 999999999999\r\n" +
+                        "\r\n"
+                    ).toByteArray(Charsets.US_ASCII),
+            )
+            out.flush()
+            val response = sock.getInputStream().bufferedReader(Charsets.UTF_8).readText()
+            assertTrue("Expected 401 response, got: $response", response.startsWith("HTTP/1.1 401 "))
+        }
+        assertEquals(0L, server.currentBodyBytes)
+    }
+
+    @Test
+    fun concurrentBodyMemoryCapRejectsExcessAndReleasesQuota() {
+        val handlerEntered = CountDownLatch(1)
+        val releaseHandler = CountDownLatch(1)
+        val cappedServer = ControllerHttpServer(
+            bindAddress = "127.0.0.1",
+            port = 0,
+            token = { token },
+            log = {},
+            maxTotalBodyBytes = 1024L,
+            run = { tool, args ->
+                if (tool.name == "replace_profile_section" && args.json.text("section") == "hold") {
+                    handlerEntered.countDown()
+                    releaseHandler.await(5, TimeUnit.SECONDS)
+                }
+                jsonOf("ok" to true)
+            },
+        )
+        cappedServer.start()
+        val pool = Executors.newSingleThreadExecutor()
+        try {
+            val payload1 = """{"section":"hold","content":"${"a".repeat(700)}"}"""
+            val payload2 = """{"section":"burst","content":"${"b".repeat(500)}"}"""
+            val future1 = pool.submit<Reply> {
+                requestPort(cappedServer.listeningPort, "POST", "/api/v1/profiles/section", payload1)
+            }
+            assertTrue("First request did not enter handler", handlerEntered.await(5, TimeUnit.SECONDS))
+
+            val reply2 = requestPort(cappedServer.listeningPort, "POST", "/api/v1/profiles/section", payload2)
+            assertEquals(503, reply2.status)
+            assertEquals("body_memory_limit_exceeded", reply2.json().objectAt("error")?.text("code"))
+
+            releaseHandler.countDown()
+            val reply1 = future1.get(5, TimeUnit.SECONDS)
+            assertEquals(200, reply1.status)
+
+            assertTrue(
+                "Expected active body quota to return to 0, was ${cappedServer.currentBodyBytes}",
+                awaitCondition { cappedServer.currentBodyBytes == 0L },
+            )
+
+            // Subsequent request of similar size succeeds once quota is released.
+            val reply3 = requestPort(cappedServer.listeningPort, "POST", "/api/v1/profiles/section", payload2)
+            assertEquals(200, reply3.status)
+            assertTrue(awaitCondition { cappedServer.currentBodyBytes == 0L })
+        } finally {
+            releaseHandler.countDown()
+            pool.shutdownNow()
+            cappedServer.stop()
+        }
+    }
+
+    @Test
+    fun bodyQuotaReleasedOnEarlyDisconnectErrorsAndLargeDeclaredContentLength() {
+        val cappedServer = ControllerHttpServer(
+            bindAddress = "127.0.0.1",
+            port = 0,
+            token = { token },
+            log = {},
+            maxBodyBytes = 16 * 1024 * 1024,
+            maxTotalBodyBytes = 1024L,
+            run = { tool, _ ->
+                if (tool.name == "reload_profile") throw RuntimeException("handler boom")
+                jsonOf("ok" to true)
+            },
+        )
+        cappedServer.start()
+        try {
+            // 1. Authorized request declares 16 MiB, writes only 100 bytes, then disconnects early.
+            Socket("127.0.0.1", cappedServer.listeningPort).use { sock ->
+                val out = sock.getOutputStream()
+                out.write(
+                    (
+                        "POST /api/v1/profiles/section HTTP/1.1\r\n" +
+                            "Host: 127.0.0.1\r\n" +
+                            "Authorization: Bearer $token\r\n" +
+                            "Content-Length: 16777216\r\n" +
+                            "\r\n" +
+                            "x".repeat(100)
+                        ).toByteArray(Charsets.US_ASCII),
+                )
+                out.flush()
+            }
+            assertTrue(
+                "Quota leaked after early EOF: ${cappedServer.currentBodyBytes}",
+                awaitCondition { cappedServer.currentBodyBytes == 0L },
+            )
+
+            // 2. Invalid JSON (400) releases quota.
+            val badJson = requestPort(cappedServer.listeningPort, "POST", "/api/v1/mode", "x".repeat(700))
+            assertEquals(400, badJson.status)
+            assertTrue(awaitCondition { cappedServer.currentBodyBytes == 0L })
+
+            // 3. Handler exception (500) releases quota.
+            val handlerFail = requestPort(
+                cappedServer.listeningPort,
+                "POST",
+                "/api/v1/profiles/reload",
+                """{"pad":"${"y".repeat(700)}"}""",
+            )
+            assertEquals(500, handlerFail.status)
+            assertTrue(awaitCondition { cappedServer.currentBodyBytes == 0L })
+
+            // 4. Over-single-request-limit Content-Length still returns 413 without hanging or leaking.
+            Socket("127.0.0.1", cappedServer.listeningPort).use { sock ->
+                sock.soTimeout = 2_000
+                val out = sock.getOutputStream()
+                out.write(
+                    (
+                        "POST /api/v1/profiles/section HTTP/1.1\r\n" +
+                            "Host: 127.0.0.1\r\n" +
+                            "Authorization: Bearer $token\r\n" +
+                            "Content-Length: ${16 * 1024 * 1024 + 1}\r\n" +
+                            "\r\n"
+                        ).toByteArray(Charsets.US_ASCII),
+                )
+                out.flush()
+                val response = sock.getInputStream().bufferedReader(Charsets.UTF_8).readText()
+                assertTrue("Expected 413 response, got: $response", response.startsWith("HTTP/1.1 413 "))
+            }
+            assertTrue(awaitCondition { cappedServer.currentBodyBytes == 0L })
+
+            // 5. Healthy request still succeeds after all error paths.
+            val okReply = requestPort(
+                cappedServer.listeningPort,
+                "POST",
+                "/api/v1/profiles/section",
+                """{"section":"rules","content":"${"z".repeat(800)}"}""",
+            )
+            assertEquals(200, okReply.status)
+            assertTrue(awaitCondition { cappedServer.currentBodyBytes == 0L })
+        } finally {
+            cappedServer.stop()
+        }
+    }
+
+    @Test
+    fun acceptLoopRecoversAfterTransientSocketAndIoExceptionsWithoutBusySpin() {
+        val acceptAttempts = AtomicInteger(0)
+        val acceptTimestampsNs = CopyOnWriteArrayList<Long>()
+        val flakyServer = ControllerHttpServer(
+            bindAddress = "127.0.0.1",
+            port = 0,
+            token = { token },
+            log = {},
+            acceptBackoffInitialMs = 40L,
+            acceptBackoffMaxMs = 200L,
+            maxConsecutiveAcceptErrors = 5,
+            serverSocketFactory = { host, p ->
+                object : ServerSocket(p, 50, InetAddress.getByName(host)) {
+                    init {
+                        reuseAddress = true
+                    }
+
+                    override fun accept(): Socket {
+                        acceptTimestampsNs.add(System.nanoTime())
+                        return when (acceptAttempts.incrementAndGet()) {
+                            1 -> throw SocketException("transient accept socket error")
+                            2 -> throw IOException("transient too many open files")
+                            else -> super.accept()
+                        }
+                    }
+                }
+            },
+            run = { _, _ -> jsonOf("ok" to true) },
+        )
+        flakyServer.start()
+        try {
+            assertTrue("Expected server to recover past 2 transient accept errors", awaitCondition(2_000L) {
+                acceptAttempts.get() >= 3
+            })
+            val ping = requestPort(flakyServer.listeningPort, "GET", "/api/v1/ping", headers = emptyMap(), timeoutMs = 2_000)
+            assertEquals(200, ping.status)
+            assertTrue("Server should remain alive after transient accept recovery", flakyServer.isAlive)
+            assertTrue("Expected >= 3 accept attempts", acceptTimestampsNs.size >= 3)
+            val totalBackoffMs = TimeUnit.NANOSECONDS.toMillis(acceptTimestampsNs[2] - acceptTimestampsNs[0])
+            assertTrue(
+                "Expected backoff sleep between transient accept errors (>= 80ms), got ${totalBackoffMs}ms",
+                totalBackoffMs >= 80L,
+            )
+        } finally {
+            flakyServer.stop()
+        }
+    }
+
+    @Test
+    fun acceptLoopMarksNotAliveWhenListeningSocketDies() {
+        // Case 1: Listening socket keeps failing even though isClosed stays false.
+        val brokenServer = ControllerHttpServer(
+            bindAddress = "127.0.0.1",
+            port = 0,
+            token = { token },
+            log = {},
+            acceptBackoffInitialMs = 10L,
+            acceptBackoffMaxMs = 20L,
+            maxConsecutiveAcceptErrors = 3,
+            serverSocketFactory = { host, p ->
+                object : ServerSocket(p, 50, InetAddress.getByName(host)) {
+                    override fun accept(): Socket {
+                        throw IOException("bad file descriptor")
+                    }
+                }
+            },
+            run = { _, _ -> jsonOf("ok" to true) },
+        )
+        brokenServer.start()
+        try {
+            assertTrue(
+                "Server must report isAlive == false once acceptLoop gives up on broken listener",
+                awaitCondition(2_000L) { !brokenServer.isAlive },
+            )
+        } finally {
+            brokenServer.stop()
+        }
+
+        // Case 2: Underlying ServerSocket is closed externally.
+        lateinit var rawSocket: ServerSocket
+        val externalCloseServer = ControllerHttpServer(
+            bindAddress = "127.0.0.1",
+            port = 0,
+            token = { token },
+            log = {},
+            serverSocketFactory = { host, p ->
+                ServerSocket(p, 50, InetAddress.getByName(host)).also {
+                    it.reuseAddress = true
+                    rawSocket = it
+                }
+            },
+            run = { _, _ -> jsonOf("ok" to true) },
+        )
+        externalCloseServer.start()
+        try {
+            assertTrue(externalCloseServer.isAlive)
+            rawSocket.close()
+            assertTrue(
+                "Server must report isAlive == false when listening socket is closed",
+                awaitCondition(2_000L) { !externalCloseServer.isAlive },
+            )
+        } finally {
+            externalCloseServer.stop()
+        }
+    }
+
+    @Test
+    fun stopExitsAcceptLoopPromptlyDuringBackoff() {
+        val enteredFailure = CountDownLatch(1)
+        val acceptThreadRef = java.util.concurrent.atomic.AtomicReference<Thread?>()
+        val slowBackoffServer = ControllerHttpServer(
+            bindAddress = "127.0.0.1",
+            port = 0,
+            token = { token },
+            log = {},
+            acceptBackoffInitialMs = 10_000L,
+            acceptBackoffMaxMs = 10_000L,
+            maxConsecutiveAcceptErrors = 5,
+            serverSocketFactory = { host, p ->
+                object : ServerSocket(p, 50, InetAddress.getByName(host)) {
+                    override fun accept(): Socket {
+                        acceptThreadRef.set(Thread.currentThread())
+                        enteredFailure.countDown()
+                        throw SocketException("transient error before long backoff")
+                    }
+                }
+            },
+            run = { _, _ -> jsonOf("ok" to true) },
+        )
+        slowBackoffServer.start()
+        try {
+            assertTrue(enteredFailure.await(2, TimeUnit.SECONDS))
+            Thread.sleep(50L)
+            val startNs = System.nanoTime()
+            slowBackoffServer.stop()
+            val thread = acceptThreadRef.get()
+            thread?.join(1_000L)
+            val stopMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs)
+            assertFalse(slowBackoffServer.isAlive)
+            assertFalse("accept thread should exit promptly on stop()", thread?.isAlive == true)
+            assertTrue("stop() + accept thread exit took too long: ${stopMs}ms", stopMs < 1_000L)
+        } finally {
+            slowBackoffServer.stop()
+        }
     }
 }
