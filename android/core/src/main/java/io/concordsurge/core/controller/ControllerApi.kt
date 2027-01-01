@@ -383,7 +383,7 @@ internal class ControllerApi(
 
     suspend fun policyStats(args: ControllerArgs): JsonObject {
         val includeDetails = args.boolean("includeDetails") ?: true
-        val snap = CoreRuntime.getPolicyStatsSnapshot()
+        val snap = CoreRuntime.getPolicyStatsSnapshot(includeDetails = includeDetails)
         fun targetJson(t: io.concordsurge.shared.model.HitTargetItem): JsonObject = buildMap<String, Any?> {
             put("key", t.key)
             t.uid?.let { uid ->

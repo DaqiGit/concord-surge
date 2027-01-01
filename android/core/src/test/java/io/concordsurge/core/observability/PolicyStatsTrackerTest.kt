@@ -319,4 +319,113 @@ class PolicyStatsTrackerTest {
         assertTrue(full.hotDnsDomains.isNotEmpty())
         assertTrue(light.hotDnsDomains.isEmpty())
     }
+
+    @Test
+    fun compactIdleReleasesWindowArraysAndEvictsEmptyBucketsWithoutLosingCumulativeData() {
+        var now = 7_000_000L
+        val tracker = PolicyStatsTracker { now }
+
+        // Single-second targets allocate zero sliding-window backing arrays.
+        val singleHit = record(1, listOf("HK-01", "Proxy"), host = "single.example.com", startMs = now, up = 100, down = 500)
+        tracker.recordOpened(singleHit)
+        tracker.recordClosed(singleHit)
+        assertEquals(0, tracker.allocatedCounterArrayCountForTest())
+
+        // Multi-second traffic promotes counters to compact arrays.
+        for (i in 2..15) {
+            now += 1_000L
+            val rec = record(
+                id = i.toLong(),
+                chains = listOf("REJECT", "AdBlock"),
+                host = "burst.ads.test",
+                process = "com.burst.app",
+                uid = 10400,
+                startMs = now,
+                up = 10L,
+                down = 20L,
+            )
+            tracker.recordOpened(rec)
+            tracker.recordTrafficDelta(rec, deltaUp = 1000L, deltaDown = 2000L, elapsedMs = 1_000L)
+            tracker.recordClosed(rec)
+        }
+        assertTrue("Active multi-second burst should allocate compact arrays", tracker.allocatedCounterArrayCountForTest() > 0)
+
+        // Add empty idle buckets carrying zero cumulative data.
+        tracker.ensureEmptyBucketForTest("Ghost-Exit", isGroup = false)
+        tracker.ensureEmptyBucketForTest("Ghost-Group", isGroup = true)
+        assertEquals(3, tracker.exitBucketCountForTest())
+        assertEquals(3, tracker.groupBucketCountForTest())
+
+        val beforeCompact = tracker.snapshot(emptyList(), includeDetails = true)
+
+        // Advance past 60s window and compact idle state.
+        now += 120_000L
+        tracker.compactIdle(now / 1000L)
+
+        // All sliding-window backing arrays are released and zero-data empty buckets are evicted.
+        assertEquals(0, tracker.allocatedCounterArrayCountForTest())
+        assertEquals(2, tracker.exitBucketCountForTest())
+        assertEquals(2, tracker.groupBucketCountForTest())
+
+        // Every cumulative metric visible on UI / Controller API remains intact!
+        val afterCompact = tracker.snapshot(emptyList(), includeDetails = true)
+        assertEquals(beforeCompact.totalHits, afterCompact.totalHits)
+        assertEquals(beforeCompact.proxyHits, afterCompact.proxyHits)
+        assertEquals(beforeCompact.rejectHits, afterCompact.rejectHits)
+        assertEquals(beforeCompact.rejectPeakPerMinute, afterCompact.rejectPeakPerMinute)
+        assertEquals(0, afterCompact.rejectRecentMinute)
+
+        val hkBefore = beforeCompact.exitPolicies.first { it.name == "HK-01" }
+        val hkAfter = afterCompact.exitPolicies.first { it.name == "HK-01" }
+        assertEquals(hkBefore.hits, hkAfter.hits)
+        assertEquals(hkBefore.uploadBytes, hkAfter.uploadBytes)
+        assertEquals(hkBefore.downloadBytes, hkAfter.downloadBytes)
+        assertEquals(hkBefore.topHosts.map { it.key to it.hits }, hkAfter.topHosts.map { it.key to it.hits })
+
+        val rejBefore = beforeCompact.exitPolicies.first { it.name == "REJECT" }
+        val rejAfter = afterCompact.exitPolicies.first { it.name == "REJECT" }
+        assertEquals(rejBefore.hits, rejAfter.hits)
+        assertEquals(rejBefore.peakPerMinute, rejAfter.peakPerMinute)
+        assertEquals(rejBefore.peakUploadBps, rejAfter.peakUploadBps)
+        assertEquals(rejBefore.peakDownloadBps, rejAfter.peakDownloadBps)
+        assertEquals(rejBefore.uploadBytes, rejAfter.uploadBytes)
+        assertEquals(rejBefore.downloadBytes, rejAfter.downloadBytes)
+        assertEquals(rejBefore.topHosts.map { it.key to it.hits }, rejAfter.topHosts.map { it.key to it.hits })
+    }
+
+    @Test
+    fun deferredRateSnapshotMatchesDirectSumAcrossSparseAndDenseShiftedWindows() {
+        var now = 8_000_000L
+        val tracker = PolicyStatsTracker { now }
+
+        // Sparse target (4 distinct seconds) + dense target (15 distinct seconds).
+        var id = 1L
+        for (s in 0 until 4) {
+            now = 8_000_000L + s * 2_000L
+            val rec = record(id++, listOf("HK-01", "Proxy"), host = "sparse.test", startMs = now)
+            tracker.recordOpened(rec)
+            tracker.recordClosed(rec)
+        }
+        for (s in 0 until 15) {
+            now = 8_000_000L + s * 2_000L
+            val rec = record(id++, listOf("HK-01", "Proxy"), host = "dense.test", startMs = now)
+            tracker.recordOpened(rec)
+            tracker.recordClosed(rec)
+        }
+
+        // Advance clock by 40s (so some early seconds fall out of the 60s window, exercising deferred array sum!).
+        now = 8_000_000L + 65_000L
+        val snap = tracker.snapshot(emptyList(), includeDetails = true)
+        val hk = snap.exitPolicies.first { it.name == "HK-01" }
+        val sparseItem = hk.topHosts.first { it.key == "sparse.test" }
+        val denseItem = hk.topHosts.first { it.key == "dense.test" }
+
+        // Window covers [8000 + 6, 8000 + 65]:
+        // sparse hits were at +0, +2, +4, +6 -> only +6 is in window (1 hit).
+        assertEquals(4L, sparseItem.hits)
+        assertEquals(1, sparseItem.recentMinuteHits)
+        // dense hits were at +0, +2, +4, +6..+28 -> +6..+28 = 12 hits in window.
+        assertEquals(15L, denseItem.hits)
+        assertEquals(12, denseItem.recentMinuteHits)
+    }
 }
