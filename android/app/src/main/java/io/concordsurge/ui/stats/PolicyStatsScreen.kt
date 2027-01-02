@@ -1,5 +1,8 @@
 package io.concordsurge.ui.stats
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -18,6 +21,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
@@ -75,23 +79,28 @@ import io.concordsurge.ui.ListBottomPadding
 import io.concordsurge.ui.SurgeChevron
 import io.concordsurge.ui.SurgeCircleButton
 import io.concordsurge.ui.SurgeFilterPill
+import io.concordsurge.ui.SurgeFootnote
 import io.concordsurge.ui.SurgeIndentedDivider
 import io.concordsurge.ui.SurgeInsetGroup
 import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgePillSegments
 import io.concordsurge.ui.SurgeQuietAction
 import io.concordsurge.ui.SurgeSecondaryPage
+import io.concordsurge.ui.SurgeSectionLabel
 import io.concordsurge.ui.SurgeTonalAction
 import io.concordsurge.ui.pressScale
 import io.concordsurge.ui.rules.QuickAddRuleSheet
 import io.concordsurge.ui.rules.QuickRuleTargetContext
+import io.concordsurge.ui.surgeGroupedRow
 import io.concordsurge.ui.theme.ConcordShapes
+import io.concordsurge.ui.theme.LocalReducedMotion
+import io.concordsurge.ui.theme.SurgeAlpha
 import io.concordsurge.ui.theme.SurgeHaptics.tick
-import io.concordsurge.ui.theme.extraColors
+import io.concordsurge.ui.theme.SurgeMotion
 import io.concordsurge.ui.theme.surgeFloat
+import io.concordsurge.ui.theme.surgeSpecularRim
+import io.concordsurge.ui.theme.telemetryColors
 import kotlinx.coroutines.flow.StateFlow
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 
 private enum class StatsTab(val label: String) {
@@ -129,6 +138,7 @@ fun PolicyStatsScreen(
     var resetConfirm by remember { mutableStateOf(false) }
     var guideSheet by remember { mutableStateOf(false) }
     val haptics = LocalHapticFeedback.current
+    val reducedMotion = LocalReducedMotion.current
 
     val stormMatcher = remember(rulesOverview.yamlRules, rulesOverview.temporaryRules, perAppConfig) {
         StormRuleMatcher.from(rulesOverview, perAppConfig)
@@ -159,11 +169,7 @@ fun PolicyStatsScreen(
     }
 
     val sinceText = remember(stats.sinceMs) {
-        if (stats.sinceMs > 0L) {
-            SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(stats.sinceMs))
-        } else {
-            ""
-        }
+        if (stats.sinceMs > 0L) Formatters.formatClock(stats.sinceMs) else ""
     }
 
     SurgeSecondaryPage(
@@ -189,264 +195,319 @@ fun PolicyStatsScreen(
             )
         },
     ) { padding ->
-        LazyColumn(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = ListBottomPadding),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            if (visibleStorms.isNotEmpty()) {
-                item(key = "storm_banner") {
-                    val alert = visibleStorms.first()
-                    StormAlertCard(
-                        alert = alert,
-                        appInfoCache = appInfoCache,
-                        onViewRejectRequests = { onInspectRequests("", RequestFilterMode.REJECT) },
-                        onQuickRule = {
-                            quickRuleTarget = QuickRuleTargetContext(
-                                host = alert.topHost,
-                                process = alert.topApp,
-                                suggestedPolicy = "REJECT-DROP",
-                            )
-                        },
-                        onOpenGuide = { guideSheet = true },
-                    )
-                }
-            }
+            SurgePillSegments(
+                options = StatsTab.entries,
+                selected = tab,
+                label = StatsTab::label,
+                modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+                onSelect = {
+                    haptics.tick()
+                    tab = it
+                },
+            )
 
-            if (showDnsStormBanner) {
-                item(key = "dns_storm_banner") {
-                    val topDns = visibleDnsDomains.firstOrNull()
-                    DnsStormAlertCard(
-                        stats = stats,
-                        topDomain = topDns,
-                        onViewDnsTab = {
-                            tab = StatsTab.STORMS
-                            stormScope = StormScope.DNS_STORM
-                        },
-                        onQuickRule = topDns?.let { d ->
-                            {
-                                quickRuleTarget = QuickRuleTargetContext(
-                                    host = d.domain,
-                                    suggestedPolicy = "REJECT-DROP",
-                                )
-                            }
-                        },
-                    )
-                }
-            }
-
-            item(key = "overview") {
-                OverviewDistributionCard(
-                    stats = stats,
-                    onClickReject = { onInspectRequests("", RequestFilterMode.REJECT) },
-                )
-            }
-
-            item(key = "segments") {
-                SurgePillSegments(
-                    options = StatsTab.entries,
-                    selected = tab,
-                    label = StatsTab::label,
-                    onSelect = {
-                        haptics.tick()
-                        tab = it
-                    },
-                )
-            }
-
-            when (tab) {
-                StatsTab.EXIT -> {
-                    if (stats.exitPolicies.isEmpty()) {
-                        item(key = "empty_exit") {
-                            EmptyState(
-                                title = "暂无策略命中记录",
-                                summary = "启动 VPN 或本地代理后，这里会实时统计 REJECT、DIRECT 与每个节点的使用次数。",
-                                icon = Icons.Outlined.BarChart,
-                            )
-                        }
-                    } else {
-                        item(key = "exit_list") {
-                            val maxHits = stats.exitPolicies.maxOf { it.hits }.coerceAtLeast(1L)
-                            SurgeInsetGroup(
-                                title = "最终策略排行 (${stats.exitPolicies.size})",
-                                footer = "点击任意策略可查看命中它的 Top 域名与应用，排查高频请求来源。",
-                            ) {
-                                stats.exitPolicies.forEachIndexed { idx, item ->
-                                    PolicyHitRow(
-                                        item = item,
-                                        totalHits = stats.totalHits.coerceAtLeast(1L),
-                                        maxHits = maxHits,
-                                        onClick = { selectedPolicy = item },
+            AnimatedContent(
+                targetState = tab,
+                transitionSpec = {
+                    if (reducedMotion) SurgeMotion.reducedFade() else SurgeMotion.sectionCrossfade()
+                },
+                label = "policyStatsTab",
+                modifier = Modifier.weight(1f),
+            ) { activeTab ->
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = ListBottomPadding),
+                ) {
+                    if (visibleStorms.isNotEmpty()) {
+                        item(key = "storm_banner", contentType = "storm_banner") {
+                            val alert = visibleStorms.first()
+                            StormAlertCard(
+                                alert = alert,
+                                appInfoCache = appInfoCache,
+                                onViewRejectRequests = { onInspectRequests("", RequestFilterMode.REJECT) },
+                                onQuickRule = {
+                                    quickRuleTarget = QuickRuleTargetContext(
+                                        host = alert.topHost,
+                                        process = alert.topApp,
+                                        suggestedPolicy = "REJECT-DROP",
                                     )
-                                    if (idx < stats.exitPolicies.lastIndex) {
-                                        SurgeIndentedDivider(start = 52.dp, end = 16.dp)
+                                },
+                                onOpenGuide = { guideSheet = true },
+                            )
+                            Spacer(Modifier.height(16.dp))
+                        }
+                    }
+
+                    if (showDnsStormBanner) {
+                        item(key = "dns_storm_banner", contentType = "dns_storm_banner") {
+                            val topDns = visibleDnsDomains.firstOrNull()
+                            DnsStormAlertCard(
+                                stats = stats,
+                                topDomain = topDns,
+                                onViewDnsTab = {
+                                    tab = StatsTab.STORMS
+                                    stormScope = StormScope.DNS_STORM
+                                },
+                                onQuickRule = topDns?.let { d ->
+                                    {
+                                        quickRuleTarget = QuickRuleTargetContext(
+                                            host = d.domain,
+                                            suggestedPolicy = "REJECT-DROP",
+                                        )
                                     }
+                                },
+                            )
+                            Spacer(Modifier.height(16.dp))
+                        }
+                    }
+
+                    if (activeTab != StatsTab.STORMS) {
+                        item(key = "overview", contentType = "overview") {
+                            OverviewDistributionCard(
+                                stats = stats,
+                                onClickReject = { onInspectRequests("", RequestFilterMode.REJECT) },
+                            )
+                            Spacer(Modifier.height(20.dp))
+                        }
+                    }
+
+                    when (activeTab) {
+                        StatsTab.EXIT -> {
+                            if (stats.exitPolicies.isEmpty()) {
+                                item(key = "empty_exit", contentType = "empty") {
+                                    EmptyState(
+                                        title = "暂无策略命中记录",
+                                        summary = "启动 VPN 或本地代理后，这里会实时统计 REJECT、DIRECT 与每个节点的使用次数。",
+                                        icon = Icons.Outlined.BarChart,
+                                    )
+                                }
+                            } else {
+                                val policies = stats.exitPolicies
+                                val maxHits = policies.maxOf { it.hits }.coerceAtLeast(1L)
+                                val totalHits = stats.totalHits.coerceAtLeast(1L)
+                                item(key = "exit_header", contentType = "section_header") {
+                                    SurgeSectionLabel("最终策略排行 (${policies.size})")
+                                }
+                                itemsIndexed(
+                                    items = policies,
+                                    key = { _, it -> "exit:${it.name}" },
+                                    contentType = { _, _ -> "policy_hit_row" },
+                                ) { idx, item ->
+                                    val isFirst = idx == 0
+                                    val isLast = idx == policies.lastIndex
+                                    Column(Modifier.surgeGroupedRow(isFirst = isFirst, isLast = isLast)) {
+                                        PolicyHitRow(
+                                            item = item,
+                                            totalHits = totalHits,
+                                            maxHits = maxHits,
+                                            onClick = { selectedPolicy = item },
+                                        )
+                                        if (!isLast) SurgeIndentedDivider(start = 52.dp, end = 16.dp)
+                                    }
+                                }
+                                item(key = "exit_footer", contentType = "footnote") {
+                                    SurgeFootnote("点击任意策略可查看命中它的 Top 域名与应用，排查高频请求来源。")
                                 }
                             }
                         }
-                    }
-                }
 
-                StatsTab.GROUPS -> {
-                    if (stats.groupPolicies.isEmpty()) {
-                        item(key = "empty_groups") {
-                            EmptyState(
-                                title = "暂无策略组命中记录",
-                                summary = "请求经过策略组（如 Proxy、AdBlock 等）转发时，会按策略组统计使用次数。",
-                                icon = Icons.Outlined.BarChart,
-                            )
-                        }
-                    } else {
-                        item(key = "group_list") {
-                            val maxHits = stats.groupPolicies.maxOf { it.hits }.coerceAtLeast(1L)
-                            SurgeInsetGroup(
-                                title = "策略组排行 (${stats.groupPolicies.size})",
-                                footer = "嵌套策略组会同时计入链路上经过的每个策略组。",
-                            ) {
-                                stats.groupPolicies.forEachIndexed { idx, item ->
-                                    PolicyHitRow(
-                                        item = item,
-                                        totalHits = stats.totalHits.coerceAtLeast(1L),
-                                        maxHits = maxHits,
-                                        onClick = { selectedPolicy = item },
+                        StatsTab.GROUPS -> {
+                            if (stats.groupPolicies.isEmpty()) {
+                                item(key = "empty_groups", contentType = "empty") {
+                                    EmptyState(
+                                        title = "暂无策略组命中记录",
+                                        summary = "请求经过策略组（如 Proxy、AdBlock 等）转发时，会按策略组统计使用次数。",
+                                        icon = Icons.Outlined.BarChart,
                                     )
-                                    if (idx < stats.groupPolicies.lastIndex) {
-                                        SurgeIndentedDivider(start = 52.dp, end = 16.dp)
+                                }
+                            } else {
+                                val groups = stats.groupPolicies
+                                val maxHits = groups.maxOf { it.hits }.coerceAtLeast(1L)
+                                val totalHits = stats.totalHits.coerceAtLeast(1L)
+                                item(key = "group_header", contentType = "section_header") {
+                                    SurgeSectionLabel("策略组排行 (${groups.size})")
+                                }
+                                itemsIndexed(
+                                    items = groups,
+                                    key = { _, it -> "group:${it.name}" },
+                                    contentType = { _, _ -> "policy_hit_row" },
+                                ) { idx, item ->
+                                    val isFirst = idx == 0
+                                    val isLast = idx == groups.lastIndex
+                                    Column(Modifier.surgeGroupedRow(isFirst = isFirst, isLast = isLast)) {
+                                        PolicyHitRow(
+                                            item = item,
+                                            totalHits = totalHits,
+                                            maxHits = maxHits,
+                                            onClick = { selectedPolicy = item },
+                                        )
+                                        if (!isLast) SurgeIndentedDivider(start = 52.dp, end = 16.dp)
                                     }
+                                }
+                                item(key = "group_footer", contentType = "footnote") {
+                                    SurgeFootnote("嵌套策略组会同时计入链路上经过的每个策略组。")
                                 }
                             }
                         }
-                    }
-                }
 
-                StatsTab.STORMS -> {
-                    item(key = "storm_scope") {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            StormScope.entries.forEach { scope ->
-                                SurgeFilterPill(
-                                    text = scope.label,
-                                    selected = stormScope == scope,
-                                    onClick = {
-                                        haptics.tick()
-                                        stormScope = scope
-                                    },
-                                )
-                            }
-                        }
-                    }
-
-                    if (stormScope == StormScope.DNS_STORM) {
-                        val dnsDomains = visibleDnsDomains
-                        if (dnsDomains.isEmpty()) {
-                            item(key = "empty_dns_storms") {
-                                EmptyState(
-                                    title = "暂无高频 DNS 查询",
-                                    summary = "当某个域名在 1 分钟内反复触发解析或大量 NXDOMAIN 失败时，会在这里置顶显示。",
-                                    icon = Icons.Outlined.Dns,
-                                )
-                            }
-                        } else {
-                            item(key = "dns_summary_list") {
-                                SurgeInsetGroup(
-                                    title = "高频 DNS 域名 (${dnsDomains.size}) · 累计 ${formatCompactCount(stats.dnsTotalHits)} 次",
-                                    footer = "近 1 分钟 ${stats.dnsRecentMinute}/分 · 峰值 ${stats.dnsPeakPerMinute}/分 · 失败 ${formatCompactCount(stats.dnsFailedHits)} 次。点右侧规则图标可一键创建规则。",
+                        StatsTab.STORMS -> {
+                            item(key = "storm_scope", contentType = "storm_scope") {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.padding(bottom = 12.dp),
                                 ) {
-                                    dnsDomains.take(25).forEachIndexed { idx, dns ->
-                                        DnsStormRow(
-                                            target = dns,
-                                            onClick = { onInspectRequests(dns.domain, RequestFilterMode.ALL) },
-                                            onQuickRule = {
-                                                quickRuleTarget = QuickRuleTargetContext(
-                                                    host = dns.domain,
-                                                    suggestedPolicy = "REJECT-DROP",
-                                                )
+                                    StormScope.entries.forEach { scope ->
+                                        SurgeFilterPill(
+                                            text = scope.label,
+                                            selected = stormScope == scope,
+                                            onClick = {
+                                                haptics.tick()
+                                                stormScope = scope
                                             },
                                         )
-                                        if (idx < dnsDomains.take(25).lastIndex) {
-                                            SurgeIndentedDivider(start = 16.dp, end = 16.dp)
-                                        }
                                     }
                                 }
                             }
-                        }
-                    } else {
-                        val hosts = stormHosts
-                        val apps = stormApps
 
-                        if (hosts.isEmpty() && apps.isEmpty()) {
-                            item(key = "empty_storms") {
-                                EmptyState(
-                                    title = if (stormScope == StormScope.REJECT_ONLY) "暂无被 REJECT 的高频目标" else "暂无高频请求目标",
-                                    summary = "当某个域名或 App 反复触发拦截并快速重试时，会按近 1 分钟频率置顶显示在这里。",
-                                    icon = Icons.Outlined.Shield,
-                                )
-                            }
-                        } else {
-                            if (apps.isNotEmpty()) {
-                                item(key = "hot_apps") {
-                                    SurgeInsetGroup(
-                                        title = if (stormScope == StormScope.REJECT_ONLY) "触发 REJECT 最多应用" else "高频应用排行",
-                                        footer = "点击应用可直接跳转「最近请求」查看实时明细，或点右侧规则图标快速处理。",
-                                    ) {
-                                        apps.take(15).forEachIndexed { idx, app ->
-                                            TargetHitRow(
-                                                target = app,
-                                                isApp = true,
-                                                appInfoCache = appInfoCache,
-                                                onClick = {
-                                                    val mode = if (stormScope == StormScope.REJECT_ONLY) {
-                                                        RequestFilterMode.REJECT
-                                                    } else {
-                                                        RequestFilterMode.ALL
-                                                    }
-                                                    onInspectRequests(app.key.removePrefix("uid:"), mode)
-                                                },
+                            if (stormScope == StormScope.DNS_STORM) {
+                                val dnsDomains = visibleDnsDomains.take(25)
+                                if (dnsDomains.isEmpty()) {
+                                    item(key = "empty_dns_storms", contentType = "empty") {
+                                        EmptyState(
+                                            title = "暂无高频 DNS 查询",
+                                            summary = "当某个域名在 1 分钟内反复触发解析或大量 NXDOMAIN 失败时，会在这里置顶显示。",
+                                            icon = Icons.Outlined.Dns,
+                                        )
+                                    }
+                                } else {
+                                    item(key = "dns_storm_header", contentType = "section_header") {
+                                        SurgeSectionLabel("高频 DNS 域名 (${visibleDnsDomains.size}) · 累计 ${formatCompactCount(stats.dnsTotalHits)} 次")
+                                    }
+                                    itemsIndexed(
+                                        items = dnsDomains,
+                                        key = { _, it -> "dns_storm:${it.domain}" },
+                                        contentType = { _, _ -> "dns_storm_row" },
+                                    ) { idx, dns ->
+                                        val isFirst = idx == 0
+                                        val isLast = idx == dnsDomains.lastIndex
+                                        Column(Modifier.surgeGroupedRow(isFirst = isFirst, isLast = isLast)) {
+                                            DnsStormRow(
+                                                target = dns,
+                                                onClick = { onInspectRequests(dns.domain, RequestFilterMode.ALL) },
                                                 onQuickRule = {
                                                     quickRuleTarget = QuickRuleTargetContext(
-                                                        process = app.key,
+                                                        host = dns.domain,
                                                         suggestedPolicy = "REJECT-DROP",
                                                     )
                                                 },
                                             )
-                                            if (idx < apps.take(15).lastIndex) {
-                                                SurgeIndentedDivider(start = 52.dp, end = 16.dp)
-                                            }
+                                            if (!isLast) SurgeIndentedDivider(start = 16.dp, end = 16.dp)
                                         }
                                     }
+                                    item(key = "dns_storm_footer", contentType = "footnote") {
+                                        SurgeFootnote(
+                                            "近 1 分钟 ${stats.dnsRecentMinute}/分 · 峰值 ${stats.dnsPeakPerMinute}/分 · 失败 ${formatCompactCount(stats.dnsFailedHits)} 次。点右侧规则图标可一键创建规则。",
+                                        )
+                                    }
                                 }
-                            }
+                            } else {
+                                val shownApps = stormApps.take(15)
+                                val shownHosts = stormHosts.take(25)
 
-                            if (hosts.isNotEmpty()) {
-                                item(key = "hot_hosts") {
-                                    SurgeInsetGroup(
-                                        title = if (stormScope == StormScope.REJECT_ONLY) "触发 REJECT 最多域名" else "高频域名排行",
-                                        footer = "按近 1 分钟频率优先排序，其次按累计次数。频率持续 ≥ 20 次/分即为潜在请求风暴。",
-                                    ) {
-                                        hosts.take(25).forEachIndexed { idx, host ->
-                                            TargetHitRow(
-                                                target = host,
-                                                isApp = false,
-                                                appInfoCache = appInfoCache,
-                                                onClick = {
-                                                    val mode = if (stormScope == StormScope.REJECT_ONLY) {
-                                                        RequestFilterMode.REJECT
-                                                    } else {
-                                                        RequestFilterMode.ALL
-                                                    }
-                                                    onInspectRequests(host.key, mode)
-                                                },
-                                                onQuickRule = {
-                                                    quickRuleTarget = QuickRuleTargetContext(
-                                                        host = host.key,
-                                                        suggestedPolicy = if (host.policy.equals("REJECT", true)) "REJECT-DROP" else "DIRECT",
-                                                    )
-                                                },
+                                if (shownHosts.isEmpty() && shownApps.isEmpty()) {
+                                    item(key = "empty_storms", contentType = "empty") {
+                                        EmptyState(
+                                            title = if (stormScope == StormScope.REJECT_ONLY) "暂无被 REJECT 的高频目标" else "暂无高频请求目标",
+                                            summary = "当某个域名或 App 反复触发拦截并快速重试时，会按近 1 分钟频率置顶显示在这里。",
+                                            icon = Icons.Outlined.Shield,
+                                        )
+                                    }
+                                } else {
+                                    if (shownApps.isNotEmpty()) {
+                                        item(key = "hot_apps_header", contentType = "section_header") {
+                                            SurgeSectionLabel(
+                                                if (stormScope == StormScope.REJECT_ONLY) "触发 REJECT 最多应用" else "高频应用排行",
                                             )
-                                            if (idx < hosts.take(25).lastIndex) {
-                                                SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                                        }
+                                        itemsIndexed(
+                                            items = shownApps,
+                                            key = { _, it -> "hot_app:${it.key}" },
+                                            contentType = { _, _ -> "target_app_row" },
+                                        ) { idx, app ->
+                                            val isFirst = idx == 0
+                                            val isLast = idx == shownApps.lastIndex
+                                            Column(Modifier.surgeGroupedRow(isFirst = isFirst, isLast = isLast)) {
+                                                TargetHitRow(
+                                                    target = app,
+                                                    isApp = true,
+                                                    appInfoCache = appInfoCache,
+                                                    onClick = {
+                                                        val mode = if (stormScope == StormScope.REJECT_ONLY) {
+                                                            RequestFilterMode.REJECT
+                                                        } else {
+                                                            RequestFilterMode.ALL
+                                                        }
+                                                        onInspectRequests(app.key.removePrefix("uid:"), mode)
+                                                    },
+                                                    onQuickRule = {
+                                                        quickRuleTarget = QuickRuleTargetContext(
+                                                            process = app.key,
+                                                            suggestedPolicy = "REJECT-DROP",
+                                                        )
+                                                    },
+                                                )
+                                                if (!isLast) SurgeIndentedDivider(start = 52.dp, end = 16.dp)
                                             }
+                                        }
+                                        item(key = "hot_apps_footer", contentType = "footnote") {
+                                            SurgeFootnote("点击应用可直接跳转「最近请求」查看实时明细，或点右侧规则图标快速处理。")
+                                            Spacer(Modifier.height(18.dp))
+                                        }
+                                    }
+
+                                    if (shownHosts.isNotEmpty()) {
+                                        item(key = "hot_hosts_header", contentType = "section_header") {
+                                            SurgeSectionLabel(
+                                                if (stormScope == StormScope.REJECT_ONLY) "触发 REJECT 最多域名" else "高频域名排行",
+                                            )
+                                        }
+                                        itemsIndexed(
+                                            items = shownHosts,
+                                            key = { _, it -> "hot_host:${it.key}" },
+                                            contentType = { _, _ -> "target_host_row" },
+                                        ) { idx, host ->
+                                            val isFirst = idx == 0
+                                            val isLast = idx == shownHosts.lastIndex
+                                            Column(Modifier.surgeGroupedRow(isFirst = isFirst, isLast = isLast)) {
+                                                TargetHitRow(
+                                                    target = host,
+                                                    isApp = false,
+                                                    appInfoCache = appInfoCache,
+                                                    onClick = {
+                                                        val mode = if (stormScope == StormScope.REJECT_ONLY) {
+                                                            RequestFilterMode.REJECT
+                                                        } else {
+                                                            RequestFilterMode.ALL
+                                                        }
+                                                        onInspectRequests(host.key, mode)
+                                                    },
+                                                    onQuickRule = {
+                                                        quickRuleTarget = QuickRuleTargetContext(
+                                                            host = host.key,
+                                                            suggestedPolicy = if (host.policy.equals("REJECT", true)) "REJECT-DROP" else "DIRECT",
+                                                        )
+                                                    },
+                                                )
+                                                if (!isLast) SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                                            }
+                                        }
+                                        item(key = "hot_hosts_footer", contentType = "footnote") {
+                                            SurgeFootnote("按近 1 分钟频率优先排序，其次按累计次数。频率持续 ≥ 20 次/分即为潜在请求风暴。")
                                         }
                                     }
                                 }
@@ -459,7 +520,6 @@ fun PolicyStatsScreen(
     }
 
     selectedPolicy?.let { chosen ->
-        // Keep the open sheet live by resolving the latest snapshot of this policy.
         val liveItem = remember(stats, chosen.name, chosen.isGroup) {
             val pool = if (chosen.isGroup) stats.groupPolicies else stats.exitPolicies
             pool.firstOrNull { it.name == chosen.name } ?: chosen
@@ -536,8 +596,9 @@ private fun StormAlertCard(
     onQuickRule: () -> Unit,
     onOpenGuide: () -> Unit,
 ) {
+    val telemetry = MaterialTheme.telemetryColors
     val active = alert.severity == "high" || alert.severity == "medium"
-    val accent = if (alert.severity == "high") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary
+    val accent = if (alert.severity == "high") telemetry.critical else telemetry.caution
     val appInfo = rememberAppVisual(alert.topApp, appInfoCache)
     val shape = ConcordShapes.compact
 
@@ -546,8 +607,8 @@ private fun StormAlertCard(
             .fillMaxWidth()
             .surgeFloat(shape)
             .clip(shape)
-            // The wash laid over the canvas once, so the card is opaque and can float like the others.
-            .background(accent.copy(alpha = 0.12f).compositeOver(MaterialTheme.colorScheme.background))
+            .background(accent.copy(alpha = SurgeAlpha.Tint).compositeOver(MaterialTheme.colorScheme.background))
+            .surgeSpecularRim(shape)
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -619,11 +680,12 @@ private fun DnsStormAlertCard(
     onViewDnsTab: () -> Unit,
     onQuickRule: (() -> Unit)?,
 ) {
+    val telemetry = MaterialTheme.telemetryColors
     val top = topDomain
     val accent = if (stats.dnsRecentMinute >= 120 || (top?.recentMinuteHits ?: 0) >= 60) {
-        MaterialTheme.colorScheme.error
+        telemetry.critical
     } else {
-        MaterialTheme.colorScheme.tertiary
+        telemetry.caution
     }
     val shape = ConcordShapes.compact
 
@@ -632,8 +694,8 @@ private fun DnsStormAlertCard(
             .fillMaxWidth()
             .surgeFloat(shape)
             .clip(shape)
-            // The wash laid over the canvas once, so the card is opaque and can float like the others.
-            .background(accent.copy(alpha = 0.12f).compositeOver(MaterialTheme.colorScheme.background))
+            .background(accent.copy(alpha = SurgeAlpha.Tint).compositeOver(MaterialTheme.colorScheme.background))
+            .surgeSpecularRim(shape)
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -697,10 +759,20 @@ private fun OverviewDistributionCard(
     stats: PolicyStatsSnapshot,
     onClickReject: () -> Unit,
 ) {
+    val telemetry = MaterialTheme.telemetryColors
+    val reducedMotion = LocalReducedMotion.current
     val total = stats.totalHits.coerceAtLeast(1L)
-    val proxyRatio = stats.proxyHits.toFloat() / total.toFloat()
-    val directRatio = stats.directHits.toFloat() / total.toFloat()
-    val rejectRatio = stats.rejectHits.toFloat() / total.toFloat()
+    val proxyTarget = if (stats.totalHits > 0L) stats.proxyHits.toFloat() / total.toFloat() else 0f
+    val directTarget = if (stats.totalHits > 0L) stats.directHits.toFloat() / total.toFloat() else 0f
+    val rejectTarget = if (stats.totalHits > 0L) stats.rejectHits.toFloat() / total.toFloat() else 0f
+
+    val animSpec = tween<Float>(
+        durationMillis = if (reducedMotion) 0 else SurgeMotion.StandardMs,
+        easing = SurgeMotion.SnappyOutCurve,
+    )
+    val proxyRatio by animateFloatAsState(proxyTarget, animSpec, label = "proxyShare")
+    val directRatio by animateFloatAsState(directTarget, animSpec, label = "directShare")
+    val rejectRatio by animateFloatAsState(rejectTarget, animSpec, label = "rejectShare")
 
     SurgeInsetGroup {
         Column(
@@ -729,8 +801,8 @@ private fun OverviewDistributionCard(
 
                 val rejectHot = stats.rejectRecentMinute >= 20
                 val pillColor = when {
-                    stats.rejectRecentMinute >= 60 -> MaterialTheme.colorScheme.error
-                    rejectHot -> MaterialTheme.colorScheme.tertiary
+                    stats.rejectRecentMinute >= 60 -> telemetry.critical
+                    rejectHot -> telemetry.caution
                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                 }
                 Surface(
@@ -758,7 +830,7 @@ private fun OverviewDistributionCard(
                 }
             }
 
-            // Proportional stacked bar
+            // Smooth animated proportional stacked bar
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -768,28 +840,28 @@ private fun OverviewDistributionCard(
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 if (stats.totalHits > 0L) {
-                    if (proxyRatio > 0f) {
+                    if (proxyRatio > 0.001f) {
                         Box(
                             Modifier
                                 .weight(proxyRatio.coerceAtLeast(0.015f))
                                 .fillMaxHeight()
-                                .background(MaterialTheme.colorScheme.secondary),
+                                .background(telemetry.flow),
                         )
                     }
-                    if (directRatio > 0f) {
+                    if (directRatio > 0.001f) {
                         Box(
                             Modifier
                                 .weight(directRatio.coerceAtLeast(0.015f))
                                 .fillMaxHeight()
-                                .background(MaterialTheme.extraColors.direct),
+                                .background(telemetry.direct),
                         )
                     }
-                    if (rejectRatio > 0f) {
+                    if (rejectRatio > 0.001f) {
                         Box(
                             Modifier
                                 .weight(rejectRatio.coerceAtLeast(0.015f))
                                 .fillMaxHeight()
-                                .background(MaterialTheme.colorScheme.error),
+                                .background(telemetry.critical),
                         )
                     }
                 }
@@ -799,22 +871,22 @@ private fun OverviewDistributionCard(
                 CategoryStatTile(
                     label = "代理",
                     count = stats.proxyHits,
-                    pct = if (stats.totalHits > 0L) proxyRatio * 100f else 0f,
-                    color = MaterialTheme.colorScheme.secondary,
+                    pct = proxyTarget * 100f,
+                    color = telemetry.flow,
                     modifier = Modifier.weight(1f),
                 )
                 CategoryStatTile(
                     label = "直连",
                     count = stats.directHits,
-                    pct = if (stats.totalHits > 0L) directRatio * 100f else 0f,
-                    color = MaterialTheme.extraColors.direct,
+                    pct = directTarget * 100f,
+                    color = telemetry.direct,
                     modifier = Modifier.weight(1f),
                 )
                 CategoryStatTile(
                     label = "拒绝",
                     count = stats.rejectHits,
-                    pct = if (stats.totalHits > 0L) rejectRatio * 100f else 0f,
-                    color = MaterialTheme.colorScheme.error,
+                    pct = rejectTarget * 100f,
+                    color = telemetry.critical,
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -857,6 +929,8 @@ private fun PolicyHitRow(
     maxHits: Long,
     onClick: () -> Unit,
 ) {
+    val telemetry = MaterialTheme.telemetryColors
+    val reducedMotion = LocalReducedMotion.current
     val accent = categoryColor(item.category)
     val icon = when {
         item.category == PolicyCategory.REJECT -> Icons.Outlined.Block
@@ -865,7 +939,15 @@ private fun PolicyHitRow(
         else -> Icons.Outlined.Language
     }
     val pct = item.hits.toFloat() / totalHits.toFloat() * 100f
-    val barFraction = (item.hits.toFloat() / maxHits.toFloat()).coerceIn(0.03f, 1f)
+    val targetFraction = (item.hits.toFloat() / maxHits.toFloat()).coerceIn(0.03f, 1f)
+    val animatedFraction by animateFloatAsState(
+        targetValue = targetFraction,
+        animationSpec = tween(
+            durationMillis = if (reducedMotion) 0 else SurgeMotion.StandardMs,
+            easing = SurgeMotion.SnappyOutCurve,
+        ),
+        label = "policyBarFraction",
+    )
     val isStorm = item.category == PolicyCategory.REJECT && item.recentMinuteHits >= 20
     val interaction = remember { MutableInteractionSource() }
 
@@ -882,10 +964,10 @@ private fun PolicyHitRow(
                 modifier = Modifier
                     .size(30.dp)
                     .clip(ConcordShapes.icon)
-                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                    .background(accent.copy(alpha = SurgeAlpha.Tint)),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(17.dp))
+                Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(17.dp))
             }
             Spacer(Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
@@ -902,14 +984,14 @@ private fun PolicyHitRow(
                         Box(
                             modifier = Modifier
                                 .clip(ConcordShapes.tag)
-                                .background(MaterialTheme.colorScheme.error.copy(alpha = 0.24f))
+                                .background(telemetry.critical.copy(alpha = SurgeAlpha.Track))
                                 .padding(horizontal = 6.dp, vertical = 1.dp),
                         ) {
                             Text(
                                 text = "风暴",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.error,
+                                color = telemetry.critical,
                             )
                         }
                     }
@@ -929,7 +1011,7 @@ private fun PolicyHitRow(
                 Text(
                     text = meta,
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (isStorm) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (isStorm) telemetry.critical else MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -947,7 +1029,7 @@ private fun PolicyHitRow(
                     Text(
                         text = "${item.activeCount} 活跃",
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.secondary,
+                        color = telemetry.healthy,
                     )
                 }
             }
@@ -955,7 +1037,7 @@ private fun PolicyHitRow(
             SurgeChevron()
         }
 
-        // Subtle proportional progress track
+        // Animated proportional progress track
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -966,7 +1048,7 @@ private fun PolicyHitRow(
         ) {
             Box(
                 modifier = Modifier
-                    .fillMaxWidth(barFraction)
+                    .fillMaxWidth(animatedFraction)
                     .fillMaxHeight()
                     .clip(CircleShape)
                     .background(accent),
@@ -984,11 +1066,12 @@ private fun TargetHitRow(
     onQuickRule: (() -> Unit)? = null,
 ) {
     val haptics = LocalHapticFeedback.current
+    val telemetry = MaterialTheme.telemetryColors
     val visual = if (isApp) rememberAppVisual(target.key, appInfoCache) else null
     val hot = target.recentMinuteHits >= 15
     val rateColor = when {
-        target.recentMinuteHits >= 30 -> MaterialTheme.colorScheme.error
-        hot -> MaterialTheme.colorScheme.tertiary
+        target.recentMinuteHits >= 30 -> telemetry.critical
+        hot -> telemetry.caution
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 
@@ -1077,7 +1160,7 @@ private fun TargetHitRow(
             Spacer(Modifier.width(4.dp))
             Box(
                 modifier = Modifier
-                    .size(34.dp)
+                    .size(36.dp)
                     .clip(CircleShape)
                     .clickable {
                         haptics.tick()
@@ -1105,10 +1188,11 @@ private fun DnsStormRow(
     onQuickRule: () -> Unit,
 ) {
     val haptics = LocalHapticFeedback.current
+    val telemetry = MaterialTheme.telemetryColors
     val hot = target.recentMinuteHits >= 20
     val rateColor = when {
-        target.recentMinuteHits >= 60 -> MaterialTheme.colorScheme.error
-        hot -> MaterialTheme.colorScheme.tertiary
+        target.recentMinuteHits >= 60 -> telemetry.critical
+        hot -> telemetry.caution
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 
@@ -1138,7 +1222,7 @@ private fun DnsStormRow(
             Text(
                 text = meta,
                 style = MaterialTheme.typography.labelSmall,
-                color = if (target.failedHits > 0L) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                color = if (target.failedHits > 0L) telemetry.critical else MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1165,7 +1249,7 @@ private fun DnsStormRow(
         Spacer(Modifier.width(4.dp))
         Box(
             modifier = Modifier
-                .size(34.dp)
+                .size(36.dp)
                 .clip(CircleShape)
                 .clickable {
                     haptics.tick()
@@ -1217,7 +1301,8 @@ private fun PolicyDetailSheet(
 
             if (item.topApps.isNotEmpty()) {
                 SurgeInsetGroup(title = "Top 来源应用") {
-                    item.topApps.take(5).forEachIndexed { idx, app ->
+                    val topApps = item.topApps.take(5)
+                    topApps.forEachIndexed { idx, app ->
                         TargetHitRow(
                             target = app,
                             isApp = true,
@@ -1232,7 +1317,7 @@ private fun PolicyDetailSheet(
                                 )
                             },
                         )
-                        if (idx < item.topApps.take(5).lastIndex) {
+                        if (idx < topApps.lastIndex) {
                             SurgeIndentedDivider(start = 52.dp, end = 16.dp)
                         }
                     }
@@ -1241,7 +1326,8 @@ private fun PolicyDetailSheet(
 
             if (item.topHosts.isNotEmpty()) {
                 SurgeInsetGroup(title = "Top 目标域名") {
-                    item.topHosts.take(6).forEachIndexed { idx, host ->
+                    val topHosts = item.topHosts.take(6)
+                    topHosts.forEachIndexed { idx, host ->
                         TargetHitRow(
                             target = host,
                             isApp = false,
@@ -1256,7 +1342,7 @@ private fun PolicyDetailSheet(
                                 )
                             },
                         )
-                        if (idx < item.topHosts.take(6).lastIndex) {
+                        if (idx < topHosts.lastIndex) {
                             SurgeIndentedDivider(start = 16.dp, end = 16.dp)
                         }
                     }
@@ -1360,10 +1446,13 @@ private fun rememberAppVisual(key: String?, appInfoCache: AppInfoCache): AppVisu
 }
 
 @Composable
-private fun categoryColor(category: PolicyCategory): Color = when (category) {
-    PolicyCategory.REJECT -> MaterialTheme.colorScheme.error
-    PolicyCategory.DIRECT -> MaterialTheme.extraColors.direct
-    PolicyCategory.PROXY -> MaterialTheme.colorScheme.secondary
+private fun categoryColor(category: PolicyCategory): Color {
+    val t = MaterialTheme.telemetryColors
+    return when (category) {
+        PolicyCategory.REJECT -> t.critical
+        PolicyCategory.DIRECT -> t.direct
+        PolicyCategory.PROXY -> t.flow
+    }
 }
 
 private fun aggregateTargets(items: List<HitTargetItem>): List<HitTargetItem> {

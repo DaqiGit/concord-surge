@@ -75,15 +75,15 @@ object TimingWaterfall {
 
         // 2. TCP connect, which can only start once the address is known
         val dialStart = timing.dialStart ?: timing.routed ?: cursor
-        val tcpStart = if (dialDns && dnsEnd != null && dnsEnd <= (timing.connected ?: 0L)) maxOf(dialStart, dnsEnd) else dialStart
+        val tcpStart = if (dialDns && dnsEnd <= (timing.connected ?: 0L)) maxOf(dialStart, dnsEnd) else dialStart
         if (timing.connected != null) {
             addSegment(TimingPhaseKey.TCP, tcpStart, timing.connected)
         }
 
         // 3. Outbound TLS / protocol handshake
         val handshakeStart = timing.connected ?: timing.dialStart ?: cursor
-        val handshakeEnd = listOfNotNull(timing.dialEnd, timing.tls).maxOrNull()
-        if (handshakeEnd != null && (timing.tls != null || timing.dialEnd != null)) {
+        val handshakeEnd = maxNullable(timing.dialEnd, timing.tls)
+        if (handshakeEnd != null) {
             if (timing.connected == null || handshakeEnd >= handshakeStart) {
                 addSegment(TimingPhaseKey.TLS_HANDSHAKE, handshakeStart, handshakeEnd)
             }
@@ -91,7 +91,7 @@ object TimingWaterfall {
 
         // 4. MITM target TLS + client decrypt
         val mitmStart = timing.dialEnd ?: timing.tls ?: timing.connected ?: cursor
-        val mitmEnd = listOfNotNull(timing.decrypted, timing.targetTls).maxOrNull()
+        val mitmEnd = maxNullable(timing.decrypted, timing.targetTls)
         if (mitmEnd != null) {
             addSegment(TimingPhaseKey.MITM_DECRYPT, mitmStart, mitmEnd)
         }
@@ -116,5 +116,11 @@ object TimingWaterfall {
             safe < 1_000_000L -> "%.1f ms".format(java.util.Locale.US, safe / 1_000.0)
             else -> "%.2f s".format(java.util.Locale.US, safe / 1_000_000.0)
         }
+    }
+
+    private fun maxNullable(a: Long?, b: Long?): Long? = when {
+        a == null -> b
+        b == null -> a
+        else -> maxOf(a, b)
     }
 }

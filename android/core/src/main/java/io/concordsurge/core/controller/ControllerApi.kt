@@ -4,7 +4,6 @@ import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.net.VpnService
-import io.concordsurge.core.config.LosslessYamlNodeEditor
 import io.concordsurge.core.config.YamlTailscaleInjector
 import io.concordsurge.core.observability.ObservabilityStore
 import io.concordsurge.core.rpc.RpcException
@@ -34,23 +33,31 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.time.Instant
 import java.util.Base64
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 private const val VPN_TIMEOUT_MILLIS = 30_000L
 private const val PARALLEL_DELAY_TESTS = 32
 private const val DEFAULT_TEST_URL = "https://www.gstatic.com/generate_204"
 private const val BODY_PREVIEW_BYTES = 16 * 1024
+private const val MAX_PACKAGE_CACHE_SIZE = 1024
+internal const val MAX_EXPORT_WAIT_MS = 30_000L
+internal const val MAX_LONG_POLL_WAITERS = 8
+private const val EXPORT_DISABLED_MESSAGE =
+    "请求增量导出未开启，请在「远程控制」设置中开启「请求增量导出」后重试"
 private val MODES = setOf("rule", "global", "direct")
+private val CONNECTION_STATES = setOf("active", "closed", "all")
 
 /** What REST and MCP both answer from, talking in-process directly to [CoreRuntime]. */
 internal class ControllerApi(
@@ -59,7 +66,10 @@ internal class ControllerApi(
     private val changeNotifier: ControllerChangeNotifier = ControllerChangeNotifier(context),
 ) {
     private val appContext = context.applicationContext
-    private val packageNames = ConcurrentHashMap<Int, String>()
+    private val packageNames = object : LinkedHashMap<Int, String>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, String>?): Boolean =
+            size > MAX_PACKAGE_CACHE_SIZE
+    }
     private val temporaryRulesLock = Mutex()
     private val vpnLock = Mutex()
 
@@ -87,7 +97,9 @@ internal class ControllerApi(
 
         val tsCfg = settings.tailscale
         val tsStatus = CoreRuntime.tailscaleStatus.value
-        val tsIps = tailscaleAddresses()
+        val enumerated = enumerateNetworkAddresses()
+        val tsIps = enumerated.tailscaleIps
+        val localIps = enumerated.localInterfaces.map { it.address }
         val ctrlCfg = ControllerSettings.get(appContext)
         val tsInbound = YamlTailscaleInjector.effectiveInboundPorts(tsCfg, ctrlCfg)
 
@@ -121,7 +133,7 @@ internal class ControllerApi(
             "tempRuleCount" to tempCount,
             "controllerVersion" to CONTROLLER_VERSION,
             "requestExportEnabled" to ctrlCfg.requestExportEnabled,
-            "localIps" to localAddresses(),
+            "localIps" to localIps,
             "tailscaleIps" to tsIps,
             "tailscale" to jsonOf(
                 "enabled" to tsCfg.enable,
@@ -473,11 +485,11 @@ internal class ControllerApi(
 
     suspend fun connections(args: ControllerArgs): JsonObject {
         val state = args.text("state") ?: "active"
-        if (state !in setOf("active", "closed", "all")) throw invalidArgument("state must be active, closed or all")
-        val keyword = args.text("keyword")?.lowercase()
-        val processFilter = args.text("process")?.lowercase()
-        val ruleFilter = args.text("rule")?.lowercase()
-        val chainFilter = args.text("chain")?.lowercase()
+        if (state !in CONNECTION_STATES) throw invalidArgument("state must be active, closed or all")
+        val keyword = args.text("keyword")
+        val processFilter = args.text("process")
+        val ruleFilter = args.text("rule")
+        val chainFilter = args.text("chain")
         val failedOnly = args.boolean("failedOnly") ?: false
 
         val active = CoreRuntime.observability.activeRecords()
@@ -507,33 +519,65 @@ internal class ControllerApi(
         failedOnly: Boolean,
     ): Boolean {
         if (failedOnly && !rec.isFailed) return false
-        val pkg = rec.uid?.let(::packageOf)
+        var resolvedPkg: String? = null
+        var pkgResolved = false
+        fun resolvePkg(): String? {
+            if (!pkgResolved) {
+                resolvedPkg = rec.uid?.let(::packageOf)
+                pkgResolved = true
+            }
+            return resolvedPkg
+        }
+
         if (processFilter != null) {
-            val hay = listOfNotNull(rec.process, pkg).joinToString(" ").lowercase()
-            if (processFilter !in hay) return false
+            val matchedProcess = rec.process?.contains(processFilter, ignoreCase = true) == true ||
+                resolvePkg()?.contains(processFilter, ignoreCase = true) == true
+            if (!matchedProcess) return false
         }
         if (ruleFilter != null) {
-            val hay = "${rec.rule},${rec.rulePayload}".lowercase()
-            if (ruleFilter !in hay) return false
+            val matchedRule = rec.rule.contains(ruleFilter, ignoreCase = true) ||
+                rec.rulePayload.contains(ruleFilter, ignoreCase = true) ||
+                (ruleFilter.contains(',') && "${rec.rule},${rec.rulePayload}".contains(ruleFilter, ignoreCase = true))
+            if (!matchedRule) return false
         }
         if (chainFilter != null) {
-            if (rec.chains.none { chainFilter in it.lowercase() }) return false
+            if (rec.chains.none { it.contains(chainFilter, ignoreCase = true) }) return false
         }
         if (keyword != null) {
-            val hay = listOfNotNull(
-                rec.host,
-                rec.sniffHost,
-                rec.destinationIp,
-                rec.destinationPort.toString(),
-                rec.process,
-                pkg,
-                rec.rule,
-                rec.rulePayload,
-                rec.chains.joinToString(" "),
-            ).joinToString(" ").lowercase()
-            if (keyword !in hay) return false
+            val matchedField = rec.host?.contains(keyword, ignoreCase = true) == true ||
+                rec.sniffHost?.contains(keyword, ignoreCase = true) == true ||
+                rec.destinationIp?.contains(keyword, ignoreCase = true) == true ||
+                rec.process?.contains(keyword, ignoreCase = true) == true ||
+                rec.rule.contains(keyword, ignoreCase = true) ||
+                rec.rulePayload.contains(keyword, ignoreCase = true) ||
+                rec.chains.any { it.contains(keyword, ignoreCase = true) } ||
+                portContains(rec.destinationPort, keyword) ||
+                resolvePkg()?.contains(keyword, ignoreCase = true) == true
+            if (!matchedField) {
+                if (' ' !in keyword) return false
+                val hay = listOfNotNull(
+                    rec.host,
+                    rec.sniffHost,
+                    rec.destinationIp,
+                    rec.destinationPort.toString(),
+                    rec.process,
+                    resolvePkg(),
+                    rec.rule,
+                    rec.rulePayload,
+                    rec.chains.joinToString(" "),
+                ).joinToString(" ")
+                if (!hay.contains(keyword, ignoreCase = true)) return false
+            }
         }
         return true
+    }
+
+    private fun portContains(port: Int, keyword: String): Boolean {
+        if (keyword.isEmpty() || keyword.length > 5) return false
+        for (i in keyword.indices) {
+            if (keyword[i] !in '0'..'9') return false
+        }
+        return port.toString().contains(keyword)
     }
 
     private fun connectionToJson(rec: RequestRecord): JsonObject =
@@ -544,7 +588,10 @@ internal class ControllerApi(
         CoreRuntime.observability.setExportEnabled(enabled)
         return exportConnectionsResponse(
             store = CoreRuntime.observability,
-            exportEnabled = enabled,
+            exportEnabled = {
+                ControllerSettings.get(appContext).requestExportEnabled &&
+                    CoreRuntime.observability.isExportEnabled()
+            },
             args = args,
             packageResolver = ::packageOf,
         )
@@ -552,8 +599,8 @@ internal class ControllerApi(
 
     suspend fun killConnection(args: ControllerArgs): JsonObject {
         val id = args.text("id")
-        val keyword = args.text("keyword")?.lowercase()
-        val process = args.text("process")?.lowercase()
+        val keyword = args.text("keyword")
+        val process = args.text("process")
         val active = CoreRuntime.observability.activeRecords()
         val ids = when {
             args.boolean("all") == true -> {
@@ -576,17 +623,24 @@ internal class ControllerApi(
         return jsonOf("closedIds" to ids.map(Long::toString), "count" to ids.size)
     }
 
-    private fun packageOf(uid: Int): String? = packageNames.getOrPut(uid) {
-        runCatching { appContext.packageManager.getPackagesForUid(uid)?.firstOrNull().orEmpty() }.getOrDefault("")
-    }.takeIf { it.isNotEmpty() }
+    private fun packageOf(uid: Int): String? {
+        synchronized(packageNames) {
+            packageNames[uid]?.let { return it.takeIf(String::isNotEmpty) }
+        }
+        val pkg = runCatching { appContext.packageManager.getPackagesForUid(uid)?.firstOrNull().orEmpty() }.getOrDefault("")
+        synchronized(packageNames) {
+            packageNames[uid] = pkg
+        }
+        return pkg.takeIf(String::isNotEmpty)
+    }
 
     suspend fun logs(args: ControllerArgs): JsonObject {
-        val levelFilter = args.text("level")?.lowercase()
-        val keyword = args.text("keyword")?.lowercase()
+        val levelFilter = args.text("level")
+        val keyword = args.text("keyword")
         val page = CoreRuntime.logs.since(0L)
         val filtered = page.items.filter { entry ->
             (levelFilter == null || entry.level.wireValue.equals(levelFilter, ignoreCase = true)) &&
-                (keyword == null || keyword in entry.text.lowercase())
+                (keyword == null || entry.text.contains(keyword, ignoreCase = true))
         }
         val returned = filtered.takeLast(args.limit(100, 500))
         return jsonOf(
@@ -1318,7 +1372,7 @@ internal class ControllerApi(
         formatEpochIso(epochMs)
 }
 
-private fun formatEpochIso(epochMs: Long): String? =
+internal fun formatEpochIso(epochMs: Long): String? =
     epochMs.takeIf { it > 0L }?.let { Instant.ofEpochMilli(it).toString() }
 
 internal fun connectionRecordToJson(rec: RequestRecord, packageName: String? = null): JsonObject =
@@ -1358,49 +1412,101 @@ internal fun connectionRecordToJson(rec: RequestRecord, packageName: String? = n
         rec.synCount?.let { put("synCount", it) }
     }.let(::jsonMap)
 
-internal fun exportConnectionsResponse(
+internal suspend fun exportConnectionsResponse(
     store: ObservabilityStore,
     exportEnabled: Boolean,
     args: ControllerArgs,
     packageResolver: (Int) -> String? = { null },
+    maxLongPollWaiters: Int = MAX_LONG_POLL_WAITERS,
+): JsonObject = exportConnectionsResponse(
+    store = store,
+    exportEnabled = { exportEnabled },
+    args = args,
+    packageResolver = packageResolver,
+    maxLongPollWaiters = maxLongPollWaiters,
+)
+
+internal suspend fun exportConnectionsResponse(
+    store: ObservabilityStore,
+    exportEnabled: () -> Boolean,
+    args: ControllerArgs,
+    packageResolver: (Int) -> String? = { null },
+    maxLongPollWaiters: Int = MAX_LONG_POLL_WAITERS,
 ): JsonObject {
-    if (!exportEnabled) {
-        throw ControllerException(
-            403,
-            "export_disabled",
-            "请求增量导出未开启，请在「远程控制」设置中开启「请求增量导出」后重试",
-        )
+    if (!exportEnabled()) {
+        throw ControllerException(403, "export_disabled", EXPORT_DISABLED_MESSAGE)
     }
     val cursor = args.long("cursor") ?: 0L
     if (cursor < 0L) {
         throw invalidArgument("cursor must be >= 0")
     }
+    val rawWaitMs = args.long("waitMs") ?: 0L
+    if (rawWaitMs < 0L) {
+        throw invalidArgument("waitMs must be >= 0")
+    }
+    val waitMs = rawWaitMs.coerceAtMost(MAX_EXPORT_WAIT_MS)
     val limit = args.limit(ObservabilityStore.DEFAULT_EXPORT_LIMIT, ObservabilityStore.MAX_EXPORT_LIMIT)
     val expectedInstanceId = args.text("instanceId")
-    val page = store.exportClosedConnections(
+
+    var read = store.exportClosedConnectionsWithSignal(
         cursor = cursor,
         limit = limit,
         expectedInstanceId = expectedInstanceId,
     )
-    return jsonOf(
-        "instanceId" to page.instanceId,
-        "cursor" to page.cursor,
-        "nextCursor" to page.nextCursor,
-        "hasMore" to page.hasMore,
-        "gap" to page.gap,
-        "gapReason" to page.gapReason,
-        "droppedCount" to page.droppedCount,
-        "oldestSeq" to page.oldestSeq,
-        "latestSeq" to page.latestSeq,
-        "bufferedCount" to page.bufferedCount,
-        "bufferCapacity" to page.bufferCapacity,
-        "connections" to page.items.map { item ->
-            exportConnectionRecordToJson(
-                item = item,
-                packageName = item.record.uid?.let(packageResolver),
-            )
-        },
-    )
+
+    if (waitMs > 0L && read.page.items.isEmpty() && !read.page.gap &&
+        store.tryAcquireExportWaiter(maxLongPollWaiters)
+    ) {
+        try {
+            val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs)
+            while (read.page.items.isEmpty() && !read.page.gap) {
+                if (!exportEnabled()) {
+                    throw ControllerException(403, "export_disabled", EXPORT_DISABLED_MESSAGE)
+                }
+                val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
+                if (remainingMs <= 0L) break
+                val woken = store.awaitExportChange(read.changeSignal, remainingMs)
+                if (!exportEnabled()) {
+                    throw ControllerException(403, "export_disabled", EXPORT_DISABLED_MESSAGE)
+                }
+                read = store.exportClosedConnectionsWithSignal(
+                    cursor = cursor,
+                    limit = limit,
+                    expectedInstanceId = expectedInstanceId,
+                )
+                if (!woken) break
+            }
+        } finally {
+            store.releaseExportWaiter()
+        }
+    }
+
+    val page = read.page
+    store.recordExportServed(page.items.size)
+    return buildJsonObject {
+        put("instanceId", page.instanceId)
+        put("cursor", page.cursor)
+        put("nextCursor", page.nextCursor)
+        put("hasMore", page.hasMore)
+        put("gap", page.gap)
+        put("gapReason", page.gapReason)
+        put("droppedCount", page.droppedCount)
+        put("oldestSeq", page.oldestSeq)
+        put("latestSeq", page.latestSeq)
+        put("bufferedCount", page.bufferedCount)
+        put("bufferCapacity", page.bufferCapacity)
+        put(
+            "connections",
+            JsonArray(
+                page.items.map { item ->
+                    exportConnectionRecordToJson(
+                        item = item,
+                        packageName = item.record.uid?.let(packageResolver),
+                    )
+                },
+            ),
+        )
+    }
 }
 
 internal fun exportConnectionRecordToJson(
@@ -1410,7 +1516,8 @@ internal fun exportConnectionRecordToJson(
     val rec = item.record
     val beganMs = rec.beganMs
     val endedAtMs = rec.end?.endedAt ?: 0L
-    return buildMap<String, Any?> {
+    val failure = rec.failure
+    return buildJsonObject {
         put("seq", item.seq)
         put("id", rec.id.toString())
         put("start", formatEpochIso(beganMs))
@@ -1435,17 +1542,27 @@ internal fun exportConnectionRecordToJson(
         put("rule", rec.rule)
         put("rulePayload", rec.rulePayload)
         put("ruleIndex", rec.ruleIndex)
-        put("chains", rec.chains)
+        put("chains", JsonArray(rec.chains.map(::JsonPrimitive)))
         put("exitNode", rec.exitNode)
         put("upload", rec.upload)
         put("download", rec.download)
         put("mitm", rec.mitm)
-        put("failure", rec.failure?.let { mapOf("kind" to it.kind, "message" to it.message) })
+        put(
+            "failure",
+            if (failure != null) {
+                buildJsonObject {
+                    put("kind", failure.kind)
+                    put("message", failure.message)
+                }
+            } else {
+                JsonNull
+            },
+        )
         put("endReason", rec.end?.reason)
         put("endMessage", rec.end?.message?.takeIf { it.isNotBlank() })
         put("interceptMode", rec.effectiveInterceptMode)
         put("synCount", rec.synCount)
-    }.let(::jsonMap)
+    }
 }
 
 internal fun previewOf(bytes: ByteArray, truncated: Boolean, encoding: String? = null): JsonObject {

@@ -14,9 +14,11 @@ BASE_URL="${CONCORD_BASE_URL:-http://127.0.0.1:19091}"
 DATA_DIR="${CONCORD_DATA_DIR:-${HOME}/.local/share/concord-collector}"
 CONFIG_DIR="${CONCORD_CONFIG_DIR:-${HOME}/.config/concord-collector}"
 TOKEN_FILE="${CONCORD_TOKEN_FILE:-${CONFIG_DIR}/token}"
-DB_PATH="${CONCORD_DB_PATH:-${DATA_DIR}/requests.db}"
+DB_PATH="${CONCORD_DB_PATH:-${CONCORD_DB:-${DATA_DIR}/requests.db}}"
 LOCK_FILE="${CONCORD_LOCK_FILE:-${DATA_DIR}/requests.db.lock}"
-INTERVAL="${CONCORD_POLL_INTERVAL:-30}"
+INTERVAL="${CONCORD_POLL_INTERVAL:-${CONCORD_INTERVAL:-10}}"
+MAX_IDLE_INTERVAL="${CONCORD_MAX_IDLE_INTERVAL:-30}"
+WAIT_MS="${CONCORD_WAIT_MS:-25000}"
 LIMIT="${CONCORD_PAGE_LIMIT:-500}"
 RETENTION_DAYS="${CONCORD_RETENTION_DAYS:-30}"
 MAX_BACKOFF="${CONCORD_MAX_BACKOFF:-300}"
@@ -71,6 +73,8 @@ python3 "${COLLECTOR}" \
   --db "${DB_PATH}" \
   --lock-file "${LOCK_FILE}" \
   --interval "${INTERVAL}" \
+  --max-idle-interval "${MAX_IDLE_INTERVAL}" \
+  --wait-ms "${WAIT_MS}" \
   --limit "${LIMIT}" \
   --retention-days "${RETENTION_DAYS}" \
   --max-backoff "${MAX_BACKOFF}" \

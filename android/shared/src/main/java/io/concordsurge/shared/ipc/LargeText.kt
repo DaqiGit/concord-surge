@@ -5,8 +5,7 @@ import android.os.ParcelFileDescriptor
 import android.os.Parcelable
 import java.io.IOException
 import java.io.InputStream
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -35,48 +34,78 @@ class LargeText(val value: String) : Parcelable {
         dest.writeInt(bytes.size)
         // The parcel keeps its own duplicate of the read end.
         readEnd.use { dest.writeFileDescriptor(it.fileDescriptor) }
-        pipeWriterPool.execute {
-            try {
-                ParcelFileDescriptor.AutoCloseOutputStream(writeEnd).use { it.write(bytes) }
-            } catch (_: IOException) {
-                // The peer went away or dropped the transaction.
+        try {
+            submitPipeWrite {
+                try {
+                    ParcelFileDescriptor.AutoCloseOutputStream(writeEnd).use { it.write(bytes) }
+                } catch (_: IOException) {
+                    // The peer went away or dropped the transaction.
+                }
             }
+        } catch (t: Throwable) {
+            runCatching { writeEnd.close() }
+            throw t
         }
     }
 
     companion object {
         const val INLINE_LIMIT_BYTES = 64 * 1024
+        internal const val MAX_PIPE_WRITER_THREADS = 8
+        private const val PIPE_WRITER_KEEP_ALIVE_SECONDS = 15L
         private const val KIND_INLINE = 0
         private const val KIND_PIPE = 1
 
-        private val pipeWriterPool: ExecutorService = ThreadPoolExecutor(
-            0,
-            Int.MAX_VALUE,
-            30L,
-            TimeUnit.SECONDS,
-            SynchronousQueue(),
-            object : ThreadFactory {
-                private val seq = AtomicInteger(1)
-                override fun newThread(r: Runnable): Thread =
-                    Thread(r, "ipc-large-text-${seq.getAndIncrement()}").apply { isDaemon = true }
-            },
-        )
+        private val threadCounter = AtomicInteger(1)
 
         /**
-         * Reads exactly [expected] bytes into a single pre-sized buffer without intermediate
-         * resizing copies, failing cleanly if the stream hits EOF early or contains trailing data.
+         * Shared bounded daemon pool for pipe writes: scales up to [MAX_PIPE_WRITER_THREADS]
+         * on demand and automatically tears down idle threads after 15 seconds so background
+         * processes retain zero idle stacks while eliminating thread-per-call OS churn.
          */
-        internal fun readExactly(input: InputStream, expected: Int): ByteArray {
+        internal val pipeExecutor: ThreadPoolExecutor = ThreadPoolExecutor(
+            MAX_PIPE_WRITER_THREADS,
+            MAX_PIPE_WRITER_THREADS,
+            PIPE_WRITER_KEEP_ALIVE_SECONDS,
+            TimeUnit.SECONDS,
+            LinkedBlockingQueue(),
+            ThreadFactory { task ->
+                Thread(task, "ipc-large-text-${threadCounter.getAndIncrement()}").apply {
+                    isDaemon = true
+                }
+            },
+        ).apply {
+            allowCoreThreadTimeOut(true)
+        }
+
+        internal fun submitPipeWrite(task: () -> Unit) {
+            pipeExecutor.execute(task)
+        }
+
+        /**
+         * Reads [expected] bytes from [input] into a single pre-sized buffer without intermediate
+         * `ByteArrayOutputStream` growth copies, failing cleanly if the stream hits EOF early.
+         */
+        internal fun readFully(input: InputStream, expected: Int): ByteArray {
             require(expected >= 0) { "invalid IPC payload length: $expected" }
-            val buffer = ByteArray(expected)
+            if (expected == 0) return ByteArray(0)
+            val bytes = ByteArray(expected)
             var offset = 0
             while (offset < expected) {
-                val n = input.read(buffer, offset, expected - offset)
-                if (n < 0) {
+                val read = input.read(bytes, offset, expected - offset)
+                if (read < 0) {
                     throw IllegalStateException("truncated IPC payload: $offset/$expected")
                 }
-                offset += n
+                offset += read
             }
+            return bytes
+        }
+
+        /**
+         * Reads exactly [expected] bytes into a single pre-sized buffer and verifies the stream
+         * reaches EOF immediately afterwards (catching both truncated and oversized pipes).
+         */
+        internal fun readExactly(input: InputStream, expected: Int): ByteArray {
+            val buffer = readFully(input, expected)
             val extra = input.read()
             check(extra < 0) { "oversized IPC payload: expected $expected bytes" }
             return buffer

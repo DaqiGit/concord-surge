@@ -1,14 +1,20 @@
 package io.concordsurge.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -33,6 +39,7 @@ import androidx.compose.material.icons.outlined.TravelExplore
 import androidx.compose.material.icons.outlined.VpnKey
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -40,7 +47,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import io.concordsurge.BuildConfig
 import io.concordsurge.shared.model.ControllerState
@@ -51,9 +62,11 @@ import io.concordsurge.shared.model.QuicBlockMode
 import io.concordsurge.shared.model.RejectDropMode
 import io.concordsurge.shared.model.ThemeMode
 import io.concordsurge.shared.model.ThemePalette
+import io.concordsurge.ui.theme.SurgeAlpha
 import io.concordsurge.ui.theme.SurgeHaptics.tick
 import io.concordsurge.ui.theme.SurgeSpacing
 import io.concordsurge.ui.theme.isDark
+import io.concordsurge.ui.theme.telemetryColors
 
 private enum class MoreSheet {
     IPV6,
@@ -97,6 +110,9 @@ fun MoreScreen(
     val canEditSettings = settings != null && !state.settingsBusy
     val group = Modifier.padding(horizontal = 16.dp)
     val haptics = LocalHapticFeedback.current
+    val telemetry = MaterialTheme.telemetryColors
+    val dark = state.themeMode.isDark()
+    val fontScale = LocalDensity.current.fontScale
 
     SurgeTabPage {
         Box(modifier = Modifier.fillMaxSize()) {
@@ -105,7 +121,7 @@ fun MoreScreen(
                 contentPadding = PaddingValues(bottom = ListBottomPadding),
                 verticalArrangement = Arrangement.spacedBy(24.dp),
             ) {
-                item(key = "diagnostics") {
+                item(key = "diagnostics", contentType = "more_section") {
                     SurgeLargeHeader(AppTab.MORE.label)
                     SurgeInsetGroup(title = "诊断", modifier = group) {
                         // --- Package B ---
@@ -123,7 +139,7 @@ fun MoreScreen(
                     }
                 }
 
-                item(key = "network") {
+                item(key = "network", contentType = "more_section") {
                     SurgeInsetGroup(
                         title = "网络",
                         footer = "如果同时打开「屏蔽未使用 VPN 的所有连接」，被分应用代理绕过的应用也会断网。",
@@ -169,10 +185,18 @@ fun MoreScreen(
                                 )
                             },
                         )
+                        val controllerRunning = state.controllerState?.status?.running == true
+                        val controllerLabel = controllerStatusLabel(state.controllerState)
                         SurgeGroupedRow(
                             title = "远程控制 (MCP / CLI)",
                             icon = Icons.Outlined.Terminal,
-                            value = controllerStatusLabel(state.controllerState),
+                            iconColor = if (controllerRunning) telemetry.healthy else Color.Unspecified,
+                            value = if (controllerRunning) "" else controllerLabel,
+                            trailing = if (controllerRunning) {
+                                { MoreStatusPill(controllerLabel, telemetry.healthy) }
+                            } else {
+                                null
+                            },
                             onClick = onOpenControllerSettings,
                         )
                         SurgeGroupedRow(
@@ -185,7 +209,7 @@ fun MoreScreen(
                     }
                 }
 
-                item(key = "background_memory") {
+                item(key = "background_memory", contentType = "more_section") {
                     SurgeInsetGroup(
                         title = "后台与内存",
                         footer = "小米等系统还要在「自启动与省电策略」中允许自启动，并把省电策略设为无限制。" +
@@ -202,12 +226,18 @@ fun MoreScreen(
                         SurgeGroupedRow(
                             title = "忽略电池优化",
                             icon = Icons.Outlined.BatterySaver,
+                            iconColor = if (state.batteryUnrestricted) telemetry.healthy else telemetry.caution,
                             subtitle = if (state.batteryUnrestricted) {
                                 "已允许在后台持续运行"
                             } else {
                                 "未允许，系统可能在后台结束代理"
                             },
-                            value = if (state.batteryUnrestricted) "已允许" else "去设置",
+                            trailing = {
+                                MoreStatusPill(
+                                    text = if (state.batteryUnrestricted) "已允许" else "去设置",
+                                    color = if (state.batteryUnrestricted) telemetry.healthy else telemetry.caution,
+                                )
+                            },
                             onClick = onDisableBatteryOptimization,
                         )
                         SurgeGroupedRow(
@@ -219,7 +249,7 @@ fun MoreScreen(
                     }
                 }
 
-                item(key = "history_maintenance") {
+                item(key = "history_maintenance", contentType = "more_section") {
                     SurgeInsetGroup(title = "历史与维护", modifier = group) {
                         // --- Package D ---
                         SurgeGroupedRow(
@@ -228,10 +258,11 @@ fun MoreScreen(
                             subtitle = "整机加密 ZIP 备份与一键安全恢复",
                             onClick = onOpenBackupRestore,
                         )
+                        // Adaptive SurgeGroupedRow stacks this cleanly onto a full-width line at >= 1.2x font scale.
                         SurgeGroupedRow(
                             title = "保留条数",
                             icon = Icons.Outlined.History,
-                            subtitle = historyLimitsLabel(settings),
+                            value = historyLimitsLabel(settings),
                             enabled = canEditSettings,
                             onClick = { activeSheet = MoreSheet.HISTORY },
                         )
@@ -245,9 +276,9 @@ fun MoreScreen(
                         )
                         SurgeGroupedRow(
                             title = "清空历史记录",
-                            titleColor = MaterialTheme.colorScheme.error,
+                            titleColor = telemetry.critical,
                             icon = Icons.Outlined.DeleteSweep,
-                            iconColor = MaterialTheme.colorScheme.error,
+                            iconColor = telemetry.critical,
                             subtitle = "删除已结束的请求和 DNS 记录",
                             enabled = state.ipcConnected && !state.settingsBusy,
                             divider = false,
@@ -257,26 +288,56 @@ fun MoreScreen(
                     }
                 }
 
-                item(key = "app") {
+                item(key = "app", contentType = "more_section") {
                     SurgeInsetGroup(title = "应用", modifier = group) {
+                        val appearanceText = "${state.themePalette.label} · ${state.themeMode.label}"
+                        val stackAppearance = shouldStackGroupedRowValue("外观", appearanceText, fontScale)
                         SurgeGroupedRow(
                             title = "外观",
                             icon = Icons.Outlined.Contrast,
-                            value = "${state.themePalette.label} · ${state.themeMode.label}",
+                            subtitle = if (stackAppearance) appearanceText else null,
+                            trailing = {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (!stackAppearance) {
+                                        Text(
+                                            text = appearanceText,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                    }
+                                    PaletteMiniSwatch(palette = state.themePalette, dark = dark)
+                                    Spacer(Modifier.width(6.dp))
+                                    SurgeChevron()
+                                }
+                            },
                             onClick = { activeSheet = MoreSheet.THEME },
                         )
                         SurgeGroupedRow(
                             title = "通知",
                             icon = Icons.Outlined.Notifications,
-                            value = if (state.notificationsEnabled) "已开启" else "已关闭",
+                            iconColor = if (state.notificationsEnabled) Color.Unspecified else telemetry.caution,
+                            value = if (state.notificationsEnabled) "已开启" else "",
+                            trailing = if (!state.notificationsEnabled) {
+                                { MoreStatusPill("已关闭", telemetry.caution) }
+                            } else {
+                                null
+                            },
                             onClick = onOpenNotificationSettings,
                         )
                         val avail = state.appUpdate.availableRelease
                         SurgeGroupedRow(
                             title = "应用更新",
                             icon = Icons.Outlined.SystemUpdate,
+                            iconColor = if (avail != null) telemetry.flow else Color.Unspecified,
                             subtitle = avail?.let { "发现新版本 v${it.versionName}，点击下载安装" },
-                            value = if (avail != null) "新版本 v${avail.versionName}" else versionLabel(BuildConfig.VERSION_NAME),
+                            value = if (avail == null) versionLabel(BuildConfig.VERSION_NAME) else "",
+                            trailing = if (avail != null) {
+                                { MoreStatusPill("v${avail.versionName}", telemetry.flow) }
+                            } else {
+                                null
+                            },
                             onClick = onOpenAppUpdate,
                         )
                         SurgeGroupedRow(
@@ -551,7 +612,7 @@ fun MoreScreen(
                     SurgeInsetGroup(title = "配色") {
                         PalettePicker(
                             selected = state.themePalette,
-                            dark = state.themeMode.isDark(),
+                            dark = dark,
                             onSelect = onSelectPalette,
                             modifier = Modifier.padding(SurgeSpacing.cardPadding),
                         )
@@ -618,6 +679,31 @@ fun MoreScreen(
             onDismiss = { confirmClearHistory = false },
             onConfirm = onClearHistory,
         )
+    }
+}
+
+@Composable
+private fun MoreStatusPill(text: String, color: Color) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(color.copy(alpha = SurgeAlpha.Tint))
+                .padding(horizontal = 9.dp, vertical = 3.dp),
+        ) {
+            Box(Modifier.size(6.dp).background(color, CircleShape))
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = color,
+                maxLines = 1,
+            )
+        }
+        Spacer(Modifier.width(4.dp))
+        SurgeChevron()
     }
 }
 

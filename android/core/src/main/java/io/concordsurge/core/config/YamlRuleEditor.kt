@@ -8,6 +8,8 @@ import java.security.MessageDigest
  */
 object YamlRuleEditor {
 
+    private val RULES_CHANGED_KEYS = setOf("rules")
+
     /**
      * Reads rules with a real YAML parser: trailing comments, quoting, flow lists and items written
      * at the same indent as `rules:` all have to come out as the plain rule text. Throws on an
@@ -15,7 +17,8 @@ object YamlRuleEditor {
      */
     fun listRules(yaml: String): List<String> = rulesOf(LosslessYamlNodeEditor.parseRootMapReadOnly(yaml))
 
-    private fun mutableRules(yaml: String): MutableList<String> = listRules(yaml).toMutableList()
+    /** Reads rules from an already-parsed root YAML map without re-parsing the document. */
+    fun listRules(root: Map<String, Any?>): List<String> = rulesOf(root)
 
     internal fun rulesOf(root: Map<*, *>): List<String> {
         val list = when (val raw = root["rules"]) {
@@ -30,10 +33,16 @@ object YamlRuleEditor {
     }
 
     /** Names a list of rules, for [replaceRulesIfUnchanged]. */
-    fun digest(rules: List<String>): String =
-        MessageDigest.getInstance("SHA-256")
-            .digest(rules.joinToString("\n", prefix = "${rules.size}\n").toByteArray())
-            .joinToString("") { "%02x".format(it) }
+    fun digest(rules: List<String>): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        md.update("${rules.size}\n".toByteArray(Charsets.UTF_8))
+        val nl = byteArrayOf('\n'.code.toByte())
+        for (i in rules.indices) {
+            if (i > 0) md.update(nl)
+            md.update(rules[i].toByteArray(Charsets.UTF_8))
+        }
+        return bytesToHexLower(md.digest())
+    }
 
     /**
      * Saves an edited list, provided the profile still holds the rules the edit started from. An
@@ -41,7 +50,8 @@ object YamlRuleEditor {
      * [baseDigest], and so cannot replace a whole list with the one rule it knows.
      */
     fun replaceRulesIfUnchanged(yaml: String, rules: List<String>, baseDigest: String): String {
-        val current = listRules(yaml)
+        val beforeRoot = LosslessYamlNodeEditor.parseRootMapReadOnly(yaml)
+        val current = rulesOf(beforeRoot)
         if (baseDigest != digest(current)) {
             throw IllegalStateException(
                 if (baseDigest.isBlank()) {
@@ -51,15 +61,24 @@ object YamlRuleEditor {
                 },
             )
         }
-        return replaceRules(yaml, rules)
+        return replaceRulesWithParsedBefore(yaml, beforeRoot, rules)
     }
 
     fun replaceRules(yaml: String, rules: List<String>): String {
+        val beforeRoot = LosslessYamlNodeEditor.parseRootMapReadOnly(yaml)
+        return replaceRulesWithParsedBefore(yaml, beforeRoot, rules)
+    }
+
+    internal fun replaceRulesWithParsedBefore(
+        yaml: String,
+        beforeRoot: Map<String, Any?>,
+        rules: List<String>,
+    ): String {
         val cleanRules = rules.map(::cleanRule).filter { it.isNotEmpty() }
         val updated = YamlBlocks.replaceTopLevel(yaml, "rules", ruleBlock(cleanRules))
-        YamlEditGuard.verify(yaml, updated, setOf("rules"))
-        check(listRules(updated) == cleanRules) { "规则写入后与编辑内容不一致，已取消保存" }
-        return updated
+        val verified = YamlEditGuard.verifyWithParsedBefore(beforeRoot, updated, RULES_CHANGED_KEYS)
+        check(rulesOf(verified.afterRoot) == cleanRules) { "规则写入后与编辑内容不一致，已取消保存" }
+        return verified.yaml
     }
 
     internal fun ruleBlock(rules: List<String>): List<String> =
@@ -70,7 +89,8 @@ object YamlRuleEditor {
     fun addRule(yaml: String, ruleLine: String, atTop: Boolean = true): String {
         val clean = cleanRule(ruleLine)
         require(clean.isNotEmpty()) { "规则内容不能为空" }
-        val current = mutableRules(yaml)
+        val beforeRoot = LosslessYamlNodeEditor.parseRootMapReadOnly(yaml)
+        val current = rulesOf(beforeRoot).toMutableList()
         if (atTop) {
             current.add(0, clean)
         } else {
@@ -82,34 +102,37 @@ object YamlRuleEditor {
                 current.add(clean)
             }
         }
-        return replaceRules(yaml, current)
+        return replaceRulesWithParsedBefore(yaml, beforeRoot, current)
     }
 
     fun updateRule(yaml: String, index: Int, newRuleLine: String): String {
         val clean = cleanRule(newRuleLine)
         require(clean.isNotEmpty()) { "规则内容不能为空" }
-        val current = mutableRules(yaml)
+        val beforeRoot = LosslessYamlNodeEditor.parseRootMapReadOnly(yaml)
+        val current = rulesOf(beforeRoot).toMutableList()
         require(index in current.indices) { "规则索引越界: $index" }
         current[index] = clean
-        return replaceRules(yaml, current)
+        return replaceRulesWithParsedBefore(yaml, beforeRoot, current)
     }
 
     fun deleteRule(yaml: String, index: Int): String {
-        val current = mutableRules(yaml)
+        val beforeRoot = LosslessYamlNodeEditor.parseRootMapReadOnly(yaml)
+        val current = rulesOf(beforeRoot).toMutableList()
         require(index in current.indices) { "规则索引越界: $index" }
         current.removeAt(index)
-        return replaceRules(yaml, current)
+        return replaceRulesWithParsedBefore(yaml, beforeRoot, current)
     }
 
     fun moveRule(yaml: String, fromIndex: Int, toIndex: Int): String {
-        val current = mutableRules(yaml)
+        val beforeRoot = LosslessYamlNodeEditor.parseRootMapReadOnly(yaml)
+        val current = rulesOf(beforeRoot).toMutableList()
         require(fromIndex in current.indices && toIndex in current.indices) {
             "规则移动索引越界: $fromIndex -> $toIndex"
         }
         if (fromIndex == toIndex) return yaml
         val item = current.removeAt(fromIndex)
         current.add(toIndex, item)
-        return replaceRules(yaml, current)
+        return replaceRulesWithParsedBefore(yaml, beforeRoot, current)
     }
 
     /** [rule] as a YAML scalar: plain when that reads back as the same text. */

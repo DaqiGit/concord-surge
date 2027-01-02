@@ -3,12 +3,12 @@ package io.concordsurge.ui.theme
 import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Easing
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.SpringSpec
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.VisibilityThreshold
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -18,28 +18,45 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.interaction.InteractionSource
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.drawOutline
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.Measurable
+import androidx.compose.ui.layout.MeasureResult
+import androidx.compose.ui.layout.MeasureScope
+import androidx.compose.ui.node.LayoutModifierNode
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.platform.InspectorInfo
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 /**
- * Single source of truth for Concord Surge's spacing scale, radii, motion physics,
- * and tactile interaction primitives (see root `DESIGN.md`).
+ * Single source of truth for Concord Surge Tide 2.0's spacing scale, radii, specular material
+ * system, motion physics, and zero-recomposition tactile interaction primitives (see `DESIGN.md`).
  */
 object SurgeSpacing {
     val xxs: Dp = 4.dp
@@ -65,18 +82,15 @@ object SurgeRadius {
 }
 
 /**
- * How far cards rise off what they lie on. Elevation is a platform shadow tinted with `cardShadow`:
- * the render thread draws it from the outline, which costs next to nothing, where a blur would not.
+ * How far cards rise off what they lie on. Elevation pairs a low-cost platform shadow tinted with
+ * `cardShadow` with a top-lit specular rim ([surgeCardMaterial]) so dark-mode cards keep crisp
+ * spatial depth on obsidian surfaces.
  */
 object SurgeElevation {
-    /** Every card on the canvas or on a sheet: ~24/255 darker right below it, ~9/255 at the sides. */
+    /** Standard elevated card on canvas or sheet. */
     val card: Dp = 6.dp
-    /**
-     * The navigation dock, above everything that scrolls under it. Higher than a card, so its shadow
-     * reaches a little further, but drawn at strength 0.6 ([surgeFloat]): ~20/255 right below it, lighter
-     * than a card's, and nearly gone by the screen edge 31 dp below.
-     */
-    val dock: Dp = 10.dp
+    /** Floating frosted capsule dock above scrolling pages. */
+    val dock: Dp = 12.dp
 }
 
 /**
@@ -86,22 +100,170 @@ object SurgeElevation {
 val SurgeShadowRoom: Dp = 32.dp
 
 /**
- * Lets a card float on a soft shadow in the theme's own hue, with no border.
+ * Lets a card float on a soft shadow in the theme's own hue.
  *
  * Goes BEFORE `clip` and `background` in the chain, and after any `pressScale`, so that the shadow
- * scales with the card. What it is put on must be opaque: the shadow lies under the whole outline and
- * would show through a translucent card. An `alpha` belongs before it, outside, so that card and
- * shadow fade as one layer.
- *
- * [strength] scales the alpha of the tint. A platform shadow grows darker as well as wider with
- * elevation, so something that must sit clearly above the cards (the dock) would at full strength be
- * darker below it than any card and still visible at the screen edge; it rises higher at less strength.
+ * scales with the card. An `alpha` belongs before it, outside, so that card and shadow fade as one layer.
  */
 @Composable
 fun Modifier.surgeFloat(shape: Shape, elevation: Dp = SurgeElevation.card, strength: Float = 1f): Modifier {
     val base = MaterialTheme.extraColors.cardShadow
     val tint = if (strength == 1f) base else base.copy(alpha = base.alpha * strength)
     return shadow(elevation, shape, clip = false, ambientColor = tint, spotColor = tint)
+}
+
+/**
+ * Tide 2.0 tactile card material in a single `drawWithCache` pass (zero recomposition, zero extra
+ * Compose layers): tinted platform shadow + subtle top-to-bottom surface luminance sheen +
+ * crisp 1px directional top-lit specular rim border.
+ */
+fun Modifier.surgeCardMaterial(
+    shape: Shape,
+    elevation: Dp = SurgeElevation.card,
+    strength: Float = 1f,
+    containerTop: Color,
+    containerBottom: Color,
+    specularTop: Color,
+    specularBottom: Color,
+    shadowTint: Color,
+    showSpecularRim: Boolean = true,
+): Modifier {
+    val effectiveShadowTint = if (strength == 1f) {
+        shadowTint
+    } else {
+        shadowTint.copy(alpha = shadowTint.alpha * strength)
+    }
+    val withShadow = if (elevation > 0.dp) {
+        shadow(
+            elevation = elevation,
+            shape = shape,
+            clip = false,
+            ambientColor = effectiveShadowTint,
+            spotColor = effectiveShadowTint,
+        )
+    } else {
+        this
+    }
+    return withShadow
+        .clip(shape)
+        .drawWithCache {
+            val fillBrush = Brush.verticalGradient(
+                colors = listOf(containerTop, containerBottom),
+                startY = 0f,
+                endY = size.height,
+            )
+            val strokePx = maxOf(1f, 0.75.dp.toPx())
+            val inset = strokePx / 2f
+            val rimBrush = if (showSpecularRim) {
+                Brush.verticalGradient(
+                    colors = listOf(specularTop, specularBottom),
+                    startY = 0f,
+                    endY = size.height,
+                )
+            } else {
+                null
+            }
+            val rimOutline = if (showSpecularRim) {
+                shape.createOutline(
+                    size = Size(
+                        width = (size.width - strokePx).coerceAtLeast(0f),
+                        height = (size.height - strokePx).coerceAtLeast(0f),
+                    ),
+                    layoutDirection = layoutDirection,
+                    density = this,
+                )
+            } else {
+                null
+            }
+            val rimStroke = Stroke(width = strokePx)
+            onDrawWithContent {
+                drawRect(brush = fillBrush)
+                drawContent()
+                if (rimBrush != null && rimOutline != null) {
+                    translate(left = inset, top = inset) {
+                        drawOutline(
+                            outline = rimOutline,
+                            brush = rimBrush,
+                            style = rimStroke,
+                        )
+                    }
+                }
+            }
+        }
+}
+
+/** Convenience overload reading the active Tide 2.0 theme's sheen, specular rim, and shadow tint. */
+@Composable
+fun Modifier.surgeCardMaterial(
+    shape: Shape = ConcordShapes.card,
+    elevation: Dp = SurgeElevation.card,
+    strength: Float = 1f,
+    showSpecularRim: Boolean = true,
+): Modifier {
+    val extras = MaterialTheme.extraColors
+    return surgeCardMaterial(
+        shape = shape,
+        elevation = elevation,
+        strength = strength,
+        containerTop = extras.cardSheenTop,
+        containerBottom = extras.cardSheenBottom,
+        specularTop = extras.specularTop,
+        specularBottom = extras.specularBottom,
+        shadowTint = extras.cardShadow,
+        showSpecularRim = showSpecularRim,
+    )
+}
+
+/**
+ * Draws only the directional top-lit 1px specular rim over a custom-painted surface (such as
+ * `TideHero`, frosted glass capsules, or semantic alert banners) in a single `drawWithCache` pass.
+ */
+fun Modifier.surgeSpecularRim(
+    shape: Shape,
+    specularTop: Color,
+    specularBottom: Color,
+    strokeWidth: Dp = 0.75.dp,
+): Modifier = drawWithCache {
+    val strokePx = maxOf(1f, strokeWidth.toPx())
+    val inset = strokePx / 2f
+    val rimBrush = Brush.verticalGradient(
+        colors = listOf(specularTop, specularBottom),
+        startY = 0f,
+        endY = size.height,
+    )
+    val rimOutline = shape.createOutline(
+        size = Size(
+            width = (size.width - strokePx).coerceAtLeast(0f),
+            height = (size.height - strokePx).coerceAtLeast(0f),
+        ),
+        layoutDirection = layoutDirection,
+        density = this,
+    )
+    val rimStroke = Stroke(width = strokePx)
+    onDrawWithContent {
+        drawContent()
+        translate(left = inset, top = inset) {
+            drawOutline(
+                outline = rimOutline,
+                brush = rimBrush,
+                style = rimStroke,
+            )
+        }
+    }
+}
+
+@Composable
+fun Modifier.surgeSpecularRim(
+    shape: Shape = ConcordShapes.card,
+    strokeWidth: Dp = 0.75.dp,
+): Modifier {
+    val extras = MaterialTheme.extraColors
+    return surgeSpecularRim(
+        shape = shape,
+        specularTop = extras.specularTop,
+        specularBottom = extras.specularBottom,
+        strokeWidth = strokeWidth,
+    )
 }
 
 /**
@@ -141,17 +303,17 @@ object SurgeIcon {
 }
 
 /**
- * Unified motion choreography & physics curves for Concord Surge.
+ * Unified motion choreography & physics curves for Concord Surge Tide 2.0.
  * Screens should never hardcode easing curves or durations; use these canonical specs.
  */
 object SurgeMotion {
     /** Crisp deceleration for pages that slide in and out. */
     val NavigationCurve: Easing = CubicBezierEasing(0.28f, 0.85f, 0.22f, 1.0f)
 
-    /** Snappy ease-out for micro UI state transitions. */
+    /** Snappy ease-out for micro UI state transitions (Emil Kowalski strong ease-out). */
     val SnappyOutCurve: Easing = CubicBezierEasing(0.23f, 1.0f, 0.32f, 1.0f)
 
-    const val PressDownMs = 90
+    const val PressDownMs = 85
     const val PressUpMs = 170
     const val MicroMs = 150
     const val StandardMs = 200
@@ -159,6 +321,13 @@ object SurgeMotion {
     /** The tide rising through the home hero: the one long, authored moment of the app. */
     const val TideMs = 1100
     val TideCurve: Easing = CubicBezierEasing(0.33f, 0f, 0.15f, 1f)
+
+    /** Crisp spring for tactile press release (interruptible, snappy bounce-free recovery). */
+    val PressReleaseSpring: SpringSpec<Float> = spring(
+        dampingRatio = 0.88f,
+        stiffness = 600f,
+        visibilityThreshold = 0.0005f,
+    )
 
     /** Crisp, nearly critically-damped spring for spatial card expansion (~250ms settle). */
     val ContainerMorphSpring: SpringSpec<Float> = spring(
@@ -186,8 +355,21 @@ object SurgeMotion {
         stiffness = Spring.StiffnessMedium,
     )
 
-    /** Hierarchical push/pop parallax transition with strict zIndex ordering. */
-    fun pushPopTransition(push: Boolean): ContentTransform {
+    /** Pixel-exact placement spring for `LazyItemScope.animateItem` card reordering. */
+    fun placementSpring(): SpringSpec<IntOffset> = spring(
+        dampingRatio = 0.88f,
+        stiffness = Spring.StiffnessMedium,
+        visibilityThreshold = IntOffset.VisibilityThreshold,
+    )
+
+    /** Gentle reduced-motion crossfade replacing vestibular slides/morphs. */
+    fun reducedFade(): ContentTransform =
+        fadeIn(tween(MicroMs, easing = SnappyOutCurve))
+            .togetherWith(fadeOut(tween(120, easing = SnappyOutCurve)))
+
+    /** Hierarchical push/pop parallax transition with strict zIndex ordering & reduced-motion fallback. */
+    fun pushPopTransition(push: Boolean, reducedMotion: Boolean = false): ContentTransform {
+        if (reducedMotion) return reducedFade()
         val slideSpec = tween<IntOffset>(durationMillis = NavigationMs, easing = NavigationCurve)
         return if (push) {
             (slideInHorizontally(slideSpec) { it } + fadeIn(tween(MicroMs, easing = NavigationCurve)))
@@ -200,23 +382,54 @@ object SurgeMotion {
         }
     }
 
-    /** Clean crossfade for in-place section switches (e.g. Configure sub-tabs). */
+    /** Clean crossfade for in-place section switches (e.g. Configure/Proxies/DNS sub-tabs). */
     fun sectionCrossfade(): ContentTransform =
         fadeIn(tween(180, easing = SnappyOutCurve))
             .togetherWith(fadeOut(tween(130, easing = SnappyOutCurve)))
 
     /** [clip] = false for a disclosure that holds a floating card; see [surgeDisclosureClip]. */
-    fun disclosureEnter(clip: Boolean = true): EnterTransition =
-        expandVertically(tween(StandardMs, easing = SnappyOutCurve), clip = clip) +
-            fadeIn(tween(160, easing = SnappyOutCurve))
+    fun disclosureEnter(clip: Boolean = true, reducedMotion: Boolean = false): EnterTransition =
+        if (reducedMotion) {
+            fadeIn(tween(MicroMs, easing = SnappyOutCurve))
+        } else {
+            expandVertically(tween(StandardMs, easing = SnappyOutCurve), clip = clip) +
+                fadeIn(tween(160, easing = SnappyOutCurve))
+        }
 
-    fun disclosureExit(clip: Boolean = true): ExitTransition =
-        shrinkVertically(tween(160, easing = SnappyOutCurve), clip = clip) +
+    fun disclosureExit(clip: Boolean = true, reducedMotion: Boolean = false): ExitTransition =
+        if (reducedMotion) {
             fadeOut(tween(120, easing = SnappyOutCurve))
+        } else {
+            shrinkVertically(tween(160, easing = SnappyOutCurve), clip = clip) +
+                fadeOut(tween(120, easing = SnappyOutCurve))
+        }
 
     /** Apple exponential-decay momentum projection (WWDC Designing Fluid Interfaces). */
     fun projectDrag(velocityPxPerSec: Float, decelerationRate: Float = 0.996f): Float =
         (velocityPxPerSec / 1000f) * decelerationRate / (1f - decelerationRate)
+
+    /**
+     * Apple asymptotic rubber-band curve (WWDC Designing Fluid Interfaces): resists progressively
+     * past boundaries without ever hitting a hard stop, bounded strictly below [dimension].
+     */
+    fun rubberband(overshoot: Float, dimension: Float, constant: Float = 0.55f): Float {
+        if (dimension <= 0f || overshoot == 0f) return 0f
+        val c = constant.coerceAtLeast(0.01f)
+        return (overshoot * dimension * c) / (dimension + c * abs(overshoot))
+    }
+
+    /**
+     * Converts a downward dismissal flick velocity (px/s) into a bounded negative normalized
+     * progress velocity (`1/s`) for [ContainerCollapseSpring] velocity handoff.
+     */
+    fun normalizedDismissVelocity(
+        velocityPxPerSec: Float,
+        travelDistancePx: Float,
+        maxAbsVelocity: Float = 6f,
+    ): Float {
+        if (velocityPxPerSec <= 0f || travelDistancePx <= 1f) return 0f
+        return -(velocityPxPerSec / travelDistancePx).coerceIn(0f, maxAbsVelocity)
+    }
 }
 
 /** Standardized tactile feedback & press-scale tokens. */
@@ -234,24 +447,130 @@ object SurgeHaptics {
     fun HapticFeedback.longPress() = performHapticFeedback(HapticFeedbackType.LongPress)
 }
 
-/** Pure-GPU press compression feedback on pointer-down (zero relayout). */
+/**
+ * Pure-GPU, zero-recomposition press compression feedback on pointer-down (asymmetric 85ms
+ * `SnappyOutCurve` down, crisp spring release) implemented as a [ModifierNodeElement].
+ */
 @Composable
 fun Modifier.surgePressScale(
     interactionSource: MutableInteractionSource,
     pressedScale: Float = SurgeInteraction.ScaleCard,
 ): Modifier {
-    val pressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (pressed) pressedScale else 1f,
-        animationSpec = tween(
-            durationMillis = if (pressed) SurgeMotion.PressDownMs else SurgeMotion.PressUpMs,
-            easing = FastOutSlowInEasing,
-        ),
-        label = "surgePressScale",
+    val reducedMotion = LocalReducedMotion.current
+    return this then SurgePressScaleElement(
+        interactionSource = interactionSource,
+        pressedScale = pressedScale,
+        reducedMotion = reducedMotion,
     )
-    return graphicsLayer {
-        scaleX = scale
-        scaleY = scale
+}
+
+private data class SurgePressScaleElement(
+    val interactionSource: InteractionSource,
+    val pressedScale: Float,
+    val reducedMotion: Boolean,
+) : ModifierNodeElement<SurgePressScaleNode>() {
+    override fun create(): SurgePressScaleNode = SurgePressScaleNode(
+        interactionSource = interactionSource,
+        pressedScale = pressedScale,
+        reducedMotion = reducedMotion,
+    )
+
+    override fun update(node: SurgePressScaleNode) {
+        node.update(interactionSource, pressedScale, reducedMotion)
+    }
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "surgePressScale"
+        properties["pressedScale"] = pressedScale
+        properties["reducedMotion"] = reducedMotion
+    }
+}
+
+private class SurgePressScaleNode(
+    private var interactionSource: InteractionSource,
+    private var pressedScale: Float,
+    private var reducedMotion: Boolean,
+) : Modifier.Node(), LayoutModifierNode {
+
+    private val scale = Animatable(1f)
+    private var collectJob: Job? = null
+    private var animJob: Job? = null
+
+    override fun onAttach() {
+        startCollecting()
+    }
+
+    override fun onDetach() {
+        collectJob?.cancel()
+        collectJob = null
+        animJob?.cancel()
+        animJob = null
+    }
+
+    fun update(
+        interactionSource: InteractionSource,
+        pressedScale: Float,
+        reducedMotion: Boolean,
+    ) {
+        val sourceChanged = this.interactionSource != interactionSource
+        this.interactionSource = interactionSource
+        this.pressedScale = pressedScale
+        this.reducedMotion = reducedMotion
+        if (reducedMotion && isAttached) {
+            animJob?.cancel()
+            animJob = coroutineScope.launch { scale.snapTo(1f) }
+        }
+        if (sourceChanged && isAttached) {
+            startCollecting()
+        }
+    }
+
+    private fun startCollecting() {
+        collectJob?.cancel()
+        collectJob = coroutineScope.launch {
+            var activePresses = 0
+            interactionSource.interactions.collect { interaction ->
+                when (interaction) {
+                    is PressInteraction.Press -> activePresses++
+                    is PressInteraction.Release, is PressInteraction.Cancel ->
+                        activePresses = (activePresses - 1).coerceAtLeast(0)
+                }
+                val pressed = activePresses > 0
+                animJob?.cancel()
+                animJob = coroutineScope.launch {
+                    if (reducedMotion) {
+                        scale.snapTo(1f)
+                    } else if (pressed) {
+                        scale.animateTo(
+                            targetValue = pressedScale,
+                            animationSpec = tween(
+                                durationMillis = SurgeMotion.PressDownMs,
+                                easing = SurgeMotion.SnappyOutCurve,
+                            ),
+                        )
+                    } else {
+                        scale.animateTo(
+                            targetValue = 1f,
+                            animationSpec = SurgeMotion.PressReleaseSpring,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    override fun MeasureScope.measure(
+        measurable: Measurable,
+        constraints: Constraints,
+    ): MeasureResult {
+        val placeable = measurable.measure(constraints)
+        return layout(placeable.width, placeable.height) {
+            placeable.placeWithLayer(0, 0) {
+                val s = scale.value
+                scaleX = s
+                scaleY = s
+            }
+        }
     }
 }
 

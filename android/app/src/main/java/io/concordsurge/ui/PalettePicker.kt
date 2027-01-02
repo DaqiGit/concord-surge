@@ -17,8 +17,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -27,6 +29,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -50,12 +55,14 @@ import io.concordsurge.ui.theme.SurgeSpacing
 import io.concordsurge.ui.theme.SurgeStroke
 import io.concordsurge.ui.theme.colors
 import io.concordsurge.ui.theme.extraColors
+import io.concordsurge.ui.theme.surgeSpecularRim
 import kotlin.math.PI
 import kotlin.math.sin
 
 /**
- * Five miniature home-screen swatches, one per [ThemePalette], rendered in each palette's own
- * tokens rather than the active theme so the user can compare them before switching.
+ * Five miniature Tide 2.0 home-screen swatches, one per [ThemePalette], rendered in each
+ * palette's own specular tokens, luminous wave aura, and telemetry accents so the user can
+ * compare them live before switching.
  */
 @Composable
 fun PalettePicker(
@@ -79,6 +86,43 @@ fun PalettePicker(
                 modifier = Modifier.weight(1f),
             )
         }
+    }
+}
+
+/** Compact inline preview pill showing a palette's sea aura + wave crest (used in MoreScreen). */
+@Composable
+fun PaletteMiniSwatch(
+    palette: ThemePalette,
+    dark: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val preview = palette.colors(dark)
+    val extras = preview.extras
+    Box(
+        modifier = modifier
+            .size(width = 34.dp, height = 22.dp)
+            .clip(ConcordShapes.tag)
+            .drawWithCache {
+                val aura = Brush.radialGradient(
+                    colors = listOf(extras.seaAura.copy(alpha = 0.65f), Color.Transparent),
+                    center = Offset(size.width * 0.78f, size.height * 0.25f),
+                    radius = size.maxDimension * 0.9f,
+                )
+                onDrawBehind {
+                    drawRect(extras.sea)
+                    drawRect(aura)
+                }
+            }
+            .surgeSpecularRim(
+                shape = ConcordShapes.tag,
+                specularTop = extras.specularTop,
+                specularBottom = extras.specularBottom,
+            ),
+    ) {
+        MiniWave(
+            color = extras.seaCrest,
+            modifier = Modifier.fillMaxSize(),
+        )
     }
 }
 
@@ -150,35 +194,51 @@ private fun PaletteTile(
                     .height(PreviewHeight)
                     .clip(ConcordShapes.compact)
                     .background(scheme.background)
-                    .border(
-                        width = surgeSeparatorThickness(),
-                        color = hairlineColor,
+                    .surgeSpecularRim(
                         shape = ConcordShapes.compact,
+                        specularTop = extras.specularTop,
+                        specularBottom = hairlineColor,
                     )
                     .padding(PreviewPadding),
                 verticalArrangement = Arrangement.spacedBy(SurgeSpacing.xxs),
             ) {
-                // Miniature TideHero (~60% of the inner height); concentric 16 dp - 6 dp = icon (10 dp).
+                // Miniature TideHero 2.0 (~62% height) with radial aura + glowing wave crest.
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(HeroWeight)
                         .clip(ConcordShapes.icon)
-                        .background(extras.sea),
+                        .drawWithCache {
+                            val aura = Brush.radialGradient(
+                                colors = listOf(extras.seaAura.copy(alpha = 0.65f), Color.Transparent),
+                                center = Offset(size.width * 0.78f, size.height * 0.25f),
+                                radius = size.maxDimension * 0.9f,
+                            )
+                            onDrawBehind {
+                                drawRect(extras.sea)
+                                drawRect(aura)
+                            }
+                        },
                 ) {
                     MiniWave(
                         color = extras.seaCrest,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
-                // Miniature surface bar holding a short primary pill on its left.
-                Box(
-                    contentAlignment = Alignment.CenterStart,
+                // Miniature Bento bar holding primary pill + crisp telemetry dot.
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(BarWeight)
                         .clip(ConcordShapes.tag)
                         .background(scheme.surfaceContainer)
+                        .surgeSpecularRim(
+                            shape = ConcordShapes.tag,
+                            specularTop = extras.specularTop,
+                            specularBottom = extras.specularBottom,
+                        )
                         .padding(horizontal = SurgeSpacing.xxs),
                 ) {
                     Box(
@@ -187,6 +247,11 @@ private fun PaletteTile(
                             .height(BarPillHeight)
                             .clip(ConcordShapes.chip)
                             .background(scheme.primary),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(5.dp)
+                            .background(extras.telemetry.healthy, CircleShape),
                     )
                 }
             }
@@ -205,7 +270,7 @@ private fun PaletteTile(
     }
 }
 
-/** One smooth sine crest across the miniature hero, echoing the app's wave mark. */
+/** One glowing sine crest across the miniature hero, echoing the app's Tide 2.0 signal canvas. */
 @Composable
 private fun MiniWave(color: Color, modifier: Modifier = Modifier) {
     val path = remember { Path() }
@@ -223,6 +288,15 @@ private fun MiniWave(color: Color, modifier: Modifier = Modifier) {
         }
         drawPath(
             path = path,
+            color = color.copy(alpha = 0.30f),
+            style = Stroke(
+                width = (SurgeStroke.data * 2.4f).toPx(),
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round,
+            ),
+        )
+        drawPath(
+            path = path,
             color = color,
             style = Stroke(
                 width = SurgeStroke.data.toPx(),
@@ -234,18 +308,18 @@ private fun MiniWave(color: Color, modifier: Modifier = Modifier) {
 }
 
 private val TileSpacing = 10.dp
-private val PreviewHeight = 64.dp
+private val PreviewHeight = 66.dp
 private val PreviewPadding = 6.dp
 private val RingGap = 2.dp
 private val RingRoom = RingGap + SurgeStroke.focus
-private val BarPillHeight = 6.dp
+private val BarPillHeight = 5.5.dp
 private val WaveMaxAmplitude = 4.dp
 
-private const val HeroWeight = 0.65f
-private const val BarWeight = 0.35f
-private const val BarPillFraction = 0.48f
-private const val WaveInsetFraction = 0.16f
+private const val HeroWeight = 0.64f
+private const val BarWeight = 0.36f
+private const val BarPillFraction = 0.50f
+private const val WaveInsetFraction = 0.14f
 private const val WaveCenterY = 0.52f
-private const val WaveAmplitudeFraction = 0.14f
+private const val WaveAmplitudeFraction = 0.15f
 private const val WavePeriods = 1.5
 private const val WaveSteps = 24

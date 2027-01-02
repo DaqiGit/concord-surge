@@ -85,8 +85,17 @@ android {
         }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += "DebugProbesKt.bin"
+            excludes += "kotlin/**/*.kotlin_builtins"
+            excludes += "kotlin-tooling-metadata.json"
+            excludes += "META-INF/*.version"
+            excludes += "META-INF/version-control-info.textproto"
         }
     }
+}
+
+composeCompiler {
+    stabilityConfigurationFiles.add(layout.projectDirectory.file("compose_compiler_config.conf"))
 }
 
 dependencies {

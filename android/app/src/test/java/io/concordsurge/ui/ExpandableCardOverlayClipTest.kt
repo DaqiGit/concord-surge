@@ -1,9 +1,12 @@
 package io.concordsurge.ui
 
 import io.concordsurge.ui.theme.SurgeCardBounds
+import io.concordsurge.ui.theme.SurgeMotion
+import kotlin.math.abs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ExpandableCardOverlayClipTest {
@@ -57,5 +60,37 @@ class ExpandableCardOverlayClipTest {
 
         // Zero-size bounds: rejected.
         assertNull(sanitizeOriginBounds(SurgeCardBounds(0f, 400f, 0f, 280f), gridClip))
+    }
+
+    @Test
+    fun rubberbandIsMonotonicSymmetricAndStrictlyBoundedBelowDimension() {
+        val dim = 300f
+        assertEquals(0f, SurgeMotion.rubberband(0f, dim), 0.0001f)
+        assertEquals(0f, SurgeMotion.rubberband(100f, 0f), 0.0001f)
+
+        val small = SurgeMotion.rubberband(50f, dim)
+        val medium = SurgeMotion.rubberband(300f, dim)
+        val huge = SurgeMotion.rubberband(10_000f, dim)
+
+        assertTrue("small overshoot should be damped", small in 0f..50f)
+        assertTrue("curve must increase monotonically", small < medium && medium < huge)
+        assertTrue("asymptote must stay strictly below dimension", huge < dim)
+
+        // Odd symmetry for upward (negative) drag.
+        assertEquals(-medium, SurgeMotion.rubberband(-300f, dim), 0.0001f)
+        assertTrue("negative drag stays strictly above -dim", abs(SurgeMotion.rubberband(-10_000f, dim)) < dim)
+    }
+
+    @Test
+    fun normalizedDismissVelocityHandsOffDownwardFlickAndClampsExtremes() {
+        assertEquals(0f, SurgeMotion.normalizedDismissVelocity(0f, 400f), 0.0001f)
+        assertEquals(0f, SurgeMotion.normalizedDismissVelocity(-500f, 400f), 0.0001f)
+        assertEquals(0f, SurgeMotion.normalizedDismissVelocity(800f, 0f), 0.0001f)
+
+        val gentle = SurgeMotion.normalizedDismissVelocity(600f, 300f)
+        assertEquals(-2f, gentle, 0.001f)
+
+        val extreme = SurgeMotion.normalizedDismissVelocity(20_000f, 300f, maxAbsVelocity = 6f)
+        assertEquals(-6f, extreme, 0.001f)
     }
 }

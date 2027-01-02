@@ -108,16 +108,14 @@ object LosslessYamlNodeEditor {
     }
 
     /**
-     * Read-only strict parse that validates the document structure, anchor cycles, and merge keys
-     * without deep-copying the entire SnakeYAML AST.
+     * Parses [yaml] as a read-only top-level mapping without deep-copying untouched maps or lists.
+     * Still validates structure, rejects cyclic anchors / excessive nesting, normalizes non-String
+     * keys, and expands YAML 1.1 merge keys (`<<`). Throws [YamlParseException] on invalid input.
      */
-    fun parseRootMapReadOnly(yaml: String): Map<*, *> = SafeYaml.guarded {
+    fun parseRootMapReadOnly(yaml: String): Map<String, Any?> = SafeYaml.guarded {
         when (val loaded = SafeYaml.load(yaml)) {
-            null -> emptyMap<String, Any?>()
-            is Map<*, *> -> {
-                validateTreeReadOnly(loaded, ArrayList(8))
-                loaded
-            }
+            null -> emptyMap()
+            is Map<*, *> -> normalizeMapInPlace(loaded, ArrayList(8))
             else -> throw YamlParseException("配置 YAML 顶层必须是映射")
         }
     }
@@ -143,73 +141,142 @@ object LosslessYamlNodeEditor {
         return deepCopyMap(map)
     }
 
-    private fun validateTreeReadOnly(node: Any?, ancestors: ArrayList<Any>) {
-        if (node !is Map<*, *> && node !is List<*>) return
+    @Suppress("UNCHECKED_CAST")
+    private fun normalizeMapInPlace(map: Map<*, *>, ancestors: ArrayList<Any>): Map<String, Any?> {
         if (ancestors.size >= MAX_VALIDATION_DEPTH) {
             throw YamlParseException("配置 YAML 无法解析：嵌套过深，或锚点引用了自己")
         }
         for (i in 0 until ancestors.size) {
-            if (ancestors[i] === node) {
+            if (ancestors[i] === map) {
                 throw YamlParseException("配置 YAML 无法解析：嵌套过深，或锚点引用了自己")
             }
         }
-        ancestors.add(node)
+        ancestors.add(map)
         try {
-            when (node) {
-                is Map<*, *> -> {
-                    if (node.containsKey(MERGE_KEY)) {
-                        val merged = node[MERGE_KEY]
-                        val sources = if (merged is List<*>) merged else listOf(merged)
-                        for (source in sources) {
-                            if (source !is Map<*, *>) {
-                                throw YamlParseException("YAML 合并键 << 引用的不是映射，无法展开")
-                            }
-                            validateTreeReadOnly(source, ancestors)
-                        }
-                    }
-                    for ((k, v) in node) {
-                        if (k != MERGE_KEY) {
-                            validateTreeReadOnly(v, ancestors)
-                        }
-                    }
-                }
-                is List<*> -> {
-                    for (item in node) {
-                        validateTreeReadOnly(item, ancestors)
-                    }
+            var needsRebuild = false
+            for (k in map.keys) {
+                if (k !is String || k == MERGE_KEY) {
+                    needsRebuild = true
+                    break
                 }
             }
+            if (!needsRebuild && map is MutableMap<*, *>) {
+                val iter = (map as MutableMap<Any?, Any?>).entries.iterator()
+                while (iter.hasNext()) {
+                    val entry = iter.next()
+                    val v = entry.value
+                    if (v is Map<*, *> || v is List<*>) {
+                        val normalized = normalizeValueInPlace(v, ancestors)
+                        if (normalized !== v) {
+                            entry.setValue(normalized)
+                        }
+                    }
+                }
+                return map as Map<String, Any?>
+            }
+            val out = LinkedHashMap<String, Any?>(map.size)
+            for ((k, v) in map) {
+                if (k != null && k != MERGE_KEY) {
+                    out[k.toString()] = normalizeValueInPlace(v, ancestors)
+                }
+            }
+            val merged = map[MERGE_KEY] ?: return out
+            for (source in if (merged is List<*>) merged else listOf(merged)) {
+                val fields = source as? Map<*, *> ?: throw YamlParseException("YAML 合并键 << 引用的不是映射，无法展开")
+                for ((k, v) in normalizeMapInPlace(fields, ancestors)) out.putIfAbsent(k, v)
+            }
+            return out
         } finally {
             ancestors.removeAt(ancestors.lastIndex)
         }
     }
 
+    @Suppress("UNCHECKED_CAST")
+    private fun normalizeValueInPlace(value: Any?, ancestors: ArrayList<Any>): Any? =
+        when (value) {
+            null -> null
+            is Map<*, *> -> normalizeMapInPlace(value, ancestors)
+            is List<*> -> {
+                if (ancestors.size >= MAX_VALIDATION_DEPTH) {
+                    throw YamlParseException("配置 YAML 无法解析：嵌套过深，或锚点引用了自己")
+                }
+                for (i in 0 until ancestors.size) {
+                    if (ancestors[i] === value) {
+                        throw YamlParseException("配置 YAML 无法解析：嵌套过深，或锚点引用了自己")
+                    }
+                }
+                ancestors.add(value)
+                try {
+                    if (value is MutableList<*>) {
+                        val mutable = value as MutableList<Any?>
+                        for (i in 0 until mutable.size) {
+                            val elem = mutable[i]
+                            if (elem is Map<*, *> || elem is List<*>) {
+                                val normalized = normalizeValueInPlace(elem, ancestors)
+                                if (normalized !== elem) {
+                                    mutable[i] = normalized
+                                }
+                            }
+                        }
+                        mutable
+                    } else {
+                        value.mapTo(ArrayList(value.size)) { normalizeValueInPlace(it, ancestors) }
+                    }
+                } finally {
+                    ancestors.removeAt(ancestors.lastIndex)
+                }
+            }
+            else -> value
+        }
+
     fun extractProxyNodes(yaml: String): List<YamlProxySummary> =
         extractProxyNodes(parseRootMapReadOnly(yaml))
 
+    @Suppress("UNCHECKED_CAST")
     fun extractProxyNodes(root: Map<*, *>): List<YamlProxySummary> {
-        val proxies = sectionItems(root, "proxies")
+        val proxies = sectionItemsReadOnly(root, "proxies")
         val groups = sectionItemsReadOnly(root, "proxy-groups")
         val membershipByNode = buildMembershipByNode(groups)
 
-        return proxies.mapNotNull { map ->
-            val name = map["name"]?.toString()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        val out = ArrayList<YamlProxySummary>(proxies.size)
+        for (rawEntry in proxies) {
+            val map = expandMergeIfPresent(rawEntry)
+            val name = map["name"]?.toString()?.takeIf { it.isNotBlank() } ?: continue
             val type = map["type"]?.toString().orEmpty()
             val server = map["server"]?.toString().orEmpty()
             val port = parseIntFlexible(map["port"]) ?: 0
             val version = parseIntFlexible(map["version"])
             val udp = parseBoolFlexible(map["udp"]) ?: false
-            YamlProxySummary(
-                name = name,
-                type = type,
-                server = server,
-                port = port,
-                version = version,
-                udp = udp,
-                rawMap = map,
-                memberGroups = membershipByNode[name]?.distinct().orEmpty(),
+            val rawMap = if (map is LinkedHashMap<*, *> && !map.containsKey(MERGE_KEY)) {
+                map as LinkedHashMap<String, Any?>
+            } else {
+                deepCopyMap(map)
+            }
+            out.add(
+                YamlProxySummary(
+                    name = name,
+                    type = type,
+                    server = server,
+                    port = port,
+                    version = version,
+                    udp = udp,
+                    rawMap = rawMap,
+                    memberGroups = membershipByNode[name].orEmpty(),
+                ),
             )
         }
+        return out
+    }
+
+    /** Counts named proxy entries from an already-parsed [root] without building [YamlProxySummary] objects. */
+    internal fun countProxyNodes(root: Map<*, *>): Int {
+        val proxies = sectionItemsReadOnly(root, "proxies")
+        var count = 0
+        for (rawMap in proxies) {
+            val map = expandMergeIfPresent(rawMap)
+            if (!map["name"]?.toString().isNullOrBlank()) count++
+        }
+        return count
     }
 
     fun extractProxyMetadata(yaml: String): List<YamlProxyMetadata> =
@@ -220,24 +287,28 @@ object LosslessYamlNodeEditor {
         val groups = sectionItemsReadOnly(root, "proxy-groups")
         val membershipByNode = buildMembershipByNode(groups)
 
-        return proxies.mapNotNull { rawMap ->
+        val out = ArrayList<YamlProxyMetadata>(proxies.size)
+        for (rawMap in proxies) {
             val map = expandMergeIfPresent(rawMap)
-            val name = map["name"]?.toString()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val name = map["name"]?.toString()?.takeIf { it.isNotBlank() } ?: continue
             val type = map["type"]?.toString().orEmpty()
             val server = map["server"]?.toString().orEmpty()
             val port = parseIntFlexible(map["port"]) ?: 0
             val version = parseIntFlexible(map["version"])
             val udp = parseBoolFlexible(map["udp"]) ?: false
-            YamlProxyMetadata(
-                name = name,
-                type = type,
-                server = server,
-                port = port,
-                version = version,
-                udp = udp,
-                memberGroups = membershipByNode[name]?.distinct().orEmpty(),
+            out.add(
+                YamlProxyMetadata(
+                    name = name,
+                    type = type,
+                    server = server,
+                    port = port,
+                    version = version,
+                    udp = udp,
+                    memberGroups = membershipByNode[name].orEmpty(),
+                ),
             )
         }
+        return out
     }
 
     fun extractSingleProxyMap(yaml: String, nodeName: String): LinkedHashMap<String, Any?>? {
@@ -256,7 +327,8 @@ object LosslessYamlNodeEditor {
             val members = group["proxies"] as? List<*> ?: continue
             for (m in members) {
                 val memberName = m?.toString() ?: continue
-                membershipByNode.getOrPut(memberName) { mutableListOf() }.add(gName)
+                val list = membershipByNode.getOrPut(memberName) { ArrayList(2) }
+                if (gName !in list) list.add(gName)
             }
         }
         return membershipByNode
@@ -294,8 +366,10 @@ object LosslessYamlNodeEditor {
             ?.distinct()
             .orEmpty()
 
-    fun getProxyGroupEditData(yaml: String, groupName: String?): ProxyGroupEditData {
-        val root = parseRootMapReadOnly(yaml)
+    fun getProxyGroupEditData(yaml: String, groupName: String?): ProxyGroupEditData =
+        getProxyGroupEditData(parseRootMapReadOnly(yaml), groupName)
+
+    fun getProxyGroupEditData(root: Map<*, *>, groupName: String?): ProxyGroupEditData {
         val proxies = sectionItemsReadOnly(root, "proxies")
         val groups = sectionItemsReadOnly(root, "proxy-groups")
         val availableNodes = proxies.mapNotNull { expandMergeIfPresent(it)["name"]?.toString()?.takeIf(String::isNotBlank) }.distinct()
@@ -348,7 +422,7 @@ object LosslessYamlNodeEditor {
         originalName: String?,
         draft: ProxyGroupDraft,
     ): Pair<String, LinkedHashMap<String, Any?>> {
-        val root = parseRootMapStrict(yaml)
+        val root = parseRootMapReadOnly(yaml)
         val proxies = sectionItems(root, "proxies")
         val groups = sectionItems(root, "proxy-groups")
 
@@ -396,7 +470,7 @@ object LosslessYamlNodeEditor {
         }
 
         if (isKnownType) {
-            val supportsHealthCheck = normalizedType in setOf("url-test", "fallback", "load-balance", "smart")
+            val supportsHealthCheck = normalizedType in HEALTH_CHECK_GROUP_TYPES
             if (supportsHealthCheck) {
                 val cleanUrl = draft.url.trim().ifBlank { DEFAULT_TEST_URL }
                 baseMap["url"] = cleanUrl
@@ -460,7 +534,7 @@ object LosslessYamlNodeEditor {
 
     /** Removes a policy group and cleans up any references in other groups or rules. */
     fun deleteProxyGroup(yaml: String, groupName: String): String {
-        val root = parseRootMapStrict(yaml)
+        val root = parseRootMapReadOnly(yaml)
         val proxies = sectionItems(root, "proxies")
         val groups = sectionItems(root, "proxy-groups")
 
@@ -482,6 +556,9 @@ object LosslessYamlNodeEditor {
     }
 
     private val KNOWN_GROUP_TYPES = setOf("select", "url-test", "fallback", "load-balance", "relay", "smart")
+    private val HEALTH_CHECK_GROUP_TYPES = setOf("url-test", "fallback", "load-balance", "smart")
+    private val OTHER_REFERENCE_SECTIONS = listOf("proxy-providers", "rule-providers", "listeners", "tunnels", "ntp")
+    private val IMPLICIT_MEMBER_KEYS = listOf("include-all", "include-all-proxies", "include-all-providers")
 
     private fun normalizeGroupType(raw: String?): String = when (raw.orEmpty().trim().lowercase().replace("_", "-")) {
         "select", "selector", "" -> "select"
@@ -496,8 +573,10 @@ object LosslessYamlNodeEditor {
     private val BUILTIN_TARGETS = setOf("DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE")
     private const val DEFAULT_TEST_URL = "https://www.gstatic.com/generate_204"
 
-    fun getNodeEditData(yaml: String, nodeName: String): NodeEditData {
-        val root = parseRootMapReadOnly(yaml)
+    fun getNodeEditData(yaml: String, nodeName: String): NodeEditData =
+        getNodeEditData(parseRootMapReadOnly(yaml), nodeName)
+
+    fun getNodeEditData(root: Map<*, *>, nodeName: String): NodeEditData {
         val groups = sectionItemsReadOnly(root, "proxy-groups")
         val allGroups = groups.mapNotNull { expandMergeIfPresent(it)["name"]?.toString()?.takeIf(String::isNotBlank) }.distinct()
         val proxies = sectionItemsReadOnly(root, "proxies")
@@ -508,7 +587,7 @@ object LosslessYamlNodeEditor {
         val targetRaw = proxies.firstOrNull { expandMergeIfPresent(it)["name"]?.toString() == nodeName }
             ?: return NodeEditData(found = false, availableGroups = allGroups, availableNodes = allNodes)
         val targetMap = deepCopyMap(targetRaw)
-        val membership = buildMembershipByNode(groups)[nodeName]?.distinct().orEmpty()
+        val membership = buildMembershipByNode(groups)[nodeName].orEmpty()
         return NodeEditData(
             found = true,
             name = nodeName,
@@ -573,7 +652,7 @@ object LosslessYamlNodeEditor {
         removedKeys: Set<String> = emptySet(),
         targetGroups: List<String>? = null,
     ): Pair<String, LinkedHashMap<String, Any?>> {
-        val root = parseRootMapStrict(yaml)
+        val root = parseRootMapReadOnly(yaml)
         val proxies = sectionItems(root, "proxies")
         val groups = sectionItems(root, "proxy-groups")
 
@@ -625,7 +704,7 @@ object LosslessYamlNodeEditor {
         val newName = parsedNode["name"]?.toString()?.trim().orEmpty()
         parsedNode["name"] = newName
 
-        val root = parseRootMapStrict(yaml)
+        val root = parseRootMapReadOnly(yaml)
         val proxies = sectionItems(root, "proxies")
         val groups = sectionItems(root, "proxy-groups")
 
@@ -655,7 +734,7 @@ object LosslessYamlNodeEditor {
         decodedMaps: List<LinkedHashMap<String, Any?>>,
         targetGroups: List<String>,
     ): Pair<String, List<String>> {
-        val root = parseRootMapStrict(yaml)
+        val root = parseRootMapReadOnly(yaml)
         val proxies = sectionItems(root, "proxies")
         val groups = sectionItems(root, "proxy-groups")
 
@@ -687,7 +766,7 @@ object LosslessYamlNodeEditor {
     }
 
     fun duplicateNode(yaml: String, nodeName: String): Pair<String, String> {
-        val root = parseRootMapStrict(yaml)
+        val root = parseRootMapReadOnly(yaml)
         val proxies = sectionItems(root, "proxies")
         val groups = sectionItems(root, "proxy-groups")
 
@@ -719,7 +798,7 @@ object LosslessYamlNodeEditor {
      * beforehand what that affects.
      */
     fun deleteNode(yaml: String, nodeName: String): String {
-        val root = parseRootMapStrict(yaml)
+        val root = parseRootMapReadOnly(yaml)
         val proxies = sectionItems(root, "proxies")
         val groups = sectionItems(root, "proxy-groups")
         val fallback = ruleFallback(groups, nodeName)
@@ -741,19 +820,30 @@ object LosslessYamlNodeEditor {
         return writeNodeEdit(yaml, root, proxies, groups, Rename(nodeName, dialer = null, target = fallback))
     }
 
-    fun findReferences(yaml: String, nodeName: String): NodeReferences {
-        val root = parseRootMapReadOnly(yaml)
+    fun findReferences(yaml: String, nodeName: String): NodeReferences =
+        findReferences(parseRootMapReadOnly(yaml), nodeName)
+
+    fun findReferences(root: Map<*, *>, nodeName: String): NodeReferences {
         val proxies = sectionItemsReadOnly(root, "proxies").map(::expandMergeIfPresent)
         val groups = sectionItemsReadOnly(root, "proxy-groups").map(::expandMergeIfPresent)
         val subRuleMap = subRules(root)
+        val subRuleNames = subRuleMap.keys
         val rules = YamlRuleEditor.rulesOf(root) + subRuleMap.values.flatten()
         return NodeReferences(
-            groups = groups.filter { nodeName in mutableStringList(it["proxies"]) }.map { it["name"].toString() },
-            rules = rules.filter { retarget(it, nodeName, null, subRuleMap.keys) != it },
+            groups = groups.filter { containsMember(it["proxies"], nodeName) }.map { it["name"].toString() },
+            rules = rules.filter { retarget(it, nodeName, null, subRuleNames) != it },
             dialers = proxies.filter { it["dialer-proxy"]?.toString() == nodeName }.map { it["name"].toString() },
             others = otherReferences(root, nodeName),
             ruleFallback = ruleFallback(groups, nodeName),
         )
+    }
+
+    private fun containsMember(raw: Any?, target: String): Boolean {
+        val list = raw as? List<*> ?: return false
+        for (item in list) {
+            if (item?.toString() == target) return true
+        }
+        return false
     }
 
     /** Places outside nodes, groups and rules that name an outbound. They are reported, not edited. */
@@ -768,7 +858,7 @@ object LosslessYamlNodeEditor {
                 is List<*> -> value.forEachIndexed { i, child -> walk(child, "$path[$i]") }
             }
         }
-        for (key in listOf("proxy-providers", "rule-providers", "listeners", "tunnels", "ntp")) walk(root[key], key)
+        for (key in OTHER_REFERENCE_SECTIONS) walk(root[key], key)
         return found
     }
 
@@ -776,7 +866,7 @@ object LosslessYamlNodeEditor {
 
     private fun ruleFallback(groups: List<Map<*, *>>, nodeName: String): String =
         (
-            groups.firstOrNull { nodeName in mutableStringList(it["proxies"]) }
+            groups.firstOrNull { containsMember(it["proxies"], nodeName) }
                 ?: groups.firstOrNull { it["type"]?.toString().equals("select", ignoreCase = true) }
             )?.get("name")?.toString() ?: "DIRECT"
 
@@ -788,6 +878,7 @@ object LosslessYamlNodeEditor {
 
     /** [rule] aimed at [to] when it names the node [from]; null marks a hit without a new name. */
     private fun retarget(rule: String, from: String, to: String?, subRuleNames: Set<String>): String {
+        if (!rule.contains(from)) return rule
         val line = RuleLine.parse(rule)
         if (line.target != from) return rule
         // The target of a SUB-RULE is a list of rules first, and an outbound only without one.
@@ -808,7 +899,7 @@ object LosslessYamlNodeEditor {
         convertedProxies: List<LinkedHashMap<String, Any?>>,
         templateYaml: String = ProfileStore.blankProfileYaml(),
     ): String {
-        val root = parseRootMapStrict(templateYaml)
+        val root = parseRootMapReadOnly(templateYaml)
         val groups = sectionItems(root, "proxy-groups")
         val deduped = mutableListOf<LinkedHashMap<String, Any?>>()
         val usedNames = mutableSetOf<String>()
@@ -883,8 +974,7 @@ object LosslessYamlNodeEditor {
     /** Whether [group] gets members from providers or `include-all*` rather than `proxies:`. */
     private fun hasOtherMembers(group: Map<String, Any?>): Boolean =
         (group["use"] as? List<*>)?.isNotEmpty() == true ||
-            listOf("include-all", "include-all-proxies", "include-all-providers")
-                .any { parseBoolFlexible(group[it]) == true }
+            IMPLICIT_MEMBER_KEYS.any { parseBoolFlexible(group[it]) == true }
 
     private fun applyPatch(
         node: LinkedHashMap<String, Any?>,
@@ -970,13 +1060,14 @@ object LosslessYamlNodeEditor {
             }
             if (newSubRules != subRules) replace("sub-rules", dumpSection("sub-rules", newSubRules).split("\n"))
         }
-        if (proxies != sectionItems(root, "proxies") || "proxies" !in root) {
+        if (proxies != sectionItemsReadOnly(root, "proxies") || "proxies" !in root) {
             replace("proxies", dumpTopLevelSection("proxies", proxies).split("\n"))
         }
-        if (groups != sectionItems(root, "proxy-groups") || "proxy-groups" !in root) {
+        if (groups != sectionItemsReadOnly(root, "proxy-groups") || "proxy-groups" !in root) {
             replace("proxy-groups", dumpTopLevelSection("proxy-groups", groups).split("\n"))
         }
-        return YamlEditGuard.verify(originalYaml, yaml, changed)
+        if (changed.isEmpty()) return originalYaml
+        return YamlEditGuard.verifyWithParsedBefore(root, yaml, changed).yaml
     }
 
     private fun dumpTopLevelSection(key: String, list: List<LinkedHashMap<String, Any?>>): String {
@@ -991,7 +1082,7 @@ object LosslessYamlNodeEditor {
             is List<*> -> raw
             else -> throw YamlParseException("配置中的 $key 必须是列表")
         }
-        return list.mapIndexedTo(mutableListOf()) { i, item ->
+        return list.mapIndexedTo(ArrayList(list.size)) { i, item ->
             deepCopyMap(item as? Map<*, *> ?: throw YamlParseException("$key 的第 ${i + 1} 项不是键值映射"))
         }
     }
@@ -1003,9 +1094,13 @@ object LosslessYamlNodeEditor {
             is List<*> -> raw
             else -> throw YamlParseException("配置中的 $key 必须是列表")
         }
-        return list.mapIndexed { i, item ->
-            item as? Map<*, *> ?: throw YamlParseException("$key 的第 ${i + 1} 项不是键值映射")
+        val out = ArrayList<Map<*, *>>(list.size)
+        for (i in list.indices) {
+            val item = list[i] as? Map<*, *>
+                ?: throw YamlParseException("$key 的第 ${i + 1} 项不是键值映射")
+            out.add(item)
         }
+        return out
     }
 
     private fun mutableStringList(raw: Any?): MutableList<String> =
@@ -1045,7 +1140,7 @@ object LosslessYamlNodeEditor {
         when (value) {
             null -> null
             is Map<*, *> -> deepCopyMap(value)
-            is List<*> -> value.map(::deepCopyValue).toMutableList()
+            is List<*> -> value.mapTo(ArrayList(value.size), ::deepCopyValue)
             else -> value
         }
 

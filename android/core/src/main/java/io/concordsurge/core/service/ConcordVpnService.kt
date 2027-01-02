@@ -10,7 +10,6 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
-import android.net.InetAddresses
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -28,7 +27,7 @@ import io.concordsurge.core.R
 import io.concordsurge.core.jni.ConcordPlatformHost
 import io.concordsurge.core.runtime.CoreRuntime
 import io.concordsurge.core.settings.PerAppPlan
-import io.concordsurge.shared.model.TrafficSnapshot
+import io.concordsurge.shared.model.CoreStatus
 import io.concordsurge.shared.model.VpnRunState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -44,7 +43,6 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Isolated `:core` process VPN service hosting Concord's native engine and TUN interface.
@@ -52,7 +50,10 @@ import java.util.concurrent.ConcurrentHashMap
 class ConcordVpnService : VpnService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val uidPackageCache = ConcurrentHashMap<Int, String>()
+    private val uidPackageCache = object : LinkedHashMap<Int, String>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, String>?): Boolean =
+            size > MAX_UID_CACHE_SIZE
+    }
 
     private val networks = UnderlyingNetworks<Network>()
     private val linkTracker = NetworkLinkTracker<Network>()
@@ -76,6 +77,10 @@ class ConcordVpnService : VpnService() {
     private var notificationJob: Job? = null
 
     private val notificationLock = Any()
+    @Volatile
+    private var lastNotificationTitle: String? = null
+    @Volatile
+    private var lastNotificationText: String? = null
     private val screenInteractive = MutableStateFlow(true)
     private var screenReceiverRegistered = false
 
@@ -167,22 +172,23 @@ class ConcordVpnService : VpnService() {
                 return -1
             }
             return runCatching {
-                val src = SocketAddressParser.parse(source, InetAddresses::parseNumericAddress)
-                val dst = SocketAddressParser.parse(target, InetAddresses::parseNumericAddress)
+                val src = SocketAddressParser.parse(source)
+                val dst = SocketAddressParser.parse(target)
                 connectivityManager?.getConnectionOwnerUid(protocol, src, dst) ?: -1
             }.getOrDefault(-1)
         }
 
         override fun resolvePackage(uid: Int): String {
             if (uid < 0) return ""
-            uidPackageCache[uid]?.let { return it }
-            if (uidPackageCache.size >= MAX_UID_CACHE_SIZE) {
-                uidPackageCache.clear()
+            synchronized(uidPackageCache) {
+                uidPackageCache[uid]?.let { return it }
             }
             val pkg = runCatching {
                 packageManager.getPackagesForUid(uid)?.firstOrNull().orEmpty()
             }.getOrDefault("")
-            uidPackageCache[uid] = pkg
+            synchronized(uidPackageCache) {
+                uidPackageCache[uid] = pkg
+            }
             return pkg
         }
     }
@@ -395,6 +401,10 @@ class ConcordVpnService : VpnService() {
         unregisterScreenReceiver()
         notificationJob?.cancel()
         notificationJob = null
+        synchronized(notificationLock) {
+            lastNotificationTitle = null
+            lastNotificationText = null
+        }
         stopForeground(STOP_FOREGROUND_REMOVE)
         // Does nothing when another start has been delivered in the meantime.
         stopSelfResult(lastStartId)
@@ -590,7 +600,7 @@ class ConcordVpnService : VpnService() {
                 screenInteractive.collectLatest { interactive ->
                     if (!interactive) return@collectLatest
                     CoreRuntime.traffic.collect {
-                        notifyIfActive(manager)
+                        notifyIfActive(manager, requireInteractive = true)
                         delay(NOTIFICATION_INTERVAL_MS)
                     }
                 }
@@ -598,22 +608,45 @@ class ConcordVpnService : VpnService() {
         }
     }
 
-    private fun notifyIfActive(manager: NotificationManager) {
+    private fun notifyIfActive(manager: NotificationManager, requireInteractive: Boolean = false) {
+        if (requireInteractive && powerManager?.isInteractive == false) return
         val status = CoreRuntime.status.value
-        if (status.state == VpnRunState.RUNNING || status.localProxy == VpnRunState.RUNNING) {
-            manager.notify(NOTIFICATION_ID, currentNotification())
+        if (status.state != VpnRunState.RUNNING && status.localProxy != VpnRunState.RUNNING) return
+        val (title, text) = currentNotificationContent(status)
+        val notification = synchronized(notificationLock) {
+            if (title == lastNotificationTitle && text == lastNotificationText) return
+            lastNotificationTitle = title
+            lastNotificationText = text
+            notificationBuilder
+                .setContentTitle(title)
+                .setContentText(text)
+                .build()
         }
+        manager.notify(NOTIFICATION_ID, notification)
+    }
+
+    private fun currentNotificationContent(status: CoreStatus): Pair<String, String> {
+        if (status.state != VpnRunState.RUNNING) {
+            if (status.localProxy != VpnRunState.RUNNING || target == Target.RUNNING) {
+                return "Concord Surge 正在启动" to "正在加载配置"
+            }
+            val traffic = CoreRuntime.traffic.value
+            return "本地代理 · ${status.profileName}" to "↑ ${formatRate(traffic.upBps)}   ↓ ${formatRate(traffic.downBps)}"
+        }
+        val traffic = CoreRuntime.traffic.value
+        return "${status.profileName} · ${status.mode.label}" to "↑ ${formatRate(traffic.upBps)}   ↓ ${formatRate(traffic.downBps)}"
     }
 
     private fun currentNotification(): Notification {
-        val status = CoreRuntime.status.value
-        if (status.state != VpnRunState.RUNNING) {
-            if (status.localProxy != VpnRunState.RUNNING || target == Target.RUNNING) {
-                return buildNotification("Concord Surge 正在启动", null)
-            }
-            return buildNotification("本地代理 · ${status.profileName}", CoreRuntime.traffic.value)
+        val (title, text) = currentNotificationContent(CoreRuntime.status.value)
+        return synchronized(notificationLock) {
+            lastNotificationTitle = title
+            lastNotificationText = text
+            notificationBuilder
+                .setContentTitle(title)
+                .setContentText(text)
+                .build()
         }
-        return buildNotification("${status.profileName} · ${status.mode.label}", CoreRuntime.traffic.value)
     }
 
     private fun ensureNotificationChannel() {
@@ -641,26 +674,12 @@ class ConcordVpnService : VpnService() {
         }
     }
 
-    private fun buildNotification(title: String, traffic: TrafficSnapshot?): Notification {
-        val contentText = if (traffic != null) {
-            "↑ ${formatRate(traffic.upBps)}   ↓ ${formatRate(traffic.downBps)}"
-        } else {
-            "正在加载配置"
-        }
-        return synchronized(notificationLock) {
-            notificationBuilder
-                .setContentTitle(title)
-                .setContentText(contentText)
-                .build()
-        }
-    }
-
     companion object {
         private const val TAG = "ConcordVpnService"
         private const val CHANNEL_ID = "concord_vpn_status"
         private const val NOTIFICATION_ID = 1001
-        private const val NOTIFICATION_INTERVAL_MS = 1_000L
-        private const val MAX_UID_CACHE_SIZE = 512
+        private const val NOTIFICATION_INTERVAL_MS = 2_000L
+        private const val MAX_UID_CACHE_SIZE = 1024
         private const val LINK_SETTLE_DEBOUNCE_MS = 150L
 
         const val TUN_MTU = 9000

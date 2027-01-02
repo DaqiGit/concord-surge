@@ -61,8 +61,15 @@ class ProfileStore(
     private val legacyActiveYaml: File = File(profilesDir, "active.yaml")
     private val legacyActiveName: File = File(profilesDir, "active.name")
 
+    private data class FileStamp(val exists: Boolean, val lastModified: Long, val length: Long)
+
     private var cachedIndex: ProfileStoreIndex? = null
+    private var cachedIndexStamp: FileStamp? = null
     private var cachedSelections: SelectionsFile? = null
+    private var cachedSelectionsStamp: FileStamp? = null
+
+    private fun File.stamp(): FileStamp =
+        if (exists()) FileStamp(true, lastModified(), length()) else FileStamp(false, 0L, 0L)
 
     init {
         profilesDir.mkdirs()
@@ -155,7 +162,9 @@ class ProfileStore(
     /** Clears in-memory caches so a restored `profiles/` directory is picked up immediately. */
     fun reloadFromDisk() = synchronized(lock) {
         cachedIndex = null
+        cachedIndexStamp = null
         cachedSelections = null
+        cachedSelectionsStamp = null
         ensureInitialized()
     }
 
@@ -375,8 +384,14 @@ class ProfileStore(
     )
 
     private fun readIndexLocked(): ProfileStoreIndex {
-        cachedIndex?.let { return it }
-        if (!indexFile.exists()) return ProfileStoreIndex()
+        val stamp = indexFile.stamp()
+        val cached = cachedIndex
+        if (cached != null && cachedIndexStamp == stamp) return cached
+        if (!stamp.exists) {
+            cachedIndex = null
+            cachedIndexStamp = null
+            return ProfileStoreIndex()
+        }
         val parsed = runCatching { json.decodeFromString<ProfileStoreIndex>(indexFile.readText()) }
             .getOrDefault(ProfileStoreIndex())
         val sanitizedProfiles = parsed.profiles.filter { ProfileIdValidator.isValidId(it.id) }
@@ -384,6 +399,10 @@ class ProfileStore(
         val sanitized = parsed.copy(activeId = sanitizedActive, profiles = sanitizedProfiles)
         if (sanitized.profiles.isNotEmpty()) {
             cachedIndex = sanitized
+            cachedIndexStamp = stamp
+        } else {
+            cachedIndex = null
+            cachedIndexStamp = null
         }
         return sanitized
     }
@@ -391,26 +410,32 @@ class ProfileStore(
     private fun writeIndexLocked(index: ProfileStoreIndex) {
         indexFile.writeAtomically(json.encodeToString(index).toByteArray())
         cachedIndex = index
+        cachedIndexStamp = indexFile.stamp()
     }
 
     private fun readSelectionsLocked(): SelectionsFile {
-        cachedSelections?.let { return it }
-        if (!selectionsFile.exists()) {
-            return SelectionsFile().also { cachedSelections = it }
+        val stamp = selectionsFile.stamp()
+        val cached = cachedSelections
+        if (cached != null && cachedSelectionsStamp == stamp) return cached
+        val parsed = if (!stamp.exists) {
+            SelectionsFile()
+        } else {
+            runCatching { json.decodeFromString<SelectionsFile>(selectionsFile.readText()) }
+                .getOrDefault(SelectionsFile())
         }
-        val parsed = runCatching { json.decodeFromString<SelectionsFile>(selectionsFile.readText()) }
-            .getOrDefault(SelectionsFile())
         cachedSelections = parsed
+        cachedSelectionsStamp = stamp
         return parsed
     }
 
     private fun writeSelectionsLocked(file: SelectionsFile) {
         selectionsFile.writeAtomically(json.encodeToString(file).toByteArray())
         cachedSelections = file
+        cachedSelectionsStamp = selectionsFile.stamp()
     }
 
     private fun sha256Hex(bytes: ByteArray): String =
-        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        bytesToHexLower(MessageDigest.getInstance("SHA-256").digest(bytes))
 
     companion object {
         private val PROFILE_FILE = Regex("(default|p_[0-9a-f]+)\\.yaml")
@@ -423,6 +448,10 @@ class ProfileStore(
         /**
          * Deliberately opens no local port: the VPN does not need one, and the usual 7890 would
          * fight over it with any other proxy app on the device.
+         *
+         * Also intentionally omits `GEOIP,CN,DIRECT`: on a fresh install `proxies: []` routes
+         * everything through `DIRECT` anyway, whereas a `GEOIP` rule forces Concord to download
+         * ~8.6 MiB `geoip.metadb` synchronously during the first `config.apply` (up to a 90s stall).
          */
         fun blankProfileYaml(): String =
             """
@@ -462,7 +491,6 @@ class ProfileStore(
               - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
               - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
               - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
-              - GEOIP,CN,DIRECT
               - MATCH,PROXY
             """.trimIndent() + "\n"
     }

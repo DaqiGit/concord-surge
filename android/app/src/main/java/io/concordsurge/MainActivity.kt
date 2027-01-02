@@ -1,6 +1,7 @@
 package io.concordsurge
 
 import android.Manifest
+import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -115,10 +116,9 @@ import io.concordsurge.ui.settings.PerAppProxyScreen
 import io.concordsurge.ui.stats.PolicyStatsScreen
 import io.concordsurge.ui.tailscale.TailscaleScreen
 import io.concordsurge.ui.theme.ConcordSurgeTheme
+import io.concordsurge.ui.theme.LocalReducedMotion
 import io.concordsurge.ui.theme.SurgeMotion
 import io.concordsurge.ui.theme.isDark
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 
 class MainActivity : ComponentActivity() {
 
@@ -128,12 +128,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         handleNavigationIntent(intent)
         setContent {
-            val themeMode by remember { viewModel.uiState.map { it.themeMode }.distinctUntilChanged() }
-                .collectAsStateWithLifecycle(viewModel.uiState.value.themeMode)
-            val themePalette by remember { viewModel.uiState.map { it.themePalette }.distinctUntilChanged() }
-                .collectAsStateWithLifecycle(viewModel.uiState.value.themePalette)
-            val dark = themeMode.isDark()
-            ConcordSurgeTheme(dark = dark, palette = themePalette) {
+            val theme by viewModel.themeState.collectAsStateWithLifecycle()
+            val dark = theme.mode.isDark()
+            ConcordSurgeTheme(dark = dark, palette = theme.palette) {
                 val canvas = MaterialTheme.colorScheme.background.toArgb()
                 SideEffect {
                     val bars = if (dark) {
@@ -176,6 +173,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            viewModel.clearExchangeBodies()
+        }
         viewModel.onTrimMemory(level)
     }
     companion object {
@@ -358,10 +358,14 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                 // Forms need the room above the keyboard; the tabs keep their bar below it.
                 .then(if (state.overlay != OverlayScreen.None) Modifier.imePadding() else Modifier),
         ) {
+            val reducedMotion = LocalReducedMotion.current
             AnimatedContent(
                 targetState = state.overlay,
                 transitionSpec = {
-                    SurgeMotion.pushPopTransition(push = overlayDepth(targetState) >= overlayDepth(initialState))
+                    SurgeMotion.pushPopTransition(
+                        push = overlayDepth(targetState) >= overlayDepth(initialState),
+                        reducedMotion = reducedMotion,
+                    )
                 },
                 contentKey = { it::class },
                 label = "overlayTransition",
@@ -539,6 +543,7 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                 }
 
                 OverlayScreen.ProxyConfig -> {
+                    val rttHistory by viewModel.rttHistory.collectAsStateWithLifecycle()
                     ProxyConfigScreen(
                         state = state,
                         policyStats = viewModel.policyStats,
@@ -562,6 +567,7 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                         onOpenProviders = viewModel::openProviders,
                         onOpenEditor = viewModel::openYamlEditor,
                         onToast = viewModel::showToast,
+                        rttHistory = rttHistory,
                     )
                 }
 
@@ -601,6 +607,7 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                         onBack = viewModel::navigateBack,
                         onLoadBody = viewModel::loadExchangeBody,
                         onCopied = viewModel::showToast,
+                        onClearBodies = viewModel::clearExchangeBodies,
                         // --- Package C ---
                         onCreateRewriteFromExchange = { seed -> viewModel.openRewriteManager(seed) },
                     )
@@ -926,35 +933,39 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                                         onResetHomeCardLayout = viewModel::resetHomeCardLayout,
                                     )
 
-                                    AppTab.PROXIES -> ProxiesScreen(
-                                        state = state,
-                                        policyStats = viewModel.policyStats,
-                                        addSheetOpen = addNodeOpen,
-                                        onAddSheetChange = { addNodeOpen = it },
-                                        onOpenPolicyStats = viewModel::openPolicyStats,
-                                        onOpenProviders = viewModel::openProviders,
-                                        onSelectProxy = viewModel::selectProxy,
-                                        onTestSingleProxy = viewModel::testSingleProxy,
-                                        onRunBatchDelayTest = viewModel::runBatchDelayTest,
-                                        onCancelDelayTest = viewModel::cancelDelayTest,
-                                        onToggleSortByDelay = viewModel::toggleSortByDelay,
-                                        onOpenNodeEditor = viewModel::openNodeEditor,
-                                        onOpenGroupEditor = viewModel::openGroupEditor,
-                                        onDuplicateNode = viewModel::duplicateNode,
-                                        onDeleteNode = viewModel::deleteNode,
-                                        onLoadNodeReferences = viewModel::loadNodeReferences,
-                                        onOpenEditor = viewModel::openYamlEditor,
-                                        onCopyNodeConfigLine = viewModel::copyNodeConfigLine,
-                                        onEncodeNodeLink = viewModel::encodeNodeShareLink,
-                                        onRefreshPolicyStats = viewModel::refreshPolicyStatsNow,
-                                        onLookupDns = viewModel::lookupDnsForDiagnostics,
-                                        onProbeOutboundIp = viewModel::probeOutboundIpForDiagnostics,
-                                        onProbeHttp = viewModel::probeHttpForDiagnostics,
-                                        // --- Package B ---
-                                        onProbeServices = viewModel::probeServicesForDiagnostics,
-                                        onOpenLinkImport = viewModel::openLinkImportDialog,
-                                        onToast = viewModel::showToast,
-                                    )
+                                    AppTab.PROXIES -> {
+                                        val rttHistory by viewModel.rttHistory.collectAsStateWithLifecycle()
+                                        ProxiesScreen(
+                                            state = state,
+                                            policyStats = viewModel.policyStats,
+                                            addSheetOpen = addNodeOpen,
+                                            onAddSheetChange = { addNodeOpen = it },
+                                            onOpenPolicyStats = viewModel::openPolicyStats,
+                                            onOpenProviders = viewModel::openProviders,
+                                            onSelectProxy = viewModel::selectProxy,
+                                            onTestSingleProxy = viewModel::testSingleProxy,
+                                            onRunBatchDelayTest = viewModel::runBatchDelayTest,
+                                            onCancelDelayTest = viewModel::cancelDelayTest,
+                                            onToggleSortByDelay = viewModel::toggleSortByDelay,
+                                            onOpenNodeEditor = viewModel::openNodeEditor,
+                                            onOpenGroupEditor = viewModel::openGroupEditor,
+                                            onDuplicateNode = viewModel::duplicateNode,
+                                            onDeleteNode = viewModel::deleteNode,
+                                            onLoadNodeReferences = viewModel::loadNodeReferences,
+                                            onOpenEditor = viewModel::openYamlEditor,
+                                            onCopyNodeConfigLine = viewModel::copyNodeConfigLine,
+                                            onEncodeNodeLink = viewModel::encodeNodeShareLink,
+                                            onRefreshPolicyStats = viewModel::refreshPolicyStatsNow,
+                                            onLookupDns = viewModel::lookupDnsForDiagnostics,
+                                            onProbeOutboundIp = viewModel::probeOutboundIpForDiagnostics,
+                                            onProbeHttp = viewModel::probeHttpForDiagnostics,
+                                            // --- Package B ---
+                                            onProbeServices = viewModel::probeServicesForDiagnostics,
+                                            onOpenLinkImport = viewModel::openLinkImportDialog,
+                                            onToast = viewModel::showToast,
+                                            rttHistory = rttHistory,
+                                        )
+                                    }
 
                                     AppTab.CONFIGURE -> {
                                         val scriptCount = remember(state.overlay) {
@@ -1013,7 +1024,7 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                         }
                     }
                     SurgeDock(
-                        tabs = DockTabs.map { it.second },
+                        tabs = DockTabItems,
                         selectedIndex = DockTabs.indexOfFirst { it.first == state.selectedTab },
                         onSelect = { viewModel.selectTab(DockTabs[it].first) },
                         modifier = Modifier.align(Alignment.BottomCenter),
@@ -1113,3 +1124,5 @@ internal val DockTabs: List<Pair<AppTab, SurgeTab>> = listOf(
     AppTab.CONFIGURE to SurgeTab(AppTab.CONFIGURE.label, Icons.Outlined.Tune, Icons.Rounded.Tune),
     AppTab.MORE to SurgeTab(AppTab.MORE.label, Icons.Outlined.MoreHoriz, Icons.Rounded.MoreHoriz),
 )
+
+private val DockTabItems: List<SurgeTab> = DockTabs.map { it.second }

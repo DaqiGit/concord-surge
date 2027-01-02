@@ -63,6 +63,8 @@ private class PendingCall(
 private class StreamRegistration(
     val onEvents: (List<JsonElement>, Int) -> Unit,
     val onResync: () -> Unit,
+    /** Pre-encoded UTF-8 `$/credit` frame (`n = 1`) reused for every `$/event` batch with zero allocations. */
+    val creditFrameBytes: ByteArray,
 ) {
     val active = AtomicBoolean(true)
     val draining = AtomicBoolean(false)
@@ -306,7 +308,11 @@ class JsonRpcClient(
             onResult = { result ->
                 val reply = result as? JsonObject
                 val sub = reply?.get("sub") ?: return@PendingCall
-                val reg = StreamRegistration(onEvents = onEvents, onResync = onResync)
+                val reg = StreamRegistration(
+                    onEvents = onEvents,
+                    onResync = onResync,
+                    creditFrameBytes = buildCreditFrameBytes(sub, 1),
+                )
                 regRef.set(reg)
                 streams[subKeyOf(sub)] = reg
                 onSnapshot(reply["snapshot"])
@@ -494,14 +500,19 @@ class JsonRpcClient(
         notify(method = "$/cancel", params = buildJsonObject { put("sub", sub) })
     }
 
-    fun sendCredit(sub: JsonElement, count: Int = 1): Boolean =
-        notify(
-            method = "$/credit",
-            params = buildJsonObject {
-                put("sub", sub)
-                put("n", count)
-            },
-        )
+    fun sendCredit(sub: JsonElement, count: Int = 1): Boolean {
+        if (count == 1) {
+            val cached = streams[subKeyOf(sub)]?.creditFrameBytes
+            if (cached != null) return sendRawFrame(cached)
+        }
+        return sendRawFrame(buildCreditFrameBytes(sub, count))
+    }
+
+    private fun sendRawFrame(bytes: ByteArray): Boolean {
+        val sid = sessionId.get()
+        if (!isOpen()) return false
+        return transport.send(sid, bytes) != 0
+    }
 
     fun close() {
         if (!closed.compareAndSet(false, true)) return
@@ -598,9 +609,9 @@ class JsonRpcClient(
                     logger("Stream consumer error ($subKey): ${t.message}")
                 } finally {
                     reg.deliveredBatches.incrementAndGet()
-                    // Replenish 1 batch credit while active and before $/cancel is sent (including during drain).
+                    // Replenish 1 batch credit using pre-encoded frame while active and before $/cancel (including during drain).
                     if (!reg.cancelSent.get() && reg.active.get()) {
-                        sendCredit(sub, 1)
+                        sendRawFrame(reg.creditFrameBytes)
                     }
                 }
             }
@@ -623,6 +634,18 @@ class JsonRpcClient(
     companion object {
         internal const val DEFAULT_FLUSH_TOTAL_TIMEOUT_MS = 2_000L
         private const val FLUSH_TAIL_OBSERVE_MS = 30L
+
+        internal fun buildCreditFrameBytes(sub: JsonElement, count: Int = 1): ByteArray =
+            buildJsonObject {
+                put("method", "$/credit")
+                put(
+                    "params",
+                    buildJsonObject {
+                        put("sub", sub)
+                        put("n", count)
+                    },
+                )
+            }.toString().toByteArray(Charsets.UTF_8)
     }
 
     private fun failAllPending(reason: String) {

@@ -22,6 +22,7 @@ import kotlinx.serialization.json.jsonPrimitive
 object ProxyRpcParser {
 
     private val BUILTIN_NODES = setOf("DIRECT", "REJECT", "REJECT-DROP", "PASS", "PASS-RULE", "COMPATIBLE")
+    private val BUILTIN_TYPES = setOf("direct", "reject", "rejectdrop", "pass", "compatible")
 
     sealed interface DelayRunParsedEvent {
         data class Result(val name: String, val url: String, val value: Int) : DelayRunParsedEvent
@@ -177,7 +178,7 @@ object ProxyRpcParser {
         for ((name, info) in runtimeNodesByName) {
             if (name in BUILTIN_NODES || name in groupNameSet || !seenNodes.add(name)) continue
             val (type, provider) = info
-            if (type.lowercase() in setOf("direct", "reject", "rejectdrop", "pass", "compatible")) continue
+            if (type.lowercase() in BUILTIN_TYPES) continue
             val runtimeState = stateByName[name]
             val yamlFallback = yamlByName[name]
             mergedNodes.add(

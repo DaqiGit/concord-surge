@@ -30,7 +30,6 @@ import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.SearchOff
-// --- Package B ---
 import androidx.compose.material.icons.outlined.TravelExplore
 import androidx.compose.material.icons.outlined.VerticalAlignTop
 import androidx.compose.material.icons.rounded.Add
@@ -39,6 +38,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -87,9 +87,11 @@ import io.concordsurge.ui.SurgeSecondaryPage
 import io.concordsurge.ui.SurgeTextField
 import io.concordsurge.ui.YamlErrorBanner
 import io.concordsurge.ui.surgeGroupedRow
+import io.concordsurge.ui.theme.LocalReducedMotion
+import io.concordsurge.ui.theme.SurgeAlpha
 import io.concordsurge.ui.theme.SurgeMotion
 import io.concordsurge.ui.theme.SurgeSans
-import androidx.compose.material3.TextButton
+import io.concordsurge.ui.theme.telemetryColors
 
 private enum class RulesPage { EDIT, ACTIVE, TEMPORARY }
 
@@ -210,11 +212,9 @@ fun RulesScreen(
     saving: Boolean,
     onBack: () -> Unit,
     onSaveRules: (rules: List<String>, baseDigest: String) -> Unit,
-    // --- Package C: Temporary Rules (`rule.temporary` / `rule.setTemporary`) ---
     onAddTemporaryRule: (String) -> Unit = {},
     onSetTemporaryRules: (List<String>) -> Unit = {},
     onOpenEditor: () -> Unit,
-    // --- Package B ---
     onOpenRouteTester: () -> Unit = {},
 ) {
     var page by rememberSaveable { mutableStateOf(RulesPage.EDIT) }
@@ -222,6 +222,7 @@ fun RulesScreen(
     var targetFilter by rememberSaveable { mutableStateOf(RuleTargetFilter.ALL) }
     var addTempDialogOpen by remember { mutableStateOf(false) }
     var confirmClearTemp by remember { mutableStateOf(false) }
+    val reducedMotion = LocalReducedMotion.current
     val parseError = overview.yamlParseError
     val editable = parseError == null && !saving
 
@@ -246,7 +247,7 @@ fun RulesScreen(
     AnimatedContent(
         targetState = editorMode,
         transitionSpec = {
-            SurgeMotion.pushPopTransition(push = targetState != RuleEditorMode.None)
+            SurgeMotion.pushPopTransition(push = targetState != RuleEditorMode.None, reducedMotion = reducedMotion)
         },
         contentKey = { it::class },
         label = "rulesEditorTransition",
@@ -258,10 +259,10 @@ fun RulesScreen(
                     subtitle = "共 ${draftRules.size} 条配置规则 · ${overview.activeRules.size} 条已生效",
                     onBack = { if (dirty) confirmLeave = true else onBack() },
                     actions = {
-                        // --- Package B ---
                         SurgeCircleButton(
                             icon = Icons.Outlined.TravelExplore,
                             contentDescription = "路由测试",
+                            tint = MaterialTheme.telemetryColors.flow,
                             onClick = onOpenRouteTester,
                         )
                         Spacer(Modifier.width(4.dp))
@@ -276,12 +277,12 @@ fun RulesScreen(
                     bottomBar = {
                         if (dirty) {
                             SurgeBottomBar(Modifier.navigationBarsPadding()) {
-                                Box(Modifier.size(8.dp).background(MaterialTheme.colorScheme.tertiary, CircleShape))
+                                Box(Modifier.size(8.dp).background(MaterialTheme.telemetryColors.caution, CircleShape))
                                 Spacer(Modifier.width(8.dp))
                                 Text(
                                     text = "有未保存的规则修改",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.tertiary,
+                                    color = MaterialTheme.telemetryColors.caution,
                                     modifier = Modifier.weight(1f),
                                 )
                                 SurgePillButton(
@@ -330,154 +331,195 @@ fun RulesScreen(
 
                         val needle = query.trim()
                         val isFiltered = needle.isNotEmpty() || targetFilter != RuleTargetFilter.ALL
-                        if (page == RulesPage.EDIT) {
-                            val lines by remember(needle, targetFilter, parsedRuleCache) {
-                                derivedStateOf {
-                                    filterDraftRules(
-                                        draftRules = draftRules,
-                                        needle = needle,
-                                        targetFilter = targetFilter,
-                                        parsedCache = parsedRuleCache,
-                                    )
-                                }
-                            }
-                            if (lines.isEmpty()) {
-                                when {
-                                    parseError != null -> EmptyState("规则没有读出来", "可以在「已生效」查看正在使用的规则")
-                                    draftRules.isEmpty() -> EmptyState("暂无规则", "点右上角 + 添加规则", icon = Icons.AutoMirrored.Outlined.Rule)
-                                    else -> NoMatch {
-                                        query = ""
-                                        targetFilter = RuleTargetFilter.ALL
-                                    }
-                                }
-                            } else {
-                                RuleList {
-                                    itemsIndexed(lines, key = { _, it -> "${it.index}:${it.value}" }) { position, (index, line) ->
-                                        val rule = remember(line, parsedRuleCache) {
-                                            parsedRuleCache.getOrPut(line) { RuleLine.parse(line) }
-                                        }
-                                        RuleRow(
-                                            position = position,
-                                            count = lines.size,
-                                            index = index,
-                                            type = rule.type,
-                                            payload = rule.payload,
-                                            target = rule.target,
-                                            params = rule.params,
-                                            onClick = if (editable) ({ editorMode = RuleEditorMode.Edit(index, line) }) else null,
-                                        ) {
-                                            RuleMenu(
-                                                enabled = editable,
-                                                canMoveUp = !isFiltered && index > 0,
-                                                canMoveDown = !isFiltered && index < draftRules.lastIndex,
-                                                onMoveUp = { move(index, index - 1) },
-                                                onMoveDown = { move(index, index + 1) },
-                                                onMoveToTop = { move(index, 0) },
-                                                onEdit = { editorMode = RuleEditorMode.Edit(index, line) },
-                                                onDelete = { draftRules.removeAt(index) },
+                        AnimatedContent(
+                            targetState = page,
+                            transitionSpec = {
+                                if (reducedMotion) SurgeMotion.reducedFade() else SurgeMotion.sectionCrossfade()
+                            },
+                            label = "rulesTabContent",
+                            modifier = Modifier.weight(1f),
+                        ) { activeTab ->
+                            when (activeTab) {
+                                RulesPage.EDIT -> {
+                                    val lines by remember(needle, targetFilter, parsedRuleCache) {
+                                        derivedStateOf {
+                                            filterDraftRules(
+                                                draftRules = draftRules,
+                                                needle = needle,
+                                                targetFilter = targetFilter,
+                                                parsedCache = parsedRuleCache,
                                             )
                                         }
                                     }
-                                }
-                            }
-                        } else if (page == RulesPage.ACTIVE) {
-                            val active = remember(overview.activeRules, needle, targetFilter) {
-                                overview.activeRules.filter { rule ->
-                                    matchesTargetFilter(rule.target, targetFilter) &&
-                                        (
-                                            needle.isEmpty() ||
-                                                listOf(rule.type, rule.payload, rule.target).any { it.contains(needle, ignoreCase = true) }
-                                            )
-                                }
-                            }
-                            when {
-                                active.isNotEmpty() -> RuleList {
-                                    itemsIndexed(active, key = { _, it -> "${it.index}:${it.type}:${it.payload}" }) { position, rule ->
-                                        RuleRow(position, active.size, rule.index, rule.type, rule.payload, rule.target, emptyList(), onClick = null)
-                                    }
-                                }
-
-                                !isFiltered -> EmptyState("暂无生效规则", icon = Icons.AutoMirrored.Outlined.Rule)
-                                else -> NoMatch {
-                                    query = ""
-                                    targetFilter = RuleTargetFilter.ALL
-                                }
-                            }
-                        } else {
-                            // --- Package C: Temporary Rules management ---
-                            val filteredTemp = remember(overview.temporaryRules, needle, targetFilter) {
-                                overview.temporaryRules.mapIndexedNotNull { idx, raw ->
-                                    val parsed = RuleLine.parse(raw)
-                                    val matchesFilter = matchesTargetFilter(parsed.target, targetFilter) &&
-                                        (needle.isEmpty() || raw.contains(needle, ignoreCase = true))
-                                    if (matchesFilter) IndexedValue(idx, raw) else null
-                                }
-                            }
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Text(
-                                    text = "临时规则高于配置文件，内核重启后自动失效",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                SurgeQuietAction(text = "添加", onClick = { addTempDialogOpen = true })
-                                if (overview.temporaryRules.isNotEmpty()) {
-                                    SurgeQuietAction(text = "清空", onClick = { confirmClearTemp = true })
-                                }
-                            }
-                            when {
-                                filteredTemp.isNotEmpty() -> RuleList {
-                                    itemsIndexed(filteredTemp, key = { _, it -> "tmp:${it.index}:${it.value}" }) { position, (origIdx, rawLine) ->
-                                        val parsed = remember(rawLine) { RuleLine.parse(rawLine) }
-                                        RuleRow(
-                                            position = position,
-                                            count = filteredTemp.size,
-                                            index = origIdx,
-                                            type = parsed.type,
-                                            payload = parsed.payload,
-                                            target = parsed.target,
-                                            params = parsed.params,
-                                            onClick = null,
-                                        ) {
-                                            IconButton(
-                                                onClick = {
-                                                    val remaining = overview.temporaryRules.filterIndexed { i, _ -> i != origIdx }
-                                                    onSetTemporaryRules(remaining)
-                                                },
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Outlined.Delete,
-                                                    contentDescription = "删除临时规则",
-                                                    tint = MaterialTheme.colorScheme.error,
-                                                    modifier = Modifier.size(19.dp),
-                                                )
+                                    if (lines.isEmpty()) {
+                                        when {
+                                            parseError != null -> EmptyState("规则没有读出来", "可以在「已生效」查看正在使用的规则")
+                                            draftRules.isEmpty() -> EmptyState("暂无规则", "点右上角 + 添加规则", icon = Icons.AutoMirrored.Outlined.Rule)
+                                            else -> NoMatch {
+                                                query = ""
+                                                targetFilter = RuleTargetFilter.ALL
+                                            }
+                                        }
+                                    } else {
+                                        RuleList {
+                                            itemsIndexed(
+                                                items = lines,
+                                                key = { _, it -> "${it.index}:${it.value}" },
+                                                contentType = { _, _ -> "editable_rule" },
+                                            ) { position, (index, line) ->
+                                                val rule = remember(line, parsedRuleCache) {
+                                                    parsedRuleCache.getOrPut(line) { RuleLine.parse(line) }
+                                                }
+                                                RuleRow(
+                                                    isFirst = position == 0,
+                                                    isLast = position == lines.lastIndex,
+                                                    index = index,
+                                                    type = rule.type,
+                                                    payload = rule.payload,
+                                                    target = rule.target,
+                                                    params = rule.params,
+                                                    onClick = if (editable) ({ editorMode = RuleEditorMode.Edit(index, line) }) else null,
+                                                ) {
+                                                    RuleMenu(
+                                                        enabled = editable,
+                                                        canMoveUp = !isFiltered && index > 0,
+                                                        canMoveDown = !isFiltered && index < draftRules.lastIndex,
+                                                        onMoveUp = { move(index, index - 1) },
+                                                        onMoveDown = { move(index, index + 1) },
+                                                        onMoveToTop = { move(index, 0) },
+                                                        onEdit = { editorMode = RuleEditorMode.Edit(index, line) },
+                                                        onDelete = { draftRules.removeAt(index) },
+                                                    )
+                                                }
                                             }
                                         }
                                     }
                                 }
 
-                                !isFiltered -> EmptyState(
-                                    title = "暂无临时规则",
-                                    summary = "可在请求详情页快捷添加，或点击上方「添加」立即生效而不修改配置文件。",
-                                    icon = Icons.AutoMirrored.Outlined.Rule,
-                                    action = {
-                                        SurgePillButton(
-                                            text = "添加临时规则",
-                                            filled = true,
-                                            onClick = { addTempDialogOpen = true },
-                                        )
-                                    },
-                                )
+                                RulesPage.ACTIVE -> {
+                                    val active = remember(overview.activeRules, needle, targetFilter) {
+                                        overview.activeRules.filter { rule ->
+                                            matchesTargetFilter(rule.target, targetFilter) &&
+                                                (
+                                                    needle.isEmpty() ||
+                                                        listOf(rule.type, rule.payload, rule.target).any { it.contains(needle, ignoreCase = true) }
+                                                    )
+                                        }
+                                    }
+                                    when {
+                                        active.isNotEmpty() -> RuleList {
+                                            itemsIndexed(
+                                                items = active,
+                                                key = { _, it -> "${it.index}:${it.type}:${it.payload}" },
+                                                contentType = { _, _ -> "active_rule" },
+                                            ) { position, rule ->
+                                                RuleRow(
+                                                    isFirst = position == 0,
+                                                    isLast = position == active.lastIndex,
+                                                    index = rule.index,
+                                                    type = rule.type,
+                                                    payload = rule.payload,
+                                                    target = rule.target,
+                                                    params = emptyList(),
+                                                    onClick = null,
+                                                )
+                                            }
+                                        }
 
-                                else -> NoMatch {
-                                    query = ""
-                                    targetFilter = RuleTargetFilter.ALL
+                                        !isFiltered -> EmptyState("暂无生效规则", icon = Icons.AutoMirrored.Outlined.Rule)
+                                        else -> NoMatch {
+                                            query = ""
+                                            targetFilter = RuleTargetFilter.ALL
+                                        }
+                                    }
+                                }
+
+                                RulesPage.TEMPORARY -> {
+                                    val filteredTemp = remember(overview.temporaryRules, needle, targetFilter) {
+                                        overview.temporaryRules.mapIndexedNotNull { idx, raw ->
+                                            val parsed = RuleLine.parse(raw)
+                                            val matchesFilter = matchesTargetFilter(parsed.target, targetFilter) &&
+                                                (needle.isEmpty() || raw.contains(needle, ignoreCase = true))
+                                            if (matchesFilter) IndexedValue(idx, raw) else null
+                                        }
+                                    }
+                                    Column(modifier = Modifier.fillMaxSize()) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Text(
+                                                text = "临时规则高于配置文件，内核重启后自动失效",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            SurgeQuietAction(text = "添加", onClick = { addTempDialogOpen = true })
+                                            if (overview.temporaryRules.isNotEmpty()) {
+                                                SurgeQuietAction(
+                                                    text = "清空",
+                                                    tint = MaterialTheme.telemetryColors.critical,
+                                                    onClick = { confirmClearTemp = true },
+                                                )
+                                            }
+                                        }
+                                        when {
+                                            filteredTemp.isNotEmpty() -> RuleList {
+                                                itemsIndexed(
+                                                    items = filteredTemp,
+                                                    key = { _, it -> "tmp:${it.index}:${it.value}" },
+                                                    contentType = { _, _ -> "temp_rule" },
+                                                ) { position, (origIdx, rawLine) ->
+                                                    val parsed = remember(rawLine) { RuleLine.parse(rawLine) }
+                                                    RuleRow(
+                                                        isFirst = position == 0,
+                                                        isLast = position == filteredTemp.lastIndex,
+                                                        index = origIdx,
+                                                        type = parsed.type,
+                                                        payload = parsed.payload,
+                                                        target = parsed.target,
+                                                        params = parsed.params,
+                                                        onClick = null,
+                                                    ) {
+                                                        IconButton(
+                                                            onClick = {
+                                                                val remaining = overview.temporaryRules.filterIndexed { i, _ -> i != origIdx }
+                                                                onSetTemporaryRules(remaining)
+                                                            },
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = Icons.Outlined.Delete,
+                                                                contentDescription = "删除临时规则",
+                                                                tint = MaterialTheme.telemetryColors.critical,
+                                                                modifier = Modifier.size(19.dp),
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            !isFiltered -> EmptyState(
+                                                title = "暂无临时规则",
+                                                summary = "可在请求详情页快捷添加，或点击上方「添加」立即生效而不修改配置文件。",
+                                                icon = Icons.AutoMirrored.Outlined.Rule,
+                                                action = {
+                                                    SurgePillButton(
+                                                        text = "添加临时规则",
+                                                        filled = true,
+                                                        onClick = { addTempDialogOpen = true },
+                                                    )
+                                                },
+                                            )
+
+                                            else -> NoMatch {
+                                                query = ""
+                                                targetFilter = RuleTargetFilter.ALL
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -566,7 +608,10 @@ fun RulesScreen(
             confirm = "全部清空",
             destructive = true,
             onDismiss = { confirmClearTemp = false },
-            onConfirm = { onSetTemporaryRules(emptyList()) },
+            onConfirm = {
+                confirmClearTemp = false
+                onSetTemporaryRules(emptyList())
+            },
         )
     }
 }
@@ -587,8 +632,8 @@ private fun RuleList(content: LazyListScope.() -> Unit) = LazyColumn(
 
 @Composable
 private fun RuleRow(
-    position: Int,
-    count: Int,
+    isFirst: Boolean,
+    isLast: Boolean,
     index: Int,
     type: String,
     payload: String,
@@ -597,7 +642,7 @@ private fun RuleRow(
     onClick: (() -> Unit)?,
     actions: @Composable () -> Unit = {},
 ) {
-    Column(Modifier.surgeGroupedRow(position, count)) {
+    Column(Modifier.surgeGroupedRow(isFirst = isFirst, isLast = isLast)) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -637,15 +682,18 @@ private fun RuleRow(
             actions()
             Spacer(Modifier.width(if (onClick != null) 4.dp else 12.dp))
         }
-        if (position < count - 1) SurgeIndentedDivider(start = 48.dp)
+        if (!isLast) SurgeIndentedDivider(start = 48.dp)
     }
 }
 
 @Composable
-private fun targetColor(target: String): Color = when {
-    target.equals("DIRECT", ignoreCase = true) -> MaterialTheme.colorScheme.onSurfaceVariant
-    target.startsWith("REJECT", ignoreCase = true) -> MaterialTheme.colorScheme.error
-    else -> MaterialTheme.colorScheme.onSurface
+private fun targetColor(target: String): Color {
+    val telemetry = MaterialTheme.telemetryColors
+    return when {
+        target.equals("DIRECT", ignoreCase = true) -> telemetry.direct
+        target.startsWith("REJECT", ignoreCase = true) -> telemetry.critical
+        else -> telemetry.flow
+    }
 }
 
 @Composable
@@ -703,6 +751,7 @@ private fun RuleEditorPage(
     onDismiss: () -> Unit,
     onConfirm: (ruleLine: String, atTop: Boolean) -> Unit,
 ) {
+    val reducedMotion = LocalReducedMotion.current
     val parsed = remember(initialRule) { initialRule?.let(RuleLine::parse) }
     var subPage by remember(initialRule) { mutableStateOf(RuleEditorSubPage.MAIN) }
     var type by remember(initialRule) { mutableStateOf(parsed?.type ?: "DOMAIN-SUFFIX") }
@@ -736,7 +785,7 @@ private fun RuleEditorPage(
     AnimatedContent(
         targetState = subPage,
         transitionSpec = {
-            SurgeMotion.pushPopTransition(push = targetState != RuleEditorSubPage.MAIN)
+            SurgeMotion.pushPopTransition(push = targetState != RuleEditorSubPage.MAIN, reducedMotion = reducedMotion)
         },
         label = "ruleEditorSubPage",
     ) { page ->
@@ -776,8 +825,7 @@ private fun RuleEditorPage(
                         contentPadding = innerPadding,
                         verticalArrangement = Arrangement.spacedBy(20.dp),
                     ) {
-                        // 1. 规则类型与匹配内容
-                        item(key = "rule_spec") {
+                        item(key = "rule_spec", contentType = "editor_group") {
                             val currentText = text
                             val footer = if (currentText != null) {
                                 "${compositeHelp(RuleLine.parse(currentText).type)}。保存时由核心自动校验。"
@@ -822,9 +870,8 @@ private fun RuleEditorPage(
                             }
                         }
 
-                        // 2. 目标策略
                         if (text == null) {
-                            item(key = "rule_target") {
+                            item(key = "rule_target", contentType = "editor_group") {
                                 SurgeInsetGroup(title = "目标策略") {
                                     SurgeFormNavRow(
                                         title = "策略",
@@ -841,11 +888,10 @@ private fun RuleEditorPage(
                             }
                         }
 
-                        // 3. 选项（no-resolve / 插入顶部）
                         val takesNoResolve = text == null && RuleLine.takesNoResolve(type)
                         val preservedParams = if (text == null) params - "no-resolve" else emptyList()
                         if (takesNoResolve || showPositionOption || preservedParams.isNotEmpty()) {
-                            item(key = "rule_options") {
+                            item(key = "rule_options", contentType = "editor_group") {
                                 SurgeInsetGroup(
                                     title = "选项",
                                     footer = preservedParams.takeIf { it.isNotEmpty() }?.let {
@@ -877,8 +923,7 @@ private fun RuleEditorPage(
                             }
                         }
 
-                        // 4. 实时规则预览
-                        item(key = "rule_preview") {
+                        item(key = "rule_preview", contentType = "editor_preview") {
                             SurgeInsetGroup(title = "规则预览") {
                                 Column(
                                     modifier = Modifier
@@ -894,7 +939,7 @@ private fun RuleEditorPage(
                                         color = if (valid) {
                                             MaterialTheme.colorScheme.onSurface
                                         } else {
-                                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
+                                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = SurgeAlpha.Secondary)
                                         },
                                     )
                                 }
@@ -928,7 +973,7 @@ private fun RuleTypePickerSubPage(
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
             RULE_TYPE_CATEGORIES.forEach { category ->
-                item(key = category.title) {
+                item(key = category.title, contentType = "type_category") {
                     SurgeInsetGroup(title = category.title) {
                         category.items.forEachIndexed { idx, item ->
                             SurgeFormCheckRow(
@@ -943,7 +988,7 @@ private fun RuleTypePickerSubPage(
                 }
             }
             if (customType != null) {
-                item(key = "custom_type") {
+                item(key = "custom_type", contentType = "type_category") {
                     SurgeInsetGroup(title = "当前配置类型") {
                         SurgeFormCheckRow(
                             title = customType,
@@ -989,7 +1034,7 @@ private fun RuleTargetPickerSubPage(
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
             if (targets.size > 8) {
-                item(key = "target_search") {
+                item(key = "target_search", contentType = "search") {
                     SurgeSearchBar(
                         query = search,
                         placeholder = "搜索策略组或节点",
@@ -999,7 +1044,7 @@ private fun RuleTargetPickerSubPage(
             }
 
             if (filteredBuiltins.isNotEmpty()) {
-                item(key = "builtin_targets") {
+                item(key = "builtin_targets", contentType = "target_group") {
                     SurgeInsetGroup(title = "内置策略") {
                         filteredBuiltins.forEachIndexed { idx, (name, desc) ->
                             SurgeFormCheckRow(
@@ -1016,7 +1061,7 @@ private fun RuleTargetPickerSubPage(
             }
 
             if (customTargets.isNotEmpty()) {
-                item(key = "custom_targets") {
+                item(key = "custom_targets", contentType = "target_group") {
                     SurgeInsetGroup(title = "策略组与节点 (${customTargets.size})") {
                         customTargets.forEachIndexed { idx, tgt ->
                             SurgeFormCheckRow(

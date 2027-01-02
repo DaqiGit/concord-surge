@@ -90,4 +90,37 @@ class YamlTailscaleInjectorTest {
     fun rejectsTailscaleAsOwnDialerProxy() {
         YamlTailscaleInjector.validate(TailscaleConfig(enable = true, dialerProxy = "TAILSCALE"))
     }
+
+    @Test
+    fun zeroParseFastPathInjectsMeshWithoutParsingWhenNoCustomDialerOrExistingMesh() {
+        val cfg = TailscaleConfig(
+            enable = true,
+            hostname = "pixel-test",
+            acceptRoutes = true,
+            dialerProxy = "DIRECT",
+        )
+        val before = SafeYaml.parseCount.get()
+        val out = YamlTailscaleInjector.applyOverlay(profile, cfg)
+        val parses = SafeYaml.parseCount.get() - before
+        assertEquals("Expected 0 SnakeYAML parses when mesh is absent and dialer is DIRECT", 0L, parses)
+
+        val root = LosslessYamlNodeEditor.parseRootMapStrict(out)
+        val ts = (root["mesh"] as Map<*, *>)["tailscale"] as Map<*, *>
+        assertEquals(true, ts["enable"])
+        assertEquals("pixel-test", ts["hostname"])
+        assertEquals(true, ts["accept-routes"])
+        assertFalse(ts.containsKey("dialer-proxy"))
+
+        // Re-applying onto YAML that already has `mesh:` must fall back cleanly and replace idempotently.
+        val out2 = YamlTailscaleInjector.applyOverlay(out, cfg.copy(hostname = "pixel-test-2"))
+        val ts2 = (LosslessYamlNodeEditor.parseRootMapStrict(out2)["mesh"] as Map<*, *>)["tailscale"] as Map<*, *>
+        assertEquals("pixel-test-2", ts2["hostname"])
+
+        // Quoted `"mesh":` header must be replaced without emitting duplicate keys.
+        val quotedMesh = "mode: rule\n\"mesh\":\n  other: 1\n"
+        val out3 = YamlTailscaleInjector.applyOverlay(quotedMesh, cfg)
+        val mesh3 = LosslessYamlNodeEditor.parseRootMapStrict(out3)["mesh"] as Map<*, *>
+        assertEquals(1, (mesh3["other"] as Number).toInt())
+        assertEquals("pixel-test", (mesh3["tailscale"] as Map<*, *>)["hostname"])
+    }
 }

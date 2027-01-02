@@ -366,7 +366,7 @@ internal class WatchSubscriptionCoordinator(
                     if (dropped > 0) {
                         observability.recordExportStreamGap(dropped.toLong(), reason = "stream_dropped")
                     }
-                    onCountsUpdated(observability.applyConnectionDeltas(events))
+                    observability.applyConnectionDeltasIfChanged(events)?.let(onCountsUpdated)
                 },
                 onResync = {
                     val shouldTriggerResubscribe = synchronized(streamStateLock) {

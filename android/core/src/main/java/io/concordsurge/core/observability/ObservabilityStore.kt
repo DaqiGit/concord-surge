@@ -12,15 +12,21 @@ import io.concordsurge.shared.model.RequestFilterMode
 import io.concordsurge.shared.model.RequestPage
 import io.concordsurge.shared.model.RequestRecord
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
 import kotlin.concurrent.write
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 
 /**
@@ -35,7 +41,8 @@ class ObservabilityStore(
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val monotonicMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
-    private val rwLock = ReentrantReadWriteLock(true)
+    // Non-fair lock avoids thread convoying; read locks only copy immutable references (~us).
+    private val rwLock = ReentrantReadWriteLock(false)
 
     // Active connections keyed by Concord's monotonic connection id.
     private val active = LinkedHashMap<Long, RequestRecord>()
@@ -60,10 +67,12 @@ class ObservabilityStore(
     )
 
     // Closed historical requests ordered oldest -> newest in an intrusive doubly-linked list,
-    // capped at maxRequests, paired with O(1) key -> latest REJECT-DROP node index.
+    // capped at maxRequests, paired with O(1) id -> node index and O(1) key -> latest REJECT-DROP index.
     private var closedHead: ClosedNode? = null
     private var closedTail: ClosedNode? = null
     private var closedCount: Int = 0
+    private var closedRejectDropCount: Int = 0
+    private val closedNodeById = HashMap<Long, ClosedNode>()
     private val latestRejectDropByKey = HashMap<RejectDropFoldKey, ClosedNode>()
 
     // Bounded raw closed-connection ring buffer for incremental export (unfolded).
@@ -73,17 +82,23 @@ class ObservabilityStore(
     private var exportSeq: Long = 0L
     private var evictedThroughSeq: Long = 0L
     private var exportEverEnabled: Boolean = false
+    private var exportChangeSignal: CompletableDeferred<Unit> = CompletableDeferred()
 
     @Volatile
     private var exportEnabledFlag: Boolean = false
+
+    private val exportTotalServedCount = AtomicLong(0L)
+    private val exportLastPollAtMs = AtomicLong(0L)
+    private val exportActiveWaitersCount = AtomicInteger(0)
 
     // Bounded alias index for closed REJECT-DROP entries merged into a newer representative id:
     // oldId -> currentRepresentativeId, plus reverse mapping for O(k) cleanup on eviction/clear.
     private val mergedIntoId = HashMap<Long, Long>()
     private val mergedAliasesByTarget = HashMap<Long, ArrayDeque<Long>>()
 
-    // DNS query entries ordered oldest -> newest, capped at maxDns.
+    // DNS query entries ordered oldest -> newest, capped at maxDns, plus O(1) index.
     private val dnsHistory = ArrayDeque<DnsRecord>()
+    private val dnsById = HashMap<Long, DnsRecord>()
 
     // Unbounded session counters + 60s rolling storm detector per policy / host / app.
     private val policyStats = PolicyStatsTracker(clockMs)
@@ -112,6 +127,22 @@ class ObservabilityStore(
         val bufferedCount: Int,
         val bufferCapacity: Int,
         val items: List<ExportConnectionRecord>,
+    )
+
+    data class ExportReadResult(
+        val page: ExportConnectionsPage,
+        val changeSignal: CompletableDeferred<Unit>,
+    )
+
+    data class ExportTelemetry(
+        val enabled: Boolean,
+        val instanceId: String,
+        val bufferedCount: Int,
+        val bufferCapacity: Int,
+        val latestSeq: Long,
+        val totalServed: Long,
+        val lastPollAtMs: Long,
+        val activeWaiters: Int,
     )
 
     data class Counts(
@@ -151,11 +182,17 @@ class ObservabilityStore(
 
     fun policyStatsSummary(): PolicyStatsSnapshot = policyStatsSnapshot(includeDetails = false)
 
+    internal fun policyStatsSlidingArrayStats(): Pair<Int, Int> = rwLock.read {
+        policyStats.allocatedSlidingArraysCount() to policyStats.totalSlidingCountersCount()
+    }
+
     internal fun compactIdlePolicyStats(nowSec: Long = clockMs() / 1000L) = rwLock.write {
         policyStats.compactIdle(nowSec)
     }
 
     internal fun rejectDropIndexSize(): Int = rwLock.read { latestRejectDropByKey.size }
+
+    // ---- Watch Subscription Handoff Overlap Dedup ----
 
     /** Activates or nests overlap deduplication while old and new watch streams coexist, preserving prior unexpired entries. */
     internal fun beginWatchHandoffOverlap() = rwLock.write {
@@ -206,10 +243,13 @@ class ObservabilityStore(
         changedLocked(statsChanged = true)
     }
 
+    // ---- Incremental Request Export (unfolded closed connections) ----
+
     fun isExportEnabled(): Boolean = exportEnabledFlag
 
     fun setExportEnabled(enabled: Boolean) {
         if (exportEnabledFlag == enabled) return
+        var signalToWake: CompletableDeferred<Unit>? = null
         rwLock.write {
             if (exportEnabledFlag == enabled) return@write
             exportEnabledFlag = enabled
@@ -221,24 +261,31 @@ class ObservabilityStore(
                     exportBuffer.clear()
                 }
                 exportStreamGaps.clear()
+                signalToWake = swapExportSignalLocked()
             }
         }
+        signalToWake?.complete(Unit)
     }
 
     fun recordExportStreamGap(droppedCount: Long, reason: String = "stream_dropped") {
         if (!exportEnabledFlag) return
+        var signalToWake: CompletableDeferred<Unit>? = null
         rwLock.write {
-            recordExportStreamGapLocked(droppedCount, reason)
+            if (recordExportStreamGapLocked(droppedCount, reason)) {
+                signalToWake = swapExportSignalLocked()
+            }
         }
+        signalToWake?.complete(Unit)
     }
 
-    private fun recordExportStreamGapLocked(droppedCount: Long, reason: String) {
-        if (!exportEnabledFlag) return
+    private fun recordExportStreamGapLocked(droppedCount: Long, reason: String): Boolean {
+        if (!exportEnabledFlag) return false
         val safeDropped = droppedCount.coerceAtLeast(1L)
         exportStreamGaps.addLast(ExportStreamGap(afterSeq = exportSeq, droppedCount = safeDropped, reason = reason))
         while (exportStreamGaps.size > MAX_EXPORT_STREAM_GAPS) {
             exportStreamGaps.removeFirst()
         }
+        return true
     }
 
     fun exportClosedConnections(
@@ -246,6 +293,82 @@ class ObservabilityStore(
         limit: Int = DEFAULT_EXPORT_LIMIT,
         expectedInstanceId: String? = null,
     ): ExportConnectionsPage = rwLock.read {
+        exportClosedConnectionsLocked(cursor, limit, expectedInstanceId)
+    }
+
+    fun exportClosedConnectionsWithSignal(
+        cursor: Long = 0L,
+        limit: Int = DEFAULT_EXPORT_LIMIT,
+        expectedInstanceId: String? = null,
+    ): ExportReadResult = rwLock.read {
+        ExportReadResult(
+            page = exportClosedConnectionsLocked(cursor, limit, expectedInstanceId),
+            changeSignal = exportChangeSignal,
+        )
+    }
+
+    suspend fun awaitExportChange(signal: CompletableDeferred<Unit>, waitMs: Long): Boolean {
+        if (waitMs <= 0L) return false
+        return withTimeoutOrNull(waitMs) {
+            signal.await()
+            true
+        } ?: false
+    }
+
+    fun exportTelemetry(): ExportTelemetry {
+        val buffered: Int
+        val latest: Long
+        rwLock.read {
+            buffered = exportBuffer.size
+            latest = exportSeq
+        }
+        return ExportTelemetry(
+            enabled = exportEnabledFlag,
+            instanceId = instanceId,
+            bufferedCount = buffered,
+            bufferCapacity = maxExportRecords.coerceAtLeast(1),
+            latestSeq = latest,
+            totalServed = exportTotalServedCount.get(),
+            lastPollAtMs = exportLastPollAtMs.get(),
+            activeWaiters = exportActiveWaitersCount.get(),
+        )
+    }
+
+    fun recordExportServed(itemCount: Int, nowMs: Long = clockMs()) {
+        exportLastPollAtMs.set(nowMs)
+        if (itemCount > 0) {
+            exportTotalServedCount.addAndGet(itemCount.toLong())
+        }
+    }
+
+    fun tryAcquireExportWaiter(maxWaiters: Int): Boolean {
+        if (maxWaiters <= 0) return false
+        while (true) {
+            val current = exportActiveWaitersCount.get()
+            if (current >= maxWaiters) return false
+            if (exportActiveWaitersCount.compareAndSet(current, current + 1)) return true
+        }
+    }
+
+    fun releaseExportWaiter() {
+        while (true) {
+            val current = exportActiveWaitersCount.get()
+            if (current <= 0) return
+            if (exportActiveWaitersCount.compareAndSet(current, current - 1)) return
+        }
+    }
+
+    private fun swapExportSignalLocked(): CompletableDeferred<Unit> {
+        val prev = exportChangeSignal
+        exportChangeSignal = CompletableDeferred()
+        return prev
+    }
+
+    private fun exportClosedConnectionsLocked(
+        cursor: Long,
+        limit: Int,
+        expectedInstanceId: String?,
+    ): ExportConnectionsPage {
         val safeCursor = cursor.coerceAtLeast(0L)
         val safeLimit = limit.coerceIn(1, MAX_EXPORT_LIMIT)
 
@@ -272,18 +395,8 @@ class ObservabilityStore(
             effectiveCursor = evictedThroughSeq
         }
 
-        // Binary search for first buffered entry with seq > effectiveCursor.
-        var lo = 0
-        var hi = exportBuffer.size
-        while (lo < hi) {
-            val mid = (lo + hi) ushr 1
-            if (exportBuffer[mid].seq <= effectiveCursor) {
-                lo = mid + 1
-            } else {
-                hi = mid
-            }
-        }
-        val startIdx = lo
+        // O(1) direct index lookup using contiguous seq invariant (with O(log N) fallback).
+        val startIdx = findExportStartIndexLocked(effectiveCursor)
         val endIdx = minOf(startIdx + safeLimit, exportBuffer.size)
         val pageItems = if (startIdx < endIdx) {
             ArrayList<ExportConnectionRecord>(endIdx - startIdx).apply {
@@ -311,7 +424,7 @@ class ObservabilityStore(
             }
         }
 
-        ExportConnectionsPage(
+        return ExportConnectionsPage(
             instanceId = instanceId,
             cursor = safeCursor,
             nextCursor = nextCursor,
@@ -322,9 +435,31 @@ class ObservabilityStore(
             oldestSeq = exportBuffer.firstOrNull()?.seq,
             latestSeq = exportSeq,
             bufferedCount = exportBuffer.size,
-            bufferCapacity = maxExportRecords,
+            bufferCapacity = maxExportRecords.coerceAtLeast(1),
             items = pageItems,
         )
+    }
+
+    private fun findExportStartIndexLocked(effectiveCursor: Long): Int {
+        val size = exportBuffer.size
+        if (size == 0) return 0
+        val firstSeq = exportBuffer.first().seq
+        if (effectiveCursor < firstSeq) return 0
+        val candidate = (effectiveCursor - firstSeq + 1L).coerceAtMost(size.toLong()).toInt()
+        val valid = (candidate == size || exportBuffer[candidate].seq > effectiveCursor) &&
+            (candidate == 0 || exportBuffer[candidate - 1].seq <= effectiveCursor)
+        if (valid) return candidate
+        var lo = 0
+        var hi = size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (exportBuffer[mid].seq <= effectiveCursor) {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return lo
     }
 
     fun setLimits(maxRequests: Int, maxDns: Int): Counts = rwLock.write {
@@ -335,8 +470,17 @@ class ObservabilityStore(
         changedLocked(requestsChanged = true, dnsChanged = true)
     }
 
-    fun applyConnectionSnapshot(snapshot: JsonElement?): Counts = rwLock.write {
-        applyConnectionSnapshotLocked(snapshot, closeMissing = true).first
+    fun applyConnectionSnapshot(snapshot: JsonElement?): Counts {
+        var signalToWake: CompletableDeferred<Unit>? = null
+        val counts = rwLock.write {
+            val res = applyConnectionSnapshotLocked(snapshot, closeMissing = true)
+            if (res.exportChanged) {
+                signalToWake = swapExportSignalLocked()
+            }
+            res.counts
+        }
+        signalToWake?.complete(Unit)
+        return counts
     }
 
     /**
@@ -344,8 +488,17 @@ class ObservabilityStore(
      * prematurely closing connections whose final `closed` event may still be buffered on the
      * outgoing subscription. Returns updated counts plus active IDs absent from the snapshot.
      */
-    internal fun applyConnectionSnapshotHandoff(snapshot: JsonElement?): Pair<Counts, Set<Long>> = rwLock.write {
-        applyConnectionSnapshotLocked(snapshot, closeMissing = false)
+    internal fun applyConnectionSnapshotHandoff(snapshot: JsonElement?): Pair<Counts, Set<Long>> {
+        var signalToWake: CompletableDeferred<Unit>? = null
+        val pair = rwLock.write {
+            val res = applyConnectionSnapshotLocked(snapshot, closeMissing = false)
+            if (res.exportChanged) {
+                signalToWake = swapExportSignalLocked()
+            }
+            res.counts to res.missingIds
+        }
+        signalToWake?.complete(Unit)
+        return pair
     }
 
     /**
@@ -356,9 +509,11 @@ class ObservabilityStore(
      */
     internal fun reconcileMissingAfterHandoff(candidateIds: Set<Long>): Counts {
         if (candidateIds.isEmpty()) return counts()
-        return rwLock.write {
+        var signalToWake: CompletableDeferred<Unit>? = null
+        val counts = rwLock.write {
             val now = clockMs()
             var closedAny = false
+            var exportChanged = false
             for (id in candidateIds) {
                 val record = active[id] ?: continue
                 if (isClosedDuringOverlapLocked(id, record.beganMs)) continue
@@ -367,10 +522,13 @@ class ObservabilityStore(
                 recordClosedDuringOverlapLocked(id, record.beganMs)
                 val closedRecord = record.copy(active = false, end = record.end ?: ConnectionEndInfo(endedAt = now))
                 policyStats.recordClosed(closedRecord, alreadyOpened = true)
-                recordExportStreamGapLocked(1L, reason = "handoff_incomplete")
-                appendExportLocked(closedRecord)
+                if (recordExportStreamGapLocked(1L, reason = "handoff_incomplete")) exportChanged = true
+                if (appendExportLocked(closedRecord)) exportChanged = true
                 appendClosedLocked(closedRecord)
                 closedAny = true
+            }
+            if (exportChanged) {
+                signalToWake = swapExportSignalLocked()
             }
             if (closedAny) {
                 evictClosedLocked()
@@ -379,22 +537,31 @@ class ObservabilityStore(
                 countsLocked()
             }
         }
+        signalToWake?.complete(Unit)
+        return counts
     }
+
+    private data class SnapshotApplyResult(
+        val counts: Counts,
+        val missingIds: Set<Long>,
+        val exportChanged: Boolean,
+    )
 
     private fun applyConnectionSnapshotLocked(
         snapshot: JsonElement?,
         closeMissing: Boolean,
-    ): Pair<Counts, Set<Long>> {
+    ): SnapshotApplyResult {
         val previous = LinkedHashMap(active)
         val snapshotIds = HashSet<Long>()
         if (closeMissing) {
             active.clear()
         }
         val now = clockMs()
+        var exportChanged = false
         val connections = (snapshot as? JsonObject)?.get("connections") as? JsonArray
         if (connections != null) {
-            for (item in connections) {
-                val obj = item as? JsonObject ?: continue
+            for (i in 0 until connections.size) {
+                val obj = connections[i] as? JsonObject ?: continue
                 val record = parseConnectionInfo(obj, isActive = true) ?: continue
                 if (isClosedDuringOverlapLocked(record.id, record.beganMs)) continue
                 snapshotIds.add(record.id)
@@ -430,7 +597,7 @@ class ObservabilityStore(
                         lastCounterSampleMs.remove(prev.id)
                         val closedPrev = prev.copy(active = false, end = prev.end ?: ConnectionEndInfo(endedAt = now))
                         policyStats.recordClosed(closedPrev, alreadyOpened = true)
-                        appendExportLocked(closedPrev)
+                        if (appendExportLocked(closedPrev)) exportChanged = true
                         appendClosedLocked(closedPrev)
                     }
                     active[record.id] = record
@@ -461,7 +628,7 @@ class ObservabilityStore(
                 recordClosedDuringOverlapLocked(id, record.beganMs)
                 val closedRecord = record.copy(active = false, end = record.end ?: ConnectionEndInfo(endedAt = now))
                 policyStats.recordClosed(closedRecord, alreadyOpened = true)
-                appendExportLocked(closedRecord)
+                if (appendExportLocked(closedRecord)) exportChanged = true
                 appendClosedLocked(closedRecord)
             } else if (id in active) {
                 missingIds.add(id)
@@ -470,7 +637,11 @@ class ObservabilityStore(
         if (closeMissing) {
             evictClosedLocked()
         }
-        return changedLocked(requestsChanged = true, statsChanged = true) to missingIds
+        return SnapshotApplyResult(
+            counts = changedLocked(requestsChanged = true, statsChanged = true),
+            missingIds = missingIds,
+            exportChanged = exportChanged,
+        )
     }
 
     /**
@@ -480,34 +651,51 @@ class ObservabilityStore(
      * 3. `ended` (attaches end reason / timestamp / message)
      * 4. `closed` (moves entry from active table into bounded history ring buffer)
      */
-    fun applyConnectionDelta(deltaObj: JsonObject): Counts = rwLock.write {
-        val now = clockMs()
-        val result = applyConnectionDeltaLocked(deltaObj, now)
-        if (result.anyClosed) {
-            evictClosedLocked()
+    fun applyConnectionDelta(deltaObj: JsonObject): Counts {
+        var signalToWake: CompletableDeferred<Unit>? = null
+        val counts = rwLock.write {
+            val now = clockMs()
+            val result = applyConnectionDeltaLocked(deltaObj, now)
+            if (result.anyClosed) {
+                evictClosedLocked()
+            }
+            if (result.exportChanged) {
+                signalToWake = swapExportSignalLocked()
+            }
+            if (result.mutated) {
+                changedLocked(requestsChanged = true, statsChanged = true)
+            } else {
+                countsLocked()
+            }
         }
-        if (result.mutated) {
-            changedLocked(requestsChanged = true, statsChanged = true)
-        } else {
-            countsLocked()
-        }
+        signalToWake?.complete(Unit)
+        return counts
     }
 
     /**
      * Applies a batch of `connection.watch` delta events under a single write lock, single clock
-     * sample, and single eviction pass. Only increments revisions if at least one active/closed
-     * record or traffic counter actually changed.
+     * sample, single eviction pass, and single export-waiter wake. Only increments revisions if
+     * at least one active/closed record or traffic counter actually changed.
      */
-    fun applyConnectionDeltas(events: List<JsonElement>): Counts {
-        if (events.isEmpty()) return counts()
-        return rwLock.write {
+    fun applyConnectionDeltas(events: List<JsonElement>): Counts =
+        applyConnectionDeltasIfChanged(events) ?: counts()
+
+    /**
+     * Same single-lock batch apply as [applyConnectionDeltas], returning updated [Counts] when at
+     * least one connection or counter changed and `null` for a pure no-op batch.
+     */
+    fun applyConnectionDeltasIfChanged(events: List<JsonElement>): Counts? {
+        if (events.isEmpty()) return null
+        var signalToWake: CompletableDeferred<Unit>? = null
+        val updated = rwLock.write {
             val now = clockMs()
             var mutated = false
             var anyClosed = false
+            var exportChanged = false
             var reusableEnded: HashMap<Long, ConnectionEndInfo>? = null
-            for (elem in events) {
-                val deltaObj = elem as? JsonObject ?: continue
-                if (deltaObj["ended"] is JsonArray) {
+            for (i in 0 until events.size) {
+                val deltaObj = events[i] as? JsonObject ?: continue
+                if (deltaObj["closed"] is JsonArray && deltaObj["ended"] is JsonArray) {
                     if (reusableEnded == null) {
                         reusableEnded = HashMap()
                     } else {
@@ -517,19 +705,29 @@ class ObservabilityStore(
                 val r = applyConnectionDeltaLocked(deltaObj, now, reusableEnded)
                 if (r.mutated) mutated = true
                 if (r.anyClosed) anyClosed = true
+                if (r.exportChanged) exportChanged = true
             }
             if (anyClosed) {
                 evictClosedLocked()
             }
+            if (exportChanged) {
+                signalToWake = swapExportSignalLocked()
+            }
             if (mutated) {
                 changedLocked(requestsChanged = true, statsChanged = true)
             } else {
-                countsLocked()
+                null
             }
         }
+        signalToWake?.complete(Unit)
+        return updated
     }
 
-    private data class DeltaApplyResult(val mutated: Boolean, val anyClosed: Boolean)
+    private data class DeltaApplyResult(
+        val mutated: Boolean,
+        val anyClosed: Boolean,
+        val exportChanged: Boolean,
+    )
 
     private fun applyConnectionDeltaLocked(
         deltaObj: JsonObject,
@@ -538,11 +736,12 @@ class ObservabilityStore(
     ): DeltaApplyResult {
         var mutated = false
         var anyClosed = false
+        var exportChanged = false
 
         val opened = deltaObj["opened"] as? JsonArray
         if (opened != null) {
-            for (elem in opened) {
-                val obj = elem as? JsonObject ?: continue
+            for (i in 0 until opened.size) {
+                val obj = opened[i] as? JsonObject ?: continue
                 val rec = parseConnectionInfo(obj, isActive = true) ?: continue
                 if (isClosedDuringOverlapLocked(rec.id, rec.beganMs)) continue
                 val prev = active[rec.id]
@@ -570,7 +769,7 @@ class ObservabilityStore(
                         lastCounterSampleMs.remove(prev.id)
                         val closedPrev = prev.copy(active = false, end = prev.end ?: ConnectionEndInfo(endedAt = now))
                         policyStats.recordClosed(closedPrev, alreadyOpened = true)
-                        appendExportLocked(closedPrev)
+                        if (appendExportLocked(closedPrev)) exportChanged = true
                         appendClosedLocked(closedPrev)
                         anyClosed = true
                     }
@@ -590,8 +789,8 @@ class ObservabilityStore(
 
         val counters = deltaObj["counters"] as? JsonArray
         if (counters != null) {
-            for (elem in counters) {
-                val obj = elem as? JsonObject ?: continue
+            for (i in 0 until counters.size) {
+                val obj = counters[i] as? JsonObject ?: continue
                 val id = obj.long("id") ?: continue
                 val up = obj.long("upload") ?: 0L
                 val down = obj.long("download") ?: 0L
@@ -613,32 +812,32 @@ class ObservabilityStore(
             }
         }
 
-        val ended = deltaObj["ended"] as? JsonArray
-        var endedSynCountById: HashMap<Long, Int>? = null
-        val endedById: HashMap<Long, ConnectionEndInfo>? = if (ended != null && ended.isNotEmpty()) {
-            (reusableEnded ?: HashMap(ended.size)).also { map ->
-                for (elem in ended) {
-                    val obj = elem as? JsonObject ?: continue
-                    val id = obj.long("id") ?: continue
-                    map[id] = ConnectionEndInfo(
-                        reason = obj.str("reason") ?: "finished",
-                        endedAt = obj.long("endedAt") ?: 0L,
-                        message = obj.str("message") ?: "",
-                    )
-                    val synCount = obj.int("synCount")
-                    if (synCount != null) {
-                        (endedSynCountById ?: HashMap<Long, Int>().also { endedSynCountById = it })[id] = synCount
+        val closed = deltaObj["closed"] as? JsonArray
+        if (closed != null && closed.isNotEmpty()) {
+            val ended = deltaObj["ended"] as? JsonArray
+            var endedSynCountById: HashMap<Long, Int>? = null
+            val endedById: HashMap<Long, ConnectionEndInfo>? = if (ended != null && ended.isNotEmpty()) {
+                (reusableEnded ?: HashMap(ended.size)).also { map ->
+                    for (i in 0 until ended.size) {
+                        val obj = ended[i] as? JsonObject ?: continue
+                        val id = obj.long("id") ?: continue
+                        map[id] = ConnectionEndInfo(
+                            reason = internLowCard(obj.str("reason") ?: "finished"),
+                            endedAt = obj.long("endedAt") ?: 0L,
+                            message = obj.str("message") ?: "",
+                        )
+                        val synCount = obj.int("synCount")
+                        if (synCount != null) {
+                            (endedSynCountById ?: HashMap<Long, Int>().also { endedSynCountById = it })[id] = synCount
+                        }
                     }
                 }
+            } else {
+                null
             }
-        } else {
-            null
-        }
 
-        val closed = deltaObj["closed"] as? JsonArray
-        if (closed != null) {
-            for (elem in closed) {
-                val id = elem.jsonPrimitive.longOrNull ?: continue
+            for (i in 0 until closed.size) {
+                val id = (closed[i] as? JsonPrimitive)?.longOrNull ?: continue
                 val rec = active.remove(id) ?: continue
                 lastCounterSampleMs.remove(id)
                 recordClosedDuringOverlapLocked(id, rec.beganMs)
@@ -649,23 +848,24 @@ class ObservabilityStore(
                 val finalSynCount = endedSynCountById?.get(id) ?: rec.synCount
                 val closedRecord = rec.copy(active = false, end = endInfo, synCount = finalSynCount)
                 policyStats.recordClosed(closedRecord, alreadyOpened = true)
-                appendExportLocked(closedRecord)
+                if (appendExportLocked(closedRecord)) exportChanged = true
                 appendClosedLocked(closedRecord)
                 mutated = true
                 anyClosed = true
             }
         }
 
-        return DeltaApplyResult(mutated = mutated, anyClosed = anyClosed)
+        return DeltaApplyResult(mutated = mutated, anyClosed = anyClosed, exportChanged = exportChanged)
     }
 
     fun appendDnsEntries(entries: List<JsonElement>): Counts = rwLock.write {
         var added = 0
-        for (elem in entries) {
-            val obj = elem as? JsonObject ?: continue
+        for (i in 0 until entries.size) {
+            val obj = entries[i] as? JsonObject ?: continue
             val rec = parseDnsEntry(obj) ?: continue
             if (rec.id > 0L && !acceptDnsDuringHandoffLocked(rec.id, rec.timeMs)) continue
             dnsHistory.addLast(rec)
+            dnsById[rec.id] = rec
             policyStats.recordDns(rec)
             added++
         }
@@ -679,11 +879,7 @@ class ObservabilityStore(
 
     fun getRequestById(id: Long): RequestRecord? = rwLock.read {
         val resolvedId = resolveMergedIdLocked(id)
-        var target: RequestRecord? = active[resolvedId]
-        if (target == null) {
-            target = findClosedByIdReversedLocked(resolvedId)
-        }
-        val found = target ?: return@read null
+        val found = active[resolvedId] ?: closedNodeById[resolvedId]?.record ?: return@read null
         if (!found.isRejectDrop) return@read found
 
         val key = rejectDropFoldKey(found)
@@ -701,7 +897,7 @@ class ObservabilityStore(
             node = node.next
         }
         if (peers.size <= 1) return@read found
-        peers.sortByDescending { it.id }
+        peers.sortWith(REQUEST_ID_DESC_COMPARATOR)
 
         var currentBucket: RequestRecord? = null
         var currentContainsTarget = false
@@ -726,20 +922,11 @@ class ObservabilityStore(
 
     fun getDnsByIds(ids: LongArray): List<DnsRecord> = rwLock.read {
         if (ids.isEmpty()) return emptyList()
-        val wanted = ids.toHashSet()
-        val found = HashMap<Long, DnsRecord>(wanted.size)
-        for (i in dnsHistory.indices.reversed()) {
-            val rec = dnsHistory[i]
-            if (rec.id in wanted) {
-                found[rec.id] = rec
-                if (found.size == wanted.size) break
-            }
+        val out = ArrayList<DnsRecord>(ids.size)
+        for (id in ids) {
+            dnsById[id]?.let(out::add)
         }
-        buildList {
-            for (id in ids) {
-                found[id]?.let(::add)
-            }
-        }
+        out
     }
 
     fun queryRequests(
@@ -762,53 +949,133 @@ class ObservabilityStore(
         offset: Int = 0,
     ): RequestPage {
         // Hold read lock only long enough to snapshot immutable record references; filtering,
-        // sorting, and pagination happen outside the lock so writers are never blocked.
+        // sorting, folding, and pagination happen outside the lock so writers are never blocked.
         val activeSnapshot: ArrayList<RequestRecord>
         val closedSnapshot: ArrayList<RequestRecord>?
+        val hasClosedRejectDrop: Boolean
         rwLock.read {
             activeSnapshot = ArrayList(active.values)
             closedSnapshot = if (filterMode == RequestFilterMode.ACTIVE) null else copyClosedRecordsLocked()
+            hasClosedRejectDrop = closedSnapshot != null && closedRejectDropCount > 0
+        }
+
+        var effectiveActiveCount = 0
+        var hasActiveRejectDrop = false
+        for (i in 0 until activeSnapshot.size) {
+            val rec = activeSnapshot[i]
+            if (rec.isEffectiveActive) effectiveActiveCount++
+            if (rec.isRejectDrop) hasActiveRejectDrop = true
         }
 
         val needle = query.trim().lowercase()
         val hasNeedle = needle.isNotEmpty()
-        val asciiNeedle = hasNeedle && isAscii(needle)
+        val asciiNeedle = if (hasNeedle && isAscii(needle)) AsciiNeedle(needle) else null
         val hasExclusions = excludedModes.isNotEmpty()
+        val safeOffset = offset.coerceAtLeast(0)
+        val safeLimit = limit.coerceIn(1, 500)
+        val maxCandidates = activeSnapshot.size + (closedSnapshot?.size ?: 0)
+        val need = (safeOffset.toLong() + safeLimit.toLong()).coerceAtMost(maxCandidates.toLong()).toInt()
+
+        val canMatchRejectDrop = (hasActiveRejectDrop || hasClosedRejectDrop) &&
+            RequestFilterMode.REJECT !in excludedModes &&
+            filterMode != RequestFilterMode.ACTIVE &&
+            filterMode != RequestFilterMode.DIRECT &&
+            filterMode != RequestFilterMode.PROXY &&
+            filterMode != RequestFilterMode.FAILED
+
+        // When no matching record can be REJECT-DROP, use the O(N log K) TopKById fast path.
+        if (!canMatchRejectDrop) {
+            if (filterMode == RequestFilterMode.ALL && !hasExclusions && !hasNeedle) {
+                if (safeOffset >= maxCandidates) {
+                    return RequestPage(items = emptyList(), activeCount = effectiveActiveCount, totalCount = maxCandidates)
+                }
+                if (need in 1..TOP_K_HEAP_THRESHOLD && need * 2 < maxCandidates) {
+                    val heap = TopKById(need)
+                    for (i in activeSnapshot.lastIndex downTo 0) heap.offer(activeSnapshot[i])
+                    if (closedSnapshot != null) {
+                        for (i in closedSnapshot.lastIndex downTo 0) heap.offer(closedSnapshot[i])
+                    }
+                    val sortedTop = heap.toDescendingList()
+                    val pageItems = if (safeOffset == 0) sortedTop else ArrayList(sortedTop.subList(safeOffset, sortedTop.size))
+                    return RequestPage(
+                        items = pageItems,
+                        activeCount = effectiveActiveCount,
+                        totalCount = maxCandidates,
+                    )
+                }
+            }
+
+            if (need in 1..TOP_K_HEAP_THRESHOLD && need * 2 < maxCandidates) {
+                val heap = TopKById(need)
+                var totalMatched = 0
+                for (i in activeSnapshot.lastIndex downTo 0) {
+                    val rec = activeSnapshot[i]
+                    if (matchesFilter(rec, filterMode, excludedModes) && (!hasNeedle || matchesRequest(rec, needle, asciiNeedle))) {
+                        totalMatched++
+                        heap.offer(rec)
+                    }
+                }
+                if (closedSnapshot != null) {
+                    for (i in closedSnapshot.lastIndex downTo 0) {
+                        val rec = closedSnapshot[i]
+                        if (matchesFilter(rec, filterMode, excludedModes) && (!hasNeedle || matchesRequest(rec, needle, asciiNeedle))) {
+                            totalMatched++
+                            heap.offer(rec)
+                        }
+                    }
+                }
+                if (safeOffset >= totalMatched) {
+                    return RequestPage(items = emptyList(), activeCount = effectiveActiveCount, totalCount = totalMatched)
+                }
+                val sortedTop = heap.toDescendingList()
+                val end = minOf(safeOffset + safeLimit, sortedTop.size)
+                val pageItems = if (safeOffset == 0 && end == sortedTop.size) {
+                    sortedTop
+                } else {
+                    ArrayList(sortedTop.subList(safeOffset, end))
+                }
+                return RequestPage(
+                    items = pageItems,
+                    activeCount = effectiveActiveCount,
+                    totalCount = totalMatched,
+                )
+            }
+        }
+
         val estimatedCapacity = if (filterMode == RequestFilterMode.ALL && !hasExclusions && !hasNeedle) {
-            activeSnapshot.size + (closedSnapshot?.size ?: 0)
+            maxCandidates
         } else {
-            minOf(activeSnapshot.size + (closedSnapshot?.size ?: 0), 256)
+            minOf(maxCandidates, 256)
         }
         val filtered = ArrayList<RequestRecord>(estimatedCapacity)
-        var effectiveActiveCount = 0
-        var hasRejectDrop = false
-        for (rec in activeSnapshot) {
-            if (rec.isEffectiveActive) effectiveActiveCount++
+        var matchedRejectDrop = false
+        for (i in 0 until activeSnapshot.size) {
+            val rec = activeSnapshot[i]
             if (matchesFilter(rec, filterMode, excludedModes) && (!hasNeedle || matchesRequest(rec, needle, asciiNeedle))) {
-                if (rec.isRejectDrop) hasRejectDrop = true
+                if (rec.isRejectDrop) matchedRejectDrop = true
                 filtered.add(rec)
             }
         }
         if (closedSnapshot != null) {
-            for (rec in closedSnapshot) {
+            for (i in 0 until closedSnapshot.size) {
+                val rec = closedSnapshot[i]
                 if (matchesFilter(rec, filterMode, excludedModes) && (!hasNeedle || matchesRequest(rec, needle, asciiNeedle))) {
-                    if (rec.isRejectDrop) hasRejectDrop = true
+                    if (rec.isRejectDrop) matchedRejectDrop = true
                     filtered.add(rec)
                 }
             }
         }
         // Newest first by id, which Concord counts up. Neither a snapshot nor the order in which
         // connections end says anything about when they began, and a row should not jump on ending.
-        filtered.sortByDescending { it.id }
-        val folded = if (hasRejectDrop) foldRejectDropDescending(filtered) else filtered
+        filtered.sortWith(REQUEST_ID_DESC_COMPARATOR)
+        val folded = if (matchedRejectDrop) foldRejectDropDescending(filtered) else filtered
 
-        val safeOffset = offset.coerceAtLeast(0).coerceAtMost(folded.size)
-        val safeLimit = limit.coerceIn(1, 500)
-        val end = (safeOffset + safeLimit).coerceAtMost(folded.size)
-        val pageItems = if (safeOffset == 0 && end == folded.size) {
+        val clampedOffset = safeOffset.coerceAtMost(folded.size)
+        val end = (clampedOffset + safeLimit).coerceAtMost(folded.size)
+        val pageItems = if (clampedOffset == 0 && end == folded.size) {
             folded
         } else {
-            ArrayList(folded.subList(safeOffset, end))
+            ArrayList(folded.subList(clampedOffset, end))
         }
         return RequestPage(
             items = pageItems,
@@ -837,27 +1104,40 @@ class ObservabilityStore(
         val dnsSnapshot = rwLock.read { ArrayList(dnsHistory) }
         val needle = query.trim().lowercase()
         val hasNeedle = needle.isNotEmpty()
-        val asciiNeedle = hasNeedle && isAscii(needle)
-        val reversed = ArrayList<DnsRecord>(
-            if (filterMode == DnsFilterMode.ALL && !hasNeedle) dnsSnapshot.size else minOf(dnsSnapshot.size, 256),
-        )
+        val safeOffset = offset.coerceAtLeast(0)
+        val safeLimit = limit.coerceIn(1, 500)
+
+        // O(limit) fast path when returning unfiltered newest-first DNS records.
+        if (filterMode == DnsFilterMode.ALL && !hasNeedle) {
+            val total = dnsSnapshot.size
+            if (safeOffset >= total) {
+                return DnsPage(items = emptyList(), totalCount = total)
+            }
+            val startIdx = dnsSnapshot.lastIndex - safeOffset
+            val count = minOf(safeLimit, startIdx + 1)
+            val pageItems = ArrayList<DnsRecord>(count)
+            var idx = startIdx
+            repeat(count) {
+                pageItems.add(dnsSnapshot[idx--])
+            }
+            return DnsPage(items = pageItems, totalCount = total)
+        }
+
+        val asciiNeedle = if (hasNeedle && isAscii(needle)) AsciiNeedle(needle) else null
+        val pageItems = ArrayList<DnsRecord>(minOf(safeLimit, dnsSnapshot.size))
+        var totalMatched = 0
         for (i in dnsSnapshot.lastIndex downTo 0) {
             val rec = dnsSnapshot[i]
             if (matchesDnsFilterMode(rec, filterMode) && (!hasNeedle || matchesDns(rec, needle, asciiNeedle))) {
-                reversed.add(rec)
+                if (totalMatched >= safeOffset && pageItems.size < safeLimit) {
+                    pageItems.add(rec)
+                }
+                totalMatched++
             }
-        }
-        val safeOffset = offset.coerceAtLeast(0).coerceAtMost(reversed.size)
-        val safeLimit = limit.coerceIn(1, 500)
-        val end = (safeOffset + safeLimit).coerceAtMost(reversed.size)
-        val pageItems = if (safeOffset == 0 && end == reversed.size) {
-            reversed
-        } else {
-            ArrayList(reversed.subList(safeOffset, end))
         }
         return DnsPage(
             items = pageItems,
-            totalCount = reversed.size,
+            totalCount = totalMatched,
         )
     }
 
@@ -865,10 +1145,13 @@ class ObservabilityStore(
         closedHead = null
         closedTail = null
         closedCount = 0
+        closedRejectDropCount = 0
+        closedNodeById.clear()
         latestRejectDropByKey.clear()
         mergedIntoId.clear()
         mergedAliasesByTarget.clear()
         dnsHistory.clear()
+        dnsById.clear()
         changedLocked(requestsChanged = true, dnsChanged = true)
     }
 
@@ -988,13 +1271,13 @@ class ObservabilityStore(
         }
     }
 
-    private fun appendExportLocked(closedRecord: RequestRecord) {
+    private fun appendExportLocked(closedRecord: RequestRecord): Boolean {
         if (!exportEnabledFlag) {
             if (exportEverEnabled) {
                 exportSeq++
                 evictedThroughSeq = exportSeq
             }
-            return
+            return false
         }
         val cap = maxExportRecords.coerceAtLeast(1)
         val seq = ++exportSeq
@@ -1006,6 +1289,7 @@ class ObservabilityStore(
         while (exportStreamGaps.isNotEmpty() && exportStreamGaps.first().afterSeq < evictedThroughSeq) {
             exportStreamGaps.removeFirst()
         }
+        return true
     }
 
     private fun isSameConnection(a: RequestRecord, b: RequestRecord): Boolean =
@@ -1082,6 +1366,8 @@ class ObservabilityStore(
         }
         closedTail = node
         closedCount++
+        if (foldKey != null) closedRejectDropCount++
+        closedNodeById[record.id] = node
         return node
     }
 
@@ -1110,6 +1396,10 @@ class ObservabilityStore(
         head.prev = null
         head.next = null
         closedCount--
+        if (head.foldKey != null) closedRejectDropCount--
+        if (closedNodeById[head.record.id] === head) {
+            closedNodeById.remove(head.record.id)
+        }
         return head
     }
 
@@ -1123,15 +1413,6 @@ class ObservabilityStore(
         return list
     }
 
-    private fun findClosedByIdReversedLocked(id: Long): RequestRecord? {
-        var node = closedTail
-        while (node != null) {
-            if (node.record.id == id) return node.record
-            node = node.prev
-        }
-        return null
-    }
-
     private fun appendClosedLocked(closedRecord: RequestRecord) {
         if (!closedRecord.isRejectDrop) {
             appendClosedNodeLocked(closedRecord, foldKey = null)
@@ -1143,6 +1424,12 @@ class ObservabilityStore(
             val existing = existingNode.record
             val merged = mergeRejectDropRecords(existing, closedRecord)
             val loserId = if (merged.id == existing.id) closedRecord.id else existing.id
+            if (merged.id != existing.id) {
+                if (closedNodeById[existing.id] === existingNode) {
+                    closedNodeById.remove(existing.id)
+                }
+                closedNodeById[merged.id] = existingNode
+            }
             existingNode.record = merged
             moveClosedNodeToTailLocked(existingNode)
             recordMergedAliasLocked(fromId = loserId, toId = merged.id)
@@ -1155,7 +1442,8 @@ class ObservabilityStore(
     private fun foldRejectDropDescending(sortedDesc: List<RequestRecord>): ArrayList<RequestRecord> {
         val result = ArrayList<RequestRecord>(sortedDesc.size)
         var latestBucketByKey: HashMap<RejectDropFoldKey, Int>? = null
-        for (rec in sortedDesc) {
+        for (i in 0 until sortedDesc.size) {
+            val rec = sortedDesc[i]
             if (!rec.isRejectDrop) {
                 result.add(rec)
                 continue
@@ -1177,7 +1465,12 @@ class ObservabilityStore(
     }
 
     private fun evictDnsLocked() {
-        while (dnsHistory.size > maxDns) dnsHistory.removeFirst()
+        while (dnsHistory.size > maxDns) {
+            val removed = dnsHistory.removeFirst()
+            if (dnsById[removed.id] === removed) {
+                dnsById.remove(removed.id)
+            }
+        }
     }
 
     private fun evictClosedLocked() {
@@ -1258,63 +1551,183 @@ class ObservabilityStore(
             DnsFilterMode.APP -> rec.initiator.equals("app", ignoreCase = true)
         }
 
-    private fun matchesRequest(rec: RequestRecord, needleLower: String, asciiNeedle: Boolean): Boolean {
-        if (rec.displayHost.containsIgnoreCaseFast(needleLower, asciiNeedle)) return true
-        if (rec.host?.containsIgnoreCaseFast(needleLower, asciiNeedle) == true) return true
-        if (rec.sniffHost?.containsIgnoreCaseFast(needleLower, asciiNeedle) == true) return true
-        if (rec.destinationIp?.containsIgnoreCaseFast(needleLower, asciiNeedle) == true) return true
-        if (rec.process?.containsIgnoreCaseFast(needleLower, asciiNeedle) == true) return true
-        if (rec.rule.containsIgnoreCaseFast(needleLower, asciiNeedle)) return true
-        if (rec.rulePayload.containsIgnoreCaseFast(needleLower, asciiNeedle)) return true
-        if (rec.chains.any { it.containsIgnoreCaseFast(needleLower, asciiNeedle) }) return true
-        if (rec.failure?.kind?.containsIgnoreCaseFast(needleLower, asciiNeedle) == true) return true
-        if (rec.failure?.message?.containsIgnoreCaseFast(needleLower, asciiNeedle) == true) return true
-        if (rec.end?.reason?.containsIgnoreCaseFast(needleLower, asciiNeedle) == true) return true
-        if (rec.end?.message?.containsIgnoreCaseFast(needleLower, asciiNeedle) == true) return true
+    private fun matchesRequest(rec: RequestRecord, needleLower: String, asciiNeedle: AsciiNeedle?): Boolean {
+        val host = rec.host
+        val sniffHost = rec.sniffHost
+        val destIp = rec.destinationIp
+        if (host != null && matchesString(host, needleLower, asciiNeedle)) return true
+        if (sniffHost != null && sniffHost !== host && matchesString(sniffHost, needleLower, asciiNeedle)) return true
+        if (destIp != null && matchesString(destIp, needleLower, asciiNeedle)) return true
+        if (host.isNullOrBlank() && sniffHost.isNullOrBlank() && destIp.isNullOrBlank() &&
+            matchesString("unknown", needleLower, asciiNeedle)
+        ) {
+            return true
+        }
+        val process = rec.process
+        if (process != null && matchesString(process, needleLower, asciiNeedle)) return true
+        if (matchesString(rec.rule, needleLower, asciiNeedle)) return true
+        if (matchesString(rec.rulePayload, needleLower, asciiNeedle)) return true
+        val chains = rec.chains
+        for (i in 0 until chains.size) {
+            if (matchesString(chains[i], needleLower, asciiNeedle)) return true
+        }
+        val failure = rec.failure
+        if (failure != null) {
+            if (matchesString(failure.kind, needleLower, asciiNeedle)) return true
+            if (matchesString(failure.message, needleLower, asciiNeedle)) return true
+        }
+        val end = rec.end
+        if (end != null) {
+            if (matchesString(end.reason, needleLower, asciiNeedle)) return true
+            if (matchesString(end.message, needleLower, asciiNeedle)) return true
+        }
         return false
     }
 
-    private fun matchesDns(rec: DnsRecord, needleLower: String, asciiNeedle: Boolean): Boolean {
-        if (rec.domain.containsIgnoreCaseFast(needleLower, asciiNeedle)) return true
-        if (rec.qtype.containsIgnoreCaseFast(needleLower, asciiNeedle)) return true
-        if (rec.initiator.containsIgnoreCaseFast(needleLower, asciiNeedle)) return true
-        if (rec.upstream.containsIgnoreCaseFast(needleLower, asciiNeedle)) return true
-        if (rec.rcode.containsIgnoreCaseFast(needleLower, asciiNeedle)) return true
-        if (rec.error.containsIgnoreCaseFast(needleLower, asciiNeedle)) return true
-        if (rec.answers.any { it.containsIgnoreCaseFast(needleLower, asciiNeedle) }) return true
+    private fun matchesDns(rec: DnsRecord, needleLower: String, asciiNeedle: AsciiNeedle?): Boolean {
+        if (matchesString(rec.domain, needleLower, asciiNeedle)) return true
+        if (matchesString(rec.qtype, needleLower, asciiNeedle)) return true
+        if (matchesString(rec.initiator, needleLower, asciiNeedle)) return true
+        if (matchesString(rec.upstream, needleLower, asciiNeedle)) return true
+        if (matchesString(rec.rcode, needleLower, asciiNeedle)) return true
+        if (matchesString(rec.error, needleLower, asciiNeedle)) return true
+        val answers = rec.answers
+        for (i in 0 until answers.size) {
+            if (matchesString(answers[i], needleLower, asciiNeedle)) return true
+        }
         return false
     }
+
+    private fun matchesString(haystack: String, needleLower: String, asciiNeedle: AsciiNeedle?): Boolean =
+        if (asciiNeedle != null) {
+            asciiNeedle.matchesIn(haystack)
+        } else {
+            haystack.contains(needleLower, ignoreCase = true)
+        }
 
     private fun isAscii(s: String): Boolean {
-        for (i in s.indices) {
+        for (i in 0 until s.length) {
             if (s[i].code >= 128) return false
         }
         return true
     }
 
-    private fun String.containsIgnoreCaseFast(needleLower: String, asciiNeedle: Boolean): Boolean {
-        if (!asciiNeedle) return contains(needleLower, ignoreCase = true)
-        val nLen = needleLower.length
-        val maxStart = length - nLen
-        if (maxStart < 0) return false
-        val first = needleLower[0]
-        val firstUpper = if (first in 'a'..'z') (first.code - 32).toChar() else first
-        var i = 0
-        while (i <= maxStart) {
-            val c0 = this[i]
-            if (c0 == first || c0 == firstUpper) {
-                var j = 1
-                while (j < nLen) {
-                    val hc = this[i + j]
-                    val nc = needleLower[j]
-                    if (hc != nc && !(nc in 'a'..'z' && hc.code == nc.code - 32)) break
-                    j++
+    /** Case-insensitive Boyer-Moore-Horspool matcher compiled once per ASCII search query. */
+    private class AsciiNeedle(needleLower: String) {
+        private val len = needleLower.length
+        private val lower = CharArray(len)
+        private val upper = CharArray(len)
+        private val skip = IntArray(128) { len }
+        private val firstLower: Char
+        private val firstUpper: Char
+        private val lastIdx = len - 1
+        private val lastLower: Char
+        private val lastUpper: Char
+
+        init {
+            for (k in 0 until len) {
+                val c = needleLower[k]
+                val u = if (c in 'a'..'z') (c.code - 32).toChar() else c
+                lower[k] = c
+                upper[k] = u
+                if (k < lastIdx) {
+                    val shift = lastIdx - k
+                    skip[c.code] = shift
+                    skip[u.code] = shift
                 }
-                if (j == nLen) return true
             }
-            i++
+            firstLower = lower[0]
+            firstUpper = upper[0]
+            lastLower = lower[lastIdx]
+            lastUpper = upper[lastIdx]
         }
-        return false
+
+        fun matchesIn(haystack: String): Boolean {
+            val hLen = haystack.length
+            if (hLen < len) return false
+            if (len == 1) {
+                val fl = firstLower
+                val fu = firstUpper
+                for (i in 0 until hLen) {
+                    val c = haystack[i]
+                    if (c == fl || c == fu) return true
+                }
+                return false
+            }
+            var i = 0
+            val maxStart = hLen - len
+            val lastIdx = this.lastIdx
+            val lastL = lastLower
+            val lastU = lastUpper
+            val lower = this.lower
+            val upper = this.upper
+            val skip = this.skip
+            while (i <= maxStart) {
+                val tail = haystack[i + lastIdx]
+                if (tail == lastL || tail == lastU) {
+                    var j = lastIdx - 1
+                    while (j >= 0) {
+                        val hc = haystack[i + j]
+                        if (hc != lower[j] && hc != upper[j]) break
+                        j--
+                    }
+                    if (j < 0) return true
+                }
+                val code = tail.code
+                i += if (code < 128) skip[code] else len
+            }
+            return false
+        }
+    }
+
+    /** Primitive-long min-heap retaining the top [capacity] records by descending `id`. */
+    private class TopKById(private val capacity: Int) {
+        private val recs = arrayOfNulls<RequestRecord>(capacity)
+        private val ids = LongArray(capacity)
+        private var size = 0
+
+        fun offer(rec: RequestRecord) {
+            val id = rec.id
+            if (size < capacity) {
+                var idx = size++
+                while (idx > 0) {
+                    val parent = (idx - 1) ushr 1
+                    if (ids[parent] <= id) break
+                    ids[idx] = ids[parent]
+                    recs[idx] = recs[parent]
+                    idx = parent
+                }
+                ids[idx] = id
+                recs[idx] = rec
+            } else if (id > ids[0]) {
+                var idx = 0
+                val half = capacity ushr 1
+                while (idx < half) {
+                    var child = (idx shl 1) + 1
+                    val right = child + 1
+                    var childId = ids[child]
+                    if (right < capacity && ids[right] < childId) {
+                        child = right
+                        childId = ids[right]
+                    }
+                    if (id <= childId) break
+                    ids[idx] = childId
+                    recs[idx] = recs[child]
+                    idx = child
+                }
+                ids[idx] = id
+                recs[idx] = rec
+            }
+        }
+
+        fun toDescendingList(): ArrayList<RequestRecord> {
+            val out = ArrayList<RequestRecord>(size)
+            for (i in 0 until size) {
+                out.add(recs[i]!!)
+            }
+            out.sortWith(REQUEST_ID_DESC_COMPARATOR)
+            return out
+        }
     }
 
     companion object {
@@ -1328,13 +1741,64 @@ class ObservabilityStore(
         private const val MAX_EXPORT_STREAM_GAPS: Int = 64
         private const val MAX_ALIAS_RESOLVE_HOPS: Int = 16
         private const val MAX_ALIASES_PER_BUCKET: Int = 512
+        private const val TOP_K_HEAP_THRESHOLD = 1024
+        private const val MAX_LOW_CARD_STRINGS = 256
+        private const val MAX_HIGH_CARD_STRINGS = 256
+        private const val MAX_INTERNED_CHAINS = 128
+
+        private val REQUEST_ID_DESC_COMPARATOR = Comparator<RequestRecord> { a, b ->
+            b.id.compareTo(a.id)
+        }
+
+        // Split bounded intern pools (<=512 strings total, <=128 chain lists) ensure high-cardinality
+        // domains/IPs can never crowd out low-cardinality process/rule/network/proxy strings.
+        private val lowCardStrings = ConcurrentHashMap<String, String>(128)
+        private val highCardStrings = ConcurrentHashMap<String, String>(128)
+        private val internedChains = ConcurrentHashMap<List<String>, List<String>>(64)
+
+        internal fun internLowCard(value: String): String {
+            if (value.isEmpty()) return ""
+            lowCardStrings[value]?.let { return it }
+            if (lowCardStrings.size < MAX_LOW_CARD_STRINGS) {
+                return lowCardStrings.putIfAbsent(value, value) ?: value
+            }
+            return value
+        }
+
+        internal fun internHighCard(value: String): String {
+            if (value.isEmpty()) return ""
+            highCardStrings[value]?.let { return it }
+            if (highCardStrings.size < MAX_HIGH_CARD_STRINGS) {
+                return highCardStrings.putIfAbsent(value, value) ?: value
+            }
+            return value
+        }
+
+        internal fun internChainList(list: List<String>): List<String> {
+            if (list.isEmpty()) return emptyList()
+            internedChains[list]?.let { return it }
+            if (internedChains.size < MAX_INTERNED_CHAINS) {
+                val canonical = if (list.size == 1) listOf(list[0]) else ArrayList(list)
+                return internedChains.putIfAbsent(canonical, canonical) ?: canonical
+            }
+            return list
+        }
+
+        internal fun clearInternPoolsForTest() {
+            lowCardStrings.clear()
+            highCardStrings.clear()
+            internedChains.clear()
+        }
+
+        internal fun internPoolSizes(): Pair<Int, Int> =
+            (lowCardStrings.size + highCardStrings.size) to internedChains.size
 
         fun parseConnectionInfo(obj: JsonObject, isActive: Boolean): RequestRecord? {
             val id = obj.long("id") ?: return null
             val failureObj = obj["failure"] as? JsonObject
             val failure = failureObj?.let {
                 ConnectionFailureInfo(
-                    kind = it.str("kind") ?: "other",
+                    kind = internLowCard(it.str("kind") ?: "other"),
                     message = it.str("message") ?: "",
                 )
             }
@@ -1356,21 +1820,21 @@ class ObservabilityStore(
             return RequestRecord(
                 id = id,
                 startMs = obj.long("start") ?: 0L,
-                network = obj.str("network") ?: "tcp",
-                sourceIp = obj.str("sourceIp") ?: "",
+                network = internLowCard(obj.str("network") ?: "tcp"),
+                sourceIp = internLowCard(obj.str("sourceIp") ?: ""),
                 sourcePort = obj.int("sourcePort") ?: 0,
-                destinationIp = obj.str("destinationIp"),
+                destinationIp = obj.str("destinationIp")?.let(::internHighCard),
                 destinationPort = obj.int("destinationPort") ?: 0,
-                host = obj.str("host"),
-                sniffHost = obj.str("sniffHost"),
-                inboundType = obj.str("inboundType") ?: "tun",
-                dnsMode = obj.str("dnsMode"),
+                host = obj.str("host")?.let(::internHighCard),
+                sniffHost = obj.str("sniffHost")?.let(::internHighCard),
+                inboundType = internLowCard(obj.str("inboundType") ?: "tun"),
+                dnsMode = obj.str("dnsMode")?.let(::internLowCard),
                 uid = obj.int("uid"),
-                process = obj.str("process"),
-                chains = obj.stringList("chains"),
-                providerChains = obj.stringList("providerChains"),
-                rule = obj.str("rule") ?: "",
-                rulePayload = obj.str("rulePayload") ?: "",
+                process = obj.str("process")?.let(::internLowCard),
+                chains = obj.internedChainList("chains"),
+                providerChains = obj.internedChainList("providerChains"),
+                rule = internLowCard(obj.str("rule") ?: ""),
+                rulePayload = internLowCard(obj.str("rulePayload") ?: ""),
                 ruleIndex = obj.int("ruleIndex"),
                 upload = obj.long("upload") ?: 0L,
                 download = obj.long("download") ?: 0L,
@@ -1380,22 +1844,22 @@ class ObservabilityStore(
                 timing = timing,
                 failure = failure,
                 dnsQueries = obj.longList("dnsQueries"),
-                interceptMode = obj.str("interceptMode"),
+                interceptMode = obj.str("interceptMode")?.let(::internLowCard),
                 synCount = obj.int("synCount"),
             )
         }
 
         fun parseDnsEntry(obj: JsonObject): DnsRecord? {
-            val domain = obj.str("domain") ?: return null
+            val domain = obj.str("domain")?.let(::internHighCard) ?: return null
             return DnsRecord(
                 id = obj.long("id") ?: 0L,
                 domain = domain,
-                qtype = obj.str("type") ?: "A",
-                initiator = obj.str("initiator") ?: "app",
-                upstream = obj.str("upstream") ?: "",
+                qtype = internLowCard(obj.str("type") ?: "A"),
+                initiator = internLowCard(obj.str("initiator") ?: "app"),
+                upstream = internLowCard(obj.str("upstream") ?: ""),
                 cached = obj.bool("cached") ?: false,
-                answers = obj.stringList("answers"),
-                rcode = obj.str("rcode") ?: "",
+                answers = obj.internedAnswers("answers"),
+                rcode = internLowCard(obj.str("rcode") ?: ""),
                 error = obj.str("error") ?: "",
                 delayMs = obj.long("delay") ?: 0L,
                 timeMs = obj.long("time") ?: 0L,
@@ -1403,31 +1867,56 @@ class ObservabilityStore(
         }
 
         private fun JsonObject.str(key: String): String? =
-            this[key]?.let { el ->
-                if (el is kotlinx.serialization.json.JsonNull) null else el.jsonPrimitive.content
-            }
+            (this[key] as? JsonPrimitive)?.contentOrNull
 
         private fun JsonObject.int(key: String): Int? =
-            this[key]?.let { el ->
-                if (el is kotlinx.serialization.json.JsonNull) null else el.jsonPrimitive.intOrNull
-            }
+            (this[key] as? JsonPrimitive)?.intOrNull
 
         private fun JsonObject.long(key: String): Long? =
-            this[key]?.let { el ->
-                if (el is kotlinx.serialization.json.JsonNull) null else el.jsonPrimitive.longOrNull
-            }
+            (this[key] as? JsonPrimitive)?.longOrNull
 
         private fun JsonObject.bool(key: String): Boolean? =
-            this[key]?.let { el ->
-                if (el is kotlinx.serialization.json.JsonNull) null else el.jsonPrimitive.booleanOrNull
+            (this[key] as? JsonPrimitive)?.booleanOrNull
+
+        private fun JsonObject.internedChainList(key: String): List<String> {
+            val arr = this[key] as? JsonArray ?: return emptyList()
+            if (arr.isEmpty()) return emptyList()
+            if (arr.size == 1) {
+                val single = (arr[0] as? JsonPrimitive)?.contentOrNull ?: return emptyList()
+                return internChainList(listOf(internLowCard(single)))
             }
+            val list = ArrayList<String>(arr.size)
+            for (i in 0 until arr.size) {
+                val s = (arr[i] as? JsonPrimitive)?.contentOrNull ?: continue
+                list.add(internLowCard(s))
+            }
+            return if (list.isEmpty()) emptyList() else internChainList(list)
+        }
 
-        private fun JsonObject.stringList(key: String): List<String> =
-            (this[key] as? JsonArray)?.mapNotNull {
-                runCatching { it.jsonPrimitive.content }.getOrNull()
-            } ?: emptyList()
+        private fun JsonObject.internedAnswers(key: String): List<String> {
+            val arr = this[key] as? JsonArray ?: return emptyList()
+            if (arr.isEmpty()) return emptyList()
+            if (arr.size == 1) {
+                val single = (arr[0] as? JsonPrimitive)?.contentOrNull ?: return emptyList()
+                return listOf(internHighCard(single))
+            }
+            val list = ArrayList<String>(arr.size)
+            for (i in 0 until arr.size) {
+                val s = (arr[i] as? JsonPrimitive)?.contentOrNull ?: continue
+                list.add(internHighCard(s))
+            }
+            return if (list.isEmpty()) emptyList() else list
+        }
 
-        private fun JsonObject.longList(key: String): List<Long> =
-            (this[key] as? JsonArray)?.mapNotNull { it.jsonPrimitive.longOrNull } ?: emptyList()
+        private fun JsonObject.longList(key: String): List<Long> {
+            val arr = this[key] as? JsonArray ?: return emptyList()
+            if (arr.isEmpty()) return emptyList()
+            val list = ArrayList<Long>(arr.size)
+            for (i in 0 until arr.size) {
+                val v = (arr[i] as? JsonPrimitive)?.longOrNull ?: continue
+                list.add(v)
+            }
+            return if (list.isEmpty()) emptyList() else list
+        }
     }
 }

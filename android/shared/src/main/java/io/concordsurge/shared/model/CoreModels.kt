@@ -7,7 +7,7 @@ import kotlinx.serialization.json.Json
 object SharedJson {
     val codec: Json = Json {
         ignoreUnknownKeys = true
-        encodeDefaults = true
+        encodeDefaults = false
         explicitNulls = false
     }
 }

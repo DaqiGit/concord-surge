@@ -1418,4 +1418,125 @@ class ObservabilityStoreTest {
         monoMs += 1_001L
         assertEquals(0, store.handoffDedupEntryCount())
     }
+
+    @Test
+    fun batchDeltasSkipNoOpCounterTicksAndKeepIndexesInSyncWithEviction() {
+        ObservabilityStore.clearInternPoolsForTest()
+        val store = ObservabilityStore(maxRequests = 4, maxDns = 3)
+        assertEquals(null, store.applyConnectionDeltasIfChanged(emptyList()))
+        assertEquals(0L, store.counts().requestsRevision)
+
+        val batch1 = listOf(
+            json.parseToJsonElement(
+                """{"opened":[{"id":1,"start":100,"host":"a.test","process":"com.app.a","chains":["HK-01","PROXY"],"rule":"MATCH","upload":10,"download":20}]}""",
+            ).jsonObject,
+            json.parseToJsonElement(
+                """{"opened":[{"id":2,"start":110,"host":"b.test","process":"com.app.a","chains":["HK-01","PROXY"],"rule":"MATCH","upload":5,"download":15}]}""",
+            ).jsonObject,
+            json.parseToJsonElement(
+                """{"counters":[{"id":1,"upload":100,"download":200}]}""",
+            ).jsonObject,
+        )
+        val c1 = store.applyConnectionDeltasIfChanged(batch1)
+        assertNotNull(c1)
+        assertEquals(1L, c1!!.requestsRevision)
+        assertEquals(2, c1.activeConnections)
+        assertEquals(100L, store.getRequestById(1L)?.upload)
+
+        // Exact same counter values -> no-op, must return null / unchanged counts and not bump requestsRevision.
+        val noOpBatch = listOf(
+            json.parseToJsonElement("""{"counters":[{"id":1,"upload":100,"download":200},{"id":2,"upload":5,"download":15}]}""").jsonObject,
+        )
+        assertEquals(null, store.applyConnectionDeltasIfChanged(noOpBatch))
+        assertEquals(c1, store.applyConnectionDeltas(noOpBatch))
+        assertEquals(1L, store.counts().requestsRevision)
+
+        // Interning: identical low-card strings and chain lists share canonical references.
+        val r1 = store.getRequestById(1L)!!
+        val r2 = store.getRequestById(2L)!!
+        assertTrue(r1.process === r2.process)
+        assertTrue(r1.rule === r2.rule)
+        assertTrue(r1.chains === r2.chains)
+
+        // Close #1 and #2, then open+close #3..#7 so older closed entries get evicted from both ring and O(1) map.
+        val closeBatch = (3L..7L).map { id ->
+            json.parseToJsonElement(
+                """{"opened":[{"id":$id,"start":${100 + id},"host":"h$id.test","chains":["DIRECT"],"rule":"MATCH"}],"closed":[$id]}""",
+            ).jsonObject
+        } + json.parseToJsonElement("""{"closed":[1,2]}""").jsonObject
+        assertNotNull(store.applyConnectionDeltasIfChanged(closeBatch))
+        assertEquals(4, store.counts().recentRequests)
+        // Oldest evicted (#3, #4, #5) must no longer be found by getRequestById, while latest 4 (#6, #7, #1, #2) are found.
+        assertEquals(null, store.getRequestById(3L))
+        assertNotNull(store.getRequestById(1L))
+        assertNotNull(store.getRequestById(2L))
+
+        // DNS O(1) index eviction & order preservation (including duplicate requested IDs).
+        val dnsBatch = json.parseToJsonElement(
+            """
+            [
+              {"id": 1, "domain": "d1.test", "type": "A", "initiator": "app", "upstream": "1.1.1.1", "cached": false, "answers": ["1.1.1.1"], "rcode": "NOERROR", "error": "", "delay": 5, "time": 10},
+              {"id": 2, "domain": "d2.test", "type": "A", "initiator": "app", "upstream": "1.1.1.1", "cached": false, "answers": ["1.1.1.2"], "rcode": "NOERROR", "error": "", "delay": 5, "time": 20},
+              {"id": 3, "domain": "d3.test", "type": "A", "initiator": "app", "upstream": "1.1.1.1", "cached": false, "answers": ["1.1.1.3"], "rcode": "NOERROR", "error": "", "delay": 5, "time": 30},
+              {"id": 4, "domain": "d4.test", "type": "A", "initiator": "app", "upstream": "1.1.1.1", "cached": false, "answers": ["1.1.1.4"], "rcode": "NOERROR", "error": "", "delay": 5, "time": 40}
+            ]
+            """.trimIndent(),
+        ).jsonArray
+        store.appendDnsEntries(dnsBatch)
+        // Capacity 3 -> id 1 evicted, 2..4 kept.
+        assertEquals(listOf(4L, 2L, 4L), store.getDnsByIds(longArrayOf(1L, 4L, 2L, 4L, 999L)).map { it.id })
+
+        store.clearHistory()
+        assertEquals(null, store.getRequestById(1L))
+        assertTrue(store.getDnsByIds(longArrayOf(2L, 3L, 4L)).isEmpty())
+    }
+
+    @Test
+    fun topKPaginationAndHorspoolSearchMatchBruteForceOnOutOfOrderDataset() {
+        val store = ObservabilityStore(maxRequests = 800, maxDns = 200)
+        // Insert 600 connections in shuffled order (including non-ASCII host/process) to exercise TopKById thoroughly.
+        val ids = (1L..600L).toList().shuffled(java.util.Random(42))
+        val opened = ids.map { id ->
+            val chain = when {
+                id % 7L == 0L -> """["REJECT"]"""
+                id % 5L == 0L -> """["DIRECT"]"""
+                else -> """["HK-01","PROXY"]"""
+            }
+            val host = if (id % 23L == 0L) "中文域名-$id.example.com" else "service-${id % 31}.Example.COM"
+            """{"id":$id,"start":$id,"host":"$host","chains":$chain,"rule":"MATCH"}"""
+        }
+        store.applyConnectionDelta(json.parseToJsonElement("""{"opened":[${opened.joinToString(",")}]}""").jsonObject)
+        // Close half of them in another shuffled order.
+        val toClose = ids.take(300)
+        store.applyConnectionDelta(json.parseToJsonElement("""{"closed":[${toClose.joinToString(",")}]}""").jsonObject)
+
+        // Verify ALL page 1 (top 50) and page 2 (offset 50, limit 50) are strictly descending 600..551 and 550..501.
+        val p1 = store.queryRequestsFiltered(filterMode = RequestFilterMode.ALL, limit = 50, offset = 0)
+        assertEquals(600, p1.totalCount)
+        assertEquals(300, p1.activeCount)
+        assertEquals((600L downTo 551L).toList(), p1.items.map { it.id })
+
+        val p2 = store.queryRequestsFiltered(filterMode = RequestFilterMode.ALL, limit = 50, offset = 50)
+        assertEquals(600, p2.totalCount)
+        assertEquals((550L downTo 501L).toList(), p2.items.map { it.id })
+
+        // Verify ASCII Horspool search with mixed case & PROXY filter matches brute-force expected IDs.
+        val expectedProxy17 = (600L downTo 1L).filter { id ->
+            id % 7L != 0L && id % 5L != 0L && id % 23L != 0L && (id % 31L) == 17L
+        }
+        val searched = store.queryRequestsFiltered(query = "SERVICE-17", filterMode = RequestFilterMode.PROXY, limit = 10, offset = 2)
+        assertEquals(expectedProxy17.size, searched.totalCount)
+        assertEquals(expectedProxy17.drop(2).take(10), searched.items.map { it.id })
+
+        // Verify non-ASCII Unicode fallback search works cleanly.
+        val expectedUnicode = (600L downTo 1L).filter { it % 23L == 0L }
+        val unicodePage = store.queryRequestsFiltered(query = "中文域名", limit = 10, offset = 0)
+        assertEquals(expectedUnicode.size, unicodePage.totalCount)
+        assertEquals(expectedUnicode.take(10), unicodePage.items.map { it.id })
+
+        // Verify intern pools stay strictly bounded.
+        val (strSize, chainSize) = ObservabilityStore.internPoolSizes()
+        assertTrue("String intern pool exceeded cap: $strSize", strSize <= 512)
+        assertTrue("Chain intern pool exceeded cap: $chainSize", chainSize <= 128)
+    }
 }

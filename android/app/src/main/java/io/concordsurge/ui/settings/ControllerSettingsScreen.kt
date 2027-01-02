@@ -10,8 +10,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -24,6 +26,7 @@ import androidx.compose.material.icons.outlined.Cable
 import androidx.compose.material.icons.outlined.CellTower
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.Lan
 import androidx.compose.material.icons.outlined.PhoneAndroid
@@ -35,20 +38,24 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -66,6 +73,7 @@ import io.concordsurge.shared.model.formatControllerHostForUrl
 import io.concordsurge.ui.ConcordDialog
 import io.concordsurge.ui.ConfirmDialog
 import io.concordsurge.ui.EmptyState
+import io.concordsurge.ui.Formatters
 import io.concordsurge.ui.ListBottomPadding
 import io.concordsurge.ui.SurgeEndpointRow
 import io.concordsurge.ui.SurgeFormActionRow
@@ -78,7 +86,11 @@ import io.concordsurge.ui.SurgeListRow
 import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgeSecondaryPage
 import io.concordsurge.ui.SurgeTextField
+import io.concordsurge.ui.theme.SurgeAlpha
 import io.concordsurge.ui.theme.SurgeHaptics.tick
+import io.concordsurge.ui.theme.extraColors
+import io.concordsurge.ui.theme.telemetryColors
+import kotlinx.coroutines.delay
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -197,6 +209,91 @@ internal fun resolveControllerEndpoints(
     )
 }
 
+internal enum class ExportStatusTone {
+    HEALTHY,
+    FLOW,
+    NEUTRAL,
+}
+
+internal data class RequestExportTelemetryUi(
+    val badgeLabel: String,
+    val badgeTone: ExportStatusTone,
+    val bufferSummary: String,
+    val bufferFraction: Float,
+    val latestSeqText: String,
+    val totalServedText: String,
+    val lastPollText: String,
+    val instanceShortId: String?,
+)
+
+internal fun buildRequestExportEndpointUrl(baseUrl: String): String {
+    val clean = baseUrl.trim().trimEnd('/')
+    return "$clean/api/v1/connections/export"
+}
+
+/**
+ * Generates a Termux / macOS launch command referencing a mode-600 token file rather than
+ * embedding the raw controller token in shell command arguments.
+ */
+internal fun buildCollectorLaunchCommand(
+    baseUrl: String,
+    waitMs: Int = 25_000,
+    tokenFile: String = "\$HOME/.config/concord-collector/token",
+): String {
+    val cleanUrl = baseUrl.trim().trimEnd('/')
+    val safeWaitMs = waitMs.coerceIn(0, 30_000)
+    return buildString {
+        append("CONCORD_BASE_URL=\"").append(cleanUrl).append("\" \\\n")
+        append("CONCORD_TOKEN_FILE=\"").append(tokenFile).append("\" \\\n")
+        append("CONCORD_WAIT_MS=").append(safeWaitMs).append(" \\\n")
+        append("  ./tools/request-collector/termux-start.sh")
+    }
+}
+
+internal fun formatExportLastPollTime(
+    lastPollAtMs: Long,
+    nowMs: Long = System.currentTimeMillis(),
+): String {
+    if (lastPollAtMs <= 0L) return "尚未采集"
+    val deltaMs = nowMs - lastPollAtMs
+    return when {
+        deltaMs < 0L -> Formatters.formatClock(lastPollAtMs)
+        deltaMs < 5_000L -> "刚刚"
+        deltaMs < 60_000L -> "${deltaMs / 1_000L} 秒前"
+        deltaMs < 3_600_000L -> "${deltaMs / 60_000L} 分钟前"
+        deltaMs < 86_400_000L -> "${deltaMs / 3_600_000L} 小时前"
+        else -> "${deltaMs / 86_400_000L} 天前"
+    }
+}
+
+internal fun summarizeRequestExportTelemetry(
+    status: ControllerStatus,
+    enabled: Boolean,
+    nowMs: Long = System.currentTimeMillis(),
+): RequestExportTelemetryUi {
+    val capacity = status.exportBufferCapacity.coerceAtLeast(1)
+    val buffered = status.exportBufferedCount.coerceAtLeast(0)
+    val fraction = (buffered.toFloat() / capacity.toFloat()).coerceIn(0f, 1f)
+    val waiters = status.exportActiveWaiters.coerceAtLeast(0)
+    val (label, tone) = when {
+        !enabled -> "已关闭" to ExportStatusTone.NEUTRAL
+        waiters > 1 -> "长轮询连接中 ($waiters)" to ExportStatusTone.HEALTHY
+        waiters == 1 -> "长轮询连接中" to ExportStatusTone.HEALTHY
+        status.running -> "等待采集" to ExportStatusTone.FLOW
+        else -> "已开启" to ExportStatusTone.NEUTRAL
+    }
+    return RequestExportTelemetryUi(
+        badgeLabel = label,
+        badgeTone = tone,
+        bufferSummary = "$buffered / $capacity",
+        bufferFraction = fraction,
+        latestSeqText = "#${status.exportLatestSeq.coerceAtLeast(0L)}",
+        totalServedText = "${status.exportTotalServed.coerceAtLeast(0L)} 条",
+        lastPollText = formatExportLastPollTime(status.exportLastPollAtMs, nowMs),
+        instanceShortId = status.exportInstanceId?.trim()?.takeIf { it.isNotEmpty() }?.take(8),
+    )
+}
+
 private fun endpointIcon(kind: String): ImageVector = when (kind) {
     "tailscale" -> Icons.Outlined.Hub
     "wifi" -> Icons.Outlined.Wifi
@@ -283,6 +380,26 @@ fun ControllerSettingsScreen(
         val activeFallbackNotice = resolved.fallbackNotice ?: persistedFallbackNotice
         val activeCandidate = resolved.active
         val baseUrl = config.baseUrl(status.localIps, preferredHost = activeCandidate?.host)
+        val exportEndpointUrl = buildRequestExportEndpointUrl(baseUrl)
+        val collectorLaunchCommand = buildCollectorLaunchCommand(baseUrl)
+        var telemetryNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+        LaunchedEffect(config.requestExportEnabled) {
+            telemetryNowMs = System.currentTimeMillis()
+            if (config.requestExportEnabled) {
+                while (true) {
+                    delay(5_000L)
+                    telemetryNowMs = System.currentTimeMillis()
+                }
+            }
+        }
+        LaunchedEffect(status.exportLastPollAtMs, status.exportLatestSeq, status.exportActiveWaiters) {
+            telemetryNowMs = System.currentTimeMillis()
+        }
+        val exportTelemetry = summarizeRequestExportTelemetry(
+            status = status,
+            enabled = config.requestExportEnabled,
+            nowMs = telemetryNowMs,
+        )
         val maskedToken = if (config.token.length >= 8) {
             "••••••••${config.token.takeLast(4)}"
         } else {
@@ -357,7 +474,7 @@ fun ControllerSettingsScreen(
                 }
             }
 
-            // 1.5 Security & access guardrails
+            // 1.25 Security & access guardrails
             item(key = "guardrails") {
                 val guardFooter = when (config.accessMode) {
                     ControllerAccessMode.READ_ONLY ->
@@ -386,14 +503,202 @@ fun ControllerSettingsScreen(
                         enabled = !busy,
                         onCheckedChange = { onUpdateConfig(null, null, null, null, null, it, null) },
                     )
-                    SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                }
+            }
+
+            // 1.5 Read-only incremental request export & live collector telemetry
+            item(key = "request-export") {
+                val telemetry = MaterialTheme.telemetryColors
+                val extras = MaterialTheme.extraColors
+                val exportFooter = buildString {
+                    if (config.requestExportEnabled) {
+                        append("只读接口 GET /api/v1/connections/export 支持增量游标、长轮询 (wait_ms)、gzip 与 Keep-Alive。")
+                        if (exportTelemetry.instanceShortId != null) {
+                            append(" 当前导出实例 ")
+                            append(exportTelemetry.instanceShortId)
+                            append("。")
+                        }
+                    } else {
+                        append("关闭时不缓存未折叠原始连接事件，零额外内存占用；开启后即可供远端采集器持续拉取历史请求。")
+                    }
+                }
+                SurgeInsetGroup(title = "请求增量导出", footer = exportFooter) {
                     SurgeFormSwitchRow(
                         title = "请求增量导出",
-                        subtitle = "开启后允许通过只读导出接口拉取未折叠的完整上网记录（含应用、域名、IP、规则与拦截方式）；关闭时不缓存原始事件。",
+                        subtitle = "只读增量游标导出，支持长轮询 / gzip / Keep-Alive，供远端设备持续归档未折叠的完整上网记录，不影响本地清空记录。",
                         checked = config.requestExportEnabled,
                         enabled = !busy,
                         onCheckedChange = { onUpdateConfig(null, null, null, null, null, null, it) },
                     )
+                    if (config.requestExportEnabled) {
+                        val badgeColor = when (exportTelemetry.badgeTone) {
+                            ExportStatusTone.HEALTHY -> telemetry.healthy
+                            ExportStatusTone.FLOW -> telemetry.flow
+                            ExportStatusTone.NEUTRAL -> telemetry.direct
+                        }
+                        val barColor = when {
+                            exportTelemetry.bufferFraction >= 0.95f -> telemetry.critical
+                            exportTelemetry.bufferFraction >= 0.80f -> telemetry.caution
+                            else -> telemetry.flow
+                        }
+                        SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "导出状态",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Surface(
+                                    shape = CircleShape,
+                                    color = badgeColor.copy(alpha = SurgeAlpha.Tint),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(6.dp)
+                                                .background(badgeColor, CircleShape),
+                                        )
+                                        Text(
+                                            text = exportTelemetry.badgeLabel,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Medium,
+                                            color = badgeColor,
+                                        )
+                                    }
+                                }
+                            }
+
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = "缓冲进度 · ${exportTelemetry.bufferSummary}",
+                                        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    Text(
+                                        text = "最新序号 ${exportTelemetry.latestSeqText}",
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            fontFamily = FontFamily.Monospace,
+                                            fontFeatureSettings = "tnum",
+                                        ),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(4.dp)
+                                        .clip(CircleShape)
+                                        .background(extras.separator),
+                                ) {
+                                    if (exportTelemetry.bufferFraction > 0f) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth(exportTelemetry.bufferFraction)
+                                                .fillMaxHeight()
+                                                .clip(CircleShape)
+                                                .background(barColor),
+                                        )
+                                    }
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = "已导出总计",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Text(
+                                        text = exportTelemetry.totalServedText,
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                }
+                                Column(
+                                    horizontalAlignment = Alignment.End,
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = "最近采集",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Text(
+                                        text = exportTelemetry.lastPollText,
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                }
+                            }
+                        }
+
+                        SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                        SurgeListRow(
+                            title = "复制导出接口地址",
+                            summary = exportEndpointUrl,
+                            icon = Icons.Outlined.Download,
+                            trailing = {
+                                Icon(
+                                    imageVector = Icons.Outlined.ContentCopy,
+                                    contentDescription = "复制导出接口地址",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            },
+                            onClick = {
+                                haptics.tick()
+                                copy("Request Export URL", exportEndpointUrl, "已复制导出接口地址")
+                            },
+                        )
+                        SurgeIndentedDivider()
+                        SurgeListRow(
+                            title = "复制采集器启动命令",
+                            summary = "Termux / macOS 长轮询启动脚本（引用 token 文件，不含明文令牌）",
+                            icon = Icons.Outlined.Terminal,
+                            trailing = {
+                                Icon(
+                                    imageVector = Icons.Outlined.ContentCopy,
+                                    contentDescription = "复制采集器启动命令",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            },
+                            onClick = {
+                                haptics.tick()
+                                copy(
+                                    "Collector Launch Command",
+                                    collectorLaunchCommand,
+                                    "已复制采集器启动命令 ($baseUrl)",
+                                )
+                            },
+                        )
+                    }
                 }
             }
 

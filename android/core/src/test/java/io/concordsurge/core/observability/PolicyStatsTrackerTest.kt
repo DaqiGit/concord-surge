@@ -698,4 +698,111 @@ class PolicyStatsTrackerTest {
         assertEquals(1, afterRollback.rejectRecentMinute)
         assertEquals(1, afterRollback.exitPolicies.first { it.name == "REJECT" }.recentMinuteHits)
     }
+
+    @Test
+    fun slidingMinuteCounterHandlesLazyAllocationExpirationWrapAroundAndOutOfOrderTimestamps() {
+        val counter = PolicyStatsTracker.SlidingMinuteCounter()
+        assertFalse(counter.hasAllocatedArray)
+        assertEquals(0, counter.sum(100L))
+
+        // Single-second hits stay lazy (no backing array allocated).
+        assertEquals(1, counter.increment(100L))
+        assertEquals(2, counter.increment(100L))
+        assertFalse(counter.hasAllocatedArray)
+        assertEquals(2, counter.sum(100L))
+        assertEquals(2, counter.sum(159L))
+        assertEquals(0, counter.sum(160L))
+        assertEquals(0, counter.sum(99L))
+
+        // Hitting a second distinct timestamp materializes the compact backing array.
+        assertEquals(3, counter.increment(101L))
+        assertTrue(counter.hasAllocatedArray)
+        assertEquals(3, counter.sum(101L))
+        assertEquals(3, counter.sum(131L)) // delta == 30 (half-window boundary)
+        assertEquals(3, counter.sum(132L)) // delta == 31 (other half branch)
+        assertEquals(3, counter.sum(159L))
+        assertEquals(1, counter.sum(160L)) // t=100 expired, t=101 still inside [101..160]
+        assertEquals(0, counter.sum(161L))
+
+        // Out-of-order hit inside active window & earlier-timestamp query.
+        // 1 hit at t=99, 2 at t=100, 1 at t=101 => sum(99) == 1, sum(100) == 3, sum(101) == 4.
+        assertEquals(1, counter.increment(99L))
+        assertEquals(1, counter.sum(99L))
+        assertEquals(3, counter.sum(100L))
+        assertEquals(4, counter.sum(101L))
+        assertEquals(4, counter.sum(158L))
+        assertEquals(3, counter.sum(159L)) // t=99 expired
+        assertEquals(1, counter.sum(160L)) // t=99 and t=100 expired
+
+        // Wrap-around on exact modulo 60 boundary (slot of 160 == slot of 100).
+        assertEquals(2, counter.increment(160L)) // t=101 (1) + t=160 (1)
+        assertEquals(2, counter.sum(160L))
+        assertEquals(1, counter.sum(161L)) // t=101 expired
+
+        // Jump >= 60s drops the backing array back to lazy null.
+        assertEquals(1, counter.increment(300L))
+        assertFalse(counter.hasAllocatedArray)
+        assertEquals(1, counter.sum(300L))
+
+        counter.clear()
+        assertFalse(counter.hasAllocatedArray)
+        assertEquals(0, counter.sum(300L))
+    }
+
+    @Test
+    fun lazyCountersAvoidAllocatingRingArraysForSingleSecondColdTargetsAndSelectTopKAccurately() {
+        var now = 10_000_000L
+        val tracker = PolicyStatsTracker { now }
+
+        var nextId = 1L
+        // 20 exit nodes x 200 distinct single-second hosts -> 4,000 cold host buckets.
+        for (p in 1..20) {
+            val policy = "Node-%02d".format(p)
+            for (h in 1..200) {
+                tracker.recordOpened(
+                    record(
+                        id = nextId++,
+                        chains = listOf(policy, "Group-01"),
+                        host = "cold-$p-$h.example.com",
+                        process = "com.app.${h % 10}",
+                        uid = 10000 + (h % 10),
+                        startMs = now,
+                    ),
+                )
+            }
+            // One hot host per policy spanning multiple seconds to confirm top-K picks it first.
+            for (s in 1..5) {
+                tracker.recordOpened(
+                    record(
+                        id = nextId++,
+                        chains = listOf(policy, "Group-01"),
+                        host = "hot-$p.example.com",
+                        process = "com.app.hot",
+                        uid = 10999,
+                        startMs = now + s * 1_000L,
+                    ),
+                )
+            }
+        }
+        now += 5_000L
+
+        val allocated = tracker.allocatedSlidingArraysCount()
+        val total = tracker.totalSlidingCountersCount()
+        assertTrue(
+            "Expected lazy counters to allocate <10% of ring arrays, got $allocated / $total",
+            total > 4_000 && allocated * 10 < total,
+        )
+
+        val snap = tracker.snapshot(emptyList(), includeDetails = true)
+        assertEquals(20, snap.exitPolicies.size)
+        for (policyItem in snap.exitPolicies) {
+            assertEquals(10, policyItem.topHosts.size)
+            assertTrue(policyItem.topHosts.first().key.startsWith("hot-"))
+            assertEquals(5L, policyItem.topHosts.first().hits)
+            assertEquals(5, policyItem.topHosts.first().recentMinuteHits)
+        }
+
+        tracker.reset()
+        assertEquals(0, tracker.allocatedSlidingArraysCount())
+    }
 }

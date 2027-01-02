@@ -74,6 +74,13 @@ data class ControllerStatus(
     val tailscaleIps: List<String> = emptyList(),
     val tailscaleState: String = "stopped",
     val tailscaleControllerExposed: Boolean = false,
+    val exportInstanceId: String? = null,
+    val exportBufferedCount: Int = 0,
+    val exportBufferCapacity: Int = 4096,
+    val exportLatestSeq: Long = 0L,
+    val exportTotalServed: Long = 0L,
+    val exportLastPollAtMs: Long = 0L,
+    val exportActiveWaiters: Int = 0,
 )
 
 @Serializable

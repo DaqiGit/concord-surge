@@ -1,15 +1,13 @@
 package io.concordsurge.ui.requests
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,12 +17,15 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.AltRoute
@@ -45,8 +46,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -57,14 +56,22 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.concordsurge.data.AppInfoCache
 import io.concordsurge.shared.model.RequestFilterMode
 import io.concordsurge.shared.model.RequestRecord
+import io.concordsurge.shared.model.TimingWaterfall
 import io.concordsurge.ui.ChipRow
 import io.concordsurge.ui.ConcordMenu
 import io.concordsurge.ui.ConcordSheet
@@ -88,9 +95,15 @@ import io.concordsurge.ui.rememberNewestFirstListState
 import io.concordsurge.ui.rules.QuickAddRuleSheet
 import io.concordsurge.ui.rules.QuickRuleTargetContext
 import io.concordsurge.ui.theme.ConcordShapes
+import io.concordsurge.ui.theme.LocalReducedMotion
+import io.concordsurge.ui.theme.SurgeAlpha
 import io.concordsurge.ui.theme.SurgeHaptics.longPress
 import io.concordsurge.ui.theme.SurgeHaptics.tick
+import io.concordsurge.ui.theme.SurgeInteraction
+import io.concordsurge.ui.theme.SurgeMotion
 import io.concordsurge.ui.theme.surgeDisclosureClip
+import io.concordsurge.ui.theme.surgePressScale
+import io.concordsurge.ui.theme.telemetryColors
 
 internal data class RequestFilterState(
     val mode: RequestFilterMode = RequestFilterMode.ALL,
@@ -114,9 +127,17 @@ internal fun applyFilterLongPress(state: RequestFilterState, target: RequestFilt
     }
 }
 
+private data class RequestAppBucket(
+    val packageName: String,
+    val count: Int,
+)
+
 /**
- * Recent requests as a dense flat list on the canvas: host and time, then route and traffic, then
- * protocol and duration. A finished request has no colour; one in flight or broken says so.
+ * Tide 2.0 real-time request console:
+ * - Instant visual scan via 2.5dp leading semantic rail (active / dropping / fail / reject / slow setup)
+ * - Harmonized protocol, status & REJECT-DROP 5m fold (`×N`) tags, long-press filter exclusion,
+ *   Reqable-style app-icon quick filter strip, context action sheet, and active connection bulk close
+ * - Completed rows receive `activeNowMs = 0L` so live 250ms ticks skip them cleanly.
  */
 @Composable
 fun RequestsScreen(
@@ -133,7 +154,6 @@ fun RequestsScreen(
     },
     onTogglePause: () -> Unit,
     onClearHistory: () -> Unit,
-    // --- Package C ---
     onCloseConnection: (Long) -> Unit = {},
     onCloseAllConnections: () -> Unit = {},
     onCloseConnections: (List<Long>) -> Unit = {},
@@ -146,15 +166,40 @@ fun RequestsScreen(
 ) {
     val clipboard = LocalClipboardManager.current
     var searchOpen by rememberSaveable { mutableStateOf(state.requestQuery.isNotEmpty()) }
+    var selectedAppPkg by rememberSaveable { mutableStateOf<String?>(null) }
     var quickRuleTarget by remember { mutableStateOf<QuickRuleTargetContext?>(null) }
     var actionSheetRecord by remember { mutableStateOf<RequestRecord?>(null) }
     var moreMenuOpen by remember { mutableStateOf(false) }
     var confirmCloseAll by remember { mutableStateOf(false) }
     var confirmCloseFiltered by remember { mutableStateOf(false) }
-    val displayedItems = if (state.requestsPaused) {
+    val reducedMotion = LocalReducedMotion.current
+    val haptics = LocalHapticFeedback.current
+    val telemetry = MaterialTheme.telemetryColors
+
+    val rawItems = if (state.requestsPaused) {
         state.pausedRequestSnapshot
     } else {
         state.requestsPage.items
+    }
+
+    val appBuckets = remember(rawItems) {
+        val counts = LinkedHashMap<String, Int>()
+        for (item in rawItems) {
+            val pkg = item.process?.takeIf { it.isNotBlank() } ?: continue
+            counts[pkg] = (counts[pkg] ?: 0) + 1
+        }
+        counts.entries
+            .sortedByDescending { it.value }
+            .take(12)
+            .map { RequestAppBucket(packageName = it.key, count = it.value) }
+    }
+
+    // Clear stale app selection only when rawItems has loaded and no longer contains it
+    val activeSelectedPkg = selectedAppPkg?.takeIf { pkg ->
+        rawItems.isEmpty() || rawItems.any { it.process == pkg }
+    }
+    val displayedItems = remember(rawItems, activeSelectedPkg) {
+        if (activeSelectedPkg == null) rawItems else rawItems.filter { it.process == activeSelectedPkg }
     }
     val filteredActiveIds = remember(displayedItems) {
         displayedItems.filter { it.active }.map { it.id }.distinct()
@@ -182,7 +227,7 @@ fun RequestsScreen(
                     icon = if (state.requestsPaused) Icons.Outlined.PlayArrow else Icons.Outlined.Pause,
                     contentDescription = if (state.requestsPaused) "恢复滚动" else "暂停滚动",
                     onClick = onTogglePause,
-                    tint = if (state.requestsPaused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                    tint = if (state.requestsPaused) telemetry.caution else MaterialTheme.colorScheme.onSurface,
                 )
                 Box {
                     SurgeCircleButton(
@@ -253,8 +298,8 @@ fun RequestsScreen(
             AnimatedVisibility(
                 visible = searchOpen || state.requestQuery.isNotEmpty(),
                 modifier = Modifier.surgeDisclosureClip(),
-                enter = expandVertically(tween(180), clip = false) + fadeIn(tween(150)),
-                exit = shrinkVertically(tween(150), clip = false) + fadeOut(tween(120)),
+                enter = SurgeMotion.disclosureEnter(clip = false, reducedMotion = reducedMotion),
+                exit = SurgeMotion.disclosureExit(clip = false, reducedMotion = reducedMotion),
             ) {
                 SurgeSearchBar(
                     query = state.requestQuery,
@@ -265,7 +310,6 @@ fun RequestsScreen(
             }
 
             ChipRow(Modifier.padding(bottom = 4.dp)) {
-                val haptics = LocalHapticFeedback.current
                 RequestFilterMode.entries.forEach { mode ->
                     val active = state.requestsPage.activeCount
                     val excluded = mode in state.requestExcludedModes
@@ -288,14 +332,27 @@ fun RequestsScreen(
                 }
             }
 
+            // Reqable-style horizontal App Icon Filter Strip (1-tap app isolation)
+            if (appBuckets.size >= 2 || activeSelectedPkg != null) {
+                RequestAppFilterStrip(
+                    buckets = appBuckets,
+                    selectedPkg = activeSelectedPkg,
+                    appInfoCache = appInfoCache,
+                    onTogglePkg = { pkg ->
+                        haptics.tick()
+                        selectedAppPkg = if (selectedAppPkg == pkg) null else pkg
+                    },
+                )
+            }
+
             AnimatedVisibility(
                 visible = state.requestsPaused,
-                enter = expandVertically(tween(180)) + fadeIn(tween(150)),
-                exit = shrinkVertically(tween(150)) + fadeOut(tween(120)),
+                enter = SurgeMotion.disclosureEnter(clip = true, reducedMotion = reducedMotion),
+                exit = SurgeMotion.disclosureExit(clip = true, reducedMotion = reducedMotion),
             ) {
                 Surface(
                     onClick = onTogglePause,
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    color = telemetry.caution.copy(alpha = SurgeAlpha.Tint),
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 4.dp),
@@ -313,8 +370,8 @@ fun RequestsScreen(
                                 "已暂停滚动 · 点击恢复实时流"
                             },
                             style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            fontWeight = FontWeight.Medium,
+                            color = telemetry.caution,
+                            fontWeight = FontWeight.SemiBold,
                         )
                         Text(
                             text = "恢复",
@@ -330,7 +387,8 @@ fun RequestsScreen(
 
             val filtered = state.requestQuery.isNotBlank() ||
                 state.requestFilterMode != RequestFilterMode.ALL ||
-                state.requestExcludedModes.isNotEmpty()
+                state.requestExcludedModes.isNotEmpty() ||
+                activeSelectedPkg != null
             if (displayedItems.isEmpty()) {
                 if (filtered) {
                     EmptyState(
@@ -338,7 +396,10 @@ fun RequestsScreen(
                         summary = "换一个搜索词或筛选条件",
                         icon = Icons.Outlined.SearchOff,
                         action = {
-                            SurgePillButton("清除筛选", onClick = onClearFilters)
+                            SurgePillButton("清除筛选", onClick = {
+                                selectedAppPkg = null
+                                onClearFilters()
+                            })
                         },
                     )
                 } else {
@@ -354,18 +415,22 @@ fun RequestsScreen(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(bottom = ListBottomPadding),
                 ) {
-                    itemsIndexed(displayedItems, key = { _, it -> it.id }) { index, record ->
+                    itemsIndexed(
+                        items = displayedItems,
+                        key = { _, it -> it.id },
+                        contentType = { _, _ -> "request_row" },
+                    ) { index, record ->
+                        // Completed rows get activeNowMs = 0L so live 250ms ticks skip them completely.
+                        val activeNowMs = if (record.active) snapshotNowMs else 0L
                         SurgeFlatRequestRow(
                             record = record,
-                            nowMs = if (record.active) snapshotNowMs else 0L,
+                            activeNowMs = activeNowMs,
+                            isLast = index == displayedItems.lastIndex,
                             appInfoCache = appInfoCache,
                             onClick = { onSelectRequest(record) },
                             onLongClick = { actionSheetRecord = record },
                             onQuickRule = { openQuickRule(record) },
                         )
-                        if (index < displayedItems.lastIndex) {
-                            SurgeIndentedDivider(start = 58.dp, end = 0.dp)
-                        }
                     }
                 }
             }
@@ -438,7 +503,11 @@ fun RequestsScreen(
                 confirm = "全部断开",
                 destructive = true,
                 onDismiss = { confirmCloseAll = false },
-                onConfirm = onCloseAllConnections,
+                onConfirm = {
+                    confirmCloseAll = false
+                    haptics.tick()
+                    onCloseAllConnections()
+                },
             )
         }
 
@@ -449,7 +518,11 @@ fun RequestsScreen(
                 confirm = "断开所选",
                 destructive = true,
                 onDismiss = { confirmCloseFiltered = false },
-                onConfirm = { onCloseConnections(filteredActiveIds) },
+                onConfirm = {
+                    confirmCloseFiltered = false
+                    haptics.tick()
+                    onCloseConnections(filteredActiveIds)
+                },
             )
         }
 
@@ -463,6 +536,76 @@ fun RequestsScreen(
                 onAddTemporaryRule = onAddTemporaryRule,
                 onBypassApp = onBypassApp,
             )
+        }
+    }
+}
+
+@Composable
+private fun RequestAppFilterStrip(
+    buckets: List<RequestAppBucket>,
+    selectedPkg: String?,
+    appInfoCache: AppInfoCache,
+    onTogglePkg: (String) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        buckets.forEach { bucket ->
+            val selected = bucket.packageName == selectedPkg
+            val interaction = remember { MutableInteractionSource() }
+            var visual by remember(bucket.packageName) {
+                mutableStateOf(appInfoCache.getCached(bucket.packageName))
+            }
+            LaunchedEffect(bucket.packageName) {
+                if (visual == null) visual = appInfoCache.load(bucket.packageName)
+            }
+            val label = visual?.label ?: bucket.packageName.substringAfterLast('.')
+            val bg = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainer
+            val fg = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
+            val countColor = if (selected) {
+                MaterialTheme.colorScheme.onPrimary.copy(alpha = SurgeAlpha.Secondary)
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .surgePressScale(interaction, pressedScale = SurgeInteraction.ScalePill)
+                    .clip(CircleShape)
+                    .background(bg)
+                    .clickable(
+                        interactionSource = interaction,
+                        indication = null,
+                        role = Role.Button,
+                        onClick = { onTogglePkg(bucket.packageName) },
+                    )
+                    .height(32.dp)
+                    .padding(start = 6.dp, end = 10.dp),
+            ) {
+                AppIconBadge(packageName = bucket.packageName, appInfoCache = appInfoCache, sizeDp = 20)
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    color = fg,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 96.dp),
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    text = bucket.count.toString(),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = countColor,
+                    maxLines = 1,
+                )
+            }
         }
     }
 }
@@ -510,123 +653,200 @@ fun AppIconBadge(
 @Composable
 private fun SurgeFlatRequestRow(
     record: RequestRecord,
-    nowMs: Long,
+    activeNowMs: Long,
+    isLast: Boolean,
     appInfoCache: AppInfoCache,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onQuickRule: () -> Unit,
 ) {
     val haptics = LocalHapticFeedback.current
-    // Only what is not the normal course of things gets a word and a colour: in flight, dropping, or broken.
-    val state: Pair<String, Color>? = when {
-        record.isDropping -> "丢弃中" to MaterialTheme.colorScheme.tertiary
-        record.isFailed -> "失败" to MaterialTheme.colorScheme.error
-        record.isReject -> "已拒绝" to MaterialTheme.colorScheme.error
-        record.active -> "活跃" to MaterialTheme.colorScheme.secondary
+    val telemetry = MaterialTheme.telemetryColors
+    val setupUs = remember(record.timing) { TimingWaterfall.build(record.timing)?.totalSetupUs ?: 0L }
+    val setupSeverity = waterfallSeverity(setupUs)
+
+    val railColor: Color? = when {
+        record.isDropping -> telemetry.caution
+        record.isFailed || record.isReject -> telemetry.critical
+        record.active -> telemetry.healthy
+        setupSeverity == WaterfallSeverity.CRITICAL -> telemetry.critical
+        setupSeverity == WaterfallSeverity.SLOW -> telemetry.caution
         else -> null
     }
-    val duration = record.durationMs(nowMs)?.let(Formatters::formatElapsedMs)
 
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .combinedClickable(
-                onClick = onClick,
-                onLongClick = {
-                    haptics.longPress()
-                    onLongClick()
-                },
-            )
-            .padding(start = 16.dp, end = 8.dp, top = 11.dp, bottom = 11.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        AppIconBadge(packageName = record.process, appInfoCache = appInfoCache, sizeDp = 32)
-        Spacer(Modifier.width(12.dp))
+    val stateBadge: Pair<String, Color>? = when {
+        record.isDropping -> "丢弃中" to telemetry.caution
+        record.isFailed -> "失败" to telemetry.critical
+        record.isReject -> "已拒绝" to telemetry.critical
+        record.active -> "活跃" to telemetry.healthy
+        else -> null
+    }
 
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Row {
-                Text(
-                    text = record.displayHost,
-                    style = MaterialTheme.typography.titleSmall,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f).alignByBaseline(),
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = Formatters.formatClock(record.beganMs),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    modifier = Modifier.alignByBaseline(),
-                )
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                if (state != null) {
-                    Text(state.first, style = MaterialTheme.typography.labelMedium, color = state.second)
-                    Spacer(Modifier.width(6.dp))
+    val protoUpper = remember(record.network, record.destinationPort, record.mitm) {
+        record.displayProtocol.uppercase()
+    }
+    val protoColor = when (protoUpper) {
+        "QUIC", "UDP" -> telemetry.encrypted
+        "HTTP" -> telemetry.dns
+        else -> telemetry.flow
+    }
+
+    val exitColor = when {
+        record.isDropping -> telemetry.caution
+        record.isReject -> telemetry.critical
+        record.isDirect -> telemetry.direct
+        record.isProxy -> telemetry.flow
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    val durationMs = if (record.active) {
+        record.durationMs(activeNowMs)
+    } else {
+        record.durationMs(0L)
+    }
+    val durationText = durationMs?.let(Formatters::formatElapsedMs)
+    val durationColor = when {
+        setupSeverity == WaterfallSeverity.CRITICAL -> telemetry.critical
+        setupSeverity == WaterfallSeverity.SLOW -> telemetry.caution
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    val quickRuleInteraction = remember { MutableInteractionSource() }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .drawBehind {
+                    if (railColor != null) {
+                        val railW = 2.5.dp.toPx()
+                        val insetY = 8.dp.toPx()
+                        val h = (size.height - insetY * 2f).coerceAtLeast(4f)
+                        drawRoundRect(
+                            color = railColor,
+                            topLeft = Offset(3.dp.toPx(), insetY),
+                            size = Size(railW, h),
+                            cornerRadius = CornerRadius(railW / 2f, railW / 2f),
+                        )
+                    }
                 }
-                Text(
-                    text = record.exitNode.ifBlank { "—" },
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
+                .combinedClickable(
+                    onClick = onClick,
+                    onLongClick = {
+                        haptics.longPress()
+                        onLongClick()
+                    },
                 )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = "↓ ${Formatters.formatBytes(record.download)}  ↑ ${Formatters.formatBytes(record.upload)}",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                )
-            }
-            Row(
-                modifier = Modifier.padding(top = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                MiniTag(record.displayProtocol.uppercase(), MaterialTheme.colorScheme.onSurfaceVariant)
-                if (record.mitm) MiniTag("MITM", MaterialTheme.colorScheme.onSurfaceVariant)
-                if (record.isFakeIp) MiniTag("Fake-IP", MaterialTheme.colorScheme.onSurfaceVariant)
-                if (record.collapsedCount > 1) {
-                    MiniTag(
-                        text = "×${record.collapsedCount}",
-                        color = if (record.isDropping) {
-                            MaterialTheme.colorScheme.tertiary
-                        } else {
-                            MaterialTheme.colorScheme.error
-                        },
+                .padding(start = 16.dp, end = 6.dp, top = 11.dp, bottom = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            AppIconBadge(packageName = record.process, appInfoCache = appInfoCache, sizeDp = 32)
+            Spacer(Modifier.width(12.dp))
+
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row {
+                    Text(
+                        text = record.displayHost,
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f).alignByBaseline(),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = Formatters.formatClock(record.beganMs),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        modifier = Modifier.alignByBaseline(),
                     )
                 }
-                Text(
-                    text = listOfNotNull("#${record.id}", duration).joinToString("  "),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (stateBadge != null) {
+                        Text(
+                            text = stateBadge.first,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = stateBadge.second,
+                        )
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    Text(
+                        text = record.exitNode.ifBlank { "—" },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = exitColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "↓ ${Formatters.formatBytes(record.download)}  ↑ ${Formatters.formatBytes(record.upload)}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
+                }
+                Row(
+                    modifier = Modifier.padding(top = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    MiniTag(protoUpper, protoColor)
+                    if (record.mitm) MiniTag("MITM", telemetry.encrypted)
+                    if (record.isFakeIp) MiniTag("Fake-IP", telemetry.dns)
+                    if (record.collapsedCount > 1) {
+                        MiniTag(
+                            text = "×${record.collapsedCount}",
+                            color = if (record.isDropping) telemetry.caution else telemetry.critical,
+                        )
+                    }
+                    Text(
+                        text = "#${record.id}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
+                    if (durationText != null) {
+                        Text(
+                            text = durationText,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = if (setupSeverity != WaterfallSeverity.NORMAL) FontWeight.SemiBold else FontWeight.Normal,
+                            color = durationColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.width(4.dp))
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .surgePressScale(quickRuleInteraction, pressedScale = SurgeInteraction.ScaleIcon)
+                    .clip(CircleShape)
+                    .clickable(
+                        interactionSource = quickRuleInteraction,
+                        indication = null,
+                        role = Role.Button,
+                        onClick = {
+                            haptics.tick()
+                            onQuickRule()
+                        },
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Outlined.Rule,
+                    contentDescription = "快捷添加规则",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(19.dp),
                 )
             }
         }
-
-        Spacer(Modifier.width(4.dp))
-        Box(
-            modifier = Modifier
-                .size(34.dp)
-                .clip(CircleShape)
-                .clickable {
-                    haptics.tick()
-                    onQuickRule()
-                },
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Outlined.Rule,
-                contentDescription = "快捷添加规则",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(18.dp),
-            )
+        if (!isLast) {
+            SurgeIndentedDivider(start = 58.dp, end = 0.dp)
         }
     }
 }

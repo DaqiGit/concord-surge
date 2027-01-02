@@ -46,7 +46,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
@@ -57,7 +56,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.concordsurge.data.ProxyDnsLookupResult
 import io.concordsurge.data.ProxyHttpProbeResult
 import io.concordsurge.data.ProxyOutboundIpResult
-// --- Package B ---
 import io.concordsurge.data.ServiceUnlockItem
 import io.concordsurge.shared.model.NodeReferences
 import io.concordsurge.shared.model.PolicyStatsSnapshot
@@ -79,14 +77,15 @@ import io.concordsurge.ui.surgeGroupedRow
 import io.concordsurge.ui.surgeHeaderScrim
 import io.concordsurge.ui.theme.ConcordShapes
 import io.concordsurge.ui.theme.SurgeHaptics.longPress
+import io.concordsurge.ui.theme.telemetryColors
 import kotlinx.coroutines.flow.StateFlow
 
 /**
- * Surge 6 for iOS "代理" configuration sheet/page (opened from Configure -> Outbound Mode -> 代理):
- * - Top bar: X on left, centered "代理", blue ✓ on right
- * - Hero card: blue plug squircle, "代理" title & subtitle, green "+" "添加代理…" & "导入分享链接…"
- * - Inset-grouped "代理" node list (clean 2-line rows: name + blue protocol & server + >)
- * - Inset-grouped "策略组" list (clean 2-line rows: group name + blue type & count + >)
+ * Tide 2.0 "代理" configuration page (opened from Configure -> 代理节点与策略组):
+ * - Floating scrim header with close / centered title / primary confirm check.
+ * - Specular Hero card with node, visible group, and hidden group count pills + creation actions.
+ * - Virtualized `surgeGroupedRow(isFirst, isLast)` inset-grouped proxy node, visible group, and
+ *   expandable hidden policy group lists with semantic `telemetryColors` protocol & type badges.
  */
 @Composable
 fun ProxyConfigScreen(
@@ -107,11 +106,11 @@ fun ProxyConfigScreen(
     onLookupDns: suspend (String) -> Result<ProxyDnsLookupResult>,
     onProbeOutboundIp: suspend (String) -> Result<ProxyOutboundIpResult>,
     onProbeHttp: suspend (String, String) -> Result<ProxyHttpProbeResult>,
-    // --- Package B ---
     onProbeServices: (suspend (String) -> Result<List<ServiceUnlockItem>>)? = null,
     onOpenProviders: () -> Unit,
     onOpenEditor: () -> Unit,
     onToast: (String) -> Unit,
+    rttHistory: Map<String, List<Int>> = emptyMap(),
 ) {
     var search by rememberSaveable { mutableStateOf("") }
     var showHiddenGroups by rememberSaveable { mutableStateOf(false) }
@@ -120,11 +119,11 @@ fun ProxyConfigScreen(
     var deleteConfirmNode by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
+    val telemetry = MaterialTheme.telemetryColors
     val overview = state.proxyOverview
     val editable = overview.yamlParseError == null
     val nodesByName = remember(overview.nodes) { overview.nodes.associateBy { it.name } }
     val groupsByName = remember(overview.groups) { overview.groups.associateBy { it.name } }
-    val protocolTone = MaterialTheme.colorScheme.onSurfaceVariant
     val partitionedGroups = remember(overview.groups, search) {
         partitionProxyGroups(overview.groups, search)
     }
@@ -154,24 +153,25 @@ fun ProxyConfigScreen(
             ),
         ) {
             overview.yamlParseError?.let { error ->
-                item(key = "yaml_error") {
+                item(key = "yaml_error", contentType = "yaml_error") {
                     YamlErrorBanner(error, onOpenEditor, Modifier.padding(bottom = 16.dp))
                 }
             }
 
-            item(key = "hero") {
+            item(key = "hero", contentType = "proxy_config_hero") {
                 SurgeCardSurface(modifier = Modifier.padding(bottom = 18.dp)) {
                     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 18.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             SurgeIconTile(
                                 icon = Icons.Outlined.Power,
+                                color = telemetry.flow,
                                 size = 48.dp,
                                 shape = ConcordShapes.tile,
                             )
                             Spacer(Modifier.weight(1f))
-                            MiniTag("${overview.nodes.size} 节点", MaterialTheme.colorScheme.onSurfaceVariant)
+                            MiniTag("${overview.nodes.size} 节点", telemetry.flow)
                             Spacer(Modifier.width(6.dp))
-                            MiniTag("${overview.groups.count { !it.hidden }} 策略组", MaterialTheme.colorScheme.onSurfaceVariant)
+                            MiniTag("${overview.groups.count { !it.hidden }} 策略组", telemetry.encrypted)
                             if (totalHiddenCount > 0) {
                                 Spacer(Modifier.width(6.dp))
                                 MiniTag("$totalHiddenCount 隐藏", MaterialTheme.colorScheme.onSurfaceVariant)
@@ -211,7 +211,7 @@ fun ProxyConfigScreen(
             }
 
             if (overview.nodes.size > 6) {
-                item(key = "search") {
+                item(key = "search", contentType = "proxy_config_search") {
                     SurgeSearchBar(
                         query = search,
                         placeholder = "搜索代理节点、地址或策略组",
@@ -223,41 +223,52 @@ fun ProxyConfigScreen(
 
             // Virtualized 2-line inset-grouped proxy nodes list
             if (visibleNodes.isNotEmpty()) {
-                item(key = "nodes_header") {
+                item(key = "nodes_header", contentType = "section_header") {
                     SurgeSectionLabel("代理 (${visibleNodes.size})")
                 }
-                itemsIndexed(visibleNodes, key = { _, it -> "node:${it.name}" }) { index, node ->
-                    Column(Modifier.surgeGroupedRow(index, visibleNodes.size)) {
+                itemsIndexed(
+                    items = visibleNodes,
+                    key = { _, it -> "node:${it.name}" },
+                    contentType = { _, _ -> "proxy_node_row" },
+                ) { index, node ->
+                    val isFirst = index == 0
+                    val isLast = index == visibleNodes.lastIndex
+                    Column(Modifier.surgeGroupedRow(isFirst = isFirst, isLast = isLast)) {
                         SurgeProxyNodeRow(
                             node = node,
-                            protocolColor = protocolTone,
+                            delayMs = state.liveDelays[node.name] ?: node.delayMs,
                             onClick = if (node.editable) ({ onEditNode(node.name) }) else ({ inspectTarget = ProxyInspectTarget(node.name) }),
                             onLongClick = {
                                 haptics.longPress()
                                 inspectTarget = ProxyInspectTarget(node.name)
                             },
                         )
-                        if (index < visibleNodes.lastIndex) {
+                        if (!isLast) {
                             SurgeIndentedDivider(start = 16.dp, end = 16.dp)
                         }
                     }
                 }
-                item(key = "nodes_spacer") { Spacer(Modifier.height(22.dp)) }
+                item(key = "nodes_spacer", contentType = "spacer") { Spacer(Modifier.height(22.dp)) }
             }
 
             // Virtualized 2-line inset-grouped policy groups list
             if (visibleGroups.isNotEmpty()) {
-                item(key = "groups_header") {
+                item(key = "groups_header", contentType = "section_header") {
                     SurgeSectionLabel("策略组 (${visibleGroups.size})")
                 }
-                itemsIndexed(visibleGroups, key = { _, it -> "group:${it.name}" }) { index, group ->
-                    Column(Modifier.surgeGroupedRow(index, visibleGroups.size)) {
+                itemsIndexed(
+                    items = visibleGroups,
+                    key = { _, it -> "group:${it.name}" },
+                    contentType = { _, _ -> "policy_group_row" },
+                ) { index, group ->
+                    val isFirst = index == 0
+                    val isLast = index == visibleGroups.lastIndex
+                    Column(Modifier.surgeGroupedRow(isFirst = isFirst, isLast = isLast)) {
                         SurgePolicyGroupListRow(
                             group = group,
-                            typeColor = protocolTone,
                             onClick = if (editable) ({ onEditGroup(group.name) }) else onOpenEditor,
                         )
-                        if (index < visibleGroups.lastIndex) {
+                        if (!isLast) {
                             SurgeIndentedDivider(start = 16.dp, end = 16.dp)
                         }
                     }
@@ -266,10 +277,10 @@ fun ProxyConfigScreen(
 
             // Hidden policy groups remain reachable for editing / unhiding
             if (hiddenGroups.isNotEmpty()) {
-                item(key = "hidden_groups_spacer") {
+                item(key = "hidden_groups_spacer", contentType = "spacer") {
                     if (visibleGroups.isNotEmpty()) Spacer(Modifier.height(22.dp))
                 }
-                item(key = "hidden_groups_toggle") {
+                item(key = "hidden_groups_toggle", contentType = "section_header") {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -300,15 +311,20 @@ fun ProxyConfigScreen(
                     }
                 }
                 if (hiddenExpanded) {
-                    itemsIndexed(hiddenGroups, key = { _, it -> "hidden_group:${it.name}" }) { index, group ->
-                        Column(Modifier.surgeGroupedRow(index, hiddenGroups.size)) {
+                    itemsIndexed(
+                        items = hiddenGroups,
+                        key = { _, it -> "hidden_group:${it.name}" },
+                        contentType = { _, _ -> "policy_group_row" },
+                    ) { index, group ->
+                        val isFirst = index == 0
+                        val isLast = index == hiddenGroups.lastIndex
+                        Column(Modifier.surgeGroupedRow(isFirst = isFirst, isLast = isLast)) {
                             SurgePolicyGroupListRow(
                                 group = group,
-                                typeColor = protocolTone,
                                 showHiddenTag = true,
                                 onClick = if (editable) ({ onEditGroup(group.name) }) else onOpenEditor,
                             )
-                            if (index < hiddenGroups.lastIndex) {
+                            if (!isLast) {
                                 SurgeIndentedDivider(start = 16.dp, end = 16.dp)
                             }
                         }
@@ -353,6 +369,7 @@ fun ProxyConfigScreen(
             group = group,
             stats = policyStat,
             delayMs = memberDelay,
+            rttHistory = rttHistory[target.name].orEmpty(),
             testing = target.name in state.testingProxies,
             yamlEditable = editable,
             onRefreshStats = onRefreshPolicyStats,
@@ -401,7 +418,6 @@ fun ProxyConfigScreen(
             onLookupDns = onLookupDns,
             onProbeOutboundIp = onProbeOutboundIp,
             onProbeHttp = onProbeHttp,
-            // --- Package B ---
             onProbeServices = onProbeServices,
             onCopyReport = { report ->
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -409,6 +425,7 @@ fun ProxyConfigScreen(
                 onToast("已复制诊断报告")
             },
             onDismiss = { diagnosticsTarget = null },
+            rttHistory = rttHistory[target.name].orEmpty(),
         )
     }
 
@@ -479,10 +496,18 @@ private fun HeroActionRow(label: String, enabled: Boolean, onClick: () -> Unit) 
 @Composable
 private fun SurgeProxyNodeRow(
     node: ProxyNodeItem,
-    protocolColor: Color,
+    delayMs: Int?,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
+    val protoColor = proxyProtocolColor(node.type)
+    val telemetry = MaterialTheme.telemetryColors
+    val delayLabel = when {
+        delayMs == null -> null
+        delayMs == -1 -> "超时"
+        delayMs <= 0 -> "失败"
+        else -> "$delayMs ms"
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -505,7 +530,7 @@ private fun SurgeProxyNodeRow(
             )
             Spacer(Modifier.height(4.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                MiniTag(node.protocolBadge, protocolColor)
+                MiniTag(node.protocolBadge, protoColor)
                 if (node.server.isNotBlank()) {
                     Spacer(Modifier.width(7.dp))
                     Text(
@@ -518,8 +543,18 @@ private fun SurgeProxyNodeRow(
                 }
             }
         }
-        if (node.editable) {
+        if (delayLabel != null) {
             Spacer(Modifier.width(8.dp))
+            Text(
+                text = delayLabel,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = latencyColor(delayMs, telemetry, MaterialTheme.colorScheme.onSurfaceVariant),
+                maxLines = 1,
+            )
+        }
+        if (node.editable) {
+            Spacer(Modifier.width(6.dp))
             SurgeChevron()
         }
     }
@@ -550,10 +585,10 @@ internal fun partitionProxyGroups(
 @Composable
 private fun SurgePolicyGroupListRow(
     group: ProxyGroupItem,
-    typeColor: Color,
     showHiddenTag: Boolean = false,
     onClick: () -> Unit,
 ) {
+    val typeColor = policyGroupTypeColor(group.type)
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -574,7 +609,7 @@ private fun SurgePolicyGroupListRow(
                 MiniTag("${groupTypeLabel(group.type)}策略组", typeColor)
                 if (showHiddenTag) {
                     Spacer(Modifier.width(6.dp))
-                    MiniTag("已隐藏", typeColor)
+                    MiniTag("已隐藏", MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Spacer(Modifier.width(7.dp))
                 Text(

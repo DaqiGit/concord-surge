@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import gzip
 import http.client
 import json
 import os
@@ -1247,6 +1248,693 @@ class TermuxStartScriptTestCase(unittest.TestCase):
     def test_sigterm_and_sigint_forwarded_wait_for_clean_exit_and_release_wake_lock(self) -> None:
         self._assert_signal_forwarded(signal.SIGTERM, "sigterm", 0)
         self._assert_signal_forwarded(signal.SIGINT, "sigint", 0)
+
+    def test_termux_start_passes_long_poll_and_honors_env_overrides(self) -> None:
+        args_file = self.root / "captured_args.txt"
+        self._write_executable(
+            self.fake_bin / "python3",
+            (
+                f"#!{sys.executable}\n"
+                "import json, pathlib, sys\n"
+                f"pathlib.Path({str(args_file)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n"
+            ),
+        )
+        # 1. Defaults: wait-ms=25000, interval=10, max-idle-interval=30.
+        res_default = subprocess.run(
+            ["bash", str(SCRIPT_DIR / "termux-start.sh")],
+            env=self._base_env(),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(res_default.returncode, 0, res_default.stderr)
+        argv_default = json.loads(args_file.read_text(encoding="utf-8"))
+        self.assertEqual(argv_default[argv_default.index("--wait-ms") + 1], "25000")
+        self.assertEqual(argv_default[argv_default.index("--interval") + 1], "10")
+        self.assertEqual(argv_default[argv_default.index("--max-idle-interval") + 1], "30")
+
+        # 2. Legacy CONCORD_POLL_INTERVAL / CONCORD_DB_PATH overrides still take precedence.
+        env_legacy = self._base_env()
+        env_legacy["CONCORD_POLL_INTERVAL"] = "45"
+        env_legacy["CONCORD_DB_PATH"] = str(self.root / "legacy.db")
+        env_legacy["CONCORD_WAIT_MS"] = "0"
+        env_legacy["CONCORD_MAX_IDLE_INTERVAL"] = "90"
+        res_legacy = subprocess.run(
+            ["bash", str(SCRIPT_DIR / "termux-start.sh")],
+            env=env_legacy,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(res_legacy.returncode, 0, res_legacy.stderr)
+        argv_legacy = json.loads(args_file.read_text(encoding="utf-8"))
+        self.assertEqual(argv_legacy[argv_legacy.index("--interval") + 1], "45")
+        self.assertEqual(argv_legacy[argv_legacy.index("--db") + 1], str(self.root / "legacy.db"))
+        self.assertEqual(argv_legacy[argv_legacy.index("--wait-ms") + 1], "0")
+        self.assertEqual(argv_legacy[argv_legacy.index("--max-idle-interval") + 1], "90")
+
+        # 3. Alias env vars CONCORD_INTERVAL / CONCORD_DB also work when legacy names unset.
+        env_alias = self._base_env()
+        env_alias.pop("CONCORD_POLL_INTERVAL", None)
+        env_alias.pop("CONCORD_DB_PATH", None)
+        env_alias["CONCORD_INTERVAL"] = "15"
+        env_alias["CONCORD_DB"] = str(self.root / "alias.db")
+        res_alias = subprocess.run(
+            ["bash", str(SCRIPT_DIR / "termux-start.sh")],
+            env=env_alias,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(res_alias.returncode, 0, res_alias.stderr)
+        argv_alias = json.loads(args_file.read_text(encoding="utf-8"))
+        self.assertEqual(argv_alias[argv_alias.index("--interval") + 1], "15")
+        self.assertEqual(argv_alias[argv_alias.index("--db") + 1], str(self.root / "alias.db"))
+
+
+class SmartFakeControllerState(FakeControllerState):
+    """HTTP/1.1-capable fake controller supporting Keep-Alive, gzip, ETag/304, and wait_ms long-poll."""
+
+    def __init__(
+        self,
+        token: str,
+        *,
+        capacity: int = 100,
+        instance_id: str = "inst-smart",
+        support_gzip: bool = True,
+        support_etag_304: bool = True,
+        support_long_poll: bool = True,
+    ) -> None:
+        super().__init__(token, capacity=capacity, instance_id=instance_id)
+        self.cond = threading.Condition(self.lock)
+        self.support_gzip = support_gzip
+        self.support_etag_304 = support_etag_304
+        self.support_long_poll = support_long_poll
+        self.accept_count = 0
+        self.gzip_responses = 0
+        self.not_modified_responses = 0
+        self.received_headers: list[dict[str, str]] = []
+        self.received_wait_ms: list[int] = []
+        self.long_poll_entered = threading.Event()
+        self.close_after_next_response = False
+        self.shutdown_flag = False
+        self._active_sockets: list[socket.socket] = []
+
+    def push_event(self, **kwargs: Any) -> int:
+        seq = super().push_event(**kwargs)
+        with self.cond:
+            self.cond.notify_all()
+        return seq
+
+    def restart(self, new_instance_id: str) -> None:
+        super().restart(new_instance_id)
+        with self.cond:
+            self.cond.notify_all()
+
+    def close_all_idle_sockets(self) -> None:
+        with self.lock:
+            sockets = list(self._active_sockets)
+            self._active_sockets.clear()
+        for sock in sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def stop_waiters(self) -> None:
+        with self.cond:
+            self.shutdown_flag = True
+            self.cond.notify_all()
+        self.close_all_idle_sockets()
+
+
+def start_http11_fake_server(
+    state: SmartFakeControllerState,
+) -> tuple[ThreadingHTTPServer, threading.Thread, str]:
+    class CountingThreadingHTTPServer(ThreadingHTTPServer):
+        daemon_threads = True
+
+        def get_request(self) -> tuple[socket.socket, Any]:
+            sock, addr = super().get_request()
+            with state.lock:
+                state.accept_count += 1
+                state._active_sockets.append(sock)
+            return sock, addr
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:
+            auth = self.headers.get("Authorization", "")
+            if auth != f"Bearer {state.token}":
+                self._send_json(401, {"ok": False, "error": {"code": "unauthorized", "message": "bad token"}}, close=True)
+                return
+
+            parsed = urlparse(self.path)
+            if parsed.path != "/api/v1/connections/export":
+                self._send_json(404, {"ok": False, "error": {"code": "not_found", "message": "no such endpoint"}}, close=True)
+                return
+
+            qs = parse_qs(parsed.query)
+            cursor = int(qs.get("cursor", ["0"])[0])
+            limit = int(qs.get("limit", ["200"])[0])
+            inst = qs.get("instance_id", qs.get("instanceId", [None]))[0]
+            wait_ms = int(qs.get("wait_ms", qs.get("waitMs", ["0"]))[0])
+            if_none_match = self.headers.get("If-None-Match")
+            accept_encoding = self.headers.get("Accept-Encoding", "")
+
+            with state.lock:
+                state.received_headers.append(
+                    {
+                        "connection": self.headers.get("Connection", ""),
+                        "accept-encoding": accept_encoding,
+                        "if-none-match": if_none_match or "",
+                    }
+                )
+                state.received_wait_ms.append(wait_ms)
+
+            status, payload = state.handle_export(cursor, limit, inst)
+            if (
+                status == 200
+                and wait_ms > 0
+                and state.support_long_poll
+                and not payload["data"]["connections"]
+                and not payload["data"]["gap"]
+            ):
+                deadline = time.monotonic() + (wait_ms / 1000.0)
+                with state.cond:
+                    state.long_poll_entered.set()
+                    while not state.shutdown_flag:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        if state.seq > cursor or (inst and inst != state.instance_id) or not state.enabled:
+                            break
+                        state.cond.wait(timeout=min(remaining, 0.05))
+                if state.shutdown_flag:
+                    self.close_connection = True
+                    return
+                status, payload = state.handle_export(cursor, limit, inst)
+
+            if status != 200:
+                self._send_json(status, payload, close=True)
+                return
+
+            data = payload["data"]
+            etag = f'"{data["instanceId"]}:{data["nextCursor"]}"'
+            close_now = False
+            with state.lock:
+                if state.close_after_next_response:
+                    state.close_after_next_response = False
+                    close_now = True
+
+            if (
+                state.support_etag_304
+                and if_none_match == etag
+                and not data["connections"]
+                and not data["gap"]
+                and not data["hasMore"]
+            ):
+                with state.lock:
+                    state.not_modified_responses += 1
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", "0")
+                if close_now or self.headers.get("Connection", "").lower() == "close":
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                else:
+                    self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                return
+
+            use_gzip = state.support_gzip and "gzip" in accept_encoding.lower()
+            self._send_json(status, payload, etag=etag, use_gzip=use_gzip, close=close_now)
+
+        def _send_json(
+            self,
+            status: int,
+            payload: dict[str, Any],
+            *,
+            etag: Optional[str] = None,
+            use_gzip: bool = False,
+            close: bool = False,
+        ) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            body = gzip.compress(raw) if use_gzip else raw
+            if use_gzip:
+                with state.lock:
+                    state.gzip_responses += 1
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
+            if etag:
+                self.send_header("ETag", etag)
+            self.send_header("Content-Length", str(len(body)))
+            if close or self.headers.get("Connection", "").lower() == "close":
+                self.send_header("Connection", "close")
+                self.close_connection = True
+            else:
+                self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = CountingThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    return server, thread, f"http://{host}:{port}"
+
+
+class OptimizedCollectorTestCase(unittest.TestCase):
+    """Tests Keep-Alive, gzip, ETag/304, zero-write idle, long-poll, adaptive idle, and in-place DB upgrade."""
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmpdir.name)
+        self.token = "opt-secret-token-9876543210fedcba"
+        self.token_file = self.root / "token"
+        self.token_file.write_text(self.token + "\n", encoding="utf-8")
+        os.chmod(self.token_file, 0o600)
+        self.db_path = self.root / "requests.db"
+        self.lock_path = self.root / "requests.db.lock"
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    def _make_opt_collector(
+        self,
+        base_url: str,
+        *,
+        limit: int = 2,
+        interval_sec: float = 0.2,
+        max_idle_interval_sec: Optional[float] = None,
+        wait_ms: int = 0,
+        once: bool = False,
+        max_response_bytes: int = collector.MAX_RESPONSE_BYTES,
+    ) -> tuple[collector.RequestStore, collector.ExportClient, collector.RequestCollector]:
+        cfg = collector.CollectorConfig(
+            base_url=base_url,
+            token_file=self.token_file,
+            db_path=self.db_path,
+            lock_file=self.lock_path,
+            interval_sec=interval_sec,
+            limit=limit,
+            retention_days=30,
+            http_timeout_sec=5.0,
+            initial_backoff_sec=0.05,
+            max_backoff_sec=0.2,
+            prune_interval_sec=3600.0,
+            once=once,
+            wait_ms=wait_ms,
+            max_idle_interval_sec=max_idle_interval_sec,
+        )
+        store = collector.RequestStore(self.db_path)
+        client = collector.ExportClient(
+            base_url,
+            self.token,
+            cfg.http_timeout_sec,
+            max_response_bytes=max_response_bytes,
+        )
+        return store, client, collector.RequestCollector(cfg, store, client)
+
+    def test_keep_alive_reuses_single_socket_and_recovers_from_stale_socket(self) -> None:
+        state = SmartFakeControllerState(self.token, instance_id="inst-ka", support_gzip=False)
+        for i in range(5):
+            state.push_event(host=f"ka{i}.example.com")
+        server, _, url = start_http11_fake_server(state)
+        store, client, coll = self._make_opt_collector(url, limit=2)
+        try:
+            # 5 items across 3 pages must reuse 1 single TCP socket.
+            r1 = coll.poll_cycle()
+            self.assertEqual(r1.pages_fetched, 3)
+            self.assertEqual(r1.rows_inserted, 5)
+            self.assertEqual(client.connections_opened, 1)
+            self.assertEqual(state.accept_count, 1)
+
+            # Follow-up poll with 2 new items also reuses the exact same socket.
+            state.push_event(host="ka5.example.com")
+            state.push_event(host="ka6.example.com")
+            r2 = coll.poll_cycle()
+            self.assertEqual(r2.rows_inserted, 2)
+            self.assertEqual(client.connections_opened, 1)
+            self.assertEqual(state.accept_count, 1)
+
+            # Simulate server closing idle Keep-Alive socket behind client's back.
+            state.close_all_idle_sockets()
+            time.sleep(0.05)
+            state.push_event(host="ka7.example.com")
+
+            # Client must detect stale socket, transparently reconnect once, and succeed!
+            r3 = coll.poll_cycle()
+            self.assertEqual(r3.rows_inserted, 1)
+            self.assertEqual(r3.cursor, 8)
+            self.assertEqual(client.connections_opened, 2)
+            self.assertEqual(state.accept_count, 2)
+        finally:
+            client.close()
+            store.close()
+            state.stop_waiters()
+            server.shutdown()
+            server.server_close()
+
+    def test_gzip_response_decompression_and_bomb_protection(self) -> None:
+        state = SmartFakeControllerState(self.token, instance_id="inst-gz", support_gzip=True)
+        for i in range(4):
+            state.push_event(host=f"中文域名-{i}.example.com", process="com.xiaomi.app", upload=1234, download=5678)
+        server, _, url = start_http11_fake_server(state)
+        store, client, coll = self._make_opt_collector(url, limit=10)
+        try:
+            res = coll.poll_cycle()
+            self.assertEqual(res.rows_inserted, 4)
+            self.assertEqual(state.gzip_responses, 1)
+            self.assertIn("gzip", state.received_headers[0]["accept-encoding"].lower())
+            hosts = [r[0] for r in store.conn.execute("SELECT host FROM connections ORDER BY seq").fetchall()]
+            self.assertEqual(hosts, [f"中文域名-{i}.example.com" for i in range(4)])
+        finally:
+            client.close()
+            store.close()
+            state.stop_waiters()
+            server.shutdown()
+            server.server_close()
+
+        # Verify gzip decompression bomb and corrupt gzip are rejected safely with TransientFetchError.
+        bomb_gz = gzip.compress(b"A" * 64_000)
+        self.assertLess(len(bomb_gz), 1024)
+        with self.assertRaises(collector.TransientFetchError):
+            collector._decompress_gzip_bounded(bomb_gz, 4096)
+        with self.assertRaises(collector.TransientFetchError):
+            collector._decompress_gzip_bounded(bomb_gz[: len(bomb_gz) // 2], 128_000)
+        with self.assertRaises(collector.TransientFetchError):
+            collector._decompress_gzip_bounded(b"not-a-gzip-stream", 4096)
+
+    def test_etag_304_not_modified_and_zero_write_sqlite_idle(self) -> None:
+        # Part 1: Upgraded server returning 304 Not Modified on matching ETag.
+        state = SmartFakeControllerState(self.token, instance_id="inst-etag", support_etag_304=True)
+        state.push_event(host="e1.test")
+        state.push_event(host="e2.test")
+        server, _, url = start_http11_fake_server(state)
+        store, client, coll = self._make_opt_collector(url, limit=10)
+        try:
+            commit_calls = 0
+            orig_commit = store.commit_page
+
+            def _counting_commit(**kwargs: Any) -> int:
+                nonlocal commit_calls
+                commit_calls += 1
+                return orig_commit(**kwargs)
+
+            store.commit_page = _counting_commit  # type: ignore[method-assign]
+
+            r1 = coll.poll_cycle()
+            self.assertEqual(r1.rows_inserted, 2)
+            self.assertEqual(commit_calls, 1)
+            ts_after_first = store.conn.execute("SELECT updated_at_ms FROM collector_state WHERE id = 1").fetchone()[0]
+
+            # Two idle polls receive 304 Not Modified on the SAME Keep-Alive socket with ZERO SQLite writes.
+            r2 = coll.poll_cycle()
+            r3 = coll.poll_cycle()
+            self.assertEqual(r2.rows_seen, 0)
+            self.assertEqual(r2.not_modified_pages, 1)
+            self.assertEqual(r3.not_modified_pages, 1)
+            self.assertEqual(state.not_modified_responses, 2)
+            self.assertEqual(commit_calls, 1, "Idle 304 polls must perform zero SQLite writes")
+            self.assertEqual(client.connections_opened, 1, "304 must preserve Keep-Alive socket")
+            ts_after_idle = store.conn.execute("SELECT updated_at_ms FROM collector_state WHERE id = 1").fetchone()[0]
+            self.assertEqual(ts_after_idle, ts_after_first)
+            self.assertEqual(state.received_headers[-1]["if-none-match"], '"inst-etag:2"')
+
+            # New event invalidates ETag -> 200 OK on the exact same Keep-Alive socket and commits once.
+            state.push_event(host="e3.test")
+            r4 = coll.poll_cycle()
+            self.assertEqual(r4.rows_inserted, 1)
+            self.assertEqual(r4.not_modified_pages, 0)
+            self.assertEqual(commit_calls, 2)
+            self.assertEqual(client.connections_opened, 1)
+
+            # Core restart invalidates ETag -> 200 OK with instance_changed gap.
+            state.restart("inst-etag-2")
+            state.push_event(host="e4.test")
+            r5 = coll.poll_cycle()
+            self.assertEqual(r5.instance_id, "inst-etag-2")
+            self.assertEqual(r5.gaps_recorded, 1)
+            self.assertEqual(r5.rows_inserted, 1)
+            self.assertEqual(commit_calls, 3)
+
+            # Part 2: Legacy server ignoring If-None-Match (returns empty 200 OK) ALSO performs zero SQLite writes.
+            state.support_etag_304 = False
+            r6 = coll.poll_cycle()
+            self.assertEqual(r6.rows_seen, 0)
+            self.assertEqual(r6.not_modified_pages, 0)
+            self.assertEqual(commit_calls, 3, "Idle empty 200 OK must also skip SQLite write transaction")
+        finally:
+            client.close()
+            store.close()
+            state.stop_waiters()
+            server.shutdown()
+            server.server_close()
+
+    def test_long_poll_immediate_wake_old_server_fallback_and_once_disables_wait(self) -> None:
+        # Part A: Upgraded server wakes immediately when an event arrives mid-long-poll.
+        state = SmartFakeControllerState(self.token, instance_id="inst-lp", support_long_poll=True)
+        state.push_event(host="seed.test")
+        server, _, url = start_http11_fake_server(state)
+        store, client, coll = self._make_opt_collector(
+            url,
+            limit=10,
+            interval_sec=0.5,
+            max_idle_interval_sec=2.0,
+            wait_ms=2000,
+        )
+        try:
+            # Drain initial seed.
+            r0 = coll.poll_cycle()
+            self.assertEqual(r0.rows_inserted, 1)
+            self.assertEqual(state.received_wait_ms[-1], 2000)
+
+            # Push a new event 120ms after long-poll starts -> must wake long before 2000ms.
+            def _push_later() -> None:
+                state.long_poll_entered.wait(timeout=2.0)
+                time.sleep(0.12)
+                state.push_event(host="woke.test")
+
+            t = threading.Thread(target=_push_later, daemon=True)
+            t.start()
+            t0 = time.monotonic()
+            r1 = coll.poll_cycle()
+            elapsed = time.monotonic() - t0
+            t.join(timeout=2.0)
+            self.assertEqual(r1.rows_inserted, 1)
+            self.assertLess(elapsed, 1.5, f"Long-poll should wake promptly, took {elapsed:.2f}s")
+            # Active event keeps next sleep at 0.0 for immediate continuous long-poll.
+            self.assertEqual(coll.compute_next_sleep_sec(r1), 0.0)
+
+            # Part B: Full empty long-poll hold (250ms) honored by server -> sleep = max(0, adaptive - elapsed).
+            coll.config.wait_ms = 250
+            coll.config.interval_sec = 0.2
+            coll.config.max_idle_interval_sec = 0.2
+            r_hold = coll.poll_cycle()
+            self.assertEqual(r_hold.rows_seen, 0)
+            self.assertGreaterEqual(r_hold.last_fetch_elapsed_sec, 0.15)
+            sleep_after_hold = coll.compute_next_sleep_sec(r_hold)
+            self.assertEqual(sleep_after_hold, 0.0)
+            self.assertTrue(coll._server_supports_long_poll)
+
+            # Part C: Old server ignores wait_ms=2000 and returns empty in <50ms -> auto-fallback sleeps interval!
+            state.support_long_poll = False
+            coll.config.wait_ms = 2000
+            coll.config.interval_sec = 0.8
+            coll.config.max_idle_interval_sec = 2.4
+            coll.consecutive_empty_polls = 0
+            r_old = coll.poll_cycle()
+            self.assertEqual(r_old.rows_seen, 0)
+            self.assertLess(r_old.last_fetch_elapsed_sec, 0.5)
+            sleep_fallback = coll.compute_next_sleep_sec(r_old)
+            self.assertFalse(coll._server_supports_long_poll)
+            self.assertAlmostEqual(sleep_fallback, 0.8)
+
+            # Part D: --once forces wait_ms=0 on the wire even when config.wait_ms > 0.
+            coll.config.once = True
+            coll.config.wait_ms = 25000
+            coll.poll_cycle()
+            self.assertEqual(state.received_wait_ms[-1], 0)
+        finally:
+            client.close()
+            store.close()
+            state.stop_waiters()
+            server.shutdown()
+            server.server_close()
+
+    def test_sigterm_aborts_blocked_long_poll_promptly(self) -> None:
+        state = SmartFakeControllerState(self.token, instance_id="inst-lp-sig", support_long_poll=True)
+        server, _, url = start_http11_fake_server(state)
+        try:
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(SCRIPT_DIR / "collector.py"),
+                    "--base-url",
+                    url,
+                    "--token-file",
+                    str(self.token_file),
+                    "--db",
+                    str(self.db_path),
+                    "--lock-file",
+                    str(self.lock_path),
+                    "--interval",
+                    "30",
+                    "--wait-ms",
+                    "25000",
+                    "--retention-days",
+                    "0",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                entered = state.long_poll_entered.wait(timeout=5.0)
+                self.assertTrue(entered, "collector never entered 25s long-poll")
+                t0 = time.monotonic()
+                proc.send_signal(signal.SIGTERM)
+                stdout, stderr = proc.communicate(timeout=4.0)
+                elapsed = time.monotonic() - t0
+                self.assertEqual(proc.returncode, 0, f"stderr={stderr}")
+                self.assertLess(elapsed, 2.0, f"SIGTERM during 25s long-poll took too long: {elapsed:.2f}s")
+                self.assertNotIn(self.token, stdout)
+                self.assertNotIn(self.token, stderr)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=3.0)
+
+            # Lock must be released cleanly.
+            lock = collector.InstanceLock(self.lock_path)
+            lock.acquire()
+            lock.release()
+        finally:
+            state.stop_waiters()
+            server.shutdown()
+            server.server_close()
+
+    def test_adaptive_idle_backoff_and_reset_on_activity(self) -> None:
+        store, client, coll = self._make_opt_collector(
+            "http://127.0.0.1:1",
+            interval_sec=1.0,
+            max_idle_interval_sec=3.0,
+            wait_ms=0,
+        )
+        try:
+            empty = collector.PollResult(1, 0, 0, 0, "inst-1", 10)
+            active = collector.PollResult(1, 2, 2, 0, "inst-1", 12)
+            self.assertAlmostEqual(coll.compute_next_sleep_sec(empty), 1.0)
+            self.assertAlmostEqual(coll.compute_next_sleep_sec(empty), 1.5)
+            self.assertAlmostEqual(coll.compute_next_sleep_sec(empty), 2.25)
+            self.assertAlmostEqual(coll.compute_next_sleep_sec(empty), 3.0)
+            self.assertAlmostEqual(coll.compute_next_sleep_sec(empty), 3.0)
+
+            # Activity immediately resets adaptive idle streak back to base interval.
+            self.assertAlmostEqual(coll.compute_next_sleep_sec(active), 1.0)
+            self.assertEqual(coll.consecutive_empty_polls, 0)
+            self.assertAlmostEqual(coll.compute_next_sleep_sec(empty), 1.0)
+
+            # When max_idle_interval_sec is None, legacy constant interval_sec is preserved.
+            coll.config.max_idle_interval_sec = None
+            coll.consecutive_empty_polls = 0
+            for _ in range(5):
+                self.assertAlmostEqual(coll.compute_next_sleep_sec(empty), 1.0)
+        finally:
+            client.close()
+            store.close()
+
+    def test_in_place_upgrade_from_v1_2_20_sqlite_db_and_ipv6_url_parsing(self) -> None:
+        # 1. Seed a pre-existing v1.2.20 mi10u SQLite database directly.
+        now = collector.now_ms()
+        legacy_conn = sqlite3.connect(str(self.db_path))
+        try:
+            legacy_conn.executescript(collector.SCHEMA_SQL)
+            legacy_conn.execute(
+                """
+                INSERT INTO connections (
+                    instance_id, seq, conn_id, start_ms, ended_at_ms, duration_ms,
+                    network, protocol, inbound_type, display_host, exit_node,
+                    upload, download, mitm, collected_at_ms
+                ) VALUES
+                    ('mi10u-inst', 1, '1', ?, ?, 500, 'tcp', 'HTTPS', 'tun', 'old1.test', 'DIRECT', 100, 200, 0, ?),
+                    ('mi10u-inst', 2, '2', ?, ?, 500, 'tcp', 'HTTPS', 'tun', 'old2.test', 'REJECT-DROP', 0, 0, 0, ?)
+                """,
+                (now - 5000, now - 4500, now - 4000, now - 4000, now - 3500, now - 3000),
+            )
+            legacy_conn.execute(
+                "INSERT INTO collector_state (id, instance_id, last_cursor, updated_at_ms) VALUES (1, 'mi10u-inst', 2, ?)",
+                (now - 3000,),
+            )
+            legacy_conn.execute(
+                """
+                INSERT INTO export_gaps (
+                    detected_at_ms, prev_instance_id, new_instance_id,
+                    requested_cursor, next_cursor, reason, dropped_count
+                ) VALUES (?, 'mi10u-prev', 'mi10u-inst', 9, 2, 'instance_changed', 0)
+                """,
+                (now - 3000,),
+            )
+            legacy_conn.commit()
+        finally:
+            legacy_conn.close()
+
+        # 2. Open with upgraded RequestStore + collector and resume seamlessly from cursor=2.
+        state = SmartFakeControllerState(self.token, instance_id="mi10u-inst")
+        for i in range(1, 6):
+            state.push_event(host=f"row{i}.test")
+        server, _, url = start_http11_fake_server(state)
+        store, client, coll = self._make_opt_collector(url, limit=10)
+        try:
+            # Verify tuning PRAGMAs took effect without altering schema.
+            self.assertEqual(store.conn.execute("PRAGMA journal_mode;").fetchone()[0].lower(), "wal")
+            self.assertEqual(store.conn.execute("PRAGMA cache_size;").fetchone()[0], -8192)
+            self.assertEqual(store.conn.execute("PRAGMA temp_store;").fetchone()[0], 2)  # MEMORY
+
+            res = coll.poll_cycle()
+            self.assertEqual(res.rows_seen, 3)  # Only seq 3, 4, 5 fetched
+            self.assertEqual(res.rows_inserted, 3)
+            self.assertEqual(res.cursor, 5)
+            self.assertEqual(store.get_cursor_state(), ("mi10u-inst", 5))
+
+            rows = store.conn.execute(
+                "SELECT seq, display_host FROM connections WHERE instance_id = 'mi10u-inst' ORDER BY seq"
+            ).fetchall()
+            self.assertEqual(
+                rows,
+                [(1, "old1.test"), (2, "old2.test"), (3, "row3.test"), (4, "row4.test"), (5, "row5.test")],
+            )
+            gaps = store.conn.execute("SELECT COUNT(*) FROM export_gaps").fetchone()[0]
+            self.assertEqual(gaps, 1)
+        finally:
+            client.close()
+            store.close()
+            state.stop_waiters()
+            server.shutdown()
+            server.server_close()
+
+        # 3. Verify bracketed IPv6 Tailscale URL parsing & proxy-free host/port extraction.
+        ipv6_client = collector.ExportClient("http://[fd7a:115c:a1e0::1]:19091/", self.token, 10.0)
+        self.assertEqual(ipv6_client._host, "fd7a:115c:a1e0::1")
+        self.assertEqual(ipv6_client._port, 19091)
+        self.assertEqual(ipv6_client._scheme, "http")
+        ipv6_client.close()
 
 
 if __name__ == "__main__":
