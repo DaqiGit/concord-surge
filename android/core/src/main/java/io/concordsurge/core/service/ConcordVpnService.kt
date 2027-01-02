@@ -64,6 +64,15 @@ class ConcordVpnService : VpnService() {
     /** What the TUN in place was built with; null without one. */
     @Volatile
     private var tunnelIpv6: Boolean? = null
+
+    /** Meteredness applied to the running TUN (API 29+); null without a TUN. */
+    @Volatile
+    private var tunnelMetered: Boolean? = null
+
+    /** Wall-clock timestamp when the current screen-off / Doze / Light Doze sleep started. */
+    @Volatile
+    private var sleepStartedAtWallMs: Long? = null
+
     private var notificationJob: Job? = null
 
     private val notificationLock = Any()
@@ -73,21 +82,43 @@ class ConcordVpnService : VpnService() {
     private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val nowMs = SystemClock.elapsedRealtime()
+            val wallNowMs = System.currentTimeMillis()
             when (intent?.action) {
                 Intent.ACTION_SCREEN_ON -> {
                     screenInteractive.value = true
+                    val sleepStart = sleepStartedAtWallMs
+                    sleepStartedAtWallMs = null
                     if (wakeRecovery.onScreenOn(nowMs)) {
-                        triggerWakeNetworkRecovery()
+                        triggerWakeNetworkRecovery(staleConnectionBeforeMs = sleepStart)
                     }
                 }
                 Intent.ACTION_SCREEN_OFF -> {
                     screenInteractive.value = false
+                    if (sleepStartedAtWallMs == null) sleepStartedAtWallMs = wallNowMs
                     wakeRecovery.onScreenOff(nowMs)
                 }
                 PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
                     val idle = powerManager?.isDeviceIdleMode == true
+                    if (idle) {
+                        if (sleepStartedAtWallMs == null) sleepStartedAtWallMs = wallNowMs
+                    }
                     if (wakeRecovery.onDeviceIdleChanged(idle, nowMs)) {
-                        triggerWakeNetworkRecovery()
+                        val sleepStart = sleepStartedAtWallMs
+                        sleepStartedAtWallMs = null
+                        triggerWakeNetworkRecovery(staleConnectionBeforeMs = sleepStart)
+                    }
+                }
+                PowerManager.ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        val lightIdle = powerManager?.isDeviceLightIdleMode == true
+                        if (lightIdle) {
+                            if (sleepStartedAtWallMs == null) sleepStartedAtWallMs = wallNowMs
+                        }
+                        if (wakeRecovery.onDeviceLightIdleChanged(lightIdle, nowMs)) {
+                            val sleepStart = sleepStartedAtWallMs
+                            sleepStartedAtWallMs = null
+                            triggerWakeNetworkRecovery(staleConnectionBeforeMs = sleepStart)
+                        }
                     }
                 }
             }
@@ -279,6 +310,7 @@ class ConcordVpnService : VpnService() {
             // all traffic of the device. It also decides about IPv6.
             val ipv6 = CoreRuntime.ensureConfigRunning().ipv6
             val plan = TunPlan.of(ipv6)
+            val initialMetered = resolveInitialMetered()
             val builder = Builder()
                 .setSession("Concord Surge")
                 .setMtu(TUN_MTU)
@@ -287,7 +319,7 @@ class ConcordVpnService : VpnService() {
             plan.addresses.forEach { builder.addAddress(it.address, it.length) }
             plan.routes.forEach { builder.addRoute(it.address, it.length) }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                builder.setMetered(false)
+                builder.setMetered(initialMetered)
             }
             applyPerAppPlan(builder)
 
@@ -301,6 +333,7 @@ class ConcordVpnService : VpnService() {
                 dnsServers = listOf(TUN_DNS_IPV4),
             )
             tunnelIpv6 = ipv6
+            tunnelMetered = initialMetered
             registerNetworkMonitor()
             applyUnderlyingNetworks()
             startNotificationUpdater()
@@ -314,10 +347,20 @@ class ConcordVpnService : VpnService() {
             // On a failed reload the previous TUN may still be attached.
             target = Target.STOPPED
             tunnelIpv6 = null
+            tunnelMetered = null
             CoreRuntime.detachTun()
             CoreRuntime.reportStartFailure(t.message ?: "启动 VPN 失败")
             leaveForegroundIfIdle()
         }
+    }
+
+    private fun resolveInitialMetered(): Boolean {
+        if (networks.best != null) return networks.isBestMetered
+        val cm = connectivityManager ?: return false
+        val active = runCatching { cm.activeNetwork }.getOrNull() ?: return false
+        val caps = runCatching { cm.getNetworkCapabilities(active) }.getOrNull() ?: return false
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) return false
+        return !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
     }
 
     private fun applyPerAppPlan(builder: Builder) {
@@ -335,6 +378,7 @@ class ConcordVpnService : VpnService() {
 
     private suspend fun stopTunnel() {
         tunnelIpv6 = null
+        tunnelMetered = null
         runCatching { CoreRuntime.detachTun() }
             .onFailure { Log.w(TAG, "detachTun failed: ${it.message}") }
         leaveForegroundIfIdle()
@@ -400,7 +444,14 @@ class ConcordVpnService : VpnService() {
                 val dns = lp?.let { NetworkLinkTracker.extractRoutableDnsServers(it.dnsServers) }.orEmpty()
                 val ips = lp?.let { NetworkLinkTracker.extractRoutableLocalIps(it.linkAddresses.map { la -> la.address }) }.orEmpty()
                 linkTracker.onBestNetworkChanged(best, dns, ips)?.let { decision ->
-                    CoreRuntime.updateNetworkAsync(decision.dnsServers, interfaceChanged = decision.interfaceChanged)
+                    // When onAvailable arrives before DHCP/LinkProperties settle, debounce briefly so
+                    // an immediate onLinkPropertiesChanged coalesces into one single network.update.
+                    val debounceMs = if (dns.isEmpty() || ips.isEmpty()) LINK_SETTLE_DEBOUNCE_MS else 0L
+                    CoreRuntime.updateNetworkAsync(
+                        dnsServers = decision.dnsServers,
+                        interfaceChanged = decision.interfaceChanged,
+                        debounceMs = debounceMs,
+                    )
                 }
             }
         }
@@ -430,6 +481,14 @@ class ConcordVpnService : VpnService() {
         hadNetwork = true
         runCatching { setUnderlyingNetworks(ranked.toTypedArray()) }
             .onFailure { Log.w(TAG, "setUnderlyingNetworks failed: ${it.message}") }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && ranked.isNotEmpty()) {
+            val desiredMetered = networks.isBestMetered
+            val currentMetered = tunnelMetered
+            if (currentMetered != null && currentMetered != desiredMetered) {
+                tunnelMetered = desiredMetered
+                reloadTunnel()
+            }
+        }
     }
 
     @Volatile
@@ -443,6 +502,7 @@ class ConcordVpnService : VpnService() {
             hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> UnderlyingNetworks.Transport.CELLULAR
             else -> UnderlyingNetworks.Transport.OTHER
         },
+        metered = !hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
     )
 
     private fun unregisterNetworkMonitor() {
@@ -454,7 +514,7 @@ class ConcordVpnService : VpnService() {
         runCatching { connectivityManager?.unregisterNetworkCallback(cb) }
     }
 
-    private fun triggerWakeNetworkRecovery() {
+    private fun triggerWakeNetworkRecovery(staleConnectionBeforeMs: Long? = null) {
         val status = CoreRuntime.status.value
         if (status.state != VpnRunState.RUNNING && status.localProxy != VpnRunState.RUNNING) return
         val best = networks.best
@@ -463,19 +523,36 @@ class ConcordVpnService : VpnService() {
                 ?.let { NetworkLinkTracker.extractRoutableDnsServers(it.dnsServers) }
                 ?.takeIf { it.isNotEmpty() }
         }
-        CoreRuntime.triggerWakeRecoveryAsync(dnsServers = dns)
+        CoreRuntime.triggerWakeRecoveryAsync(
+            dnsServers = dns,
+            staleConnectionBeforeMs = staleConnectionBeforeMs,
+        )
     }
 
     private fun registerScreenReceiver() {
         val interactive = powerManager?.isInteractive ?: true
         val idle = powerManager?.isDeviceIdleMode == true
+        val lightIdle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            powerManager?.isDeviceLightIdleMode == true
+        } else {
+            false
+        }
         screenInteractive.value = interactive
-        wakeRecovery.reset(isInteractive = interactive, isDeviceIdle = idle, nowMs = SystemClock.elapsedRealtime())
+        sleepStartedAtWallMs = if (!interactive || idle || lightIdle) System.currentTimeMillis() else null
+        wakeRecovery.reset(
+            isInteractive = interactive,
+            isDeviceIdle = idle,
+            nowMs = SystemClock.elapsedRealtime(),
+            isDeviceLightIdle = lightIdle,
+        )
         if (screenReceiverRegistered) return
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                addAction(PowerManager.ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED)
+            }
         }
         runCatching {
             ContextCompat.registerReceiver(
@@ -584,6 +661,7 @@ class ConcordVpnService : VpnService() {
         private const val NOTIFICATION_ID = 1001
         private const val NOTIFICATION_INTERVAL_MS = 1_000L
         private const val MAX_UID_CACHE_SIZE = 512
+        private const val LINK_SETTLE_DEBOUNCE_MS = 150L
 
         const val TUN_MTU = 9000
         const val TUN_DNS_IPV4 = "172.19.0.2"

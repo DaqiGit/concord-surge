@@ -59,6 +59,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.concordsurge.core.tile.VpnConsent
 import io.concordsurge.scripting.host.ScriptingHostRegistry
@@ -102,6 +103,7 @@ import io.concordsurge.ui.requests.RequestDetailScreen
 import io.concordsurge.ui.requests.RequestsScreen
 import io.concordsurge.ui.rules.RulesScreen
 import io.concordsurge.ui.settings.AppUpdateScreen
+import io.concordsurge.ui.settings.BackupRestoreScreen
 import io.concordsurge.ui.settings.ControllerSettingsScreen
 import io.concordsurge.ui.settings.PerAppProxyScreen
 import io.concordsurge.ui.stats.PolicyStatsScreen
@@ -248,6 +250,50 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri: Uri? ->
         if (uri != null) viewModel.importMitmModuleFromUri(uri)
+    }
+
+    // --- Package D ---
+    var exportProfileId by remember { mutableStateOf<String?>(null) }
+    val exportProfileYamlLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/x-yaml"),
+    ) { uri: Uri? ->
+        val id = exportProfileId
+        exportProfileId = null
+        if (uri != null && id != null) {
+            viewModel.exportProfileYamlToUri(id, uri)
+        }
+    }
+
+    fun exportProfileYaml(profileId: String, profileName: String) {
+        exportProfileId = profileId
+        val defaultName = profileName.trim().ifEmpty { "profile" }
+            .let { if (it.endsWith(".yaml", true) || it.endsWith(".yml", true)) it else "$it.yaml" }
+        runCatching { exportProfileYamlLauncher.launch(defaultName) }
+            .onFailure {
+                exportProfileId = null
+                viewModel.showToast("系统没有提供文件保存器")
+            }
+    }
+
+    fun shareProfileYaml(profileId: String, profileName: String) {
+        viewModel.prepareProfileShareFile(profileId, profileName) { file ->
+            runCatching {
+                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/yaml"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    putExtra(Intent.EXTRA_SUBJECT, file.name)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(Intent.createChooser(intent, "分享配置 YAML"))
+            }.onFailure { viewModel.showToast("无法打开系统分享：${it.message}") }
+        }
+    }
+
+    fun openExternalUrl(url: String) {
+        runCatching {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        }.onFailure { viewModel.showToast("无法打开链接") }
     }
 
     fun pickYamlFile() {
@@ -549,6 +595,13 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                         onRenameProfile = viewModel::renameProfile,
                         onDuplicateProfile = viewModel::duplicateProfile,
                         onDeleteProfile = viewModel::deleteProfile,
+                        // --- Package D ---
+                        autoUpdateConfig = state.settings?.settings?.subscriptionAutoUpdate
+                            ?: io.concordsurge.shared.model.SubscriptionAutoUpdateConfig(),
+                        onSetAutoUpdate = viewModel::setSubscriptionAutoUpdate,
+                        onExportProfileYaml = ::exportProfileYaml,
+                        onShareProfileYaml = ::shareProfileYaml,
+                        onOpenWebPage = ::openExternalUrl,
                     )
                 }
 
@@ -690,6 +743,20 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                     )
                 }
 
+                // --- Package D ---
+                is OverlayScreen.BackupRestore -> {
+                    BackupRestoreScreen(
+                        busy = state.backupBusy,
+                        ipcConnected = state.ipcConnected,
+                        lastMessage = state.backupLastMessage,
+                        onBack = viewModel::navigateBack,
+                        onExportBackup = viewModel::exportFullBackupToUri,
+                        onInspectBackupEncrypted = viewModel::inspectBackupEncrypted,
+                        onRestoreBackup = viewModel::restoreFullBackupFromUri,
+                        onToast = viewModel::showToast,
+                    )
+                }
+
                 is OverlayScreen.PolicyStats -> {
                     PolicyStatsScreen(
                         statsFlow = viewModel.policyStats,
@@ -792,6 +859,9 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                                             onToggleLocalProxy = viewModel::toggleLocalProxy,
                                             onSetLocalPort = viewModel::setLocalPort,
                                             scriptCount = scriptCount,
+                                            // --- Package D ---
+                                            onUpdateLanProxyConfig = viewModel::updateLanProxyConfig,
+                                            onToast = viewModel::showToast,
                                         )
                                     }
 
@@ -818,6 +888,8 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                                         onSelectPalette = viewModel::setThemePalette,
                                         onOpenNotificationSettings = ::openNotificationSettings,
                                         onOpenAppUpdate = viewModel::openAppUpdate,
+                                        // --- Package D ---
+                                        onOpenBackupRestore = viewModel::openBackupRestore,
                                     )
                                 }
                             }

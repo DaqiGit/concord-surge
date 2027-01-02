@@ -17,19 +17,23 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.Code
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Extension
 import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.Lan
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Numbers
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Route
 import androidx.compose.material.icons.outlined.SettingsEthernet
+import androidx.compose.material.icons.outlined.WifiTethering
 import androidx.compose.material.icons.outlined.Widgets
 import androidx.compose.material.icons.rounded.UnfoldMore
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -39,10 +43,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.concordsurge.shared.model.EngineInfo
@@ -199,8 +206,13 @@ fun ConfigureScreen(
     onToggleLocalProxy: (Boolean) -> Unit,
     onSetLocalPort: (Int) -> Unit,
     scriptCount: Int = 0,
+    // --- Package D ---
+    onUpdateLanProxyConfig: (allowLan: Boolean, bindAddress: String, username: String, password: String) -> Unit = { _, _, _, _ -> },
+    onToast: (String) -> Unit = {},
 ) {
     var portDialogOpen by remember { mutableStateOf(false) }
+    var lanAuthDialogOpen by remember { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
     val group = Modifier.padding(horizontal = 16.dp)
 
     val activeProfile = state.profiles.firstOrNull { it.active }
@@ -357,6 +369,25 @@ fun ConfigureScreen(
             }
 
             item(key = "local_access") {
+                val lanCfg = state.lanProxyConfig
+                val lanHttpPort = lanCfg.effectiveHttpPort.takeIf { it > 0 } ?: runningPort.toIntOrNull() ?: 0
+                val lanSocksPort = lanCfg.effectiveSocksPort.takeIf { it > 0 } ?: runningPort.toIntOrNull() ?: 0
+                val lanAddressRows = remember(lanCfg.allowLan, lanCfg.lanIps, lanHttpPort, lanSocksPort) {
+                    if (!lanCfg.allowLan) {
+                        emptyList()
+                    } else {
+                        buildList {
+                            val primaryIp = lanCfg.lanIps.firstOrNull()
+                            if (primaryIp != null && lanHttpPort > 0) {
+                                add("局域网 HTTP 代理" to "http://$primaryIp:$lanHttpPort")
+                            }
+                            if (primaryIp != null && lanSocksPort > 0) {
+                                add("局域网 SOCKS5 代理" to "socks5://$primaryIp:$lanSocksPort")
+                            }
+                        }
+                    }
+                }
+                val lanHintRow = lanCfg.allowLan && lanAddressRows.isEmpty()
                 val hasExtraRows = displayedListeners.isNotEmpty() || engineFaults.isNotEmpty()
                 SurgeInsetGroup(title = "本机接入", footer = localAccessFooter, modifier = group) {
                     SurgeGroupedRow(
@@ -377,11 +408,81 @@ fun ConfigureScreen(
                     SurgeGroupedRow(
                         title = "端口号",
                         icon = Icons.Outlined.Numbers,
-                        value = runningPort,
+                        value = runningPort.ifBlank { lanHttpPort.takeIf { it > 0 }?.toString().orEmpty() },
                         enabled = state.ipcConnected && !state.settingsBusy,
-                        divider = hasExtraRows,
+                        divider = true,
                         onClick = { portDialogOpen = true },
                     )
+                    // --- Package D ---
+                    SurgeGroupedRow(
+                        title = "允许局域网连接",
+                        icon = Icons.Outlined.WifiTethering,
+                        subtitle = if (lanCfg.allowLan) {
+                            "已绑定 ${lanCfg.bindAddress}，同网段设备可接入代理"
+                        } else {
+                            "仅本机回环可访问本地代理端口"
+                        },
+                        onClick = null,
+                        divider = true,
+                        trailing = {
+                            SurgeSwitch(
+                                checked = lanCfg.allowLan,
+                                onCheckedChange = { allow ->
+                                    onUpdateLanProxyConfig(
+                                        allow,
+                                        lanCfg.bindAddress.ifBlank { "*" },
+                                        lanCfg.username,
+                                        lanCfg.password,
+                                    )
+                                },
+                                enabled = state.ipcConnected && !state.lanProxyBusy && lanCfg.yamlParseError == null,
+                                modifier = Modifier.semantics { contentDescription = "允许局域网连接" },
+                            )
+                        },
+                    )
+                    SurgeGroupedRow(
+                        title = "局域网代理鉴权",
+                        icon = Icons.Outlined.Lock,
+                        value = if (lanCfg.hasAuth) lanCfg.username else "未设置",
+                        enabled = state.ipcConnected && !state.lanProxyBusy && lanCfg.yamlParseError == null,
+                        divider = lanAddressRows.isNotEmpty() || lanHintRow || hasExtraRows,
+                        onClick = { lanAuthDialogOpen = true },
+                    )
+                    if (lanHintRow) {
+                        val hintText = when {
+                            lanHttpPort <= 0 && lanSocksPort <= 0 -> "请先在上方设置代理端口号"
+                            else -> "未检测到局域网 IP（请连接 Wi-Fi 或开启热点）"
+                        }
+                        SurgeGroupedRow(
+                            title = "局域网接入地址",
+                            icon = Icons.Outlined.SettingsEthernet,
+                            subtitle = hintText,
+                            divider = hasExtraRows,
+                            showChevron = false,
+                            onClick = null,
+                        )
+                    }
+                    lanAddressRows.forEachIndexed { index, (label, url) ->
+                        SurgeGroupedRow(
+                            title = label,
+                            icon = Icons.Outlined.SettingsEthernet,
+                            subtitle = url,
+                            divider = index < lanAddressRows.lastIndex || hasExtraRows,
+                            showChevron = false,
+                            trailing = {
+                                Icon(
+                                    imageVector = Icons.Outlined.ContentCopy,
+                                    contentDescription = "复制 $label",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            },
+                            onClick = {
+                                clipboard.setText(AnnotatedString(url))
+                                onToast("已复制 $url")
+                            },
+                        )
+                    }
                     displayedListeners.forEachIndexed { index, listener ->
                         SurgeGroupedRow(
                             title = engineListenerLabel(listener),
@@ -417,6 +518,73 @@ fun ConfigureScreen(
             },
             onDismiss = { portDialogOpen = false },
         )
+    }
+
+    // --- Package D ---
+    if (lanAuthDialogOpen) {
+        val currentLan = state.lanProxyConfig
+        var username by remember(currentLan.username) { mutableStateOf(currentLan.username) }
+        var password by remember(currentLan.password) { mutableStateOf(currentLan.password) }
+        val invalidPartial = (username.isNotBlank() && password.isEmpty()) ||
+            (username.isBlank() && password.isNotEmpty())
+        val invalidColon = ':' in username
+        ConcordDialog(
+            title = "局域网代理鉴权",
+            onDismiss = { lanAuthDialogOpen = false },
+            dismissOnClickOutside = false,
+            confirmButton = {
+                SurgePillButton(
+                    text = "保存",
+                    filled = true,
+                    enabled = !invalidPartial && !invalidColon && !state.lanProxyBusy,
+                    onClick = {
+                        lanAuthDialogOpen = false
+                        onUpdateLanProxyConfig(
+                            currentLan.allowLan,
+                            currentLan.bindAddress.ifBlank { "*" },
+                            username.trim(),
+                            password,
+                        )
+                    },
+                )
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (currentLan.hasAuth) {
+                        TextButton(
+                            onClick = {
+                                lanAuthDialogOpen = false
+                                onUpdateLanProxyConfig(
+                                    currentLan.allowLan,
+                                    currentLan.bindAddress.ifBlank { "*" },
+                                    "",
+                                    "",
+                                )
+                            },
+                        ) { Text("清除", color = MaterialTheme.colorScheme.error) }
+                    }
+                    TextButton(onClick = { lanAuthDialogOpen = false }) { Text("取消") }
+                }
+            },
+        ) {
+            SurgeTextField(
+                value = username,
+                onValueChange = { username = it },
+                label = "用户名",
+                placeholder = "留空则不启用鉴权",
+                isError = invalidColon,
+                supportingText = if (invalidColon) "用户名不能包含冒号 (:)" else null,
+            )
+            SurgeTextField(
+                value = password,
+                onValueChange = { password = it },
+                label = "密码",
+                placeholder = "输入访问密码",
+                visualTransformation = PasswordVisualTransformation(),
+                isError = invalidPartial,
+                supportingText = if (invalidPartial) "用户名与密码需同时填写或同时留空" else null,
+            )
+        }
     }
 }
 

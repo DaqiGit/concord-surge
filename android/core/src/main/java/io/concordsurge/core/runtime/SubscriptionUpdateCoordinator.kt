@@ -50,6 +50,9 @@ internal class SubscriptionUpdateCoordinator(
         usage: SubscriptionUsage?,
         source: ProfileHistorySource,
         forceBaselineOverwrite: Boolean = false,
+        updateIntervalHours: Int? = null,
+        webPageUrl: String? = null,
+        allowPendingStash: Boolean = true,
         commit: suspend (ProfileItem, String, SubscriptionUsage?, ProfileHistorySource) -> List<CoreWarning>,
     ): OperationResult {
         val localYaml = profileStore.readYaml(target.id)
@@ -60,19 +63,27 @@ internal class SubscriptionUpdateCoordinator(
             val remoteSha = SubscriptionBaseStore.sha256Hex(remoteYaml.toByteArray(Charsets.UTF_8))
             if (localSha == remoteSha) {
                 baseStore.saveBase(target.id, remoteYaml, timestampMs = nowMs())
-                profileStore.updateSubscriptionMetadata(target.id, usage, updatedAtMs = nowMs())
+                profileStore.updateSubscriptionMetadata(
+                    profileId = target.id,
+                    subscription = usage,
+                    updatedAtMs = nowMs(),
+                    updateIntervalHours = updateIntervalHours,
+                    webPageUrl = webPageUrl,
+                )
                 clearPending(target.id)
                 return OperationResult(ok = true, message = "订阅「${target.name}」已是最新，已建立合并基准")
             }
             if (!forceBaselineOverwrite) {
-                synchronized(pendingLock) {
-                    pending = PendingUpdate(
-                        profileId = target.id,
-                        profileName = target.name,
-                        remoteYaml = remoteYaml,
-                        usage = usage,
-                        createdAtMs = nowMs(),
-                    )
+                if (allowPendingStash) {
+                    synchronized(pendingLock) {
+                        pending = PendingUpdate(
+                            profileId = target.id,
+                            profileName = target.name,
+                            remoteYaml = remoteYaml,
+                            usage = usage,
+                            createdAtMs = nowMs(),
+                        )
+                    }
                 }
                 return OperationResult(
                     ok = false,
@@ -99,7 +110,13 @@ internal class SubscriptionUpdateCoordinator(
             nowMs = nowMs(),
         )
         if (mergeResult.remoteUnchanged) {
-            profileStore.updateSubscriptionMetadata(target.id, usage, updatedAtMs = nowMs())
+            profileStore.updateSubscriptionMetadata(
+                profileId = target.id,
+                subscription = usage,
+                updatedAtMs = nowMs(),
+                updateIntervalHours = updateIntervalHours,
+                webPageUrl = webPageUrl,
+            )
             return OperationResult(ok = true, message = "订阅「${target.name}」内容无变化，已刷新用量信息")
         }
 

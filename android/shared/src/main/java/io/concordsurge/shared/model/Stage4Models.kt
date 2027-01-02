@@ -139,6 +139,8 @@ data class CoreSettings(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val themePalette: ThemePalette = ThemePalette.TIDE,
     val tailscale: TailscaleConfig = TailscaleConfig(),
+    // --- Package D ---
+    val subscriptionAutoUpdate: SubscriptionAutoUpdateConfig = SubscriptionAutoUpdateConfig(),
 ) {
     companion object {
         const val DEFAULT_HISTORY = 500

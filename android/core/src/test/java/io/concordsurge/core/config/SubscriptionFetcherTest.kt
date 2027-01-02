@@ -203,4 +203,57 @@ class SubscriptionFetcherTest {
             assertTrue(requestLine, requestLine.startsWith("GET /Apple%20Music.png "))
         }
     }
+
+    @Test
+    fun parsesUpdateIntervalAndWebPageHeadersAndPersistsInProfileMeta() {
+        assertEquals(12, SubscriptionFetcher.parseUpdateIntervalHours("12"))
+        assertEquals(24, SubscriptionFetcher.parseUpdateIntervalHours(" 24.0 "))
+        assertNull(SubscriptionFetcher.parseUpdateIntervalHours("0"))
+        assertNull(SubscriptionFetcher.parseUpdateIntervalHours("-5"))
+        assertNull(SubscriptionFetcher.parseUpdateIntervalHours("abc"))
+
+        assertEquals("https://portal.example.com/user", SubscriptionFetcher.parseWebPageUrl("https://portal.example.com/user"))
+        assertNull(SubscriptionFetcher.parseWebPageUrl("javascript:alert(1)"))
+        assertNull(SubscriptionFetcher.parseWebPageUrl("file:///etc/passwd"))
+        assertNull(SubscriptionFetcher.parseWebPageUrl("not-a-url"))
+
+        ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { server ->
+            val worker = thread {
+                server.accept().use { socket ->
+                    val reader = socket.getInputStream().bufferedReader()
+                    while (!reader.readLine().isNullOrEmpty()) { /* drain */ }
+                    val body = "proxies: []\n"
+                    socket.getOutputStream().write(
+                        ("HTTP/1.1 200 OK\r\n" +
+                            "profile-update-interval: 6\r\n" +
+                            "profile-web-page-url: https://portal.example.com/dashboard\r\n" +
+                            "Content-Length: ${body.length}\r\nConnection: close\r\n\r\n$body").toByteArray(),
+                    )
+                }
+            }
+            val url = "http://${server.inetAddress.hostAddress}:${server.localPort}/sub"
+            val dl = SubscriptionFetcher.download(url, SubscriptionFetcher.userAgent("1.0"))
+            worker.join()
+            assertEquals(6, dl.updateIntervalHours)
+            assertEquals("https://portal.example.com/dashboard", dl.webPageUrl)
+
+            val dir = folder.newFolder("profiles_headers")
+            val store = ProfileStore(dir)
+            store.createProfile(
+                name = "sub.yaml",
+                yamlContent = dl.body,
+                sourceUrl = url,
+                activate = true,
+                subscription = dl.usage,
+                updateIntervalHours = dl.updateIntervalHours,
+                webPageUrl = dl.webPageUrl,
+            )
+            val meta = store.activeProfileMeta()
+            assertEquals(6, meta.updateIntervalHours)
+            assertEquals("https://portal.example.com/dashboard", meta.webPageUrl)
+            val item = ProfileStore(dir).activeProfile()
+            assertEquals(6, item.updateIntervalHours)
+            assertEquals("https://portal.example.com/dashboard", item.webPageUrl)
+        }
+    }
 }

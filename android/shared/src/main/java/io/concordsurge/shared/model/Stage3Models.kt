@@ -17,6 +17,9 @@ data class ProfileItem(
     val subscription: SubscriptionUsage? = null,
     /** Why the editors cannot read this profile; the counts mean nothing then. */
     val yamlParseError: String? = null,
+    // --- Package D ---
+    val updateIntervalHours: Int? = null,
+    val webPageUrl: String? = null,
 ) {
     /** Subscription URLs carry an access token, so lists show nothing but scheme and host. */
     val maskedSourceUrl: String

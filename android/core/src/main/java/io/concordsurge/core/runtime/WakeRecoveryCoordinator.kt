@@ -75,6 +75,23 @@ internal object WakeRecoveryCoordinator {
             .map { it.key }
     }
 
+    /**
+     * Selects active non-dropping connections whose [RequestRecord.beganMs] predates [cutoffMs]
+     * (i.e. opened before the device entered sleep/Doze and prone to NAT half-open stalls).
+     */
+    fun selectStaleActiveConnectionIds(
+        activeRecords: List<RequestRecord>,
+        cutoffMs: Long,
+    ): List<Long> {
+        if (cutoffMs <= 0L || activeRecords.isEmpty()) return emptyList()
+        return activeRecords
+            .asSequence()
+            .filter { it.isEffectiveActive && it.beganMs in 1L..cutoffMs }
+            .map { it.id }
+            .distinct()
+            .toList()
+    }
+
     suspend fun recover(
         dnsServers: List<String>?,
         resetNetwork: suspend () -> Unit,
@@ -88,6 +105,7 @@ internal object WakeRecoveryCoordinator {
         retryDelayMs: Long = RETRY_DELAY_MS,
         maxProbedNodes: Int = MAX_PROBED_NODES,
         closeBatchSize: Int = CLOSE_BATCH_SIZE,
+        staleConnectionBeforeMs: Long? = null,
     ): WakeRecoveryOutcome {
         // 1. Gentle DNS/upstream socket reset first; escalate immediately if RPC itself fails.
         try {
@@ -113,15 +131,33 @@ internal object WakeRecoveryCoordinator {
         // 2. Choose up to 3 active proxy nodes carrying traffic.
         val targets = selectTopActiveProxyNodes(activeRecords(), maxNodes = maxProbedNodes)
         if (targets.isEmpty()) {
-            return WakeRecoveryOutcome(kind = WakeRecoveryOutcomeKind.NO_ACTIVE_PROXIES)
+            val staleIds = closeStaleIfRequested(
+                activeRecords = activeRecords,
+                cutoffMs = staleConnectionBeforeMs,
+                closeBatchSize = closeBatchSize,
+                closeConnectionsBatch = closeConnectionsBatch,
+                onWarning = onWarning,
+            )
+            return WakeRecoveryOutcome(
+                kind = WakeRecoveryOutcomeKind.NO_ACTIVE_PROXIES,
+                closedConnectionIds = staleIds,
+            )
         }
 
         // 3. First concurrent probe.
         val firstFailed = probeAll(targets, probeProxy)
         if (firstFailed.isEmpty()) {
+            val staleIds = closeStaleIfRequested(
+                activeRecords = activeRecords,
+                cutoffMs = staleConnectionBeforeMs,
+                closeBatchSize = closeBatchSize,
+                closeConnectionsBatch = closeConnectionsBatch,
+                onWarning = onWarning,
+            )
             return WakeRecoveryOutcome(
                 kind = WakeRecoveryOutcomeKind.ALL_HEALTHY_FIRST_TRY,
                 probedNodes = targets,
+                closedConnectionIds = staleIds,
             )
         }
 
@@ -129,9 +165,17 @@ internal object WakeRecoveryCoordinator {
         delayFn(retryDelayMs)
         val stillFailed = probeAll(firstFailed, probeProxy)
         if (stillFailed.isEmpty()) {
+            val staleIds = closeStaleIfRequested(
+                activeRecords = activeRecords,
+                cutoffMs = staleConnectionBeforeMs,
+                closeBatchSize = closeBatchSize,
+                closeConnectionsBatch = closeConnectionsBatch,
+                onWarning = onWarning,
+            )
             return WakeRecoveryOutcome(
                 kind = WakeRecoveryOutcomeKind.ALL_RECOVERED_ON_RETRY,
                 probedNodes = targets,
+                closedConnectionIds = staleIds,
             )
         }
 
@@ -145,14 +189,16 @@ internal object WakeRecoveryCoordinator {
             )
         }
 
-        // 6. Partial failure -> only close active connections pinned to the twice-failed node(s).
+        // 6. Partial failure -> close active connections on twice-failed nodes (plus any pre-sleep stale flows).
         val failedSet = stillFailed.toSet()
-        val idsToClose = activeRecords()
+        val currentActive = activeRecords()
+        val failedIds = currentActive
             .asSequence()
             .filter { it.isEffectiveActive && it.exitNode.trim() in failedSet }
             .map { it.id }
-            .distinct()
             .toList()
+        val staleIds = staleConnectionBeforeMs?.let { selectStaleActiveConnectionIds(currentActive, it) }.orEmpty()
+        val idsToClose = (failedIds + staleIds).distinct()
         if (idsToClose.isNotEmpty()) {
             val safeBatch = closeBatchSize.coerceAtLeast(1)
             for (batch in idsToClose.chunked(safeBatch)) {
@@ -171,6 +217,29 @@ internal object WakeRecoveryCoordinator {
             failedNodes = stillFailed,
             closedConnectionIds = idsToClose,
         )
+    }
+
+    private suspend fun closeStaleIfRequested(
+        activeRecords: () -> List<RequestRecord>,
+        cutoffMs: Long?,
+        closeBatchSize: Int,
+        closeConnectionsBatch: suspend (List<Long>) -> Unit,
+        onWarning: (String, Throwable) -> Unit,
+    ): List<Long> {
+        if (cutoffMs == null || cutoffMs <= 0L) return emptyList()
+        val staleIds = selectStaleActiveConnectionIds(activeRecords(), cutoffMs)
+        if (staleIds.isEmpty()) return emptyList()
+        val safeBatch = closeBatchSize.coerceAtLeast(1)
+        for (batch in staleIds.chunked(safeBatch)) {
+            try {
+                closeConnectionsBatch(batch)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                onWarning("stale wake connection.close warning", err)
+            }
+        }
+        return staleIds
     }
 
     private suspend fun probeAll(

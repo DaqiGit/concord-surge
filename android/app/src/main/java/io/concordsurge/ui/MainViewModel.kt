@@ -10,8 +10,12 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.concordsurge.ConcordSurgeApplication
+import io.concordsurge.core.backup.BackupManager
 import io.concordsurge.core.runtime.EngineParser
 import io.concordsurge.core.settings.SettingsStore
+import io.concordsurge.shared.model.LanProxyConfig
+import io.concordsurge.shared.model.SubscriptionAutoUpdateMode
+import java.io.File
 import io.concordsurge.data.AppConcordScriptingHost
 import io.concordsurge.data.AppInfoCache
 import io.concordsurge.scripting.host.ScriptingHostRegistry
@@ -180,6 +184,8 @@ sealed class OverlayScreen {
     data class Tailscale(val returnTo: OverlayScreen = None) : OverlayScreen()
     data class AppUpdate(val returnTo: OverlayScreen = None) : OverlayScreen()
     data class YamlEditor(val returnTo: OverlayScreen) : OverlayScreen()
+    // --- Package D ---
+    data class BackupRestore(val returnTo: OverlayScreen = None) : OverlayScreen()
 }
 
 internal fun overlayDepth(overlay: OverlayScreen): Int = when (overlay) {
@@ -197,6 +203,8 @@ internal fun overlayDepth(overlay: OverlayScreen): Int = when (overlay) {
     is OverlayScreen.ProfileHistoryDiff -> 1 + overlayDepth(overlay.returnTo)
     is OverlayScreen.SubscriptionUpdateConfirm -> 1 + overlayDepth(overlay.returnTo)
     is OverlayScreen.ModuleArguments -> 1 + overlayDepth(overlay.returnTo)
+    // --- Package D ---
+    is OverlayScreen.BackupRestore -> 1 + overlayDepth(overlay.returnTo)
     else -> 1
 }
 
@@ -368,6 +376,12 @@ data class MainUiState(
     val editorSaving: Boolean = false,
     val editorError: String? = null,
     val snackbarMessage: String? = null,
+
+    // --- Package D ---
+    val lanProxyConfig: LanProxyConfig = LanProxyConfig(),
+    val lanProxyBusy: Boolean = false,
+    val backupBusy: Boolean = false,
+    val backupLastMessage: String? = null,
 )
 
 /**
@@ -808,6 +822,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     { refreshMitmState(forceTrustCheck = false) },
                     ::refreshMitmModules,
                     ::refreshProviders,
+                    ::refreshLanProxyConfig,
                 )
 
                 AppTab.REQUESTS, AppTab.DNS -> Unit
@@ -864,6 +879,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             is OverlayScreen.AppUpdate -> _uiState.update {
                 it.copy(overlay = current.returnTo)
+            }
+
+            // --- Package D ---
+            is OverlayScreen.BackupRestore -> _uiState.update {
+                it.copy(overlay = current.returnTo, backupLastMessage = null)
             }
 
             is OverlayScreen.YamlEditor -> _uiState.update {
@@ -1266,7 +1286,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openProfilesManager() {
         _uiState.update { it.copy(overlay = OverlayScreen.ProfilesManager) }
-        viewModelScope.launch { refreshProfiles() }
+        viewModelScope.launch { inParallel(::refreshProfiles, ::refreshSettings) }
     }
 
     /**
@@ -2947,6 +2967,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             add { refreshMitmState(forceTrustCheck = false) }
                             add(::refreshMitmModules)
                             add(::refreshProviders)
+                            add(::refreshLanProxyConfig)
                         }
                         AppTab.PROXIES -> {
                             add(::refreshProxies)
@@ -3064,6 +3085,231 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     profiles = res.profiles,
                     activeProfileId = res.activeId,
                 )
+            }
+        }
+    }
+
+    // --- Package D ---
+
+    fun openBackupRestore() {
+        val returnTo = _uiState.value.overlay
+        _uiState.update {
+            it.copy(
+                overlay = OverlayScreen.BackupRestore(returnTo = returnTo),
+                backupLastMessage = null,
+            )
+        }
+    }
+
+    fun setSubscriptionAutoUpdate(enabled: Boolean, mode: SubscriptionAutoUpdateMode) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(settingsBusy = true) }
+            val res = repository.setSubscriptionAutoUpdate(enabled, mode)
+            refreshSettings()
+            _uiState.update { it.copy(settingsBusy = false, snackbarMessage = res.message) }
+        }
+    }
+
+    fun exportProfileYamlToUri(profileId: String, uri: Uri) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(profilesBusy = true) }
+            val yaml = repository.readProfileYaml(profileId)
+            if (yaml == null) {
+                _uiState.update { it.copy(profilesBusy = false, snackbarMessage = "读取配置内容失败") }
+                return@launch
+            }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val out = getApplication<Application>().contentResolver.openOutputStream(uri)
+                        ?: error("无法写入目标文件")
+                    out.use { it.write(yaml.toByteArray(Charsets.UTF_8)) }
+                }
+            }
+            _uiState.update {
+                it.copy(
+                    profilesBusy = false,
+                    snackbarMessage = result.fold(
+                        onSuccess = { "配置 YAML 已导出" },
+                        onFailure = { "导出失败：${it.message}" },
+                    ),
+                )
+            }
+        }
+    }
+
+    fun prepareProfileShareFile(
+        profileId: String,
+        profileName: String,
+        onReady: (File) -> Unit,
+    ) {
+        viewModelScope.launch {
+            val yaml = repository.readProfileYaml(profileId)
+            if (yaml == null) {
+                showToast("读取配置内容失败")
+                return@launch
+            }
+            val fileResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    val dir = File(getApplication<Application>().cacheDir, "shared_profiles").apply { mkdirs() }
+                    val safeName = profileName
+                        .replace(Regex("[^A-Za-z0-9._\\-\\u4E00-\\u9FA5 ]"), "_")
+                        .trim()
+                        .ifEmpty { "profile" }
+                        .let { if (it.endsWith(".yaml", true) || it.endsWith(".yml", true)) it else "$it.yaml" }
+                    val file = File(dir, safeName)
+                    file.writeText(yaml, Charsets.UTF_8)
+                    file
+                }
+            }
+            fileResult.onSuccess(onReady).onFailure { showToast("准备分享文件失败：${it.message}") }
+        }
+    }
+
+    fun refreshLanProxyConfigAsync() {
+        viewModelScope.launch { refreshLanProxyConfig() }
+    }
+
+    private suspend fun refreshLanProxyConfig() {
+        val cfg = repository.fetchLanProxyConfig()
+        _uiState.update { it.copy(lanProxyConfig = cfg) }
+    }
+
+    fun updateLanProxyConfig(
+        allowLan: Boolean,
+        bindAddress: String = _uiState.value.lanProxyConfig.bindAddress.ifBlank { "*" },
+        username: String = _uiState.value.lanProxyConfig.username,
+        password: String = _uiState.value.lanProxyConfig.password,
+    ) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(lanProxyBusy = true) }
+            val res = repository.updateLanProxyConfig(
+                allowLan = allowLan,
+                bindAddress = bindAddress,
+                username = username,
+                password = password,
+            )
+            refreshLanProxyConfig()
+            _uiState.update {
+                it.copy(
+                    lanProxyBusy = false,
+                    snackbarMessage = res.message.ifBlank { if (res.ok) "局域网配置已更新" else "更新局域网配置失败" },
+                )
+            }
+        }
+    }
+
+    fun exportFullBackupToUri(
+        uri: Uri,
+        password: String?,
+        includeCaKey: Boolean,
+    ) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(backupBusy = true, backupLastMessage = null) }
+            val stagedFile = File(getApplication<Application>().cacheDir, "backup_export_${System.currentTimeMillis()}.tmp")
+            try {
+                val uiPrefsJson = prefs.exportSnapshotJson()
+                val res = repository.createBackupToFile(
+                    destPath = stagedFile.absolutePath,
+                    password = password,
+                    includeCaKey = includeCaKey,
+                    uiPrefsJson = uiPrefsJson,
+                )
+                if (!res.ok) {
+                    _uiState.update {
+                        it.copy(backupBusy = false, backupLastMessage = res.message, snackbarMessage = res.message)
+                    }
+                    return@launch
+                }
+                val copyRes = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val out = getApplication<Application>().contentResolver.openOutputStream(uri)
+                            ?: error("无法写入目标备份文件")
+                        out.use { os -> stagedFile.inputStream().use { it.copyTo(os) } }
+                    }
+                }
+                val msg = copyRes.fold(
+                    onSuccess = { res.message },
+                    onFailure = { "写出备份文件失败：${it.message}" },
+                )
+                _uiState.update {
+                    it.copy(backupBusy = false, backupLastMessage = msg, snackbarMessage = msg)
+                }
+            } finally {
+                runCatching { stagedFile.delete() }
+            }
+        }
+    }
+
+    fun inspectBackupEncrypted(uri: Uri, onResult: (encrypted: Boolean, error: String?) -> Unit) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val stream = getApplication<Application>().contentResolver.openInputStream(uri)
+                        ?: error("无法读取备份文件")
+                    val header = ByteArray(64)
+                    val read = stream.use { it.read(header) }.coerceAtLeast(0)
+                    val slice = header.copyOf(read)
+                    when {
+                        BackupManager.isEncryptedBackup(slice) -> true
+                        BackupManager.isPlainZip(slice) -> false
+                        else -> error("无法识别的备份文件格式")
+                    }
+                }
+            }
+            res.fold(
+                onSuccess = { onResult(it, null) },
+                onFailure = { onResult(false, it.message ?: "读取备份文件失败") },
+            )
+        }
+    }
+
+    fun restoreFullBackupFromUri(uri: Uri, password: String?) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(backupBusy = true, backupLastMessage = null) }
+            val stagedFile = File(getApplication<Application>().cacheDir, "backup_restore_${System.currentTimeMillis()}.tmp")
+            try {
+                val copied = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val input = getApplication<Application>().contentResolver.openInputStream(uri)
+                            ?: error("无法读取备份文件")
+                        input.use { ins -> stagedFile.outputStream().use { ins.copyTo(it) } }
+                    }
+                }
+                if (copied.isFailure) {
+                    val msg = "读取备份失败：${copied.exceptionOrNull()?.message}"
+                    _uiState.update { it.copy(backupBusy = false, backupLastMessage = msg, snackbarMessage = msg) }
+                    return@launch
+                }
+                val res = repository.restoreBackupFromFile(stagedFile.absolutePath, password)
+                if (res.ok) {
+                    res.uiPrefsJson?.let { uiJson ->
+                        prefs.importSnapshotJson(uiJson)
+                        _uiState.update {
+                            it.copy(
+                                batteryHintDismissed = prefs.batteryHintDismissed,
+                                dnsHintDismissed = prefs.dnsHintDismissed,
+                                homeCardLayout = prefs.homeCardLayout,
+                            )
+                        }
+                    }
+                    inParallel(
+                        ::refreshProfiles,
+                        ::refreshSettings,
+                        ::refreshProxies,
+                        ::refreshRules,
+                        ::refreshMitmModules,
+                        ::refreshLanProxyConfig,
+                    )
+                }
+                _uiState.update {
+                    it.copy(
+                        backupBusy = false,
+                        backupLastMessage = res.message,
+                        snackbarMessage = res.message,
+                    )
+                }
+            } finally {
+                runCatching { stagedFile.delete() }
             }
         }
     }

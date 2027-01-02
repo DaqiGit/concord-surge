@@ -145,4 +145,12 @@ interface ICoreService {
     String setSmartUrlTest(boolean enabled);
     String setRejectDropMode(String mode);
     String setQuicBlockMode(String mode);
+
+    // --- Package D ---
+    String setSubscriptionAutoUpdateJson(boolean enabled, String mode);
+    String runAutoSubscriptionUpdatesJson(boolean forceAllDue);
+    String getLanProxyConfigJson();
+    String updateLanProxyConfigJson(boolean allowLan, String bindAddress, String username, String password);
+    String createBackupToFileJson(String destPath, String password, boolean includeCaKey, in LargeText uiPrefsJson);
+    LargeText restoreBackupFromFileJson(String srcPath, String password);
 }

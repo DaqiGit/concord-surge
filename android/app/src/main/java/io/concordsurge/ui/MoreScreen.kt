@@ -13,6 +13,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Article
+import androidx.compose.material.icons.outlined.Backup
 import androidx.compose.material.icons.outlined.BatterySaver
 import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.Contrast
@@ -85,6 +86,8 @@ fun MoreScreen(
     onSelectPalette: (ThemePalette) -> Unit,
     onOpenNotificationSettings: () -> Unit,
     onOpenAppUpdate: () -> Unit,
+    // --- Package D ---
+    onOpenBackupRestore: () -> Unit = {},
 ) {
     var activeSheet by remember { mutableStateOf<MoreSheet?>(null) }
     var confirmClearHistory by remember { mutableStateOf(false) }
@@ -216,6 +219,13 @@ fun MoreScreen(
 
                 item(key = "history_maintenance") {
                     SurgeInsetGroup(title = "历史与维护", modifier = group) {
+                        // --- Package D ---
+                        SurgeGroupedRow(
+                            title = "备份与恢复",
+                            icon = Icons.Outlined.Backup,
+                            subtitle = "整机加密 ZIP 备份与一键安全恢复",
+                            onClick = onOpenBackupRestore,
+                        )
                         SurgeGroupedRow(
                             title = "保留条数",
                             icon = Icons.Outlined.History,

@@ -49,4 +49,25 @@ class UnderlyingNetworksTest {
         // Identical capabilities update reports no order change.
         assertFalse(networks.update("eth", Info(validated = true, transport = Transport.ETHERNET)))
     }
+
+    @Test
+    fun bestMeteredStateTracksWifiToCellularTransitions() {
+        val networks = UnderlyingNetworks<String>()
+        assertFalse(networks.isBestMetered)
+
+        networks.available("wifi", initialInfo = Info(validated = true, transport = Transport.WIFI, metered = false))
+        networks.available("5g", initialInfo = Info(validated = true, transport = Transport.CELLULAR, metered = true))
+        assertEquals("wifi", networks.best)
+        assertFalse(networks.isBestMetered)
+
+        // Wi-Fi drops -> cellular 5G becomes best -> metered flips to true.
+        networks.lost("wifi")
+        assertEquals("5g", networks.best)
+        assertTrue(networks.isBestMetered)
+
+        // Unmetered Wi-Fi returns -> metered flips back to false.
+        networks.available("wifi2", initialInfo = Info(validated = true, transport = Transport.WIFI, metered = false))
+        assertEquals("wifi2", networks.best)
+        assertFalse(networks.isBestMetered)
+    }
 }
