@@ -101,6 +101,7 @@ import io.concordsurge.ui.settings.PerAppProxyScreen
 import io.concordsurge.ui.stats.PolicyStatsScreen
 import io.concordsurge.ui.tailscale.TailscaleScreen
 import io.concordsurge.ui.theme.ConcordSurgeTheme
+import io.concordsurge.ui.theme.LocalReducedMotion
 import io.concordsurge.ui.theme.SurgeMotion
 import io.concordsurge.ui.theme.isDark
 
@@ -275,10 +276,14 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                 // Forms need the room above the keyboard; the tabs keep their bar below it.
                 .then(if (state.overlay != OverlayScreen.None) Modifier.imePadding() else Modifier),
         ) {
+            val reducedMotion = LocalReducedMotion.current
             AnimatedContent(
                 targetState = state.overlay,
                 transitionSpec = {
-                    SurgeMotion.pushPopTransition(push = overlayDepth(targetState) >= overlayDepth(initialState))
+                    SurgeMotion.pushPopTransition(
+                        push = overlayDepth(targetState) >= overlayDepth(initialState),
+                        reducedMotion = reducedMotion,
+                    )
                 },
                 contentKey = { it::class },
                 label = "overlayTransition",
@@ -365,6 +370,7 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                 }
 
                 OverlayScreen.ProxyConfig -> {
+                    val rttHistory by viewModel.rttHistory.collectAsStateWithLifecycle()
                     ProxyConfigScreen(
                         state = state,
                         policyStats = viewModel.policyStats,
@@ -386,6 +392,8 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                         onOpenProviders = viewModel::openProviders,
                         onOpenEditor = viewModel::openYamlEditor,
                         onToast = viewModel::showToast,
+                        rttHistory = rttHistory,
+                        onProbeServices = { proxyName, names -> viewModel.probeServices(proxyName, names) },
                     )
                 }
 
@@ -647,33 +655,38 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                                     // Opens as pages of their own, see MainViewModel.selectTab.
                                     AppTab.REQUESTS, AppTab.DNS -> Unit
 
-                                    AppTab.PROXIES -> ProxiesScreen(
-                                        state = state,
-                                        policyStats = viewModel.policyStats,
-                                        addSheetOpen = addNodeOpen,
-                                        onAddSheetChange = { addNodeOpen = it },
-                                        onOpenPolicyStats = viewModel::openPolicyStats,
-                                        onOpenProviders = viewModel::openProviders,
-                                        onSelectProxy = viewModel::selectProxy,
-                                        onTestSingleProxy = viewModel::testSingleProxy,
-                                        onRunBatchDelayTest = viewModel::runBatchDelayTest,
-                                        onCancelDelayTest = viewModel::cancelDelayTest,
-                                        onToggleSortByDelay = viewModel::toggleSortByDelay,
-                                        onOpenNodeEditor = viewModel::openNodeEditor,
-                                        onOpenGroupEditor = viewModel::openGroupEditor,
-                                        onDuplicateNode = viewModel::duplicateNode,
-                                        onDeleteNode = viewModel::deleteNode,
-                                        onLoadNodeReferences = viewModel::loadNodeReferences,
-                                        onOpenEditor = viewModel::openYamlEditor,
-                                        onCopyNodeConfigLine = viewModel::copyNodeConfigLine,
-                                        onEncodeNodeLink = viewModel::encodeNodeShareLink,
-                                        onRefreshPolicyStats = viewModel::refreshPolicyStatsNow,
-                                        onLookupDns = viewModel::lookupDnsForDiagnostics,
-                                        onProbeOutboundIp = viewModel::probeOutboundIpForDiagnostics,
-                                        onProbeHttp = viewModel::probeHttpForDiagnostics,
-                                        onOpenLinkImport = viewModel::openLinkImportDialog,
-                                        onToast = viewModel::showToast,
-                                    )
+                                    AppTab.PROXIES -> {
+                                        val rttHistory by viewModel.rttHistory.collectAsStateWithLifecycle()
+                                        ProxiesScreen(
+                                            state = state,
+                                            policyStats = viewModel.policyStats,
+                                            addSheetOpen = addNodeOpen,
+                                            onAddSheetChange = { addNodeOpen = it },
+                                            onOpenPolicyStats = viewModel::openPolicyStats,
+                                            onOpenProviders = viewModel::openProviders,
+                                            onSelectProxy = viewModel::selectProxy,
+                                            onTestSingleProxy = viewModel::testSingleProxy,
+                                            onRunBatchDelayTest = viewModel::runBatchDelayTest,
+                                            onCancelDelayTest = viewModel::cancelDelayTest,
+                                            onToggleSortByDelay = viewModel::toggleSortByDelay,
+                                            onOpenNodeEditor = viewModel::openNodeEditor,
+                                            onOpenGroupEditor = viewModel::openGroupEditor,
+                                            onDuplicateNode = viewModel::duplicateNode,
+                                            onDeleteNode = viewModel::deleteNode,
+                                            onLoadNodeReferences = viewModel::loadNodeReferences,
+                                            onOpenEditor = viewModel::openYamlEditor,
+                                            onCopyNodeConfigLine = viewModel::copyNodeConfigLine,
+                                            onEncodeNodeLink = viewModel::encodeNodeShareLink,
+                                            onRefreshPolicyStats = viewModel::refreshPolicyStatsNow,
+                                            onLookupDns = viewModel::lookupDnsForDiagnostics,
+                                            onProbeOutboundIp = viewModel::probeOutboundIpForDiagnostics,
+                                            onProbeHttp = viewModel::probeHttpForDiagnostics,
+                                            onOpenLinkImport = viewModel::openLinkImportDialog,
+                                            onToast = viewModel::showToast,
+                                            rttHistory = rttHistory,
+                                            onProbeServices = { proxyName, names -> viewModel.probeServices(proxyName, names) },
+                                        )
+                                    }
 
                                     AppTab.MORE -> MoreScreen(
                                         state = state,

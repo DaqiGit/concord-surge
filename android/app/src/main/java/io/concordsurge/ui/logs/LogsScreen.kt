@@ -3,8 +3,12 @@ package io.concordsurge.ui.logs
 import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,7 +21,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ArrowUpward
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -36,8 +39,13 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import io.concordsurge.shared.model.LogLevel
@@ -54,6 +62,10 @@ import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgeSearchBar
 import io.concordsurge.ui.SurgeSecondaryPage
 import io.concordsurge.ui.surgeGroupedRow
+import io.concordsurge.ui.theme.LocalReducedMotion
+import io.concordsurge.ui.theme.SurgeHaptics.tick
+import io.concordsurge.ui.theme.SurgeMotion
+import io.concordsurge.ui.theme.telemetryColors
 import kotlinx.coroutines.launch
 
 /** Lines at or above [minLevel] that contain [query]. */
@@ -75,6 +87,8 @@ fun LogsScreen(
     onCopied: (String) -> Unit,
 ) {
     val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
+    val reducedMotion = LocalReducedMotion.current
     var minLevel by rememberSaveable { mutableStateOf(LogLevel.INFO) }
     var query by rememberSaveable { mutableStateOf("") }
     val shown = remember(logs, minLevel, query) { filterLogs(logs, minLevel, query).asReversed() }
@@ -88,6 +102,12 @@ fun LogsScreen(
         if (atTop && !listState.isScrollInProgress) listState.scrollToItem(0)
     }
 
+    fun copyToClipboard(label: String, text: String, toast: String) {
+        context.getSystemService(ClipboardManager::class.java)
+            ?.setPrimaryClip(ClipData.newPlainText(label, text))
+        onCopied(toast)
+    }
+
     SurgeSecondaryPage(
         title = "核心日志",
         subtitle = if (logs.isNotEmpty()) "显示 ${shown.size} / 共 ${logs.size} 条" else null,
@@ -98,9 +118,7 @@ fun LogsScreen(
                 contentDescription = "复制当前显示的日志",
                 onClick = {
                     val text = shown.asReversed().joinToString("\n", transform = ::formatLogLine)
-                    context.getSystemService(ClipboardManager::class.java)
-                        .setPrimaryClip(ClipData.newPlainText("Concord Surge 日志", text))
-                    onCopied("已复制 ${shown.size} 条日志")
+                    copyToClipboard("Concord Surge 日志", text, "已复制 ${shown.size} 条日志")
                 },
                 enabled = shown.isNotEmpty(),
             )
@@ -127,7 +145,7 @@ fun LogsScreen(
                 Text(
                     text = "日志过快，已略过 $dropped 条",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.tertiary,
+                    color = MaterialTheme.telemetryColors.caution,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                 )
             }
@@ -140,24 +158,56 @@ fun LogsScreen(
                     icon = Icons.Outlined.SearchOff,
                 )
                 else -> Box(Modifier.fillMaxSize()) {
-                    SelectionContainer {
-                        LazyColumn(
-                            state = listState,
-                            modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = ListBottomPadding),
-                        ) {
-                            itemsIndexed(shown, key = { _, it -> it.seq }) { index, record ->
-                                Column(Modifier.surgeGroupedRow(index, shown.size)) {
-                                    LogLine(record)
-                                    if (index < shown.lastIndex) SurgeIndentedDivider(start = 16.dp)
-                                }
+                    // Never wrap a 500-item LazyColumn in SelectionContainer (causes SelectionRegistrar scroll jank).
+                    // Tap any log row to copy that line; header button copies all visible lines.
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = ListBottomPadding),
+                    ) {
+                        itemsIndexed(
+                            items = shown,
+                            key = { _, it -> it.seq },
+                            contentType = { _, _ -> "log_row" },
+                        ) { index, record ->
+                            val isFirst = index == 0
+                            val isLast = index == shown.lastIndex
+                            Column(Modifier.surgeGroupedRow(isFirst = isFirst, isLast = isLast)) {
+                                LogLine(
+                                    record = record,
+                                    onCopyLine = {
+                                        haptics.tick()
+                                        copyToClipboard(
+                                            "Concord Surge 日志",
+                                            formatLogLine(record),
+                                            "已复制该条日志",
+                                        )
+                                    },
+                                )
+                                if (!isLast) SurgeIndentedDivider(start = 16.dp)
                             }
                         }
                     }
-                    androidx.compose.animation.AnimatedVisibility(
+                    AnimatedVisibility(
                         visible = showScrollTop,
-                        enter = fadeIn(),
-                        exit = fadeOut(),
+                        enter = if (reducedMotion) {
+                            fadeIn(tween(SurgeMotion.MicroMs, easing = SurgeMotion.SnappyOutCurve))
+                        } else {
+                            fadeIn(tween(SurgeMotion.MicroMs, easing = SurgeMotion.SnappyOutCurve)) +
+                                scaleIn(
+                                    initialScale = 0.94f,
+                                    animationSpec = tween(SurgeMotion.MicroMs, easing = SurgeMotion.SnappyOutCurve),
+                                )
+                        },
+                        exit = if (reducedMotion) {
+                            fadeOut(tween(120, easing = SurgeMotion.SnappyOutCurve))
+                        } else {
+                            fadeOut(tween(120, easing = SurgeMotion.SnappyOutCurve)) +
+                                scaleOut(
+                                    targetScale = 0.94f,
+                                    animationSpec = tween(120, easing = SurgeMotion.SnappyOutCurve),
+                                )
+                        },
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
                             .navigationBarsPadding()
@@ -177,8 +227,34 @@ fun LogsScreen(
 }
 
 @Composable
-private fun LogLine(record: LogRecord) {
-    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 9.dp)) {
+private fun LogLine(
+    record: LogRecord,
+    onCopyLine: () -> Unit,
+) {
+    val accent = levelColor(record.level)
+    val railColor: Color? = when (record.level) {
+        LogLevel.ERROR, LogLevel.WARNING, LogLevel.INFO -> accent
+        LogLevel.DEBUG -> null
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .drawBehind {
+                if (railColor != null) {
+                    val railW = 2.5.dp.toPx()
+                    val insetY = 8.dp.toPx()
+                    val h = (size.height - insetY * 2f).coerceAtLeast(4f)
+                    drawRoundRect(
+                        color = railColor,
+                        topLeft = Offset(5.dp.toPx(), insetY),
+                        size = Size(railW, h),
+                        cornerRadius = CornerRadius(railW / 2f, railW / 2f),
+                    )
+                }
+            }
+            .clickable(onClick = onCopyLine)
+            .padding(start = 16.dp, end = 16.dp, top = 9.dp, bottom = 9.dp),
+    ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -189,21 +265,24 @@ private fun LogLine(record: LogRecord) {
                 fontFamily = FontFamily.Monospace,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            MiniTag(text = record.level.label, color = levelColor(record.level))
+            MiniTag(text = record.level.label, color = accent)
         }
         Text(
             text = record.text,
             style = MaterialTheme.typography.bodySmall,
             fontFamily = FontFamily.Monospace,
-            modifier = Modifier.padding(top = 2.dp),
+            modifier = Modifier.padding(top = 3.dp),
         )
     }
 }
 
 @Composable
-private fun levelColor(level: LogLevel): Color = when (level) {
-    LogLevel.DEBUG -> MaterialTheme.colorScheme.onSurfaceVariant
-    LogLevel.INFO -> MaterialTheme.colorScheme.onSurface
-    LogLevel.WARNING -> MaterialTheme.colorScheme.tertiary
-    LogLevel.ERROR -> MaterialTheme.colorScheme.error
+private fun levelColor(level: LogLevel): Color {
+    val t = MaterialTheme.telemetryColors
+    return when (level) {
+        LogLevel.DEBUG -> MaterialTheme.colorScheme.onSurfaceVariant
+        LogLevel.INFO -> t.flow
+        LogLevel.WARNING -> t.caution
+        LogLevel.ERROR -> t.critical
+    }
 }

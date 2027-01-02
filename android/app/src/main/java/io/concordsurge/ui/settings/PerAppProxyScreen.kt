@@ -55,6 +55,8 @@ import io.concordsurge.ui.SurgeSearchBar
 import io.concordsurge.ui.SurgeSecondaryPage
 import io.concordsurge.ui.surgeGroupedRow
 import io.concordsurge.ui.theme.ConcordShapes
+import io.concordsurge.ui.theme.SurgeAlpha
+import io.concordsurge.ui.theme.telemetryColors
 
 enum class AppFilter(val label: String) { USER("用户应用"), SYSTEM("系统应用"), SELECTED("已选") }
 
@@ -114,7 +116,7 @@ fun PerAppProxyScreen(
                         else -> "已选 ${selected.size} 个应用"
                     },
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (invalid) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (invalid) MaterialTheme.telemetryColors.critical else MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f),
                 )
                 SurgePillButton(
@@ -158,7 +160,7 @@ fun PerAppProxyScreen(
                 modifier = Modifier.padding(horizontal = 16.dp),
                 onChange = { query = it },
             )
-            val names = shown.map { it.packageName }.toSet()
+            val names = remember(shown) { shown.map { it.packageName }.toSet() }
             val allSelected = names.isNotEmpty() && selected.containsAll(names)
             ChipRow(Modifier.padding(top = 4.dp)) {
                 AppFilter.entries.forEach { item ->
@@ -194,8 +196,14 @@ fun PerAppProxyScreen(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 16.dp),
                 ) {
-                    itemsIndexed(shown, key = { _, it -> it.packageName }) { index, app ->
-                        Column(Modifier.surgeGroupedRow(index, shown.size)) {
+                    itemsIndexed(
+                        items = shown,
+                        key = { _, it -> it.packageName },
+                        contentType = { _, _ -> "app_row" },
+                    ) { index, app ->
+                        val isFirst = index == 0
+                        val isLast = index == shown.lastIndex
+                        Column(Modifier.surgeGroupedRow(isFirst = isFirst, isLast = isLast)) {
                             AppRow(app, app.packageName in selected, appInfoCache) {
                                 selected = if (app.packageName in selected) {
                                     selected - app.packageName
@@ -203,7 +211,7 @@ fun PerAppProxyScreen(
                                     selected + app.packageName
                                 }
                             }
-                            if (index < shown.lastIndex) SurgeIndentedDivider(start = 64.dp)
+                            if (!isLast) SurgeIndentedDivider(start = 64.dp)
                         }
                     }
                 }
@@ -220,7 +228,7 @@ private fun AppRow(app: InstalledApp, checked: Boolean, cache: AppInfoCache, onT
         value = cache.load(app.packageName)
     }
     val checkTint by animateColorAsState(
-        if (checked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.72f),
+        if (checked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = SurgeAlpha.Secondary),
         label = "appCheck",
     )
     Row(

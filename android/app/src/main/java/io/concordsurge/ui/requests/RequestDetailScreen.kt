@@ -27,6 +27,7 @@ import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Http
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -35,13 +36,14 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
@@ -75,10 +77,13 @@ import io.concordsurge.ui.rules.QuickAddRuleSheet
 import io.concordsurge.ui.rules.QuickRuleTargetContext
 import io.concordsurge.ui.rules.firstProfileProxyGroup
 import io.concordsurge.ui.rules.isIpLiteral
+import io.concordsurge.ui.theme.LocalReducedMotion
+import io.concordsurge.ui.theme.SurgeAlpha
 import io.concordsurge.ui.theme.SurgeHaptics.tick
 import io.concordsurge.ui.theme.SurgeMotion
-import io.concordsurge.ui.theme.extraColors
-import io.concordsurge.ui.theme.surgeFloat
+import io.concordsurge.ui.theme.surgeCardMaterial
+import io.concordsurge.ui.theme.telemetryColors
+import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -98,9 +103,12 @@ fun RequestDetailScreen(
     onProbeDns: (String) -> Unit,
     onOpenExchange: (Long) -> Unit,
     onCopied: (String) -> Unit,
+    onEnableMitmForHost: ((String) -> Unit)? = null,
 ) {
     val clipboard = LocalClipboardManager.current
     val haptics = LocalHapticFeedback.current
+    val reducedMotion = LocalReducedMotion.current
+    val telemetry = MaterialTheme.telemetryColors
     var quickRuleOpen by remember { mutableStateOf(false) }
     var dnsExplainExpanded by remember(record.id) { mutableStateOf(false) }
     var mitmExplainExpanded by remember(record.id) { mutableStateOf(false) }
@@ -115,6 +123,13 @@ fun RequestDetailScreen(
     val totalDurationText = remember(record) {
         val elapsed = record.durationMs(System.currentTimeMillis())?.let(Formatters::formatElapsedMs)
         if (record.active) "活跃中 (${elapsed ?: "—"})" else elapsed ?: "—"
+    }
+
+    val mitmCandidateHost = remember(record.sniffHost, record.host, record.displayHost) {
+        val candidate = record.sniffHost?.takeIf { it.isNotBlank() }
+            ?: record.host?.takeIf { it.isNotBlank() }
+            ?: record.displayHost
+        candidate.takeIf { it.isNotBlank() && it != "unknown" && !isIpLiteral(it) }
     }
 
     val dnsEmptyExplanation = if (record.isFakeIp) {
@@ -142,11 +157,10 @@ fun RequestDetailScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             // 1. Summary Header Card (Connection outcome, app identity, traffic metrics, endpoints, disconnect)
-            item {
-                // Finished is the normal end of a request and stays neutral; only live and failed are coloured.
+            item(key = "summary", contentType = "detail_summary") {
                 val statusColor = when {
-                    record.isFailed || record.isReject -> MaterialTheme.colorScheme.error
-                    record.active -> MaterialTheme.colorScheme.secondary
+                    record.isFailed || record.isReject -> telemetry.critical
+                    record.active -> telemetry.healthy
                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                 }
                 SurgeCardSurface {
@@ -180,7 +194,7 @@ fun RequestDetailScreen(
                         Spacer(Modifier.width(8.dp))
                         Surface(
                             shape = CircleShape,
-                            color = statusColor.copy(alpha = 0.12f),
+                            color = statusColor.copy(alpha = SurgeAlpha.Tint),
                         ) {
                             Text(
                                 text = record.statusLabel,
@@ -198,8 +212,8 @@ fun RequestDetailScreen(
                             .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        RequestMetricTile("下载", Formatters.formatBytes(record.download), MaterialTheme.colorScheme.onSurface, Modifier.weight(1f))
-                        RequestMetricTile("上传", Formatters.formatBytes(record.upload), MaterialTheme.colorScheme.onSurface, Modifier.weight(1f))
+                        RequestMetricTile("下载", Formatters.formatBytes(record.download), telemetry.flow, Modifier.weight(1f))
+                        RequestMetricTile("上传", Formatters.formatBytes(record.upload), telemetry.encrypted, Modifier.weight(1f))
                         RequestMetricTile("耗时", totalDurationText, MaterialTheme.colorScheme.onSurface, Modifier.weight(1f))
                     }
 
@@ -226,7 +240,7 @@ fun RequestDetailScreen(
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                             text = "拨号失败 (${f.kind})：${f.message}",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
+                            color = telemetry.critical,
                         )
                     }
                     record.end?.message?.takeIf { it.isNotBlank() && record.failure == null && !record.isReject }?.let { msg ->
@@ -234,7 +248,7 @@ fun RequestDetailScreen(
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                             text = "关闭信息：$msg",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
+                            color = telemetry.critical,
                         )
                     }
                     if (record.active) {
@@ -243,7 +257,7 @@ fun RequestDetailScreen(
                             text = "断开此连接",
                             style = MaterialTheme.typography.bodyLarge,
                             fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.colorScheme.error,
+                            color = telemetry.critical,
                             textAlign = TextAlign.Center,
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -259,7 +273,7 @@ fun RequestDetailScreen(
             }
 
             // 2. Rule & Policy Chain Card + Explicit Top-Rule Shortcuts
-            item {
+            item(key = "routing", contentType = "detail_routing") {
                 SurgeCardSurface {
                     SurgeCardHeader("规则与策略链", Icons.AutoMirrored.Outlined.AltRoute)
                     SurgeIndentedDivider(start = 16.dp)
@@ -330,7 +344,7 @@ fun RequestDetailScreen(
                         ) {
                             SurgeTonalAction(
                                 text = "直连",
-                                accentDot = MaterialTheme.extraColors.direct,
+                                accentDot = telemetry.direct,
                                 modifier = Modifier.weight(1f),
                                 onClick = {
                                     haptics.tick()
@@ -339,7 +353,7 @@ fun RequestDetailScreen(
                             )
                             SurgeTonalAction(
                                 text = "静默拒绝",
-                                accentDot = MaterialTheme.colorScheme.error,
+                                accentDot = telemetry.critical,
                                 modifier = Modifier.weight(1f),
                                 onClick = {
                                     haptics.tick()
@@ -349,7 +363,7 @@ fun RequestDetailScreen(
                             if (firstProxyGroup != null && proxyButtonLabel != null) {
                                 SurgeTonalAction(
                                     text = proxyButtonLabel,
-                                    accentDot = MaterialTheme.colorScheme.secondary,
+                                    accentDot = telemetry.flow,
                                     modifier = Modifier.weight(1f),
                                     onClick = {
                                         haptics.tick()
@@ -391,20 +405,23 @@ fun RequestDetailScreen(
                 }
             }
 
-            // 3. Timing Waterfall Card (total duration in tappable header)
-            item {
+            // 3. Timing Waterfall Card
+            item(key = "waterfall", contentType = "detail_waterfall") {
                 TimingWaterfallCard(timing = record.timing)
             }
 
-            // 4. Associated Diagnostics: compact grouped card when both DNS & MITM are empty, full cards when populated
+            // 4. Associated Diagnostics
             if (associatedDns.isEmpty() && exchanges.isEmpty() && !exchangesLoading) {
-                item {
+                item(key = "compact_diagnostics", contentType = "detail_compact_diag") {
                     SurgeInsetGroup(title = "关联诊断") {
                         // DNS compact diagnostic row
                         Column(modifier = Modifier.fillMaxWidth()) {
                             val dnsRot by animateFloatAsState(
                                 targetValue = if (dnsExplainExpanded) 180f else 0f,
-                                animationSpec = tween(180),
+                                animationSpec = tween(
+                                    durationMillis = if (reducedMotion) 0 else SurgeMotion.MicroMs,
+                                    easing = SurgeMotion.SnappyOutCurve,
+                                ),
                                 label = "dnsDiagChevron",
                             )
                             Row(
@@ -437,12 +454,15 @@ fun RequestDetailScreen(
                                             imageVector = Icons.Outlined.ExpandMore,
                                             contentDescription = if (dnsExplainExpanded) "收起说明" else "展开说明",
                                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.size(15.dp).rotate(dnsRot),
+                                            modifier = Modifier
+                                                .size(15.dp)
+                                                .graphicsLayer { rotationZ = dnsRot },
                                         )
                                     }
                                 }
                                 SurgeQuietAction(
                                     text = "实时探测",
+                                    tint = telemetry.dns,
                                     onClick = {
                                         haptics.tick()
                                         onProbeDns(record.displayHost)
@@ -451,8 +471,8 @@ fun RequestDetailScreen(
                             }
                             AnimatedVisibility(
                                 visible = dnsExplainExpanded,
-                                enter = SurgeMotion.disclosureEnter(),
-                                exit = SurgeMotion.disclosureExit(),
+                                enter = SurgeMotion.disclosureEnter(reducedMotion = reducedMotion),
+                                exit = SurgeMotion.disclosureExit(reducedMotion = reducedMotion),
                             ) {
                                 Text(
                                     text = dnsEmptyExplanation,
@@ -465,11 +485,14 @@ fun RequestDetailScreen(
 
                         SurgeIndentedDivider(start = 16.dp)
 
-                        // MITM compact diagnostic row
+                        // MITM compact diagnostic row + 1-tap enable MITM for this host
                         Column(modifier = Modifier.fillMaxWidth()) {
                             val mitmRot by animateFloatAsState(
                                 targetValue = if (mitmExplainExpanded) 180f else 0f,
-                                animationSpec = tween(180),
+                                animationSpec = tween(
+                                    durationMillis = if (reducedMotion) 0 else SurgeMotion.MicroMs,
+                                    easing = SurgeMotion.SnappyOutCurve,
+                                ),
                                 label = "mitmDiagChevron",
                             )
                             Row(
@@ -477,7 +500,7 @@ fun RequestDetailScreen(
                                     .fillMaxWidth()
                                     .heightIn(min = 54.dp)
                                     .clickable { mitmExplainExpanded = !mitmExplainExpanded }
-                                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                                    .padding(start = 16.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Column(
@@ -489,23 +512,40 @@ fun RequestDetailScreen(
                                         style = MaterialTheme.typography.bodyLarge,
                                         color = MaterialTheme.colorScheme.onSurface,
                                     )
-                                    Text(
-                                        text = if (record.mitm) "已解密 · 无捕获记录" else "未捕获交易",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Text(
+                                            text = if (record.mitm) "已解密 · 无捕获记录" else "未捕获交易",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        Icon(
+                                            imageVector = Icons.Outlined.ExpandMore,
+                                            contentDescription = if (mitmExplainExpanded) "收起说明" else "展开说明",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier
+                                                .size(15.dp)
+                                                .graphicsLayer { rotationZ = mitmRot },
+                                        )
+                                    }
+                                }
+                                if (!record.mitm && onEnableMitmForHost != null && mitmCandidateHost != null) {
+                                    SurgeQuietAction(
+                                        text = "对此域名启用 MITM",
+                                        tint = telemetry.encrypted,
+                                        onClick = {
+                                            haptics.tick()
+                                            onEnableMitmForHost(mitmCandidateHost)
+                                        },
                                     )
                                 }
-                                Icon(
-                                    imageVector = Icons.Outlined.ExpandMore,
-                                    contentDescription = if (mitmExplainExpanded) "收起说明" else "展开说明",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(19.dp).rotate(mitmRot),
-                                )
                             }
                             AnimatedVisibility(
                                 visible = mitmExplainExpanded,
-                                enter = SurgeMotion.disclosureEnter(),
-                                exit = SurgeMotion.disclosureExit(),
+                                enter = SurgeMotion.disclosureEnter(reducedMotion = reducedMotion),
+                                exit = SurgeMotion.disclosureExit(reducedMotion = reducedMotion),
                             ) {
                                 Text(
                                     text = mitmEmptyExplanation,
@@ -519,13 +559,15 @@ fun RequestDetailScreen(
                 }
             } else {
                 // Full DNS Card
-                item {
+                item(key = "dns_full", contentType = "detail_dns") {
                     DetailCard(
                         title = "关联 DNS 查询 (${associatedDns.size})",
                         icon = Icons.Outlined.Dns,
+                        tint = telemetry.dns,
                         trailing = {
                             SurgeQuietAction(
                                 text = "实时探测",
+                                tint = telemetry.dns,
                                 onClick = {
                                     haptics.tick()
                                     onProbeDns(record.displayHost)
@@ -562,13 +604,13 @@ fun RequestDetailScreen(
                                                 Text(
                                                     text = "${dns.delayMs} ms" + if (dns.cached) " · 缓存" else "",
                                                     style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    color = if (dns.isFailed) telemetry.critical else MaterialTheme.colorScheme.onSurfaceVariant,
                                                 )
                                             }
                                             Text(
                                                 text = dns.error.ifBlank { dns.answers.joinToString(", ").ifBlank { dns.rcode } },
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                color = if (dns.isFailed) telemetry.critical else MaterialTheme.colorScheme.onSurfaceVariant,
                                             )
                                             if (dns.upstream.isNotBlank()) {
                                                 Text(
@@ -586,8 +628,26 @@ fun RequestDetailScreen(
                 }
 
                 // Full MITM Exchanges Card
-                item {
-                    DetailCard("MITM HTTP 交易 (${exchanges.size})", Icons.Outlined.Http) {
+                item(key = "mitm_full", contentType = "detail_mitm") {
+                    DetailCard(
+                        title = "MITM HTTP 交易 (${exchanges.size})",
+                        icon = Icons.Outlined.Http,
+                        tint = telemetry.encrypted,
+                        trailing = {
+                            if (!record.mitm && exchanges.isEmpty() && !exchangesLoading &&
+                                onEnableMitmForHost != null && mitmCandidateHost != null
+                            ) {
+                                SurgeQuietAction(
+                                    text = "对此域名启用 MITM",
+                                    tint = telemetry.encrypted,
+                                    onClick = {
+                                        haptics.tick()
+                                        onEnableMitmForHost(mitmCandidateHost)
+                                    },
+                                )
+                            }
+                        },
+                    ) {
                         when {
                             exchangesLoading -> Text(
                                 text = "正在加载 HTTP 交易…",
@@ -642,10 +702,22 @@ private fun CopyableKeyValueRow(
     value: String,
     onCopy: () -> Unit,
 ) {
+    var copyPulse by remember { mutableIntStateOf(0) }
+    var justCopied by remember { mutableStateOf(false) }
+    LaunchedEffect(copyPulse) {
+        if (copyPulse > 0) {
+            justCopied = true
+            delay(900L)
+            justCopied = false
+        }
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(role = Role.Button, onClick = onCopy)
+            .clickable(role = Role.Button) {
+                copyPulse++
+                onCopy()
+            }
             .padding(horizontal = 16.dp, vertical = 9.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -662,9 +734,13 @@ private fun CopyableKeyValueRow(
             modifier = Modifier.weight(1f),
         )
         Icon(
-            imageVector = Icons.Outlined.ContentCopy,
-            contentDescription = "复制域名",
-            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+            imageVector = if (justCopied) Icons.Rounded.Check else Icons.Outlined.ContentCopy,
+            contentDescription = if (justCopied) "已复制" else "复制域名",
+            tint = if (justCopied) {
+                MaterialTheme.telemetryColors.healthy
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = SurgeAlpha.Secondary)
+            },
             modifier = Modifier.size(16.dp),
         )
     }
@@ -682,12 +758,13 @@ private fun PolicyChainRow(
         return
     }
 
+    val telemetry = MaterialTheme.telemetryColors
     val largeFont = LocalDensity.current.fontScale >= 1.3f
     val exitHop = hops.last()
     val exitColor = when {
-        exitHop.equals("DIRECT", true) -> MaterialTheme.colorScheme.onSurfaceVariant
-        exitHop.startsWith("REJECT", true) -> MaterialTheme.colorScheme.error
-        else -> MaterialTheme.colorScheme.secondary
+        exitHop.equals("DIRECT", true) -> telemetry.direct
+        exitHop.startsWith("REJECT", true) -> telemetry.critical
+        else -> telemetry.flow
     }
 
     val fitsInline = !largeFont && (
@@ -725,7 +802,7 @@ private fun PolicyChainRow(
                     Text(
                         text = " → ",
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = SurgeAlpha.Secondary),
                     )
                 }
                 MiniTag(text = exitHop, color = exitColor)
@@ -754,7 +831,7 @@ private fun PolicyChainRow(
                             Text(
                                 text = "→ ",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = SurgeAlpha.Secondary),
                             )
                         }
                         if (idx == hops.lastIndex) {
@@ -784,33 +861,51 @@ private fun PolicyChainRow(
 }
 
 @Composable
+internal fun httpMethodColor(method: String): Color {
+    val t = MaterialTheme.telemetryColors
+    return when (method.uppercase()) {
+        "GET", "HEAD", "OPTIONS" -> t.flow
+        "POST" -> t.encrypted
+        "PUT", "PATCH" -> t.caution
+        "DELETE" -> t.critical
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+}
+
+@Composable
+internal fun httpStatusColor(status: Int, statusClass: String, error: String): Color {
+    val t = MaterialTheme.telemetryColors
+    return when {
+        error.isNotBlank() || statusClass == "failed" -> t.critical
+        status in 200..299 -> t.healthy
+        status in 300..399 -> t.dns
+        status in 400..499 -> t.caution
+        status >= 500 -> t.critical
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+}
+
+@Composable
 fun MitmExchangeRowCard(
     exchange: MitmExchangeSummary,
     onClick: () -> Unit,
     // Sunken by default, for a row nested in a card; on the bare canvas pass the card colour instead,
-    // and it floats like every card there.
+    // and it floats with Tide 2.0 specular depth like every card there.
     container: Color = MaterialTheme.colorScheme.surfaceContainerHigh,
 ) {
-    val statusColor = when {
-        exchange.error.isNotBlank() || exchange.statusClass == "failed" -> MaterialTheme.colorScheme.error
-        exchange.status in 200..399 -> MaterialTheme.colorScheme.onSurface
-        exchange.status in 400..499 -> MaterialTheme.colorScheme.tertiary
-        exchange.status >= 500 -> MaterialTheme.colorScheme.error
-        else -> MaterialTheme.colorScheme.onSurfaceVariant
-    }
+    val telemetry = MaterialTheme.telemetryColors
+    val methodText = exchange.method.ifBlank { "HTTP" }
+    val methodColor = httpMethodColor(methodText)
+    val statusColor = httpStatusColor(exchange.status, exchange.statusClass, exchange.error)
     val floats = container == MaterialTheme.colorScheme.surfaceContainer
-    Surface(
-        onClick = onClick,
-        shape = SurgeInsetShape,
-        color = container,
-        modifier = Modifier.fillMaxWidth().then(if (floats) Modifier.surgeFloat(SurgeInsetShape) else Modifier),
-    ) {
+
+    val content: @Composable () -> Unit = {
         Column(modifier = Modifier.padding(12.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                MiniTag(text = exchange.method.ifBlank { "HTTP" }, color = MaterialTheme.colorScheme.onSurface)
+                MiniTag(text = methodText, color = methodColor)
                 Spacer(Modifier.width(6.dp))
                 MiniTag(
                     text = if (exchange.status > 0) exchange.status.toString() else exchange.statusClass.uppercase(),
@@ -818,11 +913,11 @@ fun MitmExchangeRowCard(
                 )
                 if (exchange.rewritten) {
                     Spacer(Modifier.width(6.dp))
-                    MiniTag(text = "REWRITE", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    MiniTag(text = "REWRITE", color = telemetry.encrypted)
                 }
                 Spacer(Modifier.weight(1f))
                 Text(
-                    text = "${exchange.durationMs} ms · ${Formatters.formatBytes(exchange.responseSize)}",
+                    text = "${Formatters.formatElapsedMs(exchange.durationMs)} · ${Formatters.formatBytes(exchange.responseSize)}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -831,6 +926,7 @@ fun MitmExchangeRowCard(
             Text(
                 text = exchange.path.ifBlank { exchange.url },
                 style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -846,6 +942,26 @@ fun MitmExchangeRowCard(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+        }
+    }
+
+    if (floats) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .surgeCardMaterial(SurgeInsetShape)
+                .clickable(onClick = onClick),
+        ) {
+            content()
+        }
+    } else {
+        Surface(
+            onClick = onClick,
+            shape = SurgeInsetShape,
+            color = container,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            content()
         }
     }
 }
