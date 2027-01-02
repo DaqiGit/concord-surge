@@ -90,6 +90,9 @@ fun RequestDetailScreen(
     appInfoCache: AppInfoCache,
     availableTargets: List<String>,
     mitmEnabled: Boolean,
+    // --- Package C ---
+    mitmTrusted: Boolean = false,
+    onEnableMitmForHost: (String) -> Unit = {},
     onBack: () -> Unit,
     onCloseConnection: (Long) -> Unit,
     onAddQuickRule: (String) -> Unit,
@@ -131,6 +134,12 @@ fun RequestDetailScreen(
     } else {
         "此连接未触发 MITM 抓包（需在 MITM 管理页开启抓包并配置目标 Hostname）。"
     }
+    val canOneClickMitm = !record.mitm &&
+        record.destinationPort == 443 &&
+        mitmTrusted &&
+        record.displayHost.isNotBlank() &&
+        record.displayHost != "unknown" &&
+        !isIpLiteral(record.displayHost)
 
     // Keep top bar uncluttered so long domain titles get full width; disconnect lives in the Summary Card.
     SurgeSecondaryPage(
@@ -183,18 +192,13 @@ fun RequestDetailScreen(
                             )
                         }
                         Spacer(Modifier.width(8.dp))
-                        Surface(
-                            shape = CircleShape,
-                            color = statusColor.copy(alpha = 0.12f),
-                        ) {
-                            Text(
-                                text = record.statusLabel,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = statusColor,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                            )
-                        }
+                        // DESIGN.md §1.1: express status via pure text color without tinted pill background
+                        Text(
+                            text = record.statusLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = statusColor,
+                            fontWeight = FontWeight.SemiBold,
+                        )
                     }
 
                     Row(
@@ -501,7 +505,7 @@ fun RequestDetailScreen(
                                     .fillMaxWidth()
                                     .heightIn(min = 54.dp)
                                     .clickable { mitmExplainExpanded = !mitmExplainExpanded }
-                                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                                    .padding(start = 16.dp, end = if (canOneClickMitm) 8.dp else 16.dp, top = 8.dp, bottom = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Column(
@@ -513,18 +517,41 @@ fun RequestDetailScreen(
                                         style = MaterialTheme.typography.bodyLarge,
                                         color = MaterialTheme.colorScheme.onSurface,
                                     )
-                                    Text(
-                                        text = if (record.mitm) "已解密 · 无捕获记录" else "未捕获交易",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Text(
+                                            text = if (record.mitm) "已解密 · 无捕获记录" else "未捕获交易",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        if (canOneClickMitm) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.ExpandMore,
+                                                contentDescription = if (mitmExplainExpanded) "收起说明" else "展开说明",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(15.dp).rotate(mitmRot),
+                                            )
+                                        }
+                                    }
+                                }
+                                if (canOneClickMitm) {
+                                    SurgeQuietAction(
+                                        text = "对此域名启用",
+                                        onClick = {
+                                            haptics.tick()
+                                            onEnableMitmForHost(record.displayHost)
+                                        },
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Outlined.ExpandMore,
+                                        contentDescription = if (mitmExplainExpanded) "收起说明" else "展开说明",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(19.dp).rotate(mitmRot),
                                     )
                                 }
-                                Icon(
-                                    imageVector = Icons.Outlined.ExpandMore,
-                                    contentDescription = if (mitmExplainExpanded) "收起说明" else "展开说明",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(19.dp).rotate(mitmRot),
-                                )
                             }
                             AnimatedVisibility(
                                 visible = mitmExplainExpanded,
@@ -611,7 +638,21 @@ fun RequestDetailScreen(
 
                 // Full MITM Exchanges Card
                 item {
-                    DetailCard("MITM HTTP 交易 (${exchanges.size})", Icons.Outlined.Http) {
+                    DetailCard(
+                        title = "MITM HTTP 交易 (${exchanges.size})",
+                        icon = Icons.Outlined.Http,
+                        trailing = {
+                            if (canOneClickMitm && exchanges.isEmpty()) {
+                                SurgeQuietAction(
+                                    text = "对此域名启用",
+                                    onClick = {
+                                        haptics.tick()
+                                        onEnableMitmForHost(record.displayHost)
+                                    },
+                                )
+                            }
+                        },
+                    ) {
                         when {
                             exchangesLoading -> Text(
                                 text = "正在加载 HTTP 交易…",

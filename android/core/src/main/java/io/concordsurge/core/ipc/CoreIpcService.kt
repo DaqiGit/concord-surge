@@ -21,10 +21,14 @@ import io.concordsurge.shared.model.DnsMode
 import io.concordsurge.shared.model.Ipv6Mode
 import io.concordsurge.shared.model.MemoryBudget
 import io.concordsurge.shared.model.MemorySnapshot
+import io.concordsurge.shared.model.MitmAdvancedUpdateRequest
 import io.concordsurge.shared.model.MitmConfigState
 import io.concordsurge.shared.model.MitmModuleArgumentsState
+import io.concordsurge.shared.model.MitmModuleViewInfo
 import io.concordsurge.shared.model.MitmModulesOverview
+import io.concordsurge.shared.model.MitmRewriteConfig
 import io.concordsurge.shared.model.MitmTrustStatus
+import io.concordsurge.shared.model.NetworkScriptsOverview
 import io.concordsurge.shared.model.NodeEditData
 import io.concordsurge.shared.model.OperationResult
 import io.concordsurge.shared.model.PendingSubscriptionUpdatePreview
@@ -604,6 +608,37 @@ class CoreIpcService : Service() {
         override fun clearUsageStatsJson(): String = operation {
             CoreRuntime.clearUsageStats()
         }
+
+        // --- Package C ---
+        override fun getMitmAdvancedConfigJson(): LargeText = LargeText(
+            query(MitmRewriteConfig(yamlParseError = "读取 MITM 高级配置失败")) {
+                CoreRuntime.getMitmAdvancedConfig()
+            },
+        )
+
+        override fun saveMitmAdvancedConfigJson(updateJson: LargeText): String = operation {
+            val req = codec.decodeFromString<MitmAdvancedUpdateRequest>(updateJson.value)
+            CoreRuntime.saveMitmAdvancedConfig(req)
+        }
+
+        override fun readMitmModuleViewJson(moduleName: String?): LargeText = LargeText(
+            runBlocking(Dispatchers.IO) {
+                val target = moduleName.orEmpty()
+                codec.encodeToString(
+                    runCatching { CoreRuntime.readMitmModuleView(target) }
+                        .getOrElse { MitmModuleViewInfo(moduleName = target, error = describe(it)) },
+                )
+            },
+        )
+
+        override fun listNetworkScriptsJson(): LargeText = LargeText(
+            runBlocking(Dispatchers.IO) {
+                codec.encodeToString(
+                    runCatching { CoreRuntime.listNetworkScripts() }
+                        .getOrElse { NetworkScriptsOverview(error = describe(it)) },
+                )
+            },
+        )
     }
 
     override fun onCreate() {

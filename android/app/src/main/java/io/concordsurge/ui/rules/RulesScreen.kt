@@ -61,7 +61,9 @@ import androidx.compose.ui.unit.sp
 import io.concordsurge.shared.model.RuleLine
 import io.concordsurge.shared.model.RulesOverview
 import io.concordsurge.ui.ChipRow
+import io.concordsurge.ui.ConcordDialog
 import io.concordsurge.ui.ConcordMenu
+import io.concordsurge.ui.ConfirmDialog
 import io.concordsurge.ui.DiscardChangesDialog
 import io.concordsurge.ui.EmptyState
 import io.concordsurge.ui.ListBottomPadding
@@ -79,14 +81,17 @@ import io.concordsurge.ui.SurgeInsetGroup
 import io.concordsurge.ui.SurgeModalFormPage
 import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgePillSegments
+import io.concordsurge.ui.SurgeQuietAction
 import io.concordsurge.ui.SurgeSearchBar
 import io.concordsurge.ui.SurgeSecondaryPage
+import io.concordsurge.ui.SurgeTextField
 import io.concordsurge.ui.YamlErrorBanner
 import io.concordsurge.ui.surgeGroupedRow
 import io.concordsurge.ui.theme.SurgeMotion
 import io.concordsurge.ui.theme.SurgeSans
+import androidx.compose.material3.TextButton
 
-private enum class RulesPage { EDIT, ACTIVE }
+private enum class RulesPage { EDIT, ACTIVE, TEMPORARY }
 
 internal enum class RuleTargetFilter(val label: String) {
     ALL("全部"),
@@ -205,6 +210,9 @@ fun RulesScreen(
     saving: Boolean,
     onBack: () -> Unit,
     onSaveRules: (rules: List<String>, baseDigest: String) -> Unit,
+    // --- Package C: Temporary Rules (`rule.temporary` / `rule.setTemporary`) ---
+    onAddTemporaryRule: (String) -> Unit = {},
+    onSetTemporaryRules: (List<String>) -> Unit = {},
     onOpenEditor: () -> Unit,
     // --- Package B ---
     onOpenRouteTester: () -> Unit = {},
@@ -212,6 +220,8 @@ fun RulesScreen(
     var page by rememberSaveable { mutableStateOf(RulesPage.EDIT) }
     var query by rememberSaveable { mutableStateOf("") }
     var targetFilter by rememberSaveable { mutableStateOf(RuleTargetFilter.ALL) }
+    var addTempDialogOpen by remember { mutableStateOf(false) }
+    var confirmClearTemp by remember { mutableStateOf(false) }
     val parseError = overview.yamlParseError
     val editable = parseError == null && !saving
 
@@ -293,7 +303,13 @@ fun RulesScreen(
                         SurgePillSegments(
                             options = RulesPage.entries,
                             selected = page,
-                            label = { if (it == RulesPage.EDIT) "可编辑 ${draftRules.size}" else "已生效 ${overview.activeRules.size}" },
+                            label = {
+                                when (it) {
+                                    RulesPage.EDIT -> "可编辑 ${draftRules.size}"
+                                    RulesPage.ACTIVE -> "已生效 ${overview.activeRules.size}"
+                                    RulesPage.TEMPORARY -> "临时 ${overview.temporaryRules.size}"
+                                }
+                            },
                             modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp),
                             onSelect = { page = it },
                         )
@@ -364,7 +380,7 @@ fun RulesScreen(
                                     }
                                 }
                             }
-                        } else {
+                        } else if (page == RulesPage.ACTIVE) {
                             val active = remember(overview.activeRules, needle, targetFilter) {
                                 overview.activeRules.filter { rule ->
                                     matchesTargetFilter(rule.target, targetFilter) &&
@@ -382,6 +398,83 @@ fun RulesScreen(
                                 }
 
                                 !isFiltered -> EmptyState("暂无生效规则", icon = Icons.AutoMirrored.Outlined.Rule)
+                                else -> NoMatch {
+                                    query = ""
+                                    targetFilter = RuleTargetFilter.ALL
+                                }
+                            }
+                        } else {
+                            // --- Package C: Temporary Rules management ---
+                            val filteredTemp = remember(overview.temporaryRules, needle, targetFilter) {
+                                overview.temporaryRules.mapIndexedNotNull { idx, raw ->
+                                    val parsed = RuleLine.parse(raw)
+                                    val matchesFilter = matchesTargetFilter(parsed.target, targetFilter) &&
+                                        (needle.isEmpty() || raw.contains(needle, ignoreCase = true))
+                                    if (matchesFilter) IndexedValue(idx, raw) else null
+                                }
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = "临时规则高于配置文件，内核重启后自动失效",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                SurgeQuietAction(text = "添加", onClick = { addTempDialogOpen = true })
+                                if (overview.temporaryRules.isNotEmpty()) {
+                                    SurgeQuietAction(text = "清空", onClick = { confirmClearTemp = true })
+                                }
+                            }
+                            when {
+                                filteredTemp.isNotEmpty() -> RuleList {
+                                    itemsIndexed(filteredTemp, key = { _, it -> "tmp:${it.index}:${it.value}" }) { position, (origIdx, rawLine) ->
+                                        val parsed = remember(rawLine) { RuleLine.parse(rawLine) }
+                                        RuleRow(
+                                            position = position,
+                                            count = filteredTemp.size,
+                                            index = origIdx,
+                                            type = parsed.type,
+                                            payload = parsed.payload,
+                                            target = parsed.target,
+                                            params = parsed.params,
+                                            onClick = null,
+                                        ) {
+                                            IconButton(
+                                                onClick = {
+                                                    val remaining = overview.temporaryRules.filterIndexed { i, _ -> i != origIdx }
+                                                    onSetTemporaryRules(remaining)
+                                                },
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Outlined.Delete,
+                                                    contentDescription = "删除临时规则",
+                                                    tint = MaterialTheme.colorScheme.error,
+                                                    modifier = Modifier.size(19.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                !isFiltered -> EmptyState(
+                                    title = "暂无临时规则",
+                                    summary = "可在请求详情页快捷添加，或点击上方「添加」立即生效而不修改配置文件。",
+                                    icon = Icons.AutoMirrored.Outlined.Rule,
+                                    action = {
+                                        SurgePillButton(
+                                            text = "添加临时规则",
+                                            filled = true,
+                                            onClick = { addTempDialogOpen = true },
+                                        )
+                                    },
+                                )
+
                                 else -> NoMatch {
                                     query = ""
                                     targetFilter = RuleTargetFilter.ALL
@@ -436,6 +529,46 @@ fun RulesScreen(
     }
 
     if (confirmLeave) DiscardChangesDialog(onDismiss = { confirmLeave = false }, onDiscard = onBack)
+
+    if (addTempDialogOpen) {
+        var tempLine by remember { mutableStateOf("") }
+        ConcordDialog(
+            title = "添加临时规则",
+            onDismiss = { addTempDialogOpen = false },
+            confirmButton = {
+                SurgePillButton(
+                    text = "立即生效",
+                    filled = true,
+                    enabled = tempLine.trim().isNotEmpty(),
+                    onClick = {
+                        val cleaned = tempLine.trim()
+                        addTempDialogOpen = false
+                        onAddTemporaryRule(cleaned)
+                    },
+                )
+            },
+            dismissButton = { TextButton(onClick = { addTempDialogOpen = false }) { Text("取消") } },
+        ) {
+            SurgeTextField(
+                value = tempLine,
+                onValueChange = { tempLine = it },
+                label = "规则行",
+                placeholder = "DOMAIN-SUFFIX,example.com,DIRECT",
+                monospace = true,
+            )
+        }
+    }
+
+    if (confirmClearTemp) {
+        ConfirmDialog(
+            title = "清空全部 ${overview.temporaryRules.size} 条临时规则？",
+            text = "清空后流量将立即恢复按配置文件中的规则匹配。",
+            confirm = "全部清空",
+            destructive = true,
+            onDismiss = { confirmClearTemp = false },
+            onConfirm = { onSetTemporaryRules(emptyList()) },
+        )
+    }
 }
 
 @Composable

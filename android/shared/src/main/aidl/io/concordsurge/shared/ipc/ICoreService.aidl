@@ -149,4 +149,10 @@ interface ICoreService {
     // --- Package B ---
     LargeText queryUsageStatsJson(int days);
     String clearUsageStatsJson();
+
+    // --- Package C ---
+    LargeText getMitmAdvancedConfigJson();
+    String saveMitmAdvancedConfigJson(in LargeText updateJson);
+    LargeText readMitmModuleViewJson(String moduleName);
+    LargeText listNetworkScriptsJson();
 }
