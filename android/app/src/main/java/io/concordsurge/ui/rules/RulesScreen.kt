@@ -20,15 +20,19 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.AltRoute
 import androidx.compose.material.icons.automirrored.outlined.Rule
 import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.ArrowUpward
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.Science
 import androidx.compose.material.icons.outlined.SearchOff
 import androidx.compose.material.icons.outlined.VerticalAlignTop
 import androidx.compose.material.icons.rounded.Add
@@ -36,6 +40,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -44,27 +49,36 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.concordsurge.data.RouteHopInfo
+import io.concordsurge.data.RuleMatchResult
 import io.concordsurge.shared.model.RuleLine
 import io.concordsurge.shared.model.RulesOverview
 import io.concordsurge.ui.ChipRow
 import io.concordsurge.ui.ConcordMenu
+import io.concordsurge.ui.ConcordSheet
 import io.concordsurge.ui.DiscardChangesDialog
 import io.concordsurge.ui.EmptyState
 import io.concordsurge.ui.ListBottomPadding
 import io.concordsurge.ui.MiniTag
 import io.concordsurge.ui.SurgeBottomBar
+import io.concordsurge.ui.SurgeCardHeader
+import io.concordsurge.ui.SurgeCardSurface
 import io.concordsurge.ui.SurgeCircleButton
 import io.concordsurge.ui.SurgeFilterPill
 import io.concordsurge.ui.SurgeFormCheckRow
@@ -74,15 +88,23 @@ import io.concordsurge.ui.SurgeFormSwitchRow
 import io.concordsurge.ui.SurgeFormTextRow
 import io.concordsurge.ui.SurgeIndentedDivider
 import io.concordsurge.ui.SurgeInsetGroup
+import io.concordsurge.ui.SurgeInsetShape
+import io.concordsurge.ui.SurgeKeyValueRow
 import io.concordsurge.ui.SurgeModalFormPage
 import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgePillSegments
 import io.concordsurge.ui.SurgeSearchBar
 import io.concordsurge.ui.SurgeSecondaryPage
+import io.concordsurge.ui.SurgeTextField
 import io.concordsurge.ui.YamlErrorBanner
 import io.concordsurge.ui.surgeGroupedRow
+import io.concordsurge.ui.theme.LocalReducedMotion
+import io.concordsurge.ui.theme.SurgeAlpha
+import io.concordsurge.ui.theme.SurgeHaptics.tick
 import io.concordsurge.ui.theme.SurgeMotion
 import io.concordsurge.ui.theme.SurgeSans
+import io.concordsurge.ui.theme.telemetryColors
+import kotlinx.coroutines.launch
 
 private enum class RulesPage { EDIT, ACTIVE }
 
@@ -181,10 +203,13 @@ fun RulesScreen(
     onBack: () -> Unit,
     onSaveRules: (rules: List<String>, baseDigest: String) -> Unit,
     onOpenEditor: () -> Unit,
+    onMatchRule: (suspend (host: String, port: Int, network: String, process: String?) -> Result<RuleMatchResult>)? = null,
 ) {
     var page by rememberSaveable { mutableStateOf(RulesPage.EDIT) }
     var query by rememberSaveable { mutableStateOf("") }
     var targetFilter by rememberSaveable { mutableStateOf(RuleTargetFilter.ALL) }
+    var matcherSheetOpen by rememberSaveable { mutableStateOf(false) }
+    val reducedMotion = LocalReducedMotion.current
     val parseError = overview.yamlParseError
     val editable = parseError == null && !saving
 
@@ -208,7 +233,7 @@ fun RulesScreen(
     AnimatedContent(
         targetState = editorMode,
         transitionSpec = {
-            SurgeMotion.pushPopTransition(push = targetState != RuleEditorMode.None)
+            SurgeMotion.pushPopTransition(push = targetState != RuleEditorMode.None, reducedMotion = reducedMotion)
         },
         contentKey = { it::class },
         label = "rulesEditorTransition",
@@ -220,6 +245,14 @@ fun RulesScreen(
                     subtitle = "共 ${draftRules.size} 条配置规则 · ${overview.activeRules.size} 条已生效",
                     onBack = { if (dirty) confirmLeave = true else onBack() },
                     actions = {
+                        if (onMatchRule != null) {
+                            SurgeCircleButton(
+                                icon = Icons.Outlined.Science,
+                                contentDescription = "规则测试",
+                                tint = MaterialTheme.telemetryColors.flow,
+                                onClick = { matcherSheetOpen = true },
+                            )
+                        }
                         SurgeCircleButton(
                             icon = Icons.Rounded.Add,
                             contentDescription = "添加规则",
@@ -231,12 +264,12 @@ fun RulesScreen(
                     bottomBar = {
                         if (dirty) {
                             SurgeBottomBar(Modifier.navigationBarsPadding()) {
-                                Box(Modifier.size(8.dp).background(MaterialTheme.colorScheme.tertiary, CircleShape))
+                                Box(Modifier.size(8.dp).background(MaterialTheme.telemetryColors.caution, CircleShape))
                                 Spacer(Modifier.width(8.dp))
                                 Text(
                                     text = "有未保存的规则修改",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.tertiary,
+                                    color = MaterialTheme.telemetryColors.caution,
                                     modifier = Modifier.weight(1f),
                                 )
                                 SurgePillButton(
@@ -279,70 +312,96 @@ fun RulesScreen(
 
                         val needle = query.trim()
                         val isFiltered = needle.isNotEmpty() || targetFilter != RuleTargetFilter.ALL
-                        if (page == RulesPage.EDIT) {
-                            val lines = draftRules.withIndex().filter { (_, raw) ->
-                                val parsed = RuleLine.parse(raw)
-                                matchesTargetFilter(parsed.target, targetFilter) &&
-                                    (needle.isEmpty() || raw.contains(needle, ignoreCase = true))
-                            }
-                            if (lines.isEmpty()) {
+                        AnimatedContent(
+                            targetState = page,
+                            transitionSpec = {
+                                if (reducedMotion) SurgeMotion.reducedFade() else SurgeMotion.sectionCrossfade()
+                            },
+                            label = "rulesTabContent",
+                            modifier = Modifier.weight(1f),
+                        ) { activeTab ->
+                            if (activeTab == RulesPage.EDIT) {
+                                val lines = draftRules.withIndex().filter { (_, raw) ->
+                                    val parsed = RuleLine.parse(raw)
+                                    matchesTargetFilter(parsed.target, targetFilter) &&
+                                        (needle.isEmpty() || raw.contains(needle, ignoreCase = true))
+                                }
+                                if (lines.isEmpty()) {
+                                    when {
+                                        parseError != null -> EmptyState("规则没有读出来", "可以在「已生效」查看正在使用的规则")
+                                        draftRules.isEmpty() -> EmptyState("暂无规则", "点右上角 + 添加规则", icon = Icons.AutoMirrored.Outlined.Rule)
+                                        else -> NoMatch {
+                                            query = ""
+                                            targetFilter = RuleTargetFilter.ALL
+                                        }
+                                    }
+                                } else {
+                                    RuleList {
+                                        itemsIndexed(
+                                            items = lines,
+                                            key = { _, it -> "${it.index}:${it.value}" },
+                                            contentType = { _, _ -> "editable_rule" },
+                                        ) { position, (index, line) ->
+                                            val rule = remember(line) { RuleLine.parse(line) }
+                                            RuleRow(
+                                                isFirst = position == 0,
+                                                isLast = position == lines.lastIndex,
+                                                index = index,
+                                                type = rule.type,
+                                                payload = rule.payload,
+                                                target = rule.target,
+                                                params = rule.params,
+                                                onClick = if (editable) ({ editorMode = RuleEditorMode.Edit(index, line) }) else null,
+                                            ) {
+                                                RuleMenu(
+                                                    enabled = editable,
+                                                    canMoveUp = !isFiltered && index > 0,
+                                                    canMoveDown = !isFiltered && index < draftRules.lastIndex,
+                                                    onMoveUp = { move(index, index - 1) },
+                                                    onMoveDown = { move(index, index + 1) },
+                                                    onMoveToTop = { move(index, 0) },
+                                                    onEdit = { editorMode = RuleEditorMode.Edit(index, line) },
+                                                    onDelete = { draftRules.removeAt(index) },
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                val active = remember(overview.activeRules, needle, targetFilter) {
+                                    overview.activeRules.filter { rule ->
+                                        matchesTargetFilter(rule.target, targetFilter) &&
+                                            (
+                                                needle.isEmpty() ||
+                                                    listOf(rule.type, rule.payload, rule.target).any { it.contains(needle, ignoreCase = true) }
+                                                )
+                                    }
+                                }
                                 when {
-                                    parseError != null -> EmptyState("规则没有读出来", "可以在「已生效」查看正在使用的规则")
-                                    draftRules.isEmpty() -> EmptyState("暂无规则", "点右上角 + 添加规则", icon = Icons.AutoMirrored.Outlined.Rule)
+                                    active.isNotEmpty() -> RuleList {
+                                        itemsIndexed(
+                                            items = active,
+                                            key = { _, it -> "${it.index}:${it.type}:${it.payload}" },
+                                            contentType = { _, _ -> "active_rule" },
+                                        ) { position, rule ->
+                                            RuleRow(
+                                                isFirst = position == 0,
+                                                isLast = position == active.lastIndex,
+                                                index = rule.index,
+                                                type = rule.type,
+                                                payload = rule.payload,
+                                                target = rule.target,
+                                                params = emptyList(),
+                                                onClick = null,
+                                            )
+                                        }
+                                    }
+
+                                    !isFiltered -> EmptyState("暂无生效规则", icon = Icons.AutoMirrored.Outlined.Rule)
                                     else -> NoMatch {
                                         query = ""
                                         targetFilter = RuleTargetFilter.ALL
                                     }
-                                }
-                            } else {
-                                RuleList {
-                                    itemsIndexed(lines, key = { _, it -> "${it.index}:${it.value}" }) { position, (index, line) ->
-                                        val rule = remember(line) { RuleLine.parse(line) }
-                                        RuleRow(
-                                            position = position,
-                                            count = lines.size,
-                                            index = index,
-                                            type = rule.type,
-                                            payload = rule.payload,
-                                            target = rule.target,
-                                            params = rule.params,
-                                            onClick = if (editable) ({ editorMode = RuleEditorMode.Edit(index, line) }) else null,
-                                        ) {
-                                            RuleMenu(
-                                                enabled = editable,
-                                                canMoveUp = !isFiltered && index > 0,
-                                                canMoveDown = !isFiltered && index < draftRules.lastIndex,
-                                                onMoveUp = { move(index, index - 1) },
-                                                onMoveDown = { move(index, index + 1) },
-                                                onMoveToTop = { move(index, 0) },
-                                                onEdit = { editorMode = RuleEditorMode.Edit(index, line) },
-                                                onDelete = { draftRules.removeAt(index) },
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            val active = remember(overview.activeRules, needle, targetFilter) {
-                                overview.activeRules.filter { rule ->
-                                    matchesTargetFilter(rule.target, targetFilter) &&
-                                        (
-                                            needle.isEmpty() ||
-                                                listOf(rule.type, rule.payload, rule.target).any { it.contains(needle, ignoreCase = true) }
-                                            )
-                                }
-                            }
-                            when {
-                                active.isNotEmpty() -> RuleList {
-                                    itemsIndexed(active, key = { _, it -> "${it.index}:${it.type}:${it.payload}" }) { position, rule ->
-                                        RuleRow(position, active.size, rule.index, rule.type, rule.payload, rule.target, emptyList(), onClick = null)
-                                    }
-                                }
-
-                                !isFiltered -> EmptyState("暂无生效规则", icon = Icons.AutoMirrored.Outlined.Rule)
-                                else -> NoMatch {
-                                    query = ""
-                                    targetFilter = RuleTargetFilter.ALL
                                 }
                             }
                         }
@@ -393,7 +452,371 @@ fun RulesScreen(
         }
     }
 
+    if (matcherSheetOpen && onMatchRule != null) {
+        RuleMatchTesterSheet(
+            onDismiss = { matcherSheetOpen = false },
+            onMatchRule = onMatchRule,
+        )
+    }
+
     if (confirmLeave) DiscardChangesDialog(onDismiss = { confirmLeave = false }, onDiscard = onBack)
+}
+
+@Composable
+private fun RuleMatchTesterSheet(
+    onDismiss: () -> Unit,
+    onMatchRule: suspend (host: String, port: Int, network: String, process: String?) -> Result<RuleMatchResult>,
+) {
+    val scope = rememberCoroutineScope()
+    val haptics = LocalHapticFeedback.current
+    val telemetry = MaterialTheme.telemetryColors
+
+    var host by rememberSaveable { mutableStateOf("") }
+    var portText by rememberSaveable { mutableStateOf("443") }
+    var network by rememberSaveable { mutableStateOf("tcp") }
+    var process by rememberSaveable { mutableStateOf("") }
+    var loading by remember { mutableStateOf(false) }
+    var result by remember { mutableStateOf<RuleMatchResult?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    val parsedPort = portText.toIntOrNull()?.takeIf { it in 1..65535 } ?: 443
+    val canRun = !loading && host.trim().isNotEmpty()
+
+    fun runMatch() {
+        val cleanHost = host.trim()
+        if (cleanHost.isEmpty() || loading) return
+        haptics.tick()
+        loading = true
+        error = null
+        scope.launch {
+            onMatchRule(cleanHost, parsedPort, network, process.trim().ifBlank { null })
+                .onSuccess { res ->
+                    result = res
+                    error = null
+                }
+                .onFailure { err ->
+                    error = err.message ?: "规则测试失败"
+                }
+            loading = false
+        }
+    }
+
+    ConcordSheet(
+        title = "规则测试",
+        onDismiss = onDismiss,
+        skipPartiallyExpanded = true,
+        bottomPadding = 0.dp,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(start = 16.dp, end = 16.dp, bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            SurgeInsetGroup(footer = "在核心引擎中模拟一次真实分流，不产生外部连接。") {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    SurgeTextField(
+                        value = host,
+                        onValueChange = { host = it },
+                        label = "目标域名或 IP",
+                        placeholder = "api.github.com 或 1.1.1.1",
+                        monospace = true,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.Bottom,
+                    ) {
+                        SurgeTextField(
+                            value = portText,
+                            onValueChange = { portText = it.filter(Char::isDigit).take(5) },
+                            label = "端口",
+                            placeholder = "443",
+                            monospace = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.width(110.dp),
+                        )
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Text(
+                                text = "协议",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(start = 4.dp),
+                            )
+                            SurgePillSegments(
+                                options = listOf("tcp", "udp"),
+                                selected = network,
+                                label = { it.uppercase() },
+                                onSelect = { network = it },
+                            )
+                        }
+                    }
+                    SurgeTextField(
+                        value = process,
+                        onValueChange = { process = it },
+                        label = "来源应用包名（可选）",
+                        placeholder = "例如 com.android.chrome",
+                        monospace = true,
+                    )
+                    SurgePillButton(
+                        text = if (loading) "匹配中…" else "运行规则测试",
+                        icon = Icons.Outlined.Science,
+                        filled = true,
+                        enabled = canRun,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = ::runMatch,
+                    )
+                }
+            }
+
+            if (!error.isNullOrBlank()) {
+                Surface(
+                    shape = SurgeInsetShape,
+                    color = telemetry.critical.copy(alpha = SurgeAlpha.Tint),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = error!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = telemetry.critical,
+                        modifier = Modifier.padding(12.dp),
+                    )
+                }
+            }
+
+            result?.let { res ->
+                RuleMatchResultCard(res = res)
+            }
+        }
+    }
+}
+
+@Composable
+private fun RuleMatchResultCard(res: RuleMatchResult) {
+    val telemetry = MaterialTheme.telemetryColors
+    val outboundColor = targetColor(res.finalOutbound)
+    val matchBadgeColor = if (res.matched) telemetry.healthy else telemetry.caution
+
+    SurgeCardSurface {
+        SurgeCardHeader(
+            title = "匹配结果",
+            icon = Icons.AutoMirrored.Outlined.AltRoute,
+            tint = outboundColor,
+            trailing = {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (res.mode.isNotBlank()) {
+                        MiniTag(res.mode.uppercase(), MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    MiniTag(if (res.matched) "已命中" else "兜底", matchBadgeColor)
+                }
+            },
+        )
+        SurgeIndentedDivider(start = 16.dp)
+
+        // Final outbound + matched rule summary
+        Column(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "最终出口",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (res.outboundKind.isNotBlank()) {
+                        MiniTag(res.outboundKind, MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    MiniTag(res.finalOutbound.ifBlank { "—" }, outboundColor)
+                }
+            }
+
+            res.rule?.let { matched ->
+                Surface(
+                    shape = SurgeInsetShape,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            MiniTag(matched.type.ifBlank { "RULE" }, telemetry.flow)
+                            matched.index?.let { idx ->
+                                MiniTag("#${idx + 1}", MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            if (matched.source.isNotBlank()) {
+                                MiniTag(matched.source, telemetry.encrypted)
+                            }
+                            Spacer(Modifier.weight(1f))
+                            if (matched.target.isNotBlank()) {
+                                MiniTag(matched.target, targetColor(matched.target))
+                            }
+                        }
+                        if (matched.payload.isNotBlank()) {
+                            Text(
+                                text = matched.payload,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // DNS / Fake-IP resolution details
+        if (!res.fakeIp.isNullOrBlank() || res.resolvedIps.isNotEmpty()) {
+            SurgeIndentedDivider(start = 16.dp)
+            if (!res.fakeIp.isNullOrBlank()) {
+                SurgeKeyValueRow("Fake-IP", res.fakeIp, last = res.resolvedIps.isEmpty())
+            }
+            if (res.resolvedIps.isNotEmpty()) {
+                SurgeKeyValueRow("解析 IP", res.resolvedIps.joinToString(", "), last = true)
+            }
+        }
+
+        // Hop-by-hop routing chain
+        if (res.hops.isNotEmpty() || res.chains.isNotEmpty()) {
+            SurgeIndentedDivider(start = 16.dp)
+            Column(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "路由跳点链路",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (res.hops.isNotEmpty()) {
+                    res.hops.forEachIndexed { idx, hop ->
+                        RouteHopStepRow(step = idx + 1, hop = hop)
+                    }
+                } else {
+                    Text(
+                        text = res.chains.joinToString(" → "),
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+            }
+        }
+
+        if (res.notes.isNotEmpty()) {
+            SurgeIndentedDivider(start = 16.dp)
+            Column(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                res.notes.forEach { note ->
+                    Text(
+                        text = "• $note",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RouteHopStepRow(step: Int, hop: RouteHopInfo) {
+    val telemetry = MaterialTheme.telemetryColors
+    val hopColor = targetColor(hop.name)
+    val delayColor = when (val d = hop.delayMs) {
+        null -> MaterialTheme.colorScheme.onSurfaceVariant
+        in Int.MIN_VALUE..0 -> telemetry.critical
+        in 1..149 -> telemetry.healthy
+        in 150..400 -> telemetry.caution
+        else -> telemetry.critical
+    }
+    Surface(
+        shape = SurgeInsetShape,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(20.dp)
+                    .clip(CircleShape)
+                    .background(hopColor.copy(alpha = SurgeAlpha.Tint)),
+            ) {
+                Text(
+                    text = step.toString(),
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = hopColor,
+                )
+            }
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = hop.name,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (hop.kind.isNotBlank()) {
+                        MiniTag(hop.kind, MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                val sub = buildString {
+                    if (!hop.picked.isNullOrBlank()) append("→ ${hop.picked}")
+                    if (hop.reason.isNotBlank()) {
+                        if (isNotEmpty()) append(" · ")
+                        append(hop.reason)
+                    }
+                }
+                if (sub.isNotEmpty()) {
+                    Text(
+                        text = sub,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            hop.delayMs?.let { d ->
+                Text(
+                    text = if (d > 0) "$d ms" else "超时",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = delayColor,
+                )
+            }
+        }
+    }
 }
 
 @Composable
@@ -412,8 +835,8 @@ private fun RuleList(content: LazyListScope.() -> Unit) = LazyColumn(
 
 @Composable
 private fun RuleRow(
-    position: Int,
-    count: Int,
+    isFirst: Boolean,
+    isLast: Boolean,
     index: Int,
     type: String,
     payload: String,
@@ -422,7 +845,7 @@ private fun RuleRow(
     onClick: (() -> Unit)?,
     actions: @Composable () -> Unit = {},
 ) {
-    Column(Modifier.surgeGroupedRow(position, count)) {
+    Column(Modifier.surgeGroupedRow(isFirst = isFirst, isLast = isLast)) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -462,15 +885,18 @@ private fun RuleRow(
             actions()
             Spacer(Modifier.width(if (onClick != null) 4.dp else 12.dp))
         }
-        if (position < count - 1) SurgeIndentedDivider(start = 48.dp)
+        if (!isLast) SurgeIndentedDivider(start = 48.dp)
     }
 }
 
 @Composable
-private fun targetColor(target: String): Color = when {
-    target.equals("DIRECT", ignoreCase = true) -> MaterialTheme.colorScheme.onSurfaceVariant
-    target.startsWith("REJECT", ignoreCase = true) -> MaterialTheme.colorScheme.error
-    else -> MaterialTheme.colorScheme.onSurface
+private fun targetColor(target: String): Color {
+    val telemetry = MaterialTheme.telemetryColors
+    return when {
+        target.equals("DIRECT", ignoreCase = true) -> telemetry.direct
+        target.startsWith("REJECT", ignoreCase = true) -> telemetry.critical
+        else -> telemetry.flow
+    }
 }
 
 @Composable
@@ -528,6 +954,7 @@ private fun RuleEditorPage(
     onDismiss: () -> Unit,
     onConfirm: (ruleLine: String, atTop: Boolean) -> Unit,
 ) {
+    val reducedMotion = LocalReducedMotion.current
     val parsed = remember(initialRule) { initialRule?.let(RuleLine::parse) }
     var subPage by remember(initialRule) { mutableStateOf(RuleEditorSubPage.MAIN) }
     var type by remember(initialRule) { mutableStateOf(parsed?.type ?: "DOMAIN-SUFFIX") }
@@ -561,7 +988,7 @@ private fun RuleEditorPage(
     AnimatedContent(
         targetState = subPage,
         transitionSpec = {
-            SurgeMotion.pushPopTransition(push = targetState != RuleEditorSubPage.MAIN)
+            SurgeMotion.pushPopTransition(push = targetState != RuleEditorSubPage.MAIN, reducedMotion = reducedMotion)
         },
         label = "ruleEditorSubPage",
     ) { page ->
@@ -601,8 +1028,7 @@ private fun RuleEditorPage(
                         contentPadding = innerPadding,
                         verticalArrangement = Arrangement.spacedBy(20.dp),
                     ) {
-                        // 1. 规则类型与匹配内容
-                        item(key = "rule_spec") {
+                        item(key = "rule_spec", contentType = "editor_group") {
                             val currentText = text
                             val footer = if (currentText != null) {
                                 "${compositeHelp(RuleLine.parse(currentText).type)}。保存时由核心自动校验。"
@@ -647,9 +1073,8 @@ private fun RuleEditorPage(
                             }
                         }
 
-                        // 2. 目标策略
                         if (text == null) {
-                            item(key = "rule_target") {
+                            item(key = "rule_target", contentType = "editor_group") {
                                 SurgeInsetGroup(title = "目标策略") {
                                     SurgeFormNavRow(
                                         title = "策略",
@@ -666,11 +1091,10 @@ private fun RuleEditorPage(
                             }
                         }
 
-                        // 3. 选项（no-resolve / 插入顶部）
                         val takesNoResolve = text == null && RuleLine.takesNoResolve(type)
                         val preservedParams = if (text == null) params - "no-resolve" else emptyList()
                         if (takesNoResolve || showPositionOption || preservedParams.isNotEmpty()) {
-                            item(key = "rule_options") {
+                            item(key = "rule_options", contentType = "editor_group") {
                                 SurgeInsetGroup(
                                     title = "选项",
                                     footer = preservedParams.takeIf { it.isNotEmpty() }?.let {
@@ -702,8 +1126,7 @@ private fun RuleEditorPage(
                             }
                         }
 
-                        // 4. 实时规则预览
-                        item(key = "rule_preview") {
+                        item(key = "rule_preview", contentType = "editor_preview") {
                             SurgeInsetGroup(title = "规则预览") {
                                 Column(
                                     modifier = Modifier
@@ -719,7 +1142,7 @@ private fun RuleEditorPage(
                                         color = if (valid) {
                                             MaterialTheme.colorScheme.onSurface
                                         } else {
-                                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
+                                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = SurgeAlpha.Secondary)
                                         },
                                     )
                                 }
@@ -753,7 +1176,7 @@ private fun RuleTypePickerSubPage(
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
             RULE_TYPE_CATEGORIES.forEach { category ->
-                item(key = category.title) {
+                item(key = category.title, contentType = "type_category") {
                     SurgeInsetGroup(title = category.title) {
                         category.items.forEachIndexed { idx, item ->
                             SurgeFormCheckRow(
@@ -768,7 +1191,7 @@ private fun RuleTypePickerSubPage(
                 }
             }
             if (customType != null) {
-                item(key = "custom_type") {
+                item(key = "custom_type", contentType = "type_category") {
                     SurgeInsetGroup(title = "当前配置类型") {
                         SurgeFormCheckRow(
                             title = customType,
@@ -814,7 +1237,7 @@ private fun RuleTargetPickerSubPage(
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
             if (targets.size > 8) {
-                item(key = "target_search") {
+                item(key = "target_search", contentType = "search") {
                     SurgeSearchBar(
                         query = search,
                         placeholder = "搜索策略组或节点",
@@ -824,7 +1247,7 @@ private fun RuleTargetPickerSubPage(
             }
 
             if (filteredBuiltins.isNotEmpty()) {
-                item(key = "builtin_targets") {
+                item(key = "builtin_targets", contentType = "target_group") {
                     SurgeInsetGroup(title = "内置策略") {
                         filteredBuiltins.forEachIndexed { idx, (name, desc) ->
                             SurgeFormCheckRow(
@@ -841,7 +1264,7 @@ private fun RuleTargetPickerSubPage(
             }
 
             if (customTargets.isNotEmpty()) {
-                item(key = "custom_targets") {
+                item(key = "custom_targets", contentType = "target_group") {
                     SurgeInsetGroup(title = "策略组与节点 (${customTargets.size})") {
                         customTargets.forEachIndexed { idx, tgt ->
                             SurgeFormCheckRow(
