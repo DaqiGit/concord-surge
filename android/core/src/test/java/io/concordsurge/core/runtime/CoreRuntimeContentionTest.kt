@@ -1,10 +1,16 @@
 package io.concordsurge.core.runtime
 
+import io.concordsurge.core.config.LosslessYamlNodeEditor
+import io.concordsurge.core.config.SafeYaml
+import io.concordsurge.core.config.YamlInternalProxyInjector
 import io.concordsurge.core.jni.ConcordFrameReceiver
 import io.concordsurge.core.jni.ConcordPlatformHost
 import io.concordsurge.core.jni.ConcordTransport
 import io.concordsurge.core.mitm.MitmTrustChecker
+import io.concordsurge.core.observability.ObservabilityStore
 import io.concordsurge.core.rpc.JsonRpcClient
+import io.concordsurge.shared.model.MemoryBudget
+import io.concordsurge.shared.model.TailscaleConfig
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -13,6 +19,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -331,5 +338,214 @@ class CoreRuntimeContentionTest {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
             CoreRuntime.sha256Hex("abc".toByteArray(Charsets.UTF_8)),
         )
+    }
+
+    @Test
+    fun connectionEventBatchForwardsDeltasInSingleWriteAndSkipsNoOpBatches() {
+        val store = ObservabilityStore()
+        val publishCount = AtomicInteger(0)
+        val latestCounts = AtomicReference<ObservabilityStore.Counts?>(null)
+
+        val batch: List<JsonElement> = listOf(
+            buildJsonObject {
+                put(
+                    "opened",
+                    buildJsonArray {
+                        add(
+                            buildJsonObject {
+                                put("id", 1L)
+                                put("host", "api.example.com")
+                                put("process", "com.example.app")
+                                put("upload", 0L)
+                                put("download", 0L)
+                            },
+                        )
+                        add(
+                            buildJsonObject {
+                                put("id", 2L)
+                                put("host", "cdn.example.com")
+                                put("process", "com.example.app")
+                                put("upload", 0L)
+                                put("download", 0L)
+                            },
+                        )
+                    },
+                )
+            },
+            // Non-object event entries must be skipped safely without aborting the batch.
+            JsonPrimitive("ignored-non-object"),
+            buildJsonObject {
+                put(
+                    "counters",
+                    buildJsonArray {
+                        add(
+                            buildJsonObject {
+                                put("id", 1L)
+                                put("upload", 1024L)
+                                put("download", 4096L)
+                            },
+                        )
+                    },
+                )
+            },
+            buildJsonObject {
+                put(
+                    "ended",
+                    buildJsonArray {
+                        add(
+                            buildJsonObject {
+                                put("id", 2L)
+                                put("reason", "finished")
+                                put("endedAt", 1700000000000L)
+                            },
+                        )
+                    },
+                )
+                put("closed", buildJsonArray { add(JsonPrimitive(2L)) })
+            },
+        )
+
+        val changed = CoreRuntime.applyConnectionEventBatch(store, batch) { counts ->
+            publishCount.incrementAndGet()
+            latestCounts.set(counts)
+        }
+
+        assertTrue(changed)
+        assertEquals(1, publishCount.get())
+        val counts = checkNotNull(latestCounts.get())
+        // All 3 delta frames were applied under a single write lock and single revision bump.
+        assertEquals(1L, counts.revision)
+        assertEquals(1L, counts.requestsRevision)
+        assertEquals(1, counts.activeConnections)
+        assertEquals(2, counts.recentRequests)
+
+        val conn1 = checkNotNull(store.getRequestById(1L))
+        assertTrue(conn1.active)
+        assertEquals(1024L, conn1.upload)
+        assertEquals(4096L, conn1.download)
+
+        val conn2 = checkNotNull(store.getRequestById(2L))
+        assertFalse(conn2.active)
+        assertEquals("finished", conn2.end?.reason)
+
+        // Unchanged counter batch and empty batch must skip counts publication completely.
+        val noOpBatch: List<JsonElement> = listOf(
+            buildJsonObject {
+                put(
+                    "counters",
+                    buildJsonArray {
+                        add(
+                            buildJsonObject {
+                                put("id", 1L)
+                                put("upload", 1024L)
+                                put("download", 4096L)
+                            },
+                        )
+                    },
+                )
+            },
+        )
+        assertFalse(CoreRuntime.applyConnectionEventBatch(store, noOpBatch) { publishCount.incrementAndGet() })
+        assertFalse(CoreRuntime.applyConnectionEventBatch(store, emptyList()) { publishCount.incrementAndGet() })
+        assertEquals(1, publishCount.get())
+        assertEquals(1L, store.counts().revision)
+    }
+
+    @Test
+    fun singleParseHelpersReuseParsedRootAcrossOverlaysAndMitmModules() {
+        val yaml = """
+            mode: rule
+            dns:
+              enable: true
+              listen: 127.0.0.1:1053
+            listeners:
+              - name: user-http
+                type: http
+                listen: 127.0.0.1
+                port: 7891
+            mesh:
+              custom: keep-me
+            mitm:
+              enable: true
+              decrypt-tls: true
+              ca-fingerprint: "AA:BB:CC"
+              hostname:
+                - "*.example.com"
+              modules:
+                - name: file-mod
+                  path: modules/file.sgmodule
+                  enabled: true
+                - name: inline-mod
+                  enabled: true
+                  text: |
+                    #!name=Inline Module
+                    #!desc=Test inline module
+            proxies:
+              - name: HK-1
+                type: ss
+                server: 1.2.3.4
+                port: 443
+                cipher: aes-128-gcm
+                password: secret
+            proxy-groups:
+              - name: PROXY
+                type: select
+                proxies:
+                  - HK-1
+                  - DIRECT
+            rules:
+              - MATCH,PROXY
+        """.trimIndent() + "\n"
+
+        val beforeApply = SafeYaml.parseCount.get()
+        val rawRoot = LosslessYamlNodeEditor.parseRootMapReadOnly(yaml)
+        val effectiveYaml = CoreRuntime.buildGuardedYaml(
+            yaml = yaml,
+            memoryBudget = MemoryBudget.BALANCED,
+            tailscale = TailscaleConfig(enable = true, dialerProxy = "PROXY", hostname = "phone"),
+            internalHttpPort = 18080,
+            parsedRoot = rawRoot,
+        )
+        val mitmCfg = CoreRuntime.readMitmConfigFromRoot(rawRoot)
+        val processMode = EngineParser.processModeOverride(rawRoot)
+        val configuredListeners = EngineParser.configuredListeners(null, rawRoot)
+        val afterApply = SafeYaml.parseCount.get()
+
+        assertEquals(
+            "Expected apply pipeline (root + memory guard + Tailscale + InternalProxy + MITM + listeners) to parse YAML once",
+            1L,
+            afterApply - beforeApply,
+        )
+        assertTrue(mitmCfg.enable)
+        assertTrue(mitmCfg.decryptTls)
+        assertEquals("AA:BB:CC", mitmCfg.caFingerprint)
+        assertEquals(listOf("*.example.com"), mitmCfg.hostnames)
+        assertEquals("always", processMode)
+        // configuredListeners uses rawRoot so the synthetic internal proxy is never exposed as a user listener.
+        assertEquals(listOf("dns", "listener"), configuredListeners.map { it.service })
+        assertEquals(listOf("", "user-http"), configuredListeners.map { it.name })
+
+        // Verify the effective YAML contains all three overlays without clobbering existing mesh/listener entries.
+        val effectiveRoot = LosslessYamlNodeEditor.parseRootMapReadOnly(effectiveYaml)
+        val mesh = effectiveRoot["mesh"] as Map<*, *>
+        assertEquals("keep-me", mesh["custom"])
+        val ts = mesh["tailscale"] as Map<*, *>
+        assertEquals(true, ts["enable"])
+        assertEquals("PROXY", ts["dialer-proxy"])
+        assertEquals("phone", ts["hostname"])
+
+        val listeners = (effectiveRoot["listeners"] as List<*>).map { (it as Map<*, *>)["name"]?.toString() }
+        assertEquals(listOf("user-http", YamlInternalProxyInjector.INTERNAL_HTTP_LISTENER_NAME), listeners)
+        val mitm = effectiveRoot["mitm"] as Map<*, *>
+        assertNotNull(mitm["limits"])
+
+        // Verify listMitmModules single-parse helper reads both module descriptors and inline text in 1 parse.
+        val beforeModules = SafeYaml.parseCount.get()
+        val (modules, inlineTexts) = CoreRuntime.parseMitmModulesFromYamlSingleParse(yaml)
+        val afterModules = SafeYaml.parseCount.get()
+
+        assertEquals(1L, afterModules - beforeModules)
+        assertEquals(listOf("file-mod", "inline-mod"), modules.map { it.name })
+        assertTrue(inlineTexts["inline-mod"].orEmpty().contains("#!name=Inline Module"))
     }
 }

@@ -542,8 +542,25 @@ object CoreRuntime {
 
     fun getMitmConfig(): MitmConfigState {
         val yaml = readActiveProfileYaml()
-        LosslessYamlNodeEditor.parseError(yaml)?.let { return MitmConfigState(yamlParseError = it) }
-        return YamlConfigEditor.readMitmConfigFromYaml(yaml)
+        val root = try {
+            LosslessYamlNodeEditor.parseRootMapReadOnly(yaml)
+        } catch (e: YamlParseException) {
+            return MitmConfigState(yamlParseError = e.message)
+        }
+        return readMitmConfigFromRoot(root)
+    }
+
+    internal fun readMitmConfigFromRoot(root: Map<String, Any?>): MitmConfigState {
+        val mitm = root["mitm"] as? Map<*, *> ?: return MitmConfigState()
+        val hostnames = (mitm["hostname"] as? List<*>)
+            ?.mapNotNull { it?.toString()?.trim()?.takeIf(String::isNotEmpty) }
+            .orEmpty()
+        return MitmConfigState(
+            enable = mitm["enable"]?.toString().equals("true", ignoreCase = true),
+            decryptTls = mitm["decrypt-tls"]?.toString().equals("true", ignoreCase = true),
+            caFingerprint = mitm["ca-fingerprint"]?.toString()?.trim().orEmpty(),
+            hostnames = hostnames,
+        )
     }
 
     fun getWarnings(): List<CoreWarning> = allWarnings
@@ -796,7 +813,8 @@ object CoreRuntime {
     }
 
     fun getNodeEditData(nodeName: String): NodeEditData = try {
-        LosslessYamlNodeEditor.getNodeEditData(readActiveProfileYaml(), nodeName)
+        val root = LosslessYamlNodeEditor.parseRootMapReadOnly(readActiveProfileYaml())
+        LosslessYamlNodeEditor.getNodeEditData(root, nodeName)
     } catch (e: YamlParseException) {
         NodeEditData(yamlParseError = e.message)
     }
@@ -882,7 +900,8 @@ object CoreRuntime {
     }
 
     fun getProxyGroupEditData(groupName: String?): ProxyGroupEditData = try {
-        LosslessYamlNodeEditor.getProxyGroupEditData(readActiveProfileYaml(), groupName)
+        val root = LosslessYamlNodeEditor.parseRootMapReadOnly(readActiveProfileYaml())
+        LosslessYamlNodeEditor.getProxyGroupEditData(root, groupName)
     } catch (e: YamlParseException) {
         ProxyGroupEditData(yamlParseError = e.message)
     }
@@ -1146,11 +1165,24 @@ object CoreRuntime {
 
     // ---- Surge / Loon / QX / Stash MITM Modules ----
 
+    internal fun parseMitmModulesFromYamlSingleParse(
+        yaml: String,
+    ): Pair<List<MitmModuleItem>, Map<String, String>> {
+        val root = LosslessYamlNodeEditor.parseRootMapReadOnly(yaml)
+        val modules = YamlConfigEditor.parseMitmModules(root)
+        val inlineTexts = if (modules.isEmpty()) {
+            emptyMap()
+        } else {
+            YamlConfigEditor.parseMitmModuleInlineTexts(root)
+        }
+        return modules to inlineTexts
+    }
+
     suspend fun listMitmModules(): MitmModulesOverview = withContext(Dispatchers.IO) {
         val store = requireProfileStore()
         val yaml = store.readYaml(store.activeProfile().id)
-        val parsed = try {
-            YamlConfigEditor.parseMitmModules(yaml)
+        val (parsed, inlineTexts) = try {
+            parseMitmModulesFromYamlSingleParse(yaml)
         } catch (e: YamlParseException) {
             return@withContext MitmModulesOverview(yamlParseError = e.message ?: "配置 YAML 无法解析")
         }
@@ -1182,7 +1214,6 @@ object CoreRuntime {
             }
         }
 
-        val inlineTexts = runCatching { YamlConfigEditor.parseMitmModuleInlineTexts(yaml) }.getOrDefault(emptyMap())
         val iconsDir = mitmIconsDir()
         val enriched = parsed.map { item ->
             val file = if (item.path.isNotBlank()) File(mitmDir(), item.path) else null
@@ -1469,8 +1500,8 @@ object CoreRuntime {
         val (_, profiles) = store.listProfiles()
         for (profile in profiles) {
             val yaml = runCatching { store.readYaml(profile.id) }.getOrNull() ?: continue
-            val modules = runCatching { YamlConfigEditor.parseMitmModules(yaml) }.getOrDefault(emptyList())
-            val inlineTexts = runCatching { YamlConfigEditor.parseMitmModuleInlineTexts(yaml) }.getOrDefault(emptyMap())
+            val (modules, inlineTexts) = runCatching { parseMitmModulesFromYamlSingleParse(yaml) }.getOrNull() ?: continue
+            if (modules.isEmpty()) continue
             for (mod in modules) {
                 val file = if (mod.path.isNotBlank()) File(mitmDir(), mod.path) else null
                 val urlFile = if (file != null) File("${file.absolutePath}.url") else null
@@ -1751,7 +1782,7 @@ object CoreRuntime {
     // ---- Settings, logs and traffic ----
 
     suspend fun getSettingsState(): SettingsState {
-        val root = runCatching { LosslessYamlNodeEditor.parseRootMapStrict(readActiveProfileYaml()) }
+        val root = runCatching { LosslessYamlNodeEditor.parseRootMapReadOnly(readActiveProfileYaml()) }
         val dns = root.getOrNull()?.get("dns") as? Map<*, *>
         // Only needs `core.hello` (`helloInfo`), NEVER waits for a 90s GeoIP/profile `config.apply`.
         runCatching { lifecycle.ensureRpcInitialized() }
@@ -1866,7 +1897,7 @@ object CoreRuntime {
         }
 
         val dialerTargets = runCatching {
-            val root = LosslessYamlNodeEditor.parseRootMapStrict(readActiveProfileYaml())
+            val root = LosslessYamlNodeEditor.parseRootMapReadOnly(readActiveProfileYaml())
             val groups = (root["proxy-groups"] as? List<*>)
                 ?.mapNotNull { (it as? Map<*, *>)?.get("name")?.toString()?.trim()?.takeIf(String::isNotEmpty) }
                 .orEmpty()
@@ -2509,11 +2540,43 @@ object CoreRuntime {
         yaml: String,
         includeTailscale: Boolean = false,
         includeInternalProxy: Boolean = false,
+        parsedRoot: Map<String, Any?>? = null,
+        settingsSnapshot: CoreSettings = settings(),
+    ): String = buildGuardedYaml(
+        yaml = yaml,
+        memoryBudget = settingsSnapshot.memoryBudget,
+        tailscale = if (includeTailscale) settingsSnapshot.tailscale else null,
+        internalHttpPort = if (includeInternalProxy) ensureInternalHttpPort() else 0,
+        parsedRoot = parsedRoot,
+    )
+
+    internal fun buildGuardedYaml(
+        yaml: String,
+        memoryBudget: MemoryBudget,
+        tailscale: TailscaleConfig? = null,
+        internalHttpPort: Int = 0,
+        parsedRoot: Map<String, Any?>? = null,
     ): String = try {
-        val memGuarded = YamlMemoryGuard.applyConservativeMitmLimits(yaml, YamlMemoryGuard.limitsFor(settings().memoryBudget))
-        val withTs = if (includeTailscale) YamlTailscaleInjector.applyOverlay(memGuarded, settings().tailscale) else memGuarded
-        if (includeInternalProxy) {
-            YamlInternalProxyInjector.applyOverlay(withTs, ensureInternalHttpPort())
+        val memGuarded = YamlMemoryGuard.applyConservativeMitmLimits(yaml, YamlMemoryGuard.limitsFor(memoryBudget))
+        val withTs = if (tailscale != null && tailscale.enable) {
+            if (parsedRoot != null) {
+                // Safe to reuse raw parsedRoot: YamlMemoryGuard only modifies `mitm:`,
+                // whereas YamlTailscaleInjector only reads `mesh`, `proxies`, and `proxy-groups`.
+                YamlTailscaleInjector.applyOverlay(memGuarded, tailscale, parsedRoot)
+            } else {
+                YamlTailscaleInjector.applyOverlay(memGuarded, tailscale)
+            }
+        } else {
+            memGuarded
+        }
+        if (internalHttpPort in 1..65535) {
+            if (parsedRoot != null) {
+                // Safe to reuse raw parsedRoot: earlier stages only touch `mitm:` and `mesh:`,
+                // whereas YamlInternalProxyInjector only reads/replaces top-level `listeners:`.
+                YamlInternalProxyInjector.applyOverlay(withTs, internalHttpPort, parsedRoot)
+            } else {
+                YamlInternalProxyInjector.applyOverlay(withTs, internalHttpPort)
+            }
         } else {
             withTs
         }
@@ -2663,12 +2726,27 @@ object CoreRuntime {
         rawYaml: String,
         profileName: String,
     ): List<CoreWarning> {
+        val settings = settings()
+        // Parse once read-only and reuse across overlays, MITM check, process-mode, and listeners.
+        val rawRoot = runCatching { LosslessYamlNodeEditor.parseRootMapReadOnly(rawYaml) }.getOrNull()
         val effectiveFile = effectiveProfileFile()
-        val bytes = guardedYaml(rawYaml, includeTailscale = true, includeInternalProxy = true).toByteArray(Charsets.UTF_8)
+        val effectiveYaml = if (rawRoot != null) {
+            guardedYaml(
+                yaml = rawYaml,
+                includeTailscale = true,
+                includeInternalProxy = true,
+                parsedRoot = rawRoot,
+                settingsSnapshot = settings,
+            )
+        } else {
+            // Unreadable by this app: forward verbatim so Concord reports the exact error.
+            rawYaml
+        }
+        val bytes = effectiveYaml.toByteArray(Charsets.UTF_8)
         effectiveFile.writeBytes(bytes)
         val sha256 = sha256Hex(bytes)
 
-        val mitmCfg = runCatching { YamlConfigEditor.readMitmConfigFromYaml(rawYaml) }.getOrNull()
+        val mitmCfg = rawRoot?.let(::readMitmConfigFromRoot)
         val needsTlsTrustProbe = mitmCfg != null && mitmCfg.enable && mitmCfg.decryptTls
         val mitmTrustedResult = if (needsTlsTrustProbe) {
             val trust = MitmTrustChecker.probe(client, forceRefresh = false)
@@ -2679,7 +2757,6 @@ object CoreRuntime {
         }
 
         val savedSelections = profileId?.let(requireProfileStore()::getSelections).orEmpty()
-        val settings = settings()
         val effectiveInbound = YamlTailscaleInjector.effectiveInboundPorts(
             tailscale = settings.tailscale,
             controller = ControllerSettings.get(requireContext()),
@@ -2727,12 +2804,13 @@ object CoreRuntime {
         val ipv6 = settings.ipv6Mode.resolve(profileIpv6)
         if (ipv6 != profileIpv6) client.call("config.patch", buildJsonObject { put("ipv6", ipv6) })
 
-        val root = runCatching { LosslessYamlNodeEditor.parseRootMapStrict(rawYaml) }.getOrNull()
-        EngineParser.processModeOverride(root)?.let { processMode ->
+        EngineParser.processModeOverride(rawRoot)?.let { processMode ->
             runCatching { client.call("config.patch", buildJsonObject { put("findProcessMode", processMode) }) }
                 .onFailure { Log.w(TAG, "findProcessMode failed: ${it.message}") }
         }
-        configuredListeners = EngineParser.configuredListeners(general, root)
+        // Pass rawRoot (without the injected internal loopback listener) so user-configured
+        // listeners remain accurate for local-proxy checks and UI display.
+        configuredListeners = EngineParser.configuredListeners(general, rawRoot)
         publishWarnings(warnings)
         _status.update {
             it.copy(
@@ -2773,13 +2851,7 @@ object CoreRuntime {
                 updateCounts(observability.applyConnectionSnapshot(snapshot))
             },
             onEvents = { events, _ ->
-                // TODO(post-merge core-obs-shared): switch loop to batch observability.applyConnectionDeltas(deltas).
-                var latest = observability.counts()
-                for (event in events) {
-                    val obj = event as? JsonObject ?: continue
-                    latest = observability.applyConnectionDelta(obj)
-                }
-                updateCounts(latest)
+                applyConnectionEventBatch(observability, events, ::updateCounts)
             },
             onResync = {
                 Log.w(TAG, "connection.watch requested resync; resubscribing")
@@ -2886,6 +2958,25 @@ object CoreRuntime {
             totalDown = obj["totalDown"]?.jsonPrimitive?.longOrNull ?: 0L,
             timestampMs = System.currentTimeMillis(),
         )
+    }
+
+    internal fun applyConnectionEventBatch(
+        store: ObservabilityStore,
+        events: List<JsonElement>,
+        onCountsUpdated: (ObservabilityStore.Counts) -> Unit,
+    ): Boolean {
+        if (events.isEmpty()) return false
+        val deltas = ArrayList<JsonObject>(events.size)
+        for (i in 0 until events.size) {
+            val obj = events[i] as? JsonObject ?: continue
+            deltas.add(obj)
+        }
+        if (deltas.isEmpty()) return false
+        val changed = store.applyConnectionDeltas(deltas)
+        if (changed) {
+            onCountsUpdated(store.counts())
+        }
+        return changed
     }
 
     private fun updateCounts(newCounts: ObservabilityStore.Counts) {
