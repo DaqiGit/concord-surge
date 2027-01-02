@@ -5,6 +5,7 @@ import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -244,11 +245,17 @@ class UsageCollector(
         pendingRecordingRestart = true
     }
 
-    private fun clearPendingRecordingRestart() {
+    private suspend fun clearPendingRecordingRestart() {
         pendingRecordingRestart = false
+        val currentJob = currentCoroutineContext()[Job]
         synchronized(jobLock) {
-            restartRetryJob?.cancel()
-            restartRetryJob = null
+            val scheduled = restartRetryJob
+            // Never cancel the currently executing compensation coroutine before it finishes
+            // persisting and acking the recovered batch; let it exit naturally after collectOnce().
+            if (scheduled != null && scheduled !== currentJob) {
+                scheduled.cancel()
+                restartRetryJob = null
+            }
         }
     }
 
@@ -257,6 +264,7 @@ class UsageCollector(
         synchronized(jobLock) {
             if (restartRetryJob?.isActive == true) return
             restartRetryJob = launchScope.launch {
+                val selfJob = currentCoroutineContext()[Job]
                 try {
                     for (delayMs in restartRetryDelaysMs) {
                         if (!pendingRecordingRestart) return@launch
@@ -273,7 +281,9 @@ class UsageCollector(
                     }
                 } finally {
                     synchronized(jobLock) {
-                        restartRetryJob = null
+                        if (restartRetryJob === selfJob) {
+                            restartRetryJob = null
+                        }
                     }
                 }
             }

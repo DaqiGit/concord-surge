@@ -1,11 +1,15 @@
 package io.concordsurge.core.observability
 
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.async
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.yield
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -453,6 +457,70 @@ class UsageCollectorAndDatabaseTest {
         assertEquals(1, reconnectStopCalls)
         assertEquals(listOf(202L), reconnectAcked)
         assertEquals(200L, reconnectStore.queryReport(1, msAtDay(0)).totalBytes)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun backoffRestartJobRemainsActiveAcrossSuspendingAckWithoutSelfCancellation() = runTest {
+        val store = InMemoryUsageStore(zoneId = utc)
+        var stopCalls = 0
+        var takeAttempt = 0
+        var ackStarted = false
+        var ackCompleted = false
+        var ackCoroutineWasActive = false
+        val acked = mutableListOf<Long>()
+
+        val collector = UsageCollector(
+            takeBatch = {
+                takeAttempt++
+                if (takeAttempt == 1) {
+                    throw IOException("initial restart take failed")
+                } else {
+                    UsageBatchPayload(
+                        id = 303L,
+                        entries = listOf(
+                            UsageRawEntry(msAtDay(0), "com.suspend", "ack.test", "ack.test", "US-01", false, 250, 500, 0),
+                        ),
+                    )
+                }
+            },
+            ackBatch = { id ->
+                ackStarted = true
+                // Real suspension points matching JsonRpcClient.call("usage.ack"):
+                // would throw CancellationException if clearPendingRecordingRestart() cancelled self!
+                yield()
+                delay(10L)
+                ackCoroutineWasActive = currentCoroutineContext().isActive
+                acked += id
+                ackCompleted = true
+            },
+            store = store,
+            stopUsageRecording = { stopCalls++ },
+            isRecordingActive = { true },
+            retryScope = backgroundScope,
+            restartRetryDelaysMs = listOf(2_000L, 5_000L, 15_000L),
+            nowMs = { msAtDay(0) },
+            zoneId = { utc },
+        )
+
+        val clearRes = collector.clearAllSerialized()
+        assertTrue(clearRes is UsageClearResult.ClearedRestartPending)
+        assertTrue(collector.isPendingRecordingRestart())
+        assertEquals(1, stopCalls)
+
+        // Trigger the 2s backoff compensation job and let its suspending ackBatch finish.
+        advanceTimeBy(2_000L)
+        runCurrent()
+        assertTrue("Expected suspending ackBatch to start during backoff recovery", ackStarted)
+        advanceTimeBy(20L)
+        runCurrent()
+
+        assertTrue("Compensation coroutine must remain active across suspending usage.ack", ackCoroutineWasActive)
+        assertTrue("Suspending usage.ack must complete without CancellationException", ackCompleted)
+        assertEquals(listOf(303L), acked)
+        assertEquals(750L, store.queryReport(1, msAtDay(0)).totalBytes)
+        assertFalse(collector.isPendingRecordingRestart())
+        assertEquals(1, stopCalls)
     }
 
     @Test

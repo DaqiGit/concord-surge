@@ -4,10 +4,15 @@ import io.concordsurge.core.config.ProfileHistoryStore
 import io.concordsurge.core.config.ProfileIdValidator
 import io.concordsurge.core.config.ProfileStore
 import io.concordsurge.core.config.SubscriptionBaseStore
+import io.concordsurge.core.jni.ConcordFrameReceiver
+import io.concordsurge.core.jni.ConcordPlatformHost
+import io.concordsurge.core.jni.ConcordTransport
+import io.concordsurge.core.rpc.JsonRpcClient
 import io.concordsurge.core.runtime.CoreRuntime
 import io.concordsurge.core.runtime.StartupRecoveryGate
 import io.concordsurge.core.settings.SettingsStore
 import io.concordsurge.shared.model.SubscriptionAutoUpdateMode
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -930,6 +935,172 @@ class BackupManagerTest {
             assertEquals(caPairB.keyPem, File(dstRoot, "concord/mitm/ca.key").readText())
         } finally {
             CoreRuntime.installStartupGateForTesting(null)
+        }
+    }
+
+    @Test
+    fun beginRestoreInternalRollbackFailureThrowsDedicatedExceptionAndBlocksCoreRuntime() = runTest {
+        val srcRoot = folder.newFolder("begin_rb_fail_src")
+        seedWorkspace(srcRoot, profileMode = "global", caPair = caPairA)
+        val archive = BackupManager.createBackup(
+            filesDir = srcRoot,
+            password = "secret-password",
+            includeCaKey = true,
+        )
+
+        val dstRoot = folder.newFolder("begin_rb_fail_dst")
+        seedWorkspace(dstRoot, profileMode = "rule", caPair = caPairB)
+
+        var recoveredReloadCount = 0
+        val gate = StartupRecoveryGate(
+            recover = { BackupManager.recoverInterruptedRestore(dstRoot) },
+            initStores = {},
+            onRecoveredWhenInitialized = { recoveredReloadCount++ },
+        )
+        assertTrue(gate.ensureInitialized().isSuccess)
+        CoreRuntime.installStartupGateForTesting(gate)
+        try {
+            // Inject BOTH an apply fault (on ca.key) AND a rollback fault (on ca.crt) inside beginRestore:
+            // PendingRestore is never returned; RestoreRollbackFailedException MUST be thrown!
+            var caught: Throwable? = null
+            try {
+                BackupManager.beginRestore(
+                    filesDir = dstRoot,
+                    archiveBytes = archive.bytes,
+                    password = "secret-password",
+                    restoreCaKey = true,
+                    faultInjector = { step ->
+                        if (step == "ca:ca.key") throw IOException("simulated disk full writing ca.key")
+                    },
+                    rollbackFaultInjector = { targetRelPath ->
+                        if (targetRelPath == "concord/mitm/ca.crt") {
+                            throw IOException("simulated ca.crt rollback rename failure")
+                        }
+                    },
+                )
+            } catch (t: Throwable) {
+                caught = t
+            }
+            assertTrue(
+                "Expected RestoreRollbackFailedException, got: $caught",
+                caught is BackupManager.RestoreRollbackFailedException,
+            )
+            val rbEx = caught as BackupManager.RestoreRollbackFailedException
+            assertTrue(rbEx.applyCause.message.orEmpty().contains("ca.key"))
+            assertTrue(rbEx.rollbackCause.message.orEmpty().contains("ca.crt"))
+            assertTrue(File(dstRoot, BackupManager.RESTORE_TXN_REL_PATH).isFile)
+
+            // CoreRuntime's beginRestore error handler immediately transitions gate to blocked!
+            val handled = CoreRuntime.handleBeginRestoreFailure(rbEx)
+            assertFalse(handled.ok)
+            assertFalse(CoreRuntime.isStartupRecoveryHealthy())
+            assertTrue(gate.isBlocked)
+            assertFalse(CoreRuntime.invokeRawRpc("mitm.generateCertificate", null).ok)
+
+            // Retry recovery heals disk, runs cache reload callback, and unblocks CoreRuntime.
+            val retried = CoreRuntime.retryInterruptedRestoreRecovery()
+            assertTrue("Expected retry recovery success: ${retried.message}", retried.ok)
+            assertTrue(CoreRuntime.isStartupRecoveryHealthy())
+            assertFalse(gate.isBlocked)
+            assertEquals(1, recoveredReloadCount)
+            assertFalse(File(dstRoot, BackupManager.RESTORE_TXN_REL_PATH).exists())
+            assertEquals(caPairB.certPem, File(dstRoot, "concord/mitm/ca.crt").readText())
+            assertEquals(caPairB.keyPem, File(dstRoot, "concord/mitm/ca.key").readText())
+        } finally {
+            CoreRuntime.installStartupGateForTesting(null)
+        }
+    }
+
+    @Test
+    fun repeatedAttachEnsureInitializedReloadsCachesBeforeUnblockingAndStaysBlockedOnReloadFailure() {
+        var failReload = true
+        var reloadCount = 0
+        var wasStillBlockedDuringReload = false
+        lateinit var gate: StartupRecoveryGate
+        gate = StartupRecoveryGate(
+            recover = { true },
+            initStores = {},
+            onRecoveredWhenInitialized = {
+                wasStillBlockedDuringReload = gate.isBlocked
+                if (failReload) throw IOException("simulated corrupt settings.json on cache reload")
+                reloadCount++
+            },
+        )
+
+        assertTrue(gate.ensureInitialized().isSuccess)
+        assertTrue(gate.initialized)
+        assertFalse(gate.isBlocked)
+
+        // Simulate runtime rollback failure leaving gate in initialized=true && isBlocked=true.
+        gate.markBlocked("runtime rollback failed")
+        assertTrue(gate.isBlocked)
+
+        // Re-attach (ensureInitialized) when cache reload fails MUST remain blocked!
+        val failedAttach = gate.ensureInitialized()
+        assertTrue(failedAttach.isFailure)
+        assertTrue("Gate must stay blocked when post-recovery cache reload fails", gate.isBlocked)
+        assertEquals(0, reloadCount)
+
+        // Re-attach when cache reload succeeds MUST keep isBlocked=true during reload, then unblock.
+        failReload = false
+        val okAttach = gate.ensureInitialized()
+        assertTrue(okAttach.isSuccess)
+        assertTrue(
+            "External threads must still see blocked state while cache reload is in progress",
+            wasStillBlockedDuringReload,
+        )
+        assertEquals(1, reloadCount)
+        assertFalse(gate.isBlocked)
+    }
+
+    @Test
+    fun readyClientFastPathRejectsConnectedRpcWhileBlockedAndAllowsAfterRecovery() = runBlocking {
+        val fakeTransport = object : ConcordTransport {
+            private var receiver: ConcordFrameReceiver? = null
+            override fun start(): Int = 0
+            override fun setPlatformHost(host: ConcordPlatformHost?): Int = 0
+            override fun openCallback(receiver: ConcordFrameReceiver): Long {
+                this.receiver = receiver
+                return 1L
+            }
+            override fun send(session: Long, data: ByteArray): Int {
+                val reply = """{"jsonrpc":"2.0","id":1,"result":{"server":"fake-concord"}}"""
+                receiver?.onFrame(reply.toByteArray(Charsets.UTF_8))
+                return 1
+            }
+            override fun close(session: Long) {}
+            override fun adoptFd(fd: Int): Long = 0L
+        }
+        val openClient = JsonRpcClient(transport = fakeTransport)
+        openClient.openAndHello()
+        assertTrue("Test RPC client must be open", openClient.isOpen())
+
+        val gate = StartupRecoveryGate(
+            recover = { true },
+            initStores = {},
+        )
+        assertTrue(gate.ensureInitialized().isSuccess)
+        gate.markBlocked("runtime rollback failed")
+
+        CoreRuntime.installStartupGateForTesting(gate)
+        CoreRuntime.installRunningRpcClientForTesting(openClient)
+        try {
+            assertTrue("Fast-path running RPC must be connected", CoreRuntime.hasRunningRpcForTesting())
+            assertFalse(CoreRuntime.isStartupRecoveryHealthy())
+
+            // Even with an already-connected running RPC fast path, readyClient() MUST throw while blocked!
+            val blockedResult = runCatching { CoreRuntime.readyClient() }
+            assertTrue("readyClient() must reject connected fast path while blocked", blockedResult.isFailure)
+            assertTrue(blockedResult.exceptionOrNull()?.message.orEmpty().contains("已阻止"))
+
+            // After recovery succeeds, readyClient() returns the connected client cleanly.
+            assertTrue(CoreRuntime.retryInterruptedRestoreRecovery().ok)
+            CoreRuntime.installRunningRpcClientForTesting(openClient)
+            assertTrue(CoreRuntime.readyClient() === openClient)
+        } finally {
+            CoreRuntime.installRunningRpcClientForTesting(null)
+            CoreRuntime.installStartupGateForTesting(null)
+            openClient.close()
         }
     }
 

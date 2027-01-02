@@ -299,6 +299,32 @@ object BackupManager {
 
     class BackupSecurityException(message: String) : SecurityException(message)
 
+    /**
+     * Thrown when applying a backup fails AND the subsequent reverse rollback ALSO fails,
+     * leaving persisted restore transaction material on disk so the runtime must enter blocked state.
+     */
+    class RestoreRollbackFailedException(
+        message: String,
+        val applyCause: Throwable,
+        val rollbackCause: Throwable,
+    ) : IOException(message, rollbackCause) {
+        init {
+            addSuppressed(applyCause)
+        }
+    }
+
+    /** Walks a throwable cause chain to find any [RestoreRollbackFailedException]. */
+    fun findRollbackFailure(err: Throwable?): RestoreRollbackFailedException? {
+        var cur = err
+        var hops = 0
+        while (cur != null && hops < 16) {
+            if (cur is RestoreRollbackFailedException) return cur
+            cur = cur.cause
+            hops++
+        }
+        return null
+    }
+
     fun isEncryptedBackup(bytes: ByteArray): Boolean {
         if (bytes.size < MAGIC.size + SALT_BYTES + IV_BYTES + GCM_TAG_BYTES) return false
         for (i in MAGIC.indices) {
@@ -998,7 +1024,11 @@ object BackupManager {
                         rollbackFaultInjector = rollbackFaultInjector,
                     )
                 } catch (rbErr: Throwable) {
-                    applyErr.addSuppressed(rbErr)
+                    throw RestoreRollbackFailedException(
+                        message = "备份应用失败且回滚异常（${rbErr.message ?: rbErr.javaClass.simpleName}），原始错误：${applyErr.message ?: applyErr.javaClass.simpleName}",
+                        applyCause = applyErr,
+                        rollbackCause = rbErr,
+                    )
                 }
                 throw applyErr
             }
