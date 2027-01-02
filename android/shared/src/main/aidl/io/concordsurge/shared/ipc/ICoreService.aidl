@@ -155,4 +155,12 @@ interface ICoreService {
     String saveMitmAdvancedConfigJson(in LargeText updateJson);
     LargeText readMitmModuleViewJson(String moduleName);
     LargeText listNetworkScriptsJson();
+
+    // --- Package D ---
+    String setSubscriptionAutoUpdateJson(boolean enabled, String mode);
+    String runAutoSubscriptionUpdatesJson(boolean forceAllDue);
+    String getLanProxyConfigJson();
+    String updateLanProxyConfigJson(boolean allowLan, String bindAddress, String username, String password);
+    String createBackupToFileJson(String destPath, String password, boolean includeCaKey, in LargeText uiPrefsJson);
+    LargeText restoreBackupFromFileJson(String srcPath, String password);
 }

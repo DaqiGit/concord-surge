@@ -85,4 +85,23 @@ class NetworkUpdateDispatcherTest {
         assertEquals(2, attempts.get())
         assertEquals(listOf(listOf("9.9.9.9:53") to true), delivered)
     }
+
+    @Test
+    fun debouncedOnAvailableCoalescesWithImmediateLinkPropertiesIntoSingleReset() = runTest {
+        val sent = mutableListOf<Pair<List<String>?, Boolean>>()
+        val dispatcher = NetworkUpdateDispatcher(this) { dns, changed ->
+            sent += dns to changed
+        }
+
+        // Initial onAvailable arrives with empty DNS -> debounced 150ms.
+        dispatcher.enqueue(null, interfaceChanged = true, debounceMs = 150L)
+        // Milliseconds later, onLinkPropertiesChanged delivers the actual DNS -> wakes and merges!
+        dispatcher.enqueue(listOf("223.5.5.5:53"), interfaceChanged = false, debounceMs = 0L)
+        advanceUntilIdle()
+
+        assertEquals(
+            listOf(listOf("223.5.5.5:53") to true),
+            sent,
+        )
+    }
 }

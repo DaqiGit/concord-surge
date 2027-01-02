@@ -6,6 +6,7 @@ import android.os.Debug
 import android.system.Os
 import android.system.OsConstants
 import android.util.Log
+import io.concordsurge.core.backup.BackupManager
 import io.concordsurge.core.config.LastGoodProfile
 import io.concordsurge.core.config.LosslessYamlNodeEditor
 import io.concordsurge.core.config.ParsedProfileMetadata
@@ -18,6 +19,7 @@ import io.concordsurge.core.config.SubscriptionFetcher
 import io.concordsurge.core.config.YamlConfigEditor
 import io.concordsurge.core.config.YamlDnsEditor
 import io.concordsurge.core.config.YamlInternalProxyInjector
+import io.concordsurge.core.config.YamlLanConfigEditor
 import io.concordsurge.core.config.YamlMemoryGuard
 import io.concordsurge.core.config.YamlParseException
 import io.concordsurge.core.config.YamlRuleEditor
@@ -48,7 +50,10 @@ import io.concordsurge.core.rpc.JsonRpcClient
 import io.concordsurge.core.rpc.RpcException
 import io.concordsurge.core.rpc.StreamHandle
 import io.concordsurge.core.service.ConcordVpnService
+import io.concordsurge.core.service.LanAddressResolver
 import io.concordsurge.core.settings.SettingsStore
+import io.concordsurge.shared.model.BackupCreateResult
+import io.concordsurge.shared.model.BackupRestoreResult
 import io.concordsurge.shared.model.CoreSettings
 import io.concordsurge.shared.model.CoreStatus
 import io.concordsurge.shared.model.CoreWarning
@@ -58,6 +63,7 @@ import io.concordsurge.shared.model.DnsMode
 import io.concordsurge.shared.model.EngineInfo
 import io.concordsurge.shared.model.EngineListener
 import io.concordsurge.shared.model.Ipv6Mode
+import io.concordsurge.shared.model.LanProxyConfig
 import io.concordsurge.shared.model.MemoryBudget
 import io.concordsurge.shared.model.MemorySnapshot
 import io.concordsurge.shared.model.MitmAdvancedUpdateRequest
@@ -98,6 +104,9 @@ import io.concordsurge.shared.model.RpcCallResult
 import io.concordsurge.shared.model.RulesOverview
 import io.concordsurge.shared.model.SettingsState
 import io.concordsurge.shared.model.StormMatcherRules
+import io.concordsurge.shared.model.SUBSCRIPTION_NEEDS_CONFIRMATION
+import io.concordsurge.shared.model.SubscriptionAutoUpdateConfig
+import io.concordsurge.shared.model.SubscriptionAutoUpdateMode
 import io.concordsurge.shared.model.SubscriptionUsage
 import io.concordsurge.shared.model.TailscaleConfig
 import io.concordsurge.shared.model.TailscaleOverview
@@ -272,20 +281,7 @@ object CoreRuntime {
     @Volatile
     private var subscriptionUpdateCoordinator: SubscriptionUpdateCoordinator? = null
 
-    @Volatile
-    private var trafficStream: StreamHandle? = null
-    private var trafficIntervalMs = 0
-
-    @Volatile
-    private var logStream: StreamHandle? = null
-
-    private var logLevel = ""
-
-    @Volatile
-    private var engineStream: StreamHandle? = null
-
-    @Volatile
-    private var meshStream: StreamHandle? = null
+    private val coreWatches = CoreWatchResyncCoordinator { syncWatchesAsync() }
 
     /** What the configuration in force asks to listen on. */
     @Volatile
@@ -337,6 +333,13 @@ object CoreRuntime {
             _status.update { it.copy(profileName = getProfileMeta().name, mitmCapture = settings.mitmCapture) }
             MemoryPressureMonitor.start(app, scope)
             io.concordsurge.core.controller.ControllerRuntime.attach(app)
+            runCatching {
+                SubscriptionScheduleManager.syncSchedule(
+                    context = app,
+                    config = settings.subscriptionAutoUpdate,
+                    profiles = requireProfileStore().listProfiles().second,
+                )
+            }
         }
     }
 
@@ -519,9 +522,17 @@ object CoreRuntime {
             val derivedName = name.trim().ifEmpty {
                 runCatching { java.net.URL(cleanUrl).host.ifBlank { "订阅配置" } }.getOrDefault("订阅配置")
             }
-            val (created, warnings) = createAndActivateLocked(derivedName, finalYaml, cleanUrl, downloaded.usage)
+            val (created, warnings) = createAndActivateLocked(
+                name = derivedName,
+                yaml = finalYaml,
+                sourceUrl = cleanUrl,
+                subscription = downloaded.usage,
+                updateIntervalHours = downloaded.updateIntervalHours,
+                webPageUrl = downloaded.webPageUrl,
+            )
             runCatching { requireSubscriptionBaseStore().saveBase(created.id, finalYaml) }
                 .onFailure { Log.w(TAG, "save initial subscription base warning: ${it.javaClass.simpleName}") }
+            syncSubscriptionScheduleSafe()
             OperationResult(ok = true, message = "订阅已导入并生效", warnings = warnings, data = created.id)
         }
     }
@@ -530,6 +541,7 @@ object CoreRuntime {
         profileId: String,
         source: ProfileHistorySource = ProfileHistorySource.SUBSCRIPTION,
         forceBaselineOverwrite: Boolean = false,
+        allowPendingStash: Boolean = true,
     ): OperationResult {
         val url = requireNotNull(findProfile(profileId).sourceUrl?.takeIf { it.isNotBlank() }) {
             "该配置没有绑定远程订阅地址"
@@ -539,16 +551,28 @@ object CoreRuntime {
             val finalYaml = resolveSubscriptionYamlLocked(ensureReadyLocked(), downloaded.body)
             // Look it up again: it may have been switched, renamed or deleted during the download.
             val target = findProfile(profileId)
-            requireSubscriptionUpdateCoordinator().applyDownloadedUpdate(
+            val result = requireSubscriptionUpdateCoordinator().applyDownloadedUpdate(
                 target = target,
                 remoteYaml = finalYaml,
                 usage = downloaded.usage,
                 source = source,
                 forceBaselineOverwrite = forceBaselineOverwrite,
+                updateIntervalHours = downloaded.updateIntervalHours,
+                webPageUrl = downloaded.webPageUrl,
+                allowPendingStash = allowPendingStash,
                 commit = { profile, yaml, usage, src ->
-                    commitProfileLocked(profile, yaml, subscription = usage, source = src)
+                    commitProfileLocked(
+                        profile = profile,
+                        yaml = yaml,
+                        subscription = usage,
+                        source = src,
+                        updateIntervalHours = downloaded.updateIntervalHours,
+                        webPageUrl = downloaded.webPageUrl,
+                    )
                 },
             )
+            syncSubscriptionScheduleSafe()
+            result
         }
     }
 
@@ -611,7 +635,9 @@ object CoreRuntime {
     suspend fun deleteProfile(profileId: String): OperationResult = lifecycleMutex.withLock {
         ProfileDeletion(requireProfileStore()) { profile, yaml ->
             applyProfileLocked(ensureReadyLocked(), profile.id, yaml, profile.name)
-        }.delete(profileId)
+        }.delete(profileId).also {
+            if (it.ok) syncSubscriptionScheduleSafe()
+        }
     }
 
     suspend fun saveProfileYamlById(
@@ -1954,6 +1980,8 @@ object CoreRuntime {
         congestionController: String = "bbr",
     ): CoreStatus = lifecycleMutex.withLock {
         val replacing = _status.value.state == VpnRunState.RUNNING
+        val wasEngineRunningWithoutVpn = !replacing &&
+            (_status.value.localProxy == VpnRunState.RUNNING || _status.value.engine.running)
         val startedAt = _status.value.startedAtMs
         _status.update { it.copy(state = VpnRunState.STARTING, lastError = null) }
         try {
@@ -1982,6 +2010,12 @@ object CoreRuntime {
                     startedAtMs = if (replacing) startedAt else System.currentTimeMillis(),
                     lastError = null,
                 )
+            }
+            // When transitioning from LocalProxy -> VPN (or with Tailscale enabled), explicitly
+            // trigger interfaceChanged=true so tsnet/Go sockets created prior to VpnService.protect
+            // are recreated cleanly through the active protect() callback without looping into TUN.
+            if (wasEngineRunningWithoutVpn || settings().tailscale.enable) {
+                updateNetworkAsync(dnsServers = null, interfaceChanged = true)
             }
             runCatching { refreshEngineLocked(client) }
             ensureTrafficWatchLocked(client)
@@ -2419,19 +2453,28 @@ object CoreRuntime {
         }
     }
 
-    fun updateNetworkAsync(dnsServers: List<String>?, interfaceChanged: Boolean) {
+    fun updateNetworkAsync(
+        dnsServers: List<String>?,
+        interfaceChanged: Boolean,
+        debounceMs: Long = 0L,
+    ) {
         if (interfaceChanged) {
             cancelWakeRecovery()
         }
-        networkUpdateDispatcher.enqueue(dnsServers, interfaceChanged)
+        networkUpdateDispatcher.enqueue(dnsServers, interfaceChanged, debounceMs = debounceMs)
     }
 
     /**
      * Gentle screen-wake / Doze-exit recovery: calls `network.reset`, probes up to 3 active proxy
-     * nodes, and escalates to full `network.update(interfaceChanged = true)` only if `network.reset`
-     * fails or all probed nodes fail twice. Cancelled immediately on any real network switch.
+     * nodes, closes pre-sleep stale connections prone to NAT half-open stalls when
+     * [staleConnectionBeforeMs] is supplied, and escalates to full `network.update(interfaceChanged = true)`
+     * only if `network.reset` fails or all probed nodes fail twice. Cancelled immediately on any
+     * real network switch.
      */
-    fun triggerWakeRecoveryAsync(dnsServers: List<String>?) {
+    fun triggerWakeRecoveryAsync(
+        dnsServers: List<String>?,
+        staleConnectionBeforeMs: Long? = null,
+    ) {
         synchronized(wakeRecoveryLock) {
             wakeRecoveryJob?.cancel()
             wakeRecoveryJob = scope.launch {
@@ -2474,6 +2517,7 @@ object CoreRuntime {
                     onWarning = { msg, err ->
                         Log.w(TAG, "$msg: ${err.javaClass.simpleName}")
                     },
+                    staleConnectionBeforeMs = staleConnectionBeforeMs,
                 )
             }
         }
@@ -2585,10 +2629,13 @@ object CoreRuntime {
                 sourceUrl = cleanUrl,
                 activate = activate,
                 subscription = downloaded?.usage,
+                updateIntervalHours = downloaded?.updateIntervalHours,
+                webPageUrl = downloaded?.webPageUrl,
             )
             if (cleanUrl != null) {
                 runCatching { requireSubscriptionBaseStore().saveBase(created.id, yaml) }
                     .onFailure { Log.w(TAG, "save initial remote base warning: ${it.javaClass.simpleName}") }
+                syncSubscriptionScheduleSafe()
             }
             inspectProfileLocked(client, created.id, yaml)
             created to warnings
@@ -2621,13 +2668,13 @@ object CoreRuntime {
         // --- Package C ---
         runCatching { eventsCoordinator.syncLocked(client) }
             .onFailure { Log.w(TAG, "events.watch sync failed: ${it.message}") }
-        if (engineStream == null && configRunning) refreshEngineLocked(client)
+        // --- Package D ---
+        coreWatches.ensureEngineWatchIfNeededLocked(client, configRunning, ::publishEngineEvent)
     }
 
     private suspend fun ensureMeshWatchLocked(client: JsonRpcClient) {
-        if (meshStream != null) return
-        fun publish(elem: JsonElement?) {
-            val obj = elem as? JsonObject ?: return
+        coreWatches.ensureMeshWatchLocked(client) { elem ->
+            val obj = elem as? JsonObject ?: return@ensureMeshWatchLocked
             val cfg = settings().tailscale
             val effective = YamlTailscaleInjector.effectiveInboundPorts(cfg, ControllerSettings.get(requireContext()))
             publishTailscaleStatus(
@@ -2641,16 +2688,6 @@ object CoreRuntime {
                 ),
             )
         }
-        meshStream = client.subscribe(
-            method = "mesh.watch",
-            params = buildJsonObject { put("network", "tailscale") },
-            onSnapshot = { publish(it) },
-            onEvents = { events, _ -> publish(events.lastOrNull()) },
-            onResync = {
-                meshStream = null
-                syncWatchesAsync()
-            },
-        )
     }
 
     suspend fun getMemorySnapshot(): MemorySnapshot {
@@ -2727,6 +2764,8 @@ object CoreRuntime {
         newName: String = profile.name,
         subscription: SubscriptionUsage? = null,
         source: ProfileHistorySource = ProfileHistorySource.MANUAL,
+        updateIntervalHours: Int? = null,
+        webPageUrl: String? = null,
     ): List<CoreWarning> {
         val client = ensureReadyLocked()
         val warnings = profileHistoryCoordinator().commit(
@@ -2738,6 +2777,14 @@ object CoreRuntime {
             validate = { candidate -> requireValidLocked(client, candidate) },
             applyIfActive = { target, candidate, name -> applyProfileLocked(client, target.id, candidate, name) },
         )
+        if (updateIntervalHours != null || !webPageUrl.isNullOrBlank()) {
+            requireProfileStore().updateSubscriptionMetadata(
+                profileId = profile.id,
+                subscription = subscription,
+                updateIntervalHours = updateIntervalHours,
+                webPageUrl = webPageUrl,
+            )
+        }
         inspectProfileLocked(client, profile.id, yaml)
         return warnings
     }
@@ -2747,6 +2794,8 @@ object CoreRuntime {
         yaml: String,
         sourceUrl: String?,
         subscription: SubscriptionUsage? = null,
+        updateIntervalHours: Int? = null,
+        webPageUrl: String? = null,
     ): Pair<ProfileItem, List<CoreWarning>> {
         val client = ensureReadyLocked()
         requireValidLocked(client, yaml)
@@ -2757,6 +2806,8 @@ object CoreRuntime {
             sourceUrl = sourceUrl,
             activate = true,
             subscription = subscription,
+            updateIntervalHours = updateIntervalHours,
+            webPageUrl = webPageUrl,
         )
         inspectProfileLocked(client, created.id, yaml)
         return created to warnings
@@ -2971,10 +3022,8 @@ object CoreRuntime {
             watchCoordinator.resetSession()
             // --- Package C ---
             eventsCoordinator.resetSession()
-            trafficStream = null
-            logStream = null
-            engineStream = null
-            meshStream = null
+            // --- Package D ---
+            coreWatches.clearAll()
             mitmTrustTracker.resetSession()
             existing?.close()
 
@@ -3014,10 +3063,8 @@ object CoreRuntime {
         watchCoordinator.resetSession()
         // --- Package C ---
         eventsCoordinator.resetSession()
-        trafficStream = null
-        logStream = null
-        engineStream = null
-        meshStream = null
+        // --- Package D ---
+        coreWatches.clearAll()
         mitmTrustTracker.resetSession()
         // --- Package B ---
         usageCollector?.onCoreSessionReset()
@@ -3114,33 +3161,27 @@ object CoreRuntime {
         _status.update { it.copy(warnings = warnings.take(MAX_WARNINGS), warningTotal = warnings.size) }
     }
 
+    private fun publishEngineEvent(event: JsonElement?) {
+        val status = event as? JsonObject ?: return
+        val engine: EngineInfo = EngineParser.parseEngine(status, configuredListeners)
+        val faulted = EngineParser.isInternalListenerFaulted(status)
+        internalHttpFaulted = faulted
+        val liveHttpPort = if (engine.state == "running") {
+            internalHttpPort.takeIf { it in 1..65535 && !faulted }
+                ?: engine.listeners
+                    .firstOrNull { it.service.equals("mixed", true) || it.service.equals("http", true) }
+                    ?.let(EngineParser::localProxyFromListener)
+                    ?.let { (it.address() as? InetSocketAddress)?.port }
+                ?: 0
+        } else {
+            0
+        }
+        _status.update { it.copy(engine = engine, internalProxyPort = liveHttpPort) }
+    }
+
     /** Subscribing answers with the current state, so this also returns only once it is known. */
     private suspend fun refreshEngineLocked(client: JsonRpcClient) {
-        engineStream?.cancel()
-        engineStream = null
-        fun publish(event: Any?) {
-            val status = event as? JsonObject ?: return
-            val engine: EngineInfo = EngineParser.parseEngine(status, configuredListeners)
-            val faulted = EngineParser.isInternalListenerFaulted(status)
-            internalHttpFaulted = faulted
-            val liveHttpPort = if (engine.state == "running") {
-                internalHttpPort.takeIf { it in 1..65535 && !faulted }
-                    ?: engine.listeners
-                        .firstOrNull { it.service.equals("mixed", true) || it.service.equals("http", true) }
-                        ?.let(EngineParser::localProxyFromListener)
-                        ?.let { (it.address() as? InetSocketAddress)?.port }
-                    ?: 0
-            } else {
-                0
-            }
-            _status.update { it.copy(engine = engine, internalProxyPort = liveHttpPort) }
-        }
-        engineStream = client.subscribe(
-            method = "engine.state",
-            onSnapshot = { publish(it) },
-            onEvents = { events, _ -> publish(events.lastOrNull()) },
-            onResync = { engineStream = null },
-        )
+        coreWatches.refreshEngineLocked(client, ::publishEngineEvent)
     }
 
     private fun readRssBytes(): Long = runCatching {
@@ -3201,8 +3242,15 @@ object CoreRuntime {
                     put("options", buildJsonObject {
                         mitmOptions().toJson().forEach { (key, value) -> put(key, value) }
                         put("memoryWatchdog", true)
-                        put("memoryReportOnly", true)
-                        put("memoryLimit", YamlMemoryGuard.watchdogLimitBytes(settings.memoryBudget, baselineRssBytes))
+                        put("memoryReportOnly", false)
+                        put(
+                            "memoryLimit",
+                            YamlMemoryGuard.enforcedWatchdogLimitBytes(
+                                budget = settings.memoryBudget,
+                                baselineRssBytes = baselineRssBytes,
+                                tailscaleEnabled = settings.tailscale.enable,
+                            ),
+                        )
                         put("memorySafetyMargin", YamlMemoryGuard.watchdogMarginBytes(settings.memoryBudget))
                         put("rejectDropPreConnect", settings.rejectDropMode == RejectDropMode.PRE_CONNECT_DROP)
                         put("quicBlock", settings.quicBlockMode.wireValue)
@@ -3253,46 +3301,12 @@ object CoreRuntime {
             _status.value.state == VpnRunState.RUNNING || _status.value.localProxy == VpnRunState.RUNNING -> 2000
             else -> 0
         }
-        if (intervalMs == trafficIntervalMs && (trafficStream != null || intervalMs == 0)) return
-        trafficStream?.cancel()
-        trafficStream = null
-        trafficIntervalMs = intervalMs
-        if (intervalMs == 0) return
-        trafficStream = client.subscribe(
-            method = "traffic.watch",
-            params = buildJsonObject {
-                put("intervalMs", intervalMs)
-                put("changesOnly", true)
-            },
-            onSnapshot = { snapshot ->
-                (snapshot as? JsonObject)?.let(::publishTraffic)
-            },
-            onEvents = { events, _ ->
-                (events.lastOrNull() as? JsonObject)?.let(::publishTraffic)
-            },
-        )
+        coreWatches.ensureTrafficWatchLocked(client, intervalMs, ::publishTraffic)
     }
 
     private suspend fun ensureLogWatchLocked(client: JsonRpcClient) {
         val level = if (logPageOpen.get() && watchCoordinator.isEffectiveForegroundNow()) "debug" else "info"
-        if (logStream != null && level == logLevel) return
-        logStream?.cancel()
-        logStream = null
-        logLevel = level
-        logStream = client.subscribe(
-            method = "log.watch",
-            params = buildJsonObject {
-                put("level", level)
-                // The page filters by itself, so the profile's own `log-level` must not hide lines.
-                put("ignoreLogLevel", true)
-                put("maxBatchMs", if (level == "debug") 250 else 2_000)
-            },
-            onEvents = { events, dropped -> logs.append(events, dropped) },
-            onResync = {
-                logStream = null
-                syncWatchesAsync()
-            },
-        )
+        coreWatches.ensureLogWatchLocked(client, level) { events, dropped -> logs.append(events, dropped) }
     }
 
     private fun publishTraffic(obj: JsonObject) {
@@ -3373,6 +3387,280 @@ object CoreRuntime {
     suspend fun clearUsageStats(): OperationResult {
         requireUsageDatabase().clearAll()
         return OperationResult(ok = true, message = "流量统计已清空")
+    }
+
+    // --- Package D ---
+
+    private fun syncSubscriptionScheduleSafe() {
+        val ctx = appContext ?: return
+        runCatching {
+            SubscriptionScheduleManager.syncSchedule(
+                context = ctx,
+                config = settings().subscriptionAutoUpdate,
+                profiles = requireProfileStore().listProfiles().second,
+            )
+        }.onFailure { Log.w(TAG, "syncSubscriptionSchedule warning: ${it.message}") }
+    }
+
+    fun setSubscriptionAutoUpdate(
+        enabled: Boolean,
+        mode: SubscriptionAutoUpdateMode,
+    ): OperationResult {
+        val effectiveEnabled = enabled && mode != SubscriptionAutoUpdateMode.OFF
+        val effectiveMode = if (effectiveEnabled) mode else SubscriptionAutoUpdateMode.OFF
+        requireSettingsStore().update { current ->
+            current.copy(
+                subscriptionAutoUpdate = current.subscriptionAutoUpdate.copy(
+                    enabled = effectiveEnabled,
+                    mode = effectiveMode,
+                ),
+            )
+        }
+        syncSubscriptionScheduleSafe()
+        val msg = if (effectiveEnabled) {
+            "已开启订阅自动更新（${effectiveMode.label}）"
+        } else {
+            "已关闭订阅自动更新"
+        }
+        return OperationResult(ok = true, message = msg)
+    }
+
+    suspend fun runAutoSubscriptionUpdates(forceAllDue: Boolean = false): OperationResult {
+        val cfg = settings().subscriptionAutoUpdate
+        val nowMs = System.currentTimeMillis()
+        val remoteProfiles = requireProfileStore().listProfiles().second
+            .filter { !it.sourceUrl.isNullOrBlank() }
+        val dueProfiles = if (forceAllDue) {
+            remoteProfiles
+        } else {
+            remoteProfiles.filter { SubscriptionScheduleManager.isProfileDueForUpdate(it, cfg, nowMs) }
+        }
+        if (dueProfiles.isEmpty()) {
+            val summary = if (remoteProfiles.isEmpty()) "无远程订阅" else "暂无到期订阅"
+            recordAutoUpdateOutcome(nowMs, summary)
+            return OperationResult(ok = true, message = summary)
+        }
+
+        var updatedCount = 0
+        var skippedConfirmCount = 0
+        var failedCount = 0
+        for (profile in dueProfiles) {
+            // Never overwrite legacy subscriptions without baseline in the background.
+            val res = runCatching {
+                updateSubscription(
+                    profileId = profile.id,
+                    source = ProfileHistorySource.SUBSCRIPTION,
+                    forceBaselineOverwrite = false,
+                    allowPendingStash = false,
+                )
+            }.getOrElse { err ->
+                Log.w(TAG, "Auto subscription update failed for ${profile.name}: ${err.message}")
+                OperationResult(ok = false, message = err.message ?: "更新失败")
+            }
+            when {
+                res.ok -> updatedCount++
+                res.data == SUBSCRIPTION_NEEDS_CONFIRMATION -> skippedConfirmCount++
+                else -> failedCount++
+            }
+        }
+
+        val summary = buildString {
+            val parts = mutableListOf<String>()
+            if (updatedCount > 0) parts += "已更新 $updatedCount 个"
+            if (skippedConfirmCount > 0) parts += "跳过 $skippedConfirmCount 个需确认"
+            if (failedCount > 0) parts += "失败 $failedCount 个"
+            append(parts.joinToString(" · ").ifEmpty { "已完成检查" })
+        }
+        recordAutoUpdateOutcome(nowMs, summary)
+        syncSubscriptionScheduleSafe()
+        val allFailed = updatedCount == 0 && skippedConfirmCount == 0 && failedCount > 0
+        return OperationResult(
+            ok = !allFailed,
+            message = summary,
+            data = if (allFailed) SubscriptionAutoUpdateWorker.RETRYABLE_FAILURE else null,
+        )
+    }
+
+    private fun recordAutoUpdateOutcome(timestampMs: Long, summary: String) {
+        requireSettingsStore().update { current ->
+            current.copy(
+                subscriptionAutoUpdate = current.subscriptionAutoUpdate.copy(
+                    lastRunAtMs = timestampMs,
+                    lastResultSummary = summary,
+                ),
+            )
+        }
+    }
+
+    fun getLanProxyConfig(): LanProxyConfig {
+        val yaml = runCatching { requireProfileStore().readActiveYaml() }.getOrElse {
+            return LanProxyConfig(yamlParseError = it.message ?: "读取配置失败")
+        }
+        val parsed = YamlLanConfigEditor.read(yaml)
+        val lanIps = LanAddressResolver.resolveActiveLanIpv4Addresses()
+        val liveListeners = _status.value.engine.listeners
+        val liveMixed = liveListeners.firstOrNull { it.service.equals("mixed", true) }
+            ?.address?.substringAfterLast(':')?.toIntOrNull()
+        val liveHttp = liveListeners.firstOrNull { it.service.equals("http", true) }
+            ?.address?.substringAfterLast(':')?.toIntOrNull()
+        val liveSocks = liveListeners.firstOrNull { it.service.equals("socks", true) }
+            ?.address?.substringAfterLast(':')?.toIntOrNull()
+        return parsed.copy(
+            lanIps = lanIps,
+            mixedPort = liveMixed ?: parsed.mixedPort,
+            httpPort = liveHttp ?: parsed.httpPort,
+            socksPort = liveSocks ?: parsed.socksPort,
+        )
+    }
+
+    suspend fun updateLanProxyConfig(
+        allowLan: Boolean,
+        bindAddress: String,
+        username: String,
+        password: String,
+    ): OperationResult = lifecycleMutex.withLock {
+        val active = requireProfileStore().activeProfile()
+        val currentYaml = requireProfileStore().readYaml(active.id)
+        val cleanBind = bindAddress.trim().ifEmpty { "*" }
+        val cleanUser = username.trim()
+        val updatedYaml = YamlLanConfigEditor.write(
+            yaml = currentYaml,
+            allowLan = allowLan,
+            bindAddress = cleanBind,
+            username = cleanUser,
+            password = password,
+        )
+
+        val client = ensureReadyLocked(requireConfig = false)
+        requireValidLocked(client, updatedYaml)
+
+        if (configRunning) {
+            val authList = if (cleanUser.isNotEmpty()) listOf("$cleanUser:$password") else emptyList()
+            val patch = buildJsonObject {
+                put("allowLan", allowLan)
+                if (allowLan) put("bindAddress", cleanBind)
+                put("authentication", buildJsonArray { authList.forEach { add(JsonPrimitive(it)) } })
+            }
+            client.call("config.patch", patch)
+            val general = readGeneral(client)
+            val metadata = profileMetadataCache.parseAndCache(
+                updatedYaml,
+                sha256Hex(updatedYaml.toByteArray(Charsets.UTF_8)),
+            )
+            configuredListeners = EngineParser.configuredListenersFromMetadata(general, metadata)
+            runCatching { refreshEngineLocked(client) }
+        }
+
+        // Persist back to active profile YAML cleanly and archive previous revision.
+        requireProfileHistoryStore().recordBeforeOverwrite(
+            profileId = active.id,
+            previousYaml = currentYaml,
+            newYaml = updatedYaml,
+            source = ProfileHistorySource.MANUAL,
+        )
+        requireProfileStore().updateProfileYaml(active.id, updatedYaml)
+        val msg = if (allowLan) "已开启局域网代理共享" else "已关闭局域网代理共享"
+        OperationResult(ok = true, message = msg)
+    }
+
+    suspend fun createBackupToFile(
+        destPath: String,
+        password: String?,
+        includeCaKey: Boolean,
+        uiPrefsJson: String?,
+    ): BackupCreateResult = lifecycleMutex.withLock {
+        val ctx = requireContext()
+        val destFile = File(destPath)
+        val appVersion = runCatching {
+            ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName.orEmpty()
+        }.getOrDefault("")
+        val outcome = BackupManager.createBackup(
+            filesDir = ctx.filesDir,
+            password = password,
+            includeCaKey = includeCaKey,
+            uiPrefsJson = uiPrefsJson,
+            appVersion = appVersion,
+        )
+        destFile.parentFile?.mkdirs()
+        destFile.writeAtomically(outcome.bytes)
+        BackupCreateResult(
+            ok = true,
+            message = if (outcome.encrypted) "已生成加密备份（${outcome.entryCount} 个文件）" else "已生成备份（${outcome.entryCount} 个文件）",
+            encrypted = outcome.encrypted,
+            includeCaKey = outcome.includeCaKey,
+            entryCount = outcome.entryCount,
+            archiveBytes = outcome.bytes.size.toLong(),
+        )
+    }
+
+    suspend fun restoreBackupFromFile(
+        srcPath: String,
+        password: String?,
+    ): BackupRestoreResult = lifecycleMutex.withLock {
+        val ctx = requireContext()
+        val srcFile = File(srcPath)
+        if (!srcFile.isFile) {
+            return@withLock BackupRestoreResult(ok = false, message = "备份文件不存在")
+        }
+        val bytes = srcFile.readBytes()
+        if (BackupManager.isEncryptedBackup(bytes) && password.isNullOrEmpty()) {
+            return@withLock BackupRestoreResult(
+                ok = false,
+                message = "该备份已加密，请输入解密密码",
+                needsPassword = true,
+            )
+        }
+        val outcome = try {
+            BackupManager.restoreBackup(
+                filesDir = ctx.filesDir,
+                archiveBytes = bytes,
+                password = password,
+                createRollbackSnapshot = true,
+            )
+        } catch (err: BackupManager.BackupDecryptionException) {
+            return@withLock BackupRestoreResult(
+                ok = false,
+                message = err.message ?: "密码错误或备份文件已损坏",
+                needsPassword = true,
+            )
+        } catch (err: Throwable) {
+            return@withLock BackupRestoreResult(
+                ok = false,
+                message = err.message ?: "恢复备份失败",
+            )
+        }
+
+        // Reload in-memory stores & caches immediately, then reapply the restored active profile.
+        profileMetadataCache.clear()
+        requireProfileStore().reloadFromDisk()
+        val restoredSettings = requireSettingsStore().reloadFromDisk()
+        observability.setLimits(restoredSettings.maxRequests, restoredSettings.maxDns)
+        _status.update {
+            it.copy(
+                profileName = getProfileMeta().name,
+                mitmCapture = restoredSettings.mitmCapture,
+            )
+        }
+        syncSubscriptionScheduleSafe()
+
+        val reloadWarning = runCatching {
+            val client = ensureReadyLocked(requireConfig = false)
+            reapplyActiveLocked(client)
+            null
+        }.getOrElse { it.message }
+
+        val msg = buildString {
+            append("已恢复 ${outcome.restoredFileCount} 个文件并重新加载配置")
+            if (reloadWarning != null) append("（重载提示：$reloadWarning）")
+        }
+        BackupRestoreResult(
+            ok = true,
+            message = msg,
+            restoredFileCount = outcome.restoredFileCount,
+            includedCaKey = outcome.includedCaKey,
+            uiPrefsJson = outcome.uiPrefsJson,
+            rollbackSnapshotPath = outcome.rollbackSnapshotFile?.absolutePath,
+        )
     }
 }
 

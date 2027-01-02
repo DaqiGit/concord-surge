@@ -13,6 +13,8 @@ import io.concordsurge.data.dns.ProxyDohProbeResponse
 import io.concordsurge.shared.ipc.ICoreCallback
 import io.concordsurge.shared.ipc.ICoreService
 import io.concordsurge.shared.ipc.LargeText
+import io.concordsurge.shared.model.BackupCreateResult
+import io.concordsurge.shared.model.BackupRestoreResult
 import io.concordsurge.shared.model.ControllerAccessMode
 import io.concordsurge.shared.model.ControllerState
 import io.concordsurge.shared.model.CoreStatus
@@ -26,6 +28,7 @@ import io.concordsurge.shared.model.DnsProbeResult
 import io.concordsurge.shared.model.DnsRecord
 import io.concordsurge.shared.model.EngineInfo
 import io.concordsurge.shared.model.Ipv6Mode
+import io.concordsurge.shared.model.LanProxyConfig
 import io.concordsurge.shared.model.LogPage
 import io.concordsurge.shared.model.MemoryBudget
 import io.concordsurge.shared.model.MemorySnapshot
@@ -66,6 +69,7 @@ import io.concordsurge.shared.model.QuicBlockMode
 import io.concordsurge.shared.model.RejectDropMode
 import io.concordsurge.shared.model.RequestFilterMode
 import io.concordsurge.shared.model.RequestPage
+import io.concordsurge.shared.model.SubscriptionAutoUpdateMode
 import io.concordsurge.shared.model.RequestRecord
 import io.concordsurge.shared.model.RpcCallResult
 import io.concordsurge.shared.model.RulesOverview
@@ -1616,6 +1620,73 @@ class CoreRepository(private val appContext: Context) {
 
     private fun JsonObject.bool(key: String): Boolean? =
         this[key]?.let { if (it is JsonNull) null else it.jsonPrimitive.booleanOrNull }
+
+    // --- Package D ---
+
+    suspend fun setSubscriptionAutoUpdate(
+        enabled: Boolean,
+        mode: SubscriptionAutoUpdateMode,
+    ): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(
+            runCatching { service?.setSubscriptionAutoUpdateJson(enabled, mode.name) }.getOrNull(),
+        )
+    }
+
+    suspend fun runAutoSubscriptionUpdates(forceAllDue: Boolean = false): OperationResult =
+        withContext(Dispatchers.IO) {
+            decodeOpResult(
+                runCatching { service?.runAutoSubscriptionUpdatesJson(forceAllDue) }.getOrNull(),
+            )
+        }
+
+    suspend fun fetchLanProxyConfig(): LanProxyConfig = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.getLanProxyConfigJson() }.getOrNull()
+            ?: return@withContext LanProxyConfig(yamlParseError = NOT_CONNECTED)
+        runCatching { codec.decodeFromString<LanProxyConfig>(raw) }
+            .getOrElse { LanProxyConfig(yamlParseError = it.message ?: "解码失败") }
+    }
+
+    suspend fun updateLanProxyConfig(
+        allowLan: Boolean,
+        bindAddress: String,
+        username: String,
+        password: String,
+    ): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(
+            runCatching {
+                service?.updateLanProxyConfigJson(allowLan, bindAddress, username, password)
+            }.getOrNull(),
+        )
+    }
+
+    suspend fun createBackupToFile(
+        destPath: String,
+        password: String?,
+        includeCaKey: Boolean,
+        uiPrefsJson: String?,
+    ): BackupCreateResult = withContext(Dispatchers.IO) {
+        val raw = runCatching {
+            service?.createBackupToFileJson(
+                destPath,
+                password.orEmpty(),
+                includeCaKey,
+                LargeText(uiPrefsJson.orEmpty()),
+            )
+        }.getOrNull() ?: return@withContext BackupCreateResult(ok = false, message = NOT_CONNECTED)
+        runCatching { codec.decodeFromString<BackupCreateResult>(raw) }
+            .getOrElse { BackupCreateResult(ok = false, message = it.message ?: "备份解码失败") }
+    }
+
+    suspend fun restoreBackupFromFile(
+        srcPath: String,
+        password: String?,
+    ): BackupRestoreResult = withContext(Dispatchers.IO) {
+        val raw = runCatching {
+            service?.restoreBackupFromFileJson(srcPath, password.orEmpty())?.value
+        }.getOrNull() ?: return@withContext BackupRestoreResult(ok = false, message = NOT_CONNECTED)
+        runCatching { codec.decodeFromString<BackupRestoreResult>(raw) }
+            .getOrElse { BackupRestoreResult(ok = false, message = it.message ?: "恢复解码失败") }
+    }
 }
 
 internal fun clearObservabilityHistoryWith(clearCall: (() -> Unit)?): OperationResult {

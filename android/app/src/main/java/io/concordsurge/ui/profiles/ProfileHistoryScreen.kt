@@ -382,7 +382,7 @@ fun ProfileHistoryDiffScreen(
             append(Formatters.formatDateTime(entry.timestampMs))
             append(" 的历史版本？\n\n回滚前，当前配置也会自动保存为一个历史版本，恢复过程会先校验配置合法性。")
             if (isSubscription) {
-                append("\n\n注意：这是订阅配置，下次更新订阅时会覆盖此次回滚。")
+                append("\n\n提示：这是订阅配置，后续更新订阅会基于三方合并尽量保留你的本地改动。")
             }
         }
         ConfirmDialog(

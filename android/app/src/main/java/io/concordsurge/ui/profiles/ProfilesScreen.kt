@@ -26,7 +26,12 @@ import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.MoreHoriz
+import androidx.compose.material.icons.outlined.OpenInBrowser
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.SaveAlt
+import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -44,10 +49,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.concordsurge.shared.model.ProfileItem
+import io.concordsurge.shared.model.SubscriptionAutoUpdateConfig
+import io.concordsurge.shared.model.SubscriptionAutoUpdateMode
 import io.concordsurge.ui.ConcordDialog
 import io.concordsurge.ui.ConcordMenu
 import io.concordsurge.ui.ConcordSheet
@@ -59,13 +67,19 @@ import io.concordsurge.ui.MiniTag
 import io.concordsurge.ui.SheetRow
 import io.concordsurge.ui.SubscriptionUsageView
 import io.concordsurge.ui.SurgeCardSurface
+import io.concordsurge.ui.SurgeCheckRow
 import io.concordsurge.ui.SurgeCircleActionButton
 import io.concordsurge.ui.SurgeCircleButton
+import io.concordsurge.ui.SurgeGroupedRow
+import io.concordsurge.ui.SurgeIndentedDivider
+import io.concordsurge.ui.SurgeInsetGroup
 import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgeRowBadgeIcon
 import io.concordsurge.ui.SurgeSecondaryPage
 import io.concordsurge.ui.SurgeSectionLabel
+import io.concordsurge.ui.SurgeSwitch
 import io.concordsurge.ui.SurgeTextField
+import io.concordsurge.ui.theme.SurgeHaptics.tick
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -84,8 +98,16 @@ fun ProfilesScreen(
     onRenameProfile: (profileId: String, newName: String) -> Unit,
     onDuplicateProfile: (profileId: String) -> Unit,
     onDeleteProfile: (profileId: String) -> Unit,
+    // --- Package D ---
+    autoUpdateConfig: SubscriptionAutoUpdateConfig = SubscriptionAutoUpdateConfig(),
+    onSetAutoUpdate: (enabled: Boolean, mode: SubscriptionAutoUpdateMode) -> Unit = { _, _ -> },
+    onExportProfileYaml: (profileId: String, name: String) -> Unit = { _, _ -> },
+    onShareProfileYaml: (profileId: String, name: String) -> Unit = { _, _ -> },
+    onOpenWebPage: (url: String) -> Unit = {},
 ) {
+    val haptics = LocalHapticFeedback.current
     var addSheetOpen by remember { mutableStateOf(false) }
+    var autoUpdateSheetOpen by remember { mutableStateOf(false) }
     var blankDialogOpen by remember { mutableStateOf(false) }
     var subDialogOpen by remember { mutableStateOf(false) }
     var pasteDialogOpen by remember { mutableStateOf(false) }
@@ -106,11 +128,66 @@ fun ProfilesScreen(
             }
             val activeProfiles = remember(profiles) { profiles.filter { it.active } }
             val otherProfiles = remember(profiles) { profiles.filterNot { it.active } }
+            val hasRemoteSubscription = remember(profiles) { profiles.any { !it.sourceUrl.isNullOrBlank() } }
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = ListBottomPadding),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                // --- Package D ---
+                if (hasRemoteSubscription) {
+                    item(key = "auto_update_settings") {
+                        val lastRunFooter = buildString {
+                            if (autoUpdateConfig.lastRunAtMs > 0L) {
+                                append("上次自动更新：${Formatters.formatDateTime(autoUpdateConfig.lastRunAtMs)}")
+                                if (autoUpdateConfig.lastResultSummary.isNotBlank()) {
+                                    append(" · ${autoUpdateConfig.lastResultSummary}")
+                                }
+                            } else {
+                                append("仅在联网且电量充足时安全三方合并更新，不会覆盖手工编辑。")
+                            }
+                        }
+                        SurgeInsetGroup(title = "订阅定时更新", footer = lastRunFooter) {
+                            val enabled = autoUpdateConfig.enabled && autoUpdateConfig.mode != SubscriptionAutoUpdateMode.OFF
+                            SurgeGroupedRow(
+                                title = "后台自动更新订阅",
+                                icon = Icons.Outlined.Sync,
+                                subtitle = if (enabled) autoUpdateConfig.mode.label else "已关闭",
+                                showChevron = false,
+                                divider = enabled,
+                                onClick = {
+                                    haptics.tick()
+                                    val nextMode = if (!enabled) {
+                                        if (autoUpdateConfig.mode == SubscriptionAutoUpdateMode.OFF) {
+                                            SubscriptionAutoUpdateMode.FOLLOW_HEADER
+                                        } else {
+                                            autoUpdateConfig.mode
+                                        }
+                                    } else {
+                                        SubscriptionAutoUpdateMode.OFF
+                                    }
+                                    onSetAutoUpdate(!enabled, nextMode)
+                                },
+                                trailing = {
+                                    SurgeSwitch(
+                                        checked = enabled,
+                                        onCheckedChange = null,
+                                        enabled = !busy,
+                                    )
+                                },
+                            )
+                            if (enabled) {
+                                SurgeGroupedRow(
+                                    title = "更新周期",
+                                    icon = Icons.Outlined.Schedule,
+                                    value = autoUpdateConfig.mode.label,
+                                    divider = false,
+                                    onClick = { autoUpdateSheetOpen = true },
+                                )
+                            }
+                        }
+                    }
+                }
                 if (activeProfiles.isNotEmpty()) {
                     item(key = "active_label") { SurgeSectionLabel("当前使用") }
                     items(activeProfiles, key = { it.id }) { profile ->
@@ -125,6 +202,9 @@ fun ProfilesScreen(
                             onRename = { renameTarget = profile },
                             onDuplicate = { onDuplicateProfile(profile.id) },
                             onDelete = { deleteTarget = profile },
+                            onExportYaml = { onExportProfileYaml(profile.id, profile.name) },
+                            onShareYaml = { onShareProfileYaml(profile.id, profile.name) },
+                            onOpenWebPage = profile.webPageUrl?.let { url -> { onOpenWebPage(url) } },
                         )
                     }
                 }
@@ -144,6 +224,9 @@ fun ProfilesScreen(
                             onRename = { renameTarget = profile },
                             onDuplicate = { onDuplicateProfile(profile.id) },
                             onDelete = { deleteTarget = profile },
+                            onExportYaml = { onExportProfileYaml(profile.id, profile.name) },
+                            onShareYaml = { onShareProfileYaml(profile.id, profile.name) },
+                            onOpenWebPage = profile.webPageUrl?.let { url -> { onOpenWebPage(url) } },
                         )
                     }
                 }
@@ -327,6 +410,38 @@ fun ProfilesScreen(
             onConfirm = { onDeleteProfile(target.id) },
         )
     }
+
+    // --- Package D ---
+    if (autoUpdateSheetOpen) {
+        ConcordSheet(
+            title = "订阅自动更新周期",
+            onDismiss = { autoUpdateSheetOpen = false },
+            skipPartiallyExpanded = true,
+        ) {
+            SurgeInsetGroup(modifier = Modifier.padding(horizontal = 16.dp)) {
+                SubscriptionAutoUpdateMode.entries.forEachIndexed { index, mode ->
+                    val selected = if (mode == SubscriptionAutoUpdateMode.OFF) {
+                        !autoUpdateConfig.enabled || autoUpdateConfig.mode == SubscriptionAutoUpdateMode.OFF
+                    } else {
+                        autoUpdateConfig.enabled && autoUpdateConfig.mode == mode
+                    }
+                    SurgeCheckRow(
+                        title = mode.label,
+                        summary = mode.summary,
+                        selected = selected,
+                        enabled = !busy,
+                    ) {
+                        haptics.tick()
+                        autoUpdateSheetOpen = false
+                        onSetAutoUpdate(mode != SubscriptionAutoUpdateMode.OFF, mode)
+                    }
+                    if (index < SubscriptionAutoUpdateMode.entries.lastIndex) {
+                        SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -341,6 +456,9 @@ private fun ProfileCard(
     onRename: () -> Unit,
     onDuplicate: () -> Unit,
     onDelete: () -> Unit,
+    onExportYaml: () -> Unit,
+    onShareYaml: () -> Unit,
+    onOpenWebPage: (() -> Unit)?,
 ) {
     val remote = !profile.sourceUrl.isNullOrBlank()
     SurgeCardSurface(
@@ -386,8 +504,9 @@ private fun ProfileCard(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
+                val intervalHint = profile.updateIntervalHours?.takeIf { it > 0 }?.let { " · 建议每 ${it}h 更新" }.orEmpty()
                 Text(
-                    text = "更新于 ${Formatters.formatDateTime(profile.updatedAtMs)} · ${Formatters.formatBytes(profile.sizeBytes)}",
+                    text = "更新于 ${Formatters.formatDateTime(profile.updatedAtMs)} · ${Formatters.formatBytes(profile.sizeBytes)}$intervalHint",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -395,7 +514,19 @@ private fun ProfileCard(
             if (remote) {
                 SurgeCircleActionButton(Icons.Outlined.Refresh, "更新订阅", onUpdate, enabled = !busy)
             }
-            ProfileMenu(profile.active, deletable, onSwitch, onEdit, onHistory, onRename, onDuplicate, onDelete)
+            ProfileMenu(
+                active = profile.active,
+                deletable = deletable,
+                onSwitch = onSwitch,
+                onEdit = onEdit,
+                onHistory = onHistory,
+                onRename = onRename,
+                onDuplicate = onDuplicate,
+                onDelete = onDelete,
+                onExportYaml = onExportYaml,
+                onShareYaml = onShareYaml,
+                onOpenWebPage = onOpenWebPage,
+            )
         }
     }
 }
@@ -410,6 +541,9 @@ private fun ProfileMenu(
     onRename: () -> Unit,
     onDuplicate: () -> Unit,
     onDelete: () -> Unit,
+    onExportYaml: () -> Unit,
+    onShareYaml: () -> Unit,
+    onOpenWebPage: (() -> Unit)?,
 ) {
     var open by remember { mutableStateOf(false) }
     Box {
@@ -428,6 +562,12 @@ private fun ProfileMenu(
             if (!active) entry("切换并应用", Icons.Outlined.Check, action = onSwitch)
             entry("编辑完整 YAML", Icons.Outlined.EditNote, action = onEdit)
             entry("历史版本", Icons.Outlined.History, action = onHistory)
+            // --- Package D ---
+            entry("导出 YAML 文件", Icons.Outlined.SaveAlt, action = onExportYaml)
+            entry("分享 YAML", Icons.Outlined.Share, action = onShareYaml)
+            if (onOpenWebPage != null) {
+                entry("打开订阅官网", Icons.Outlined.OpenInBrowser, action = onOpenWebPage)
+            }
             entry("重命名", Icons.Outlined.DriveFileRenameOutline, action = onRename)
             entry("复制配置", Icons.Outlined.ContentCopy, action = onDuplicate)
             if (deletable) entry("删除配置", Icons.Outlined.Delete, MaterialTheme.colorScheme.error, onDelete)

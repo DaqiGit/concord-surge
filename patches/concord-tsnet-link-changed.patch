@@ -1,0 +1,27 @@
+diff --git a/crates/engine/src/engine.rs b/crates/engine/src/engine.rs
+index 44e54240..7b89c312 100644
+--- a/crates/engine/src/engine.rs
++++ b/crates/engine/src/engine.rs
+@@ -554,19 +554,19 @@ impl Engine {
+     pub fn network_changed(&self) {
+         self.env.platform.network_changed();
+         self.reset_resolver_connections();
+         self.clear_dns_cache();
+         self.mitm.network_changed();
+         if let Some(outbounds) = self.outbounds() {
+             outbounds.network_changed();
++            outbounds.link_changed();
+         }
+     }
+ 
+     /// `handleResetNetwork`: connections over a network the device has left would
+     /// hang until TCP gives up on them, the probes among them, so the epoch moves.
+     pub fn reset_network(&self) {
+         self.close_all_connections();
+         self.network_changed();
+         if let Some(outbounds) = self.outbounds() {
+             outbounds.reset_sessions();
+-            outbounds.link_changed();
+         }
+         self.route.reset();
+     }

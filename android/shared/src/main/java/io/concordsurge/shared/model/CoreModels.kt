@@ -475,6 +475,9 @@ data class ProfileMeta(
     val updatedAtMs: Long = 0L,
     val sizeBytes: Long = 0L,
     val sha256: String = "",
+    // --- Package D ---
+    val updateIntervalHours: Int? = null,
+    val webPageUrl: String? = null,
 )
 
 @Serializable

@@ -8,7 +8,11 @@ internal class UnderlyingNetworks<N : Any> {
 
     enum class Transport { ETHERNET, WIFI, OTHER, CELLULAR }
 
-    data class Info(val validated: Boolean = false, val transport: Transport = Transport.OTHER)
+    data class Info(
+        val validated: Boolean = false,
+        val transport: Transport = Transport.OTHER,
+        val metered: Boolean = false,
+    )
 
     private val known = LinkedHashMap<N, Info>()
 
@@ -19,6 +23,13 @@ internal class UnderlyingNetworks<N : Any> {
 
     val best: N?
         get() = ranked.firstOrNull()
+
+    /** Whether the current best physical network is metered (e.g. cellular 5G without `NET_CAPABILITY_NOT_METERED`). */
+    val isBestMetered: Boolean
+        @Synchronized get() {
+            val top = ranked.firstOrNull() ?: return false
+            return known[top]?.metered ?: false
+        }
 
     /**
      * [exclusive]: the system only reports its own pick, so a new one replaces the old one.

@@ -17,6 +17,12 @@ class SettingsStore(private val file: File) {
         cached ?: load().also { cached = it }
     }
 
+    /** Clears the in-memory cache so settings restored from disk take effect immediately. */
+    fun reloadFromDisk(): CoreSettings = synchronized(lock) {
+        cached = null
+        load().also { cached = it }
+    }
+
     fun update(transform: (CoreSettings) -> CoreSettings): CoreSettings = synchronized(lock) {
         val current = get()
         val next = sanitize(transform(current))

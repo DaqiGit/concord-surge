@@ -29,6 +29,8 @@ private data class ProfileEntryRecord(
     val ruleCount: Int = 0,
     val subscription: SubscriptionUsage? = null,
     val yamlParseError: String? = null,
+    val updateIntervalHours: Int? = null,
+    val webPageUrl: String? = null,
 )
 
 @Serializable
@@ -137,7 +139,16 @@ class ProfileStore(
             updatedAtMs = active.updatedAtMs,
             sizeBytes = active.sizeBytes,
             sha256 = active.sha256,
+            updateIntervalHours = active.updateIntervalHours,
+            webPageUrl = active.webPageUrl,
         )
+    }
+
+    /** Clears in-memory caches so a restored `profiles/` directory is picked up immediately. */
+    fun reloadFromDisk() = synchronized(lock) {
+        cachedIndex = null
+        cachedSelections = null
+        ensureInitialized()
     }
 
     fun readYaml(profileId: String): String = synchronized(lock) {
@@ -157,6 +168,8 @@ class ProfileStore(
         sourceUrl: String? = null,
         activate: Boolean = true,
         subscription: SubscriptionUsage? = null,
+        updateIntervalHours: Int? = null,
+        webPageUrl: String? = null,
     ): ProfileItem = synchronized(lock) {
         ensureInitialized()
         val idx = readIndexLocked()
@@ -165,7 +178,11 @@ class ProfileStore(
         val bytes = yamlContent.toByteArray(Charsets.UTF_8)
         profileFile(id).writeAtomically(bytes)
         val entry = buildEntry(id = id, name = cleanName, sourceUrl = sourceUrl?.trim()?.ifEmpty { null }, bytes = bytes, yaml = yamlContent)
-            .copy(subscription = subscription)
+            .copy(
+                subscription = subscription,
+                updateIntervalHours = updateIntervalHours,
+                webPageUrl = webPageUrl?.trim()?.ifEmpty { null },
+            )
         val nextActive = if (activate) id else idx.activeId
         writeIndexLocked(idx.copy(activeId = nextActive, profiles = idx.profiles + entry))
         entry.toItem(active = nextActive == id)
@@ -177,6 +194,8 @@ class ProfileStore(
         newName: String? = null,
         sourceUrl: String? = null,
         subscription: SubscriptionUsage? = null,
+        updateIntervalHours: Int? = null,
+        webPageUrl: String? = null,
     ): ProfileItem = synchronized(lock) {
         ensureInitialized()
         val idx = readIndexLocked()
@@ -190,7 +209,11 @@ class ProfileStore(
             sourceUrl = sourceUrl ?: existing.sourceUrl,
             bytes = bytes,
             yaml = yamlContent,
-        ).copy(subscription = subscription ?: existing.subscription)
+        ).copy(
+            subscription = subscription ?: existing.subscription,
+            updateIntervalHours = updateIntervalHours ?: existing.updateIntervalHours,
+            webPageUrl = webPageUrl?.trim()?.ifEmpty { null } ?: existing.webPageUrl,
+        )
         val nextList = idx.profiles.map { if (it.id == profileId) updated else it }
         writeIndexLocked(idx.copy(profiles = nextList))
         updated.toItem(active = idx.activeId == profileId)
@@ -200,6 +223,8 @@ class ProfileStore(
         profileId: String,
         subscription: SubscriptionUsage?,
         updatedAtMs: Long = System.currentTimeMillis(),
+        updateIntervalHours: Int? = null,
+        webPageUrl: String? = null,
     ): ProfileItem = synchronized(lock) {
         ensureInitialized()
         val idx = readIndexLocked()
@@ -208,6 +233,8 @@ class ProfileStore(
         val updated = existing.copy(
             updatedAtMs = updatedAtMs,
             subscription = subscription ?: existing.subscription,
+            updateIntervalHours = updateIntervalHours ?: existing.updateIntervalHours,
+            webPageUrl = webPageUrl?.trim()?.ifEmpty { null } ?: existing.webPageUrl,
         )
         writeIndexLocked(idx.copy(profiles = idx.profiles.map { if (it.id == profileId) updated else it }))
         updated.toItem(active = idx.activeId == profileId)
@@ -257,6 +284,8 @@ class ProfileStore(
             sourceUrl = src.sourceUrl,
             activate = false,
             subscription = src.subscription,
+            updateIntervalHours = src.updateIntervalHours,
+            webPageUrl = src.webPageUrl,
         )
     }
 
@@ -330,6 +359,8 @@ class ProfileStore(
         active = active,
         subscription = subscription,
         yamlParseError = yamlParseError,
+        updateIntervalHours = updateIntervalHours,
+        webPageUrl = webPageUrl,
     )
 
     private fun readIndexLocked(): ProfileStoreIndex {

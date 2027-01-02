@@ -1,5 +1,6 @@
 package io.concordsurge.core.service
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -71,5 +72,26 @@ class WakeRecoveryPolicyTest {
         // Exiting Doze right after long sleep with reverse event ordering: SCREEN_ON first, then Doze exit.
         assertTrue(policy.onScreenOn(400_000L))
         assertFalse(policy.onDeviceIdleChanged(isDeviceIdle = false, nowMs = 400_500L))
+    }
+
+    @Test
+    fun defaultLongSleepThresholdIsTwoMinutesAndLightDozeExitTriggersRecovery() {
+        assertEquals(120_000L, WakeRecoveryPolicy.DEFAULT_LONG_SLEEP_THRESHOLD_MS)
+        val policy = WakeRecoveryPolicy()
+        policy.reset(isInteractive = true, isDeviceIdle = false, nowMs = 0L, isDeviceLightIdle = false)
+
+        // 119s off -> below 2m threshold
+        policy.onScreenOff(1_000L)
+        assertFalse(policy.onScreenOn(120_000L))
+
+        // 120s off -> triggers
+        policy.onScreenOff(200_000L)
+        assertTrue(policy.onScreenOn(320_000L))
+
+        // Entering Light Doze does not trigger; exiting after cooldown does, and deduplicates SCREEN_ON.
+        assertFalse(policy.onDeviceLightIdleChanged(isDeviceLightIdle = true, nowMs = 360_000L))
+        assertTrue(policy.onDeviceLightIdleChanged(isDeviceLightIdle = false, nowMs = 400_000L))
+        policy.onScreenOff(200_000L)
+        assertFalse(policy.onScreenOn(400_200L))
     }
 }

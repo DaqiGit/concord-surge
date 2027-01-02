@@ -12,6 +12,8 @@ import io.concordsurge.core.service.ConcordVpnService
 import io.concordsurge.shared.ipc.ICoreCallback
 import io.concordsurge.shared.ipc.ICoreService
 import io.concordsurge.shared.ipc.LargeText
+import io.concordsurge.shared.model.BackupCreateResult
+import io.concordsurge.shared.model.BackupRestoreResult
 import io.concordsurge.shared.model.ControllerState
 import io.concordsurge.shared.model.CoreStatus
 import io.concordsurge.shared.model.DecodeLinksResult
@@ -19,6 +21,7 @@ import io.concordsurge.shared.model.DnsConfigState
 import io.concordsurge.shared.model.DnsFilterMode
 import io.concordsurge.shared.model.DnsMode
 import io.concordsurge.shared.model.Ipv6Mode
+import io.concordsurge.shared.model.LanProxyConfig
 import io.concordsurge.shared.model.MemoryBudget
 import io.concordsurge.shared.model.MemorySnapshot
 import io.concordsurge.shared.model.MitmAdvancedUpdateRequest
@@ -50,6 +53,7 @@ import io.concordsurge.shared.model.RulesOverview
 import io.concordsurge.shared.model.SettingsState
 import io.concordsurge.shared.model.SharedJson
 import io.concordsurge.shared.model.StormMatcherRules
+import io.concordsurge.shared.model.SubscriptionAutoUpdateMode
 import io.concordsurge.shared.model.TailscaleConfig
 import io.concordsurge.shared.model.TailscaleOverview
 import io.concordsurge.shared.model.TailscalePingResult
@@ -636,6 +640,74 @@ class CoreIpcService : Service() {
                 codec.encodeToString(
                     runCatching { CoreRuntime.listNetworkScripts() }
                         .getOrElse { NetworkScriptsOverview(error = describe(it)) },
+                )
+            },
+        )
+
+        // --- Package D ---
+
+        override fun setSubscriptionAutoUpdateJson(enabled: Boolean, mode: String?): String =
+            operation {
+                CoreRuntime.setSubscriptionAutoUpdate(
+                    enabled = enabled,
+                    mode = SubscriptionAutoUpdateMode.fromWire(mode),
+                )
+            }
+
+        override fun runAutoSubscriptionUpdatesJson(forceAllDue: Boolean): String =
+            operation { CoreRuntime.runAutoSubscriptionUpdates(forceAllDue = forceAllDue) }
+
+        override fun getLanProxyConfigJson(): String = query(
+            LanProxyConfig(yamlParseError = "局域网配置读取失败"),
+        ) {
+            CoreRuntime.getLanProxyConfig()
+        }
+
+        override fun updateLanProxyConfigJson(
+            allowLan: Boolean,
+            bindAddress: String?,
+            username: String?,
+            password: String?,
+        ): String = operation {
+            CoreRuntime.updateLanProxyConfig(
+                allowLan = allowLan,
+                bindAddress = bindAddress.orEmpty(),
+                username = username.orEmpty(),
+                password = password.orEmpty(),
+            )
+        }
+
+        override fun createBackupToFileJson(
+            destPath: String?,
+            password: String?,
+            includeCaKey: Boolean,
+            uiPrefsJson: LargeText?,
+        ): String = runBlocking(Dispatchers.IO) {
+            codec.encodeToString(
+                runCatching {
+                    CoreRuntime.createBackupToFile(
+                        destPath = destPath.orEmpty(),
+                        password = password?.takeIf { it.isNotEmpty() },
+                        includeCaKey = includeCaKey,
+                        uiPrefsJson = uiPrefsJson?.value?.takeIf { it.isNotBlank() },
+                    )
+                }.getOrElse {
+                    BackupCreateResult(ok = false, message = describe(it))
+                },
+            )
+        }
+
+        override fun restoreBackupFromFileJson(srcPath: String?, password: String?): LargeText = LargeText(
+            runBlocking(Dispatchers.IO) {
+                codec.encodeToString(
+                    runCatching {
+                        CoreRuntime.restoreBackupFromFile(
+                            srcPath = srcPath.orEmpty(),
+                            password = password?.takeIf { it.isNotEmpty() },
+                        )
+                    }.getOrElse {
+                        BackupRestoreResult(ok = false, message = describe(it))
+                    },
                 )
             },
         )

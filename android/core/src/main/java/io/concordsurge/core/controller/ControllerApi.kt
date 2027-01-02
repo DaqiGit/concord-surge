@@ -765,7 +765,7 @@ internal class ControllerApi(
             "label" to profile.name,
             "type" to if (isUrl) "url" else "file",
             "revision" to revision,
-            "warning" to if (isUrl) "This is a URL subscription; updating it later will overwrite direct YAML edits." else null,
+            "warning" to if (isUrl) "This is a URL subscription; updating it uses three-way merge to preserve direct YAML edits (legacy subscriptions without a baseline require confirmation first)." else null,
             "sections" to sections.map { s ->
                 jsonOf(
                     "name" to s.name,

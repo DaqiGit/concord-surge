@@ -21,12 +21,19 @@ object SubscriptionFetcher {
     private const val MAX_REDIRECTS = 10
     private const val MAX_SUBSCRIPTION_BYTES = 10 * 1024 * 1024 // 10 MiB cap
 
-    data class Download(val body: String, val usage: SubscriptionUsage?)
+    data class Download(
+        val body: String,
+        val usage: SubscriptionUsage?,
+        val updateIntervalHours: Int? = null,
+        val webPageUrl: String? = null,
+    )
 
     data class BinaryDownload(
         val bytes: ByteArray,
         val contentType: String?,
         val usage: SubscriptionUsage?,
+        val updateIntervalHours: Int? = null,
+        val webPageUrl: String? = null,
     )
 
     class HttpStatusException(val code: Int, message: String = "拉取失败: HTTP $code") : IOException(message)
@@ -48,6 +55,8 @@ object SubscriptionFetcher {
         return Download(
             body = binary.bytes.toString(Charsets.UTF_8),
             usage = binary.usage,
+            updateIntervalHours = binary.updateIntervalHours,
+            webPageUrl = binary.webPageUrl,
         )
     }
 
@@ -157,6 +166,8 @@ object SubscriptionFetcher {
                     bytes = buffer.toByteArray(),
                     contentType = conn.contentType,
                     usage = parseUserInfo(conn.getHeaderField("Subscription-Userinfo")),
+                    updateIntervalHours = parseUpdateIntervalHours(conn.getHeaderField("profile-update-interval")),
+                    webPageUrl = parseWebPageUrl(conn.getHeaderField("profile-web-page-url")),
                 )
             } finally {
                 conn.disconnect()
@@ -244,6 +255,25 @@ object SubscriptionFetcher {
             expireAtSec = fields["expire"]?.takeIf { it > 0 },
         )
         return usage.takeIf { it != SubscriptionUsage() }
+    }
+
+    /** Parses `profile-update-interval` header (hours). Returns positive hours or null if invalid/absent. */
+    fun parseUpdateIntervalHours(header: String?): Int? {
+        val raw = header?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val numeric = raw.toDoubleOrNull() ?: return null
+        if (!numeric.isFinite()) return null
+        val hours = numeric.toInt()
+        return hours.takeIf { it in 1..8760 }
+    }
+
+    /** Parses `profile-web-page-url` header, allowing only valid `http://` or `https://` URLs. */
+    fun parseWebPageUrl(header: String?): String? {
+        val raw = header?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val parsed = runCatching { URL(encodeUrlIfNeeded(raw)) }.getOrNull() ?: return null
+        val scheme = parsed.protocol.lowercase()
+        if (scheme != "http" && scheme != "https") return null
+        if (parsed.host.isNullOrBlank()) return null
+        return raw
     }
 
     private val TOP_LEVEL_KEY = Regex("^[\"']?(proxies|proxy-groups|proxy-providers|rules)[\"']?\\s*:(\\s|$)")
