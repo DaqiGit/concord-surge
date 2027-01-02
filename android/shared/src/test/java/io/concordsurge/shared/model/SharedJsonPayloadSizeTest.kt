@@ -141,7 +141,7 @@ class SharedJsonPayloadSizeTest {
 
         assertEquals(reqPage, SharedJson.codec.decodeFromString<RequestPage>(reqCompactJson))
         assertTrue(
-            "Expected >= 30% RequestPage payload reduction, got %.1f%% (%d -> %d B)"
+            "Expected >= 30%% RequestPage payload reduction, got %.1f%% (%d -> %d B)"
                 .format(reqReduction * 100.0, reqLegacyBytes, reqCompactBytes),
             reqReduction >= 0.30,
         )
@@ -157,7 +157,7 @@ class SharedJsonPayloadSizeTest {
 
         assertEquals(stats, SharedJson.codec.decodeFromString<PolicyStatsSnapshot>(statsCompactJson))
         assertTrue(
-            "Expected >= 20% full PolicyStatsSnapshot payload reduction, got %.1f%% (%d -> %d B)"
+            "Expected >= 20%% full PolicyStatsSnapshot payload reduction, got %.1f%% (%d -> %d B)"
                 .format(statsReduction * 100.0, statsLegacyBytes, statsCompactBytes),
             statsReduction >= 0.20,
         )
@@ -176,7 +176,7 @@ class SharedJsonPayloadSizeTest {
 
         assertEquals(summaryStats, SharedJson.codec.decodeFromString<PolicyStatsSnapshot>(summaryCompactJson))
         assertTrue(
-            "Expected >= 45% summary PolicyStatsSnapshot payload reduction, got %.1f%% (%d -> %d B)"
+            "Expected >= 45%% summary PolicyStatsSnapshot payload reduction, got %.1f%% (%d -> %d B)"
                 .format(summaryReduction * 100.0, summaryLegacyBytes, summaryCompactBytes),
             summaryReduction >= 0.45,
         )
@@ -188,7 +188,7 @@ class SharedJsonPayloadSizeTest {
         val dnsReduction = 1.0 - (dnsCompactBytes.toDouble() / dnsLegacyBytes.toDouble())
         assertEquals(dnsPage, SharedJson.codec.decodeFromString<DnsPage>(dnsCompactJson))
         assertTrue(
-            "Expected >= 25% DnsPage payload reduction, got %.1f%% (%d -> %d B)"
+            "Expected >= 25%% DnsPage payload reduction, got %.1f%% (%d -> %d B)"
                 .format(dnsReduction * 100.0, dnsLegacyBytes, dnsCompactBytes),
             dnsReduction >= 0.25,
         )

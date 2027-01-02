@@ -75,7 +75,7 @@ object TimingWaterfall {
 
         // 2. TCP connect, which can only start once the address is known
         val dialStart = timing.dialStart ?: timing.routed ?: cursor
-        val tcpStart = if (dialDns && dnsEnd != null && dnsEnd <= (timing.connected ?: 0L)) maxOf(dialStart, dnsEnd) else dialStart
+        val tcpStart = if (dialDns && dnsEnd <= (timing.connected ?: 0L)) maxOf(dialStart, dnsEnd) else dialStart
         if (timing.connected != null) {
             addSegment(TimingPhaseKey.TCP, tcpStart, timing.connected)
         }
