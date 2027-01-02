@@ -507,7 +507,12 @@ class CoreIpcService : Service() {
 
         // ---- Settings, per-app proxy and logs ----
 
-        override fun getSettingsJson(): String = query(SettingsState()) { CoreRuntime.getSettingsState() }
+        override fun getSettingsJson(): String = runBlocking(Dispatchers.IO) {
+            codec.encodeToString(
+                runCatching { CoreRuntime.getSettingsState() }
+                    .getOrElse { SettingsState(loadError = describe(it)) },
+            )
+        }
 
         override fun setMemoryBudget(budget: String): String =
             operation { CoreRuntime.setMemoryBudget(MemoryBudget.valueOf(budget)) }

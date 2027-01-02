@@ -4,6 +4,7 @@ import io.concordsurge.core.config.ProfileHistoryStore
 import io.concordsurge.core.config.ProfileIdValidator
 import io.concordsurge.core.config.ProfileStore
 import io.concordsurge.core.config.SubscriptionBaseStore
+import io.concordsurge.core.runtime.StartupRecoveryGate
 import io.concordsurge.core.settings.SettingsStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -678,6 +679,219 @@ class BackupManagerTest {
         assertTrue(File(dstRoot, "concord/mitm/modules/adblock.sgmodule").isFile)
         assertTrue(File(dstRoot, "concord/mitm/resources/script.js").isFile)
         assertTrue(File(dstRoot, "concord/profiles_remote_base/p_sub/base.yaml.gz").isFile)
+    }
+
+    @Test
+    fun rollbackFailurePreservesCaBackupAndJournalForColdStartRetry() {
+        val srcRoot = folder.newFolder("rb_ca_fail_src")
+        seedWorkspace(srcRoot, profileMode = "global", caPair = caPairA)
+        val archive = BackupManager.createBackup(
+            filesDir = srcRoot,
+            password = "secret-password",
+            includeCaKey = true,
+        )
+
+        val dstRoot = folder.newFolder("rb_ca_fail_dst")
+        seedWorkspace(dstRoot, profileMode = "rule", caPair = caPairB)
+
+        val pending = BackupManager.beginRestore(
+            filesDir = dstRoot,
+            archiveBytes = archive.bytes,
+            password = "secret-password",
+            restoreCaKey = true,
+            rollbackFaultInjector = { targetRelPath ->
+                if (targetRelPath == "concord/mitm/ca.key") {
+                    throw IOException("simulated ca.key rename failure during rollback")
+                }
+            },
+        )
+        assertEquals(caPairA.keyPem, File(dstRoot, "concord/mitm/ca.key").readText())
+
+        // Rollback fails on ca.key -> MUST NOT delete journal or temporary CA backup directory!
+        var rollbackThrew = false
+        try {
+            pending.rollback()
+        } catch (_: IOException) {
+            rollbackThrew = true
+        }
+        assertTrue("Expected rollback() to throw when ca.key restore fails", rollbackThrew)
+        assertTrue(
+            "Restore txn journal must remain on disk when rollback encounters errors",
+            File(dstRoot, BackupManager.RESTORE_TXN_REL_PATH).isFile,
+        )
+        val preservedCaBackupDirs = File(dstRoot, "concord/tmp").listFiles().orEmpty()
+            .filter { it.isDirectory && it.name.startsWith("restore_ca_old_") }
+        assertEquals(1, preservedCaBackupDirs.size)
+        val preservedCaKey = File(preservedCaBackupDirs.single(), "ca.key")
+        assertTrue("Original CA private key backup must be preserved on rollback failure", preservedCaKey.isFile)
+        assertEquals(caPairB.keyPem, preservedCaKey.readText())
+
+        // Subsequent cold-start recovery retries cleanly and restores original CA + cleans up.
+        assertTrue(BackupManager.recoverInterruptedRestore(dstRoot))
+        assertFalse(File(dstRoot, BackupManager.RESTORE_TXN_REL_PATH).exists())
+        assertTrue(File(dstRoot, "concord/profiles/default.yaml").readText().contains("mode: rule"))
+        assertEquals(caPairB.certPem, File(dstRoot, "concord/mitm/ca.crt").readText())
+        assertEquals(caPairB.keyPem, File(dstRoot, "concord/mitm/ca.key").readText())
+        val leftovers = File(dstRoot, "concord/tmp").listFiles().orEmpty()
+            .filter { it.name.startsWith("restore_ca_old_") || it.name.startsWith("restore_staging_") }
+        assertTrue("Expected all temp restore dirs cleaned after successful retry: $leftovers", leftovers.isEmpty())
+    }
+
+    @Test
+    fun commitJournalWriteFailureTriggersFullRollbackAndCommittedCannotRollBack() {
+        val srcRoot = folder.newFolder("commit_fail_src")
+        seedWorkspace(srcRoot, profileMode = "global", caPair = caPairA)
+        File(srcRoot, "concord/settings.json").writeText("""{"memoryBudget":"MINIMAL","maxRequests":500}""")
+        val archive = BackupManager.createBackup(
+            filesDir = srcRoot,
+            password = "secret-password",
+            includeCaKey = true,
+        )
+
+        val dstRoot = folder.newFolder("commit_fail_dst")
+        seedWorkspace(dstRoot, profileMode = "rule", caPair = caPairB)
+        File(dstRoot, "concord/settings.json").writeText("""{"memoryBudget":"CAPTURE","maxRequests":1000}""")
+
+        // 1. Failing writeRestoreTxn(COMMITTED) during restoreBackup must roll back everything.
+        var commitFailed = false
+        try {
+            BackupManager.restoreBackup(
+                filesDir = dstRoot,
+                archiveBytes = archive.bytes,
+                password = "secret-password",
+                restoreCaKey = true,
+                commitFaultInjector = { throw IOException("simulated disk full writing COMMITTED") },
+            )
+        } catch (_: IOException) {
+            commitFailed = true
+        }
+        assertTrue(commitFailed)
+        assertTrue(File(dstRoot, "concord/profiles/default.yaml").readText().contains("mode: rule"))
+        assertTrue(File(dstRoot, "concord/settings.json").readText().contains("CAPTURE"))
+        assertEquals(caPairB.certPem, File(dstRoot, "concord/mitm/ca.crt").readText())
+        assertEquals(caPairB.keyPem, File(dstRoot, "concord/mitm/ca.key").readText())
+        assertFalse(File(dstRoot, BackupManager.RESTORE_TXN_REL_PATH).exists())
+
+        // 2. Direct PendingRestore: failed markCommitted leaves isCommitted == false so rollback works.
+        val pendingFail = BackupManager.beginRestore(
+            filesDir = dstRoot,
+            archiveBytes = archive.bytes,
+            password = "secret-password",
+            restoreCaKey = true,
+            commitFaultInjector = { throw IOException("commit write failed") },
+        )
+        assertTrue(runCatching { pendingFail.markCommitted() }.isFailure)
+        assertFalse(pendingFail.isCommitted)
+        pendingFail.rollback()
+        assertTrue(File(dstRoot, "concord/profiles/default.yaml").readText().contains("mode: rule"))
+        assertEquals(caPairB.keyPem, File(dstRoot, "concord/mitm/ca.key").readText())
+
+        // 3. Once markCommitted succeeds, isCommitted == true and rollback() is forbidden.
+        val pendingOk = BackupManager.beginRestore(
+            filesDir = dstRoot,
+            archiveBytes = archive.bytes,
+            password = "secret-password",
+            restoreCaKey = false,
+        )
+        pendingOk.markCommitted()
+        assertTrue(pendingOk.isCommitted)
+        assertTrue(runCatching { pendingOk.rollback() }.isFailure)
+        pendingOk.cleanupAfterCommit()
+        assertFalse(File(dstRoot, BackupManager.RESTORE_TXN_REL_PATH).exists())
+        assertTrue(File(dstRoot, "concord/profiles/default.yaml").readText().contains("mode: global"))
+    }
+
+    @Test
+    fun startupRecoveryGateBlocksStoreInitOnFailureAndUnblocksAfterRetry() {
+        var shouldFail = true
+        var initCount = 0
+        val gate = StartupRecoveryGate(
+            recover = {
+                if (shouldFail) throw IOException("simulated interrupted txn recovery failure")
+                true
+            },
+            initStores = { initCount++ },
+        )
+
+        val first = gate.ensureInitialized()
+        assertTrue(first.isFailure)
+        assertFalse(gate.initialized)
+        assertEquals(0, initCount)
+        assertNotNull(gate.restoreRecoveryError)
+        assertTrue(runCatching { gate.checkHealthy() }.isFailure)
+
+        // Still failing on retry -> remains blocked.
+        val failedRetry = gate.retryRecovery()
+        assertTrue(failedRetry.isFailure)
+        assertEquals(0, initCount)
+        assertTrue(runCatching { gate.checkHealthy() }.isFailure)
+
+        // Once underlying fault clears, retryRecovery succeeds, initializes stores once, and unblocks.
+        shouldFail = false
+        val okRetry = gate.retryRecovery()
+        assertTrue(okRetry.isSuccess)
+        assertTrue(gate.initialized)
+        assertNull(gate.restoreRecoveryError)
+        assertEquals(1, initCount)
+        gate.checkHealthy()
+
+        // Idempotent subsequent retry does not re-run initStores.
+        assertTrue(gate.retryRecovery().isSuccess)
+        assertEquals(1, initCount)
+    }
+
+    @Test
+    fun coldStartRecoveryCleansStaleTempFilesAndSkipCaRestoreNeverWritesCaToStaging() {
+        val root = folder.newFolder("tmp_sweep_root")
+        seedWorkspace(root, profileMode = "rule", caPair = caPairB)
+
+        val tmpDir = File(root, "concord/tmp").apply { mkdirs() }
+        val staleZip = File(tmpDir, "create_zip_12345.tmp").apply { writeText("stale") }
+        val staleDec = File(tmpDir, "restore_dec_12345.zip").apply { writeText("stale") }
+        val staleStageDir = File(tmpDir, "restore_staging_12345").apply { mkdirs() }
+        val staleStageFile = File(staleStageDir, "secret.txt").apply { writeText("stale") }
+        val unrelatedFile = File(tmpDir, "unrelated_keep.txt").apply { writeText("keep") }
+
+        assertFalse(BackupManager.recoverInterruptedRestore(root))
+        assertFalse("Stale create_zip_* must be deleted", staleZip.exists())
+        assertFalse("Stale restore_dec_* must be deleted", staleDec.exists())
+        assertFalse("Stale restore_staging_* must be deleted", staleStageDir.exists())
+        assertFalse(staleStageFile.exists())
+        assertTrue("Non-backup files in concord/tmp must not be touched", unrelatedFile.isFile)
+
+        // Encrypted backup containing CA pair restored with restoreCaKey=false must NEVER write
+        // ca.crt or ca.key into stagingDir on disk.
+        val srcRoot = folder.newFolder("no_ca_stage_src")
+        seedWorkspace(srcRoot, profileMode = "global", caPair = caPairA)
+        val archive = BackupManager.createBackup(
+            filesDir = srcRoot,
+            password = "secret-password",
+            includeCaKey = true,
+        )
+
+        val pending = BackupManager.beginRestore(
+            filesDir = root,
+            archiveBytes = archive.bytes,
+            password = "secret-password",
+            restoreCaKey = false,
+        )
+        assertTrue(pending.outcome.archiveHasCaKey)
+        assertFalse(pending.outcome.includedCaKey)
+        val stagingDirs = tmpDir.listFiles().orEmpty()
+            .filter { it.isDirectory && it.name.startsWith("restore_staging_") }
+        assertEquals(1, stagingDirs.size)
+        val stagedMitmDir = File(stagingDirs.single(), "concord/mitm")
+        assertFalse(
+            "ca.key must NOT be extracted to staging when restoreCaKey=false",
+            File(stagedMitmDir, BackupManager.CA_KEY_FILE_NAME).exists(),
+        )
+        assertFalse(
+            "ca.crt must NOT be extracted to staging when restoreCaKey=false",
+            File(stagedMitmDir, BackupManager.CA_CERT_FILE_NAME).exists(),
+        )
+        pending.commit()
+        assertEquals(caPairB.keyPem, File(root, "concord/mitm/ca.key").readText())
+        assertEquals(caPairB.certPem, File(root, "concord/mitm/ca.crt").readText())
     }
 
     private fun assertThrowsSecurity(block: () -> Unit) {

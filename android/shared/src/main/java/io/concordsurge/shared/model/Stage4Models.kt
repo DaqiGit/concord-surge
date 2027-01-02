@@ -158,6 +158,8 @@ data class SettingsState(
     val coreVersion: String = "",
     val coreBuild: String = "",
     val coreImplementation: String = "",
+    /** Non-null when `:core` failed to query settings; callers MUST NOT treat defaults as user intent. */
+    val loadError: String? = null,
 )
 
 @Serializable

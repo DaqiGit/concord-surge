@@ -16,6 +16,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 import java.lang.reflect.Proxy
 import java.util.concurrent.TimeUnit
 
@@ -176,11 +177,53 @@ class SubscriptionScheduleManagerTest {
         val result = SubscriptionAutoUpdateWorker.executeAutoUpdateWork(
             runAttemptCount = 0,
             withCoreService = { block -> block(disabledService) },
-            cancelSchedule = { cancelCalled = true },
+            cancelSchedule = {
+                cancelCalled = true
+                Result.success(Unit)
+            },
         )
 
         assertEquals(ListenableWorker.Result.success(), result)
         assertTrue("Explicit DISABLED_STATUS from :core must cancel WorkManager schedule", cancelCalled)
+    }
+
+    @Test
+    fun workerRetriesWhenCancelingScheduleFailsInsteadOfSwallowing() = runTest {
+        var cancelAttempts = 0
+        val disabledService = fakeCoreService(
+            onRunAutoUpdates = {
+                SharedJson.codec.encodeToString(
+                    OperationResult(
+                        ok = true,
+                        message = "订阅自动更新已关闭",
+                        data = SubscriptionAutoUpdateWorker.DISABLED_STATUS,
+                    ),
+                )
+            },
+        )
+
+        val retryResult = SubscriptionAutoUpdateWorker.executeAutoUpdateWork(
+            runAttemptCount = 0,
+            withCoreService = { block -> block(disabledService) },
+            cancelSchedule = {
+                cancelAttempts++
+                Result.failure(IOException("WorkManager cancel failed"))
+            },
+        )
+        assertEquals(ListenableWorker.Result.retry(), retryResult)
+        assertEquals(1, cancelAttempts)
+
+        // After hitting MAX_RETRY_ATTEMPTS, stop retrying cleanly.
+        val exhaustedResult = SubscriptionAutoUpdateWorker.executeAutoUpdateWork(
+            runAttemptCount = SubscriptionAutoUpdateWorker.MAX_RETRY_ATTEMPTS,
+            withCoreService = { block -> block(disabledService) },
+            cancelSchedule = {
+                cancelAttempts++
+                Result.failure(IOException("WorkManager cancel failed"))
+            },
+        )
+        assertEquals(ListenableWorker.Result.success(), exhaustedResult)
+        assertEquals(2, cancelAttempts)
     }
 
     @Test
@@ -200,7 +243,10 @@ class SubscriptionScheduleManagerTest {
             SubscriptionAutoUpdateWorker.executeAutoUpdateWork(
                 runAttemptCount = 0,
                 withCoreService = { block -> block(errorService) },
-                cancelSchedule = { cancelCalled = true },
+                cancelSchedule = {
+                    cancelCalled = true
+                    Result.success(Unit)
+                },
             ),
         )
         assertFalse("Core error must never cancel WorkManager schedule", cancelCalled)
@@ -212,7 +258,10 @@ class SubscriptionScheduleManagerTest {
             SubscriptionAutoUpdateWorker.executeAutoUpdateWork(
                 runAttemptCount = 0,
                 withCoreService = { block -> block(corruptService) },
-                cancelSchedule = { cancelCalled = true },
+                cancelSchedule = {
+                    cancelCalled = true
+                    Result.success(Unit)
+                },
             ),
         )
         assertFalse("Malformed IPC response must never cancel WorkManager schedule", cancelCalled)
@@ -260,7 +309,7 @@ class SubscriptionScheduleManagerTest {
             SubscriptionAutoUpdateWorker.executeAutoUpdateWork(
                 runAttemptCount = 0,
                 withCoreService = { null },
-                cancelSchedule = {},
+                cancelSchedule = { Result.success(Unit) },
             ),
         )
         assertEquals(
@@ -268,7 +317,7 @@ class SubscriptionScheduleManagerTest {
             SubscriptionAutoUpdateWorker.executeAutoUpdateWork(
                 runAttemptCount = SubscriptionAutoUpdateWorker.MAX_RETRY_ATTEMPTS,
                 withCoreService = { null },
-                cancelSchedule = {},
+                cancelSchedule = { Result.success(Unit) },
             ),
         )
     }

@@ -295,4 +295,91 @@ class UsageCollectorAndDatabaseTest {
         assertEquals(0, store.committedBatchCount())
         assertTrue("Core instance generation must rotate after clear", collector.coreInstanceId() != prevGen)
     }
+
+    @Test
+    fun clearAllSerializedImmediatelyRestartsRecordingViaUsageTakeWhenCoreActive() = runTest {
+        val store = InMemoryUsageStore(zoneId = utc)
+        store.recordBatch(
+            listOf(UsageRecordRow(baseDayEpoch, "com.old", "old.com", "HK-01", false, 300, 700, 0)),
+            nowDayEpoch = baseDayEpoch,
+        )
+        val events = mutableListOf<String>()
+        val collector = UsageCollector(
+            takeBatch = {
+                events += "take"
+                UsageBatchPayload(
+                    id = 99L,
+                    entries = listOf(
+                        UsageRawEntry(msAtDay(0), "com.pre", "pre.com", "pre.com", "HK-01", false, 10, 20, 0),
+                    ),
+                )
+            },
+            ackBatch = { id -> events += "ack:$id" },
+            store = store,
+            stopUsageRecording = { events += "stop" },
+            isRecordingActive = { true },
+            nowMs = { msAtDay(0) },
+            zoneId = { utc },
+        )
+
+        collector.clearAllSerialized()
+
+        assertEquals(listOf("stop", "take", "ack:99"), events)
+        assertEquals("Restart take batch after clear must be discarded, not re-stored", 0L, store.queryReport(1, msAtDay(0)).totalBytes)
+        assertEquals(0, store.committedBatchCount())
+    }
+
+    @Test
+    fun nativeCoreInitializedWithDisconnectedRpcRefusesFakeLocalClearEvenWhenVpnStopped() = runTest {
+        val store = InMemoryUsageStore(zoneId = utc)
+        store.recordBatch(
+            listOf(UsageRecordRow(baseDayEpoch, "com.app", "keep.com", "HK-01", false, 500, 500, 0)),
+            nowDayEpoch = baseDayEpoch,
+        )
+
+        var rpcAvailable = false
+        var nativeCoreInitialized = true
+        var vpnOrProxyRunning = false
+        var stopCalled = 0
+
+        val collector = UsageCollector(
+            takeBatch = { null },
+            ackBatch = {},
+            store = store,
+            stopUsageRecording = {
+                stopUsageRecordingForCoreBoundary(
+                    rpcAvailable = rpcAvailable,
+                    nativeCoreInitialized = nativeCoreInitialized,
+                    vpnOrProxyRunning = vpnOrProxyRunning,
+                    callUsageStop = { stopCalled++ },
+                )
+            },
+            nowMs = { msAtDay(0) },
+            zoneId = { utc },
+        )
+
+        // Native Core was started earlier, VPN is now stopped, and RPC is disconnected -> MUST refuse!
+        val refused = runCatching { collector.clearAllSerialized() }
+        assertTrue("Must refuse local clear when native Core was initialized but RPC is unavailable", refused.isFailure)
+        assertEquals(0, stopCalled)
+        assertEquals(1000L, store.queryReport(1, msAtDay(0)).totalBytes)
+
+        // Once RPC reconnects (even with VPN still stopped), usage.stop is sent and local DB clears.
+        rpcAvailable = true
+        collector.clearAllSerialized()
+        assertEquals(1, stopCalled)
+        assertEquals(0L, store.queryReport(1, msAtDay(0)).totalBytes)
+
+        // Fresh process where native Core was NEVER initialized -> pure local clear succeeds without RPC.
+        store.recordBatch(
+            listOf(UsageRecordRow(baseDayEpoch, "com.cold", "cold.com", "HK-01", false, 200, 200, 0)),
+            nowDayEpoch = baseDayEpoch,
+        )
+        rpcAvailable = false
+        nativeCoreInitialized = false
+        vpnOrProxyRunning = false
+        collector.clearAllSerialized()
+        assertEquals(1, stopCalled)
+        assertEquals(0L, store.queryReport(1, msAtDay(0)).totalBytes)
+    }
 }

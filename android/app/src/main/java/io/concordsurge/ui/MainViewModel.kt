@@ -1945,6 +1945,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun refreshSettings() {
         val loaded = repository.fetchSettings() ?: return
+        if (loaded.loadError != null) {
+            // Never overwrite UI settings or trigger WorkManager schedule sync with fallback defaults.
+            return
+        }
         _uiState.update {
             it.copy(
                 settings = loaded,
@@ -3081,24 +3085,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         slowMs: Long? = null,
         before: Long? = null,
     ) {
-        val prevText = _uiState.value.mitmSearchText
+        val curSnap = _uiState.value
+        if (before != null && !canAcceptMitmPagination(curSnap, before)) {
+            return
+        }
+        val prevText = curSnap.mitmSearchText
         val immediate = before != null || text.isEmpty() || text == prevText
         var nextGen = 0L
-        _uiState.update {
-            nextGen = it.mitmSearchGeneration + 1L
-            it.copy(
-                mitmSearchText = text,
-                mitmSearchMethod = method,
-                mitmSearchStatus = status,
-                mitmSearchKind = kind,
-                mitmSearchHost = host,
-                mitmSearchApp = app,
-                mitmSearchRewritten = rewritten,
-                mitmSearchSlowMs = slowMs,
-                mitmSearchLoading = true,
-                mitmSearchGeneration = nextGen,
-                mitmSearchError = null,
+        _uiState.update { cur ->
+            val updated = applyMitmSearchStart(
+                cur = cur,
+                text = text,
+                method = method,
+                status = status,
+                kind = kind,
+                host = host,
+                app = app,
+                rewritten = rewritten,
+                slowMs = slowMs,
+                before = before,
             )
+            nextGen = updated.mitmSearchGeneration
+            updated
         }
         val queryGen = nextGen
         mitmSearchController.submit(immediate = immediate) {
@@ -3770,9 +3778,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun syncSubscriptionScheduleIfReady() {
         val cur = _uiState.value
-        val cfg = cur.settings?.settings?.subscriptionAutoUpdate ?: return
+        val settingsState = cur.settings ?: return
+        if (!shouldSyncSubscriptionSchedule(settingsState, cur.profiles)) return
+        val cfg = settingsState.settings.subscriptionAutoUpdate
         val profiles = cur.profiles
-        if (profiles.isEmpty()) return
         scheduleSyncJob?.cancel()
         scheduleSyncJob = viewModelScope.launch {
             val result = repository.syncSubscriptionSchedule(cfg, profiles)
@@ -4100,6 +4109,53 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
     }
+}
+
+internal fun shouldSyncSubscriptionSchedule(
+    settingsState: SettingsState?,
+    profiles: List<ProfileItem>,
+): Boolean = settingsState != null && settingsState.loadError == null && profiles.isNotEmpty()
+
+internal fun canAcceptMitmPagination(
+    state: MainUiState,
+    before: Long?,
+): Boolean {
+    if (before == null) return true
+    return !state.mitmSearchLoading &&
+        state.mitmSearchError == null &&
+        state.mitmSearchGeneration == state.mitmSearchSucceededGeneration &&
+        before == state.mitmQueryPage.nextBefore
+}
+
+internal fun applyMitmSearchStart(
+    cur: MainUiState,
+    text: String,
+    method: String?,
+    status: String?,
+    kind: String?,
+    host: String?,
+    app: String?,
+    rewritten: Boolean?,
+    slowMs: Long?,
+    before: Long?,
+): MainUiState {
+    val nextGen = cur.mitmSearchGeneration + 1L
+    return cur.copy(
+        mitmSearchText = text,
+        mitmSearchMethod = method,
+        mitmSearchStatus = status,
+        mitmSearchKind = kind,
+        mitmSearchHost = host,
+        mitmSearchApp = app,
+        mitmSearchRewritten = rewritten,
+        mitmSearchSlowMs = slowMs,
+        mitmSearchLoading = true,
+        mitmSearchGeneration = nextGen,
+        mitmSearchError = null,
+        // Immediately drop stale pagination cursor & rows when starting a fresh filter query.
+        mitmQueryPage = if (before == null) MitmQueryPage() else cur.mitmQueryPage,
+        mitmGlobalExchanges = if (before == null) emptyList() else cur.mitmGlobalExchanges,
+    )
 }
 
 internal fun consumePendingModuleConsent(

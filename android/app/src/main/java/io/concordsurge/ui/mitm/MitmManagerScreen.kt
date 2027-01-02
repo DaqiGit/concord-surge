@@ -864,10 +864,14 @@ private fun MitmGlobalCaptureSubTab(
                 }
                 val nextCursor = state.mitmQueryPage.nextBefore
                 if (nextCursor != null) {
+                    val canLoadMore = !state.mitmSearchLoading &&
+                        state.mitmSearchError == null &&
+                        state.mitmSearchGeneration == state.mitmSearchSucceededGeneration
                     item {
                         Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
                             SurgePillButton(
-                                text = "加载更多",
+                                text = if (state.mitmSearchLoading) "加载中…" else "加载更多",
+                                enabled = canLoadMore,
                                 onClick = { triggerSearch(before = nextCursor) },
                             )
                         }

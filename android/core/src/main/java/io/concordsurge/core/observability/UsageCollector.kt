@@ -103,6 +103,7 @@ class UsageCollector(
     private val ackBatch: suspend (Long) -> Unit,
     private val store: UsageStore,
     private val stopUsageRecording: suspend () -> Unit = {},
+    private val isRecordingActive: () -> Boolean = { false },
     private val nowMs: () -> Long = System::currentTimeMillis,
     private val zoneId: () -> ZoneId = ZoneId::systemDefault,
     private val intervalMs: Long = DEFAULT_INTERVAL_MS,
@@ -149,15 +150,30 @@ class UsageCollector(
 
     /**
      * Serializes stats clearing with ongoing [collectOnce] calls under [collectMutex]:
-     * first resets the Core server-side accounting boundary via [stopUsageRecording] (`usage.stop`),
-     * failing without wiping the local DB if the Core boundary cannot be reliably reset, and only
-     * then atomically clears local persisted traffic rows + deduplication table and rotates the
-     * instance generation so pre-clear data can never resurface.
+     * 1. Resets the Core server-side accounting boundary via [stopUsageRecording] (`usage.stop`),
+     *    failing without wiping the local DB if the Core boundary cannot be reliably reset.
+     * 2. Atomically clears local persisted traffic rows + deduplication table and rotates the
+     *    instance generation.
+     * 3. If [isRecordingActive] is true, immediately invokes `usage.take` (discarding & acking any
+     *    returned batch) so Concord resumes recording new traffic immediately instead of leaving
+     *    up to a 2-minute blind window until the next periodic collection.
      */
     suspend fun clearAllSerialized() = collectMutex.withLock {
         stopUsageRecording()
         store.clearAll()
         currentCoreInstanceId = UUID.randomUUID().toString()
+        if (isRecordingActive()) {
+            try {
+                val restarted = takeBatch()
+                if (restarted != null && restarted.id > 0L) {
+                    ackBatch(restarted.id)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                onWarning("usage.take restart after clear failed: ${t.message}")
+            }
+        }
     }
 
     /** Best-effort final collection right before the Core engine or TUN stops. */
@@ -228,5 +244,26 @@ class UsageCollector(
 
     companion object {
         const val DEFAULT_INTERVAL_MS = 120_000L
+    }
+}
+
+/**
+ * Pure boundary decision for `usage.stop` before wiping local SQLite usage history:
+ * - If an initialized Core RPC client is reachable, always call `usage.stop`.
+ * - Otherwise, if the native Core instance has been initialized (or VPN/local proxy is running),
+ *   refuse to clear locally so old uncollected Rust batches cannot reappear after reconnect.
+ * - Only when the native Core has never been started in this process is a pure local clear safe.
+ */
+internal suspend fun stopUsageRecordingForCoreBoundary(
+    rpcAvailable: Boolean,
+    nativeCoreInitialized: Boolean,
+    vpnOrProxyRunning: Boolean,
+    callUsageStop: suspend () -> Unit,
+) {
+    when {
+        rpcAvailable -> callUsageStop()
+        nativeCoreInitialized || vpnOrProxyRunning ->
+            throw IllegalStateException("原生核心已启动但 RPC 暂不可用，无法重置流量计量边界")
+        else -> Unit
     }
 }

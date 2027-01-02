@@ -49,7 +49,7 @@ class SubscriptionAutoUpdateWorker(
         internal suspend fun executeAutoUpdateWork(
             runAttemptCount: Int,
             withCoreService: suspend (suspend (ICoreService) -> ListenableWorker.Result) -> ListenableWorker.Result?,
-            cancelSchedule: suspend () -> Unit,
+            cancelSchedule: suspend () -> kotlin.Result<Unit>,
         ): ListenableWorker.Result {
             return try {
                 val boundResult = withCoreService { service ->
@@ -69,7 +69,18 @@ class SubscriptionAutoUpdateWorker(
                     }
                     if (outcome.ok && outcome.data == DISABLED_STATUS) {
                         // Only cancel WorkManager when :core explicitly confirms user disabled auto-update.
-                        cancelSchedule()
+                        // Never swallow cancel failures: retry so the disabled job is reliably cancelled.
+                        val cancelResult = cancelSchedule()
+                        if (cancelResult.isFailure) {
+                            runCatching {
+                                Log.w(TAG, "Failed to cancel disabled auto-update schedule: ${cancelResult.exceptionOrNull()?.message}")
+                            }
+                            return@withCoreService if (runAttemptCount < MAX_RETRY_ATTEMPTS) {
+                                ListenableWorker.Result.retry()
+                            } else {
+                                ListenableWorker.Result.success()
+                            }
+                        }
                         return@withCoreService ListenableWorker.Result.success()
                     }
                     if (!outcome.ok && runAttemptCount < MAX_RETRY_ATTEMPTS) {
@@ -84,7 +95,7 @@ class SubscriptionAutoUpdateWorker(
                     ListenableWorker.Result.success()
                 }
             } catch (t: Throwable) {
-                Log.w(TAG, "SubscriptionAutoUpdateWorker failed: ${t.message}", t)
+                runCatching { Log.w(TAG, "SubscriptionAutoUpdateWorker failed: ${t.message}", t) }
                 if (runAttemptCount < MAX_RETRY_ATTEMPTS) {
                     ListenableWorker.Result.retry()
                 } else {

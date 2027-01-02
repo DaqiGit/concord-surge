@@ -5,10 +5,16 @@ import io.concordsurge.shared.model.MitmBodyPayload
 import io.concordsurge.shared.model.MitmExchangeDetail
 import io.concordsurge.shared.model.MitmExchangeSummary
 import io.concordsurge.shared.model.MitmModuleItem
+import io.concordsurge.shared.model.MitmQueryPage
+import io.concordsurge.shared.model.ProfileItem
+import io.concordsurge.shared.model.SettingsState
 import io.concordsurge.ui.MainUiState
 import io.concordsurge.ui.PendingConsentModule
+import io.concordsurge.ui.applyMitmSearchStart
+import io.concordsurge.ui.canAcceptMitmPagination
 import io.concordsurge.ui.consumePendingModuleConsent
 import io.concordsurge.ui.dismissPendingModuleConsent
+import io.concordsurge.ui.shouldSyncSubscriptionSchedule
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonArray
@@ -373,5 +379,89 @@ class HttpExportFormatterTest {
             mitmSearchError = null,
         )
         assertTrue(validFresh.canExportFilteredMitmHar)
+    }
+
+    @Test
+    fun settingsLoadErrorBlocksSubscriptionScheduleSync() {
+        val profiles = listOf(
+            ProfileItem(id = "p1", name = "sub.yaml", sourceUrl = "https://sub.example.com/1", active = true),
+        )
+        assertFalse(shouldSyncSubscriptionSchedule(null, profiles))
+        assertFalse(shouldSyncSubscriptionSchedule(SettingsState(loadError = "core IPC error"), profiles))
+        assertFalse(shouldSyncSubscriptionSchedule(SettingsState(loadError = null), emptyList()))
+        assertTrue(shouldSyncSubscriptionSchedule(SettingsState(loadError = null), profiles))
+    }
+
+    @Test
+    fun mitmFilterSwitchClearsStaleCursorAndRejectsStaleOrCompetingPagination() {
+        val sampleEx = sampleDetail().summary
+        val healthyFilterA = MainUiState(
+            mitmSearchText = "filterA",
+            mitmGlobalExchanges = listOf(sampleEx),
+            mitmQueryPage = MitmQueryPage(
+                exchanges = listOf(sampleEx),
+                nextBefore = 100L,
+            ),
+            mitmSearchLoading = false,
+            mitmSearchError = null,
+            mitmSearchGeneration = 3L,
+            mitmSearchSucceededGeneration = 3L,
+        )
+
+        // Valid pagination cursor on healthy state is accepted.
+        assertTrue(canAcceptMitmPagination(healthyFilterA, before = 100L))
+        // Stale/wrong cursor is rejected.
+        assertFalse(canAcceptMitmPagination(healthyFilterA, before = 99L))
+
+        // Switching to Filter B (before == null) immediately clears mitmQueryPage (drops nextBefore)
+        // and mitmGlobalExchanges, and bumps mitmSearchGeneration.
+        val startedFilterB = applyMitmSearchStart(
+            cur = healthyFilterA,
+            text = "filterB",
+            method = "GET",
+            status = null,
+            kind = null,
+            host = null,
+            app = null,
+            rewritten = null,
+            slowMs = null,
+            before = null,
+        )
+        assertEquals(4L, startedFilterB.mitmSearchGeneration)
+        assertTrue(startedFilterB.mitmSearchLoading)
+        assertNull(startedFilterB.mitmQueryPage.nextBefore)
+        assertTrue(startedFilterB.mitmQueryPage.exchanges.isEmpty())
+        assertTrue(startedFilterB.mitmGlobalExchanges.isEmpty())
+
+        // Old Filter A cursor (100L) MUST be rejected while Filter B is loading or if Filter B fails!
+        assertFalse(canAcceptMitmPagination(startedFilterB, before = 100L))
+        val failedFilterB = startedFilterB.copy(
+            mitmSearchLoading = false,
+            mitmSearchError = "RPC timeout",
+        )
+        assertFalse(canAcceptMitmPagination(failedFilterB, before = 100L))
+
+        // Even if error were somehow null while generations mismatch, pagination is still rejected.
+        val genMismatch = healthyFilterA.copy(mitmSearchGeneration = 4L, mitmSearchSucceededGeneration = 3L)
+        assertFalse(canAcceptMitmPagination(genMismatch, before = 100L))
+
+        // Valid pagination start (before = 100L) preserves existing rows & cursor until page arrives.
+        val paginatingFilterA = applyMitmSearchStart(
+            cur = healthyFilterA,
+            text = "filterA",
+            method = null,
+            status = null,
+            kind = null,
+            host = null,
+            app = null,
+            rewritten = null,
+            slowMs = null,
+            before = 100L,
+        )
+        assertEquals(4L, paginatingFilterA.mitmSearchGeneration)
+        assertEquals(1, paginatingFilterA.mitmGlobalExchanges.size)
+        assertEquals(100L, paginatingFilterA.mitmQueryPage.nextBefore)
+        // Duplicate click while pagination is in flight is rejected.
+        assertFalse(canAcceptMitmPagination(paginatingFilterA, before = 100L))
     }
 }
