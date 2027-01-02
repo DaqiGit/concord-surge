@@ -23,6 +23,7 @@ import kotlinx.serialization.json.jsonPrimitive
 object ProxyRpcParser {
 
     private val BUILTIN_NODES = setOf("DIRECT", "REJECT", "REJECT-DROP", "PASS", "PASS-RULE", "COMPATIBLE")
+    private val BUILTIN_TYPES = setOf("direct", "reject", "rejectdrop", "pass", "compatible")
 
     sealed interface DelayRunParsedEvent {
         data class Result(val name: String, val url: String, val value: Int) : DelayRunParsedEvent
@@ -49,11 +50,20 @@ object ProxyRpcParser {
         statesJson: JsonObject?,
         activeYaml: String,
     ): ProxyOverview {
-        val parsedNodes = runCatching { LosslessYamlNodeEditor.extractProxyNodes(activeYaml) }
+        val parsedRoot = runCatching { LosslessYamlNodeEditor.parseRootMapReadOnly(activeYaml) }
+        val root = parsedRoot.getOrNull()
+        val parsedNodes = if (root != null) {
+            runCatching { LosslessYamlNodeEditor.extractProxyNodes(root) }
+        } else {
+            Result.failure(parsedRoot.exceptionOrNull() ?: YamlParseException("配置 YAML 无法解析"))
+        }
         val yamlNodes = parsedNodes.getOrDefault(emptyList())
         val yamlByName = yamlNodes.associateBy { it.name }
-        val yamlGroupNames = runCatching { LosslessYamlNodeEditor.extractGroupNames(activeYaml) }
-            .getOrDefault(emptyList())
+        val yamlGroupNames = if (root != null) {
+            runCatching { LosslessYamlNodeEditor.extractGroupNames(root) }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
 
         // Parse proxy.states history into latest delay + alive status.
         val stateByName = HashMap<String, Pair<Boolean, Int?>>()
@@ -151,7 +161,7 @@ object ProxyRpcParser {
         for ((name, info) in runtimeNodesByName) {
             if (name in BUILTIN_NODES || name in groupNameSet || !seenNodes.add(name)) continue
             val (type, provider) = info
-            if (type.lowercase() in setOf("direct", "reject", "rejectdrop", "pass", "compatible")) continue
+            if (type.lowercase() in BUILTIN_TYPES) continue
             val runtimeState = stateByName[name]
             val yamlFallback = yamlByName[name]
             mergedNodes.add(
@@ -184,11 +194,12 @@ object ProxyRpcParser {
     fun parseRulesOverview(ruleListJson: JsonObject?, activeYaml: String): RulesOverview {
         val activeRules = parseActiveRules(ruleListJson)
         return try {
-            val yamlRules = YamlRuleEditor.listRules(activeYaml)
+            val root = LosslessYamlNodeEditor.parseRootMapReadOnly(activeYaml)
+            val yamlRules = YamlRuleEditor.listRules(root)
             RulesOverview(
                 activeRules = activeRules,
                 yamlRules = yamlRules,
-                availableTargets = (LosslessYamlNodeEditor.extractGroupNames(activeYaml) + RULE_TARGETS).distinct(),
+                availableTargets = (LosslessYamlNodeEditor.extractGroupNames(root) + RULE_TARGETS).distinct(),
                 rulesDigest = YamlRuleEditor.digest(yamlRules),
             )
         } catch (e: YamlParseException) {

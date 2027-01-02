@@ -17,36 +17,40 @@ import io.concordsurge.shared.model.MitmModuleItem
  */
 object YamlConfigEditor {
 
+    private val MIXED_PORT_KEYS = setOf("mixed-port")
+    private val RULES_KEYS = setOf("rules")
+
     /** Sets the top-level `mixed-port`. */
     fun setMixedPort(yaml: String, port: Int): String {
         require(port in 1..65535) { "端口必须在 1 到 65535 之间" }
+        val before = LosslessYamlNodeEditor.parseRootMapReadOnly(yaml)
         val updated = YamlBlocks.replaceTopLevel(yaml, "mixed-port", listOf("mixed-port: $port"))
-        return YamlEditGuard.verify(yaml, updated, setOf("mixed-port"))
+        return YamlEditGuard.verifyWithParsedBefore(before, updated, MIXED_PORT_KEYS).yaml
     }
 
     /** Sets `dns.enhanced-mode`, adding a working `dns` section when the profile has none. */
     fun setDnsMode(yaml: String, mode: DnsMode): String = editSection(yaml, "dns") {
         YamlSections.setScalar(
-        yaml = yaml,
-        section = "dns",
-        key = "enhanced-mode",
-        value = mode.wireValue,
-        whenAbsent = listOf(
-            "dns:",
-            "  enable: true",
-            "  enhanced-mode: ${mode.wireValue}",
-            "  fake-ip-range: 198.18.0.1/16",
-            "  nameserver:",
-            "    - 223.5.5.5",
-            "    - 119.29.29.29",
-        ),
+            yaml = yaml,
+            section = "dns",
+            key = "enhanced-mode",
+            value = mode.wireValue,
+            whenAbsent = listOf(
+                "dns:",
+                "  enable: true",
+                "  enhanced-mode: ${mode.wireValue}",
+                "  fake-ip-range: 198.18.0.1/16",
+                "  nameserver:",
+                "    - 223.5.5.5",
+                "    - 119.29.29.29",
+            ),
         )
     }
 
     /** Refuses an unreadable profile, and an edit that would touch more than [section]. */
-    private fun editSection(yaml: String, section: String, edit: () -> String): String {
-        LosslessYamlNodeEditor.parseRootMapStrict(yaml)
-        return YamlEditGuard.verify(yaml, edit(), setOf(section))
+    private fun editSection(yaml: String, section: String, edit: (Map<String, Any?>) -> String): String {
+        val before = LosslessYamlNodeEditor.parseRootMapReadOnly(yaml)
+        return YamlEditGuard.verifyWithParsedBefore(before, edit(before), setOf(section)).yaml
     }
 
     /**
@@ -56,14 +60,17 @@ object YamlConfigEditor {
     fun prependRuleToYaml(yaml: String, ruleLine: String): String {
         val cleanRule = ruleLine.trim().removePrefix("-").trim()
         require(cleanRule.isNotEmpty()) { "Rule line must not be blank" }
-        val before = YamlRuleEditor.listRules(yaml)
-        val updated = YamlEditGuard.verify(yaml, insertFirstRule(yaml, cleanRule), setOf("rules"))
-        val after = YamlRuleEditor.listRules(updated)
+        val beforeRoot = LosslessYamlNodeEditor.parseRootMapReadOnly(yaml)
+        val before = YamlRuleEditor.rulesOf(beforeRoot)
+        val candidate = insertFirstRule(yaml, cleanRule, before)
+        if (candidate == yaml) return yaml
+        val verified = YamlEditGuard.verifyWithParsedBefore(beforeRoot, candidate, RULES_KEYS)
+        val after = YamlRuleEditor.rulesOf(verified.afterRoot)
         check(after == before || after == listOf(cleanRule) + before) { "规则写入后与预期不一致，已取消保存" }
-        return updated
+        return verified.yaml
     }
 
-    private fun insertFirstRule(yaml: String, cleanRule: String): String {
+    private fun insertFirstRule(yaml: String, cleanRule: String, existing: List<String>): String {
         val lines = normalizeLines(yaml)
         val rulesHeaderIndex = findTopLevelKey(lines, "rules")
         val formattedItem = "- ${YamlRuleEditor.formatRuleScalar(cleanRule)}"
@@ -86,9 +93,8 @@ object YamlConfigEditor {
         }
         if (inlineValue.startsWith("[")) {
             // Rules contain commas themselves, so a flow list can only be split by a real parser.
-            val existing = YamlRuleEditor.listRules(yaml)
             if (existing.firstOrNull().equals(cleanRule, ignoreCase = true)) return yaml
-            return YamlRuleEditor.addRule(yaml, cleanRule, atTop = true)
+            return YamlBlocks.replaceTopLevel(yaml, "rules", YamlRuleEditor.ruleBlock(listOf(cleanRule) + existing))
         }
 
         val blockEnd = findBlockEnd(lines, rulesHeaderIndex, parentIndent = 0)
@@ -332,9 +338,16 @@ object YamlConfigEditor {
      * Reads `mitm.modules` from [yaml] via [SafeYaml]. Returns an empty list if absent.
      * Throws [YamlParseException] if the document is not valid YAML.
      */
-    @Suppress("UNCHECKED_CAST")
     fun parseMitmModules(yaml: String): List<MitmModuleItem> {
         val root = SafeYaml.load(yaml) as? Map<*, *> ?: return emptyList()
+        return parseMitmModulesFromRawRoot(root)
+    }
+
+    /** Reads `mitm.modules` from an already-parsed root YAML map without re-parsing. */
+    fun parseMitmModules(root: Map<String, Any?>): List<MitmModuleItem> =
+        parseMitmModulesFromRawRoot(root)
+
+    private fun parseMitmModulesFromRawRoot(root: Map<*, *>): List<MitmModuleItem> {
         val mitm = root["mitm"] as? Map<*, *> ?: return emptyList()
         val rawModules = mitm["modules"] as? List<*> ?: return emptyList()
         return rawModules.mapNotNull { entry ->
@@ -364,6 +377,14 @@ object YamlConfigEditor {
      */
     fun parseMitmModuleInlineTexts(yaml: String): Map<String, String> {
         val root = SafeYaml.load(yaml) as? Map<*, *> ?: return emptyMap()
+        return parseMitmModuleInlineTextsFromRawRoot(root)
+    }
+
+    /** Reads inline `text:` payloads from an already-parsed root YAML map without re-parsing. */
+    fun parseMitmModuleInlineTexts(root: Map<String, Any?>): Map<String, String> =
+        parseMitmModuleInlineTextsFromRawRoot(root)
+
+    private fun parseMitmModuleInlineTextsFromRawRoot(root: Map<*, *>): Map<String, String> {
         val mitm = root["mitm"] as? Map<*, *> ?: return emptyMap()
         val rawModules = mitm["modules"] as? List<*> ?: return emptyMap()
         val out = LinkedHashMap<String, String>()
@@ -386,19 +407,25 @@ object YamlConfigEditor {
     fun updateMitmModulesInYaml(
         yaml: String,
         modules: List<MitmModuleItem>,
-    ): String = editSection(yaml, "mitm") { writeMitmModules(yaml, modules) }
+    ): String = editSection(yaml, "mitm") { beforeRoot -> writeMitmModules(yaml, modules, beforeRoot) }
 
-    @Suppress("UNCHECKED_CAST")
-    private fun writeMitmModules(yaml: String, modules: List<MitmModuleItem>): String {
+    private fun writeMitmModules(
+        yaml: String,
+        modules: List<MitmModuleItem>,
+        beforeRoot: Map<String, Any?>,
+    ): String {
         // Preserve any raw `text` / `attachments` on existing entries that are still present.
-        val existingRawByName = runCatching {
-            val root = SafeYaml.load(yaml) as? Map<*, *> ?: return@runCatching emptyMap()
-            val mitm = root["mitm"] as? Map<*, *> ?: return@runCatching emptyMap()
-            val list = mitm["modules"] as? List<*> ?: return@runCatching emptyList<Pair<String, Map<*, *>>>().toMap()
-            list.mapNotNull { it as? Map<*, *> }
-                .mapNotNull { m -> m["name"]?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { it to m } }
-                .toMap()
-        }.getOrDefault(emptyMap())
+        val existingRawByName: Map<String, Map<*, *>> = run {
+            val mitm = beforeRoot["mitm"] as? Map<*, *> ?: return@run emptyMap()
+            val list = mitm["modules"] as? List<*> ?: return@run emptyMap()
+            val byName = HashMap<String, Map<*, *>>(list.size)
+            for (item in list) {
+                val m = item as? Map<*, *> ?: continue
+                val name = m["name"]?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                byName[name] = m
+            }
+            byName
+        }
 
         val lines = normalizeLines(yaml)
         var mitmIndex = findTopLevelKey(lines, "mitm")
@@ -411,7 +438,7 @@ object YamlConfigEditor {
         } else {
             val headerValue = valueAfterColon(lines[mitmIndex])
             if (headerValue.startsWith("{")) {
-                return writeMitmModules(YamlSections.expandFlowMapping(yaml, "mitm"), modules)
+                return writeMitmModules(YamlSections.expandFlowMapping(yaml, "mitm"), modules, beforeRoot)
             }
             if (headerValue == "null" || headerValue == "~") {
                 lines[mitmIndex] = "mitm:"

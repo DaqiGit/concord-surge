@@ -74,20 +74,47 @@ object YamlTailscaleInjector {
     /**
      * Injects `mesh.tailscale` into [yaml] for Concord's effective runtime config.
      * When [config.enable] is false, returns [yaml] unchanged so profiles with manual `mesh:` still work.
+     *
+     * Fast-path: when no custom `dialerProxy` requires profile validation and [yaml] has no top-level
+     * `mesh:` section, appends the `mesh:` block directly without invoking SnakeYAML.
      */
     fun applyOverlay(yaml: String, config: TailscaleConfig): String {
         if (!config.enable) return yaml
+        val dialer = config.dialerProxy.trim()
+        val needsProfileDialerCheck = dialer.isNotEmpty() && !dialer.equals("DIRECT", ignoreCase = true)
+        if (!needsProfileDialerCheck && canAppendTopLevelSectionWithoutParsing(yaml, "mesh")) {
+            val block = LosslessYamlNodeEditor.dumpSection(
+                "mesh",
+                linkedMapOf("tailscale" to buildTailscaleMap(config, dialerProxy = null)),
+            )
+            return appendTopLevelBlock(yaml, block)
+        }
         val root = try {
-            LosslessYamlNodeEditor.parseRootMapStrict(yaml)
+            LosslessYamlNodeEditor.parseRootMapReadOnly(yaml)
         } catch (_: YamlParseException) {
             return yaml
         }
+        return applyOverlay(yaml, config, root)
+    }
 
+    /** Same as [applyOverlay], reusing an already-parsed [parsedRoot] to avoid a redundant YAML parse. */
+    fun applyOverlay(yaml: String, config: TailscaleConfig, parsedRoot: Map<String, Any?>): String {
+        if (!config.enable) return yaml
         val meshMap = LinkedHashMap<String, Any?>()
-        (root["mesh"] as? Map<*, *>)?.forEach { (k, v) ->
+        (parsedRoot["mesh"] as? Map<*, *>)?.forEach { (k, v) ->
             if (k != null) meshMap[k.toString()] = v
         }
 
+        val dialer = config.dialerProxy.trim()
+        val resolvedDialer = dialer.takeIf {
+            it.isNotEmpty() && !it.equals("DIRECT", ignoreCase = true) && isTargetDefinedInProfile(parsedRoot, it)
+        }
+        meshMap["tailscale"] = buildTailscaleMap(config, dialerProxy = resolvedDialer)
+        val blockLines = LosslessYamlNodeEditor.dumpSection("mesh", meshMap).split("\n")
+        return YamlBlocks.replaceTopLevel(yaml, "mesh", blockLines)
+    }
+
+    private fun buildTailscaleMap(config: TailscaleConfig, dialerProxy: String?): LinkedHashMap<String, Any?> {
         val tsMap = LinkedHashMap<String, Any?>()
         tsMap["enable"] = true
         tsMap["state-dir"] = "tailscale"
@@ -98,15 +125,8 @@ object YamlTailscaleInjector {
         if (config.acceptRoutes) tsMap["accept-routes"] = true
         config.exitNode.trim().takeIf { it.isNotEmpty() }?.let { tsMap["exit-node"] = it }
         if (config.exitNodeAllowLanAccess) tsMap["exit-node-allow-lan-access"] = true
-
-        val dialer = config.dialerProxy.trim()
-        if (dialer.isNotEmpty() && !dialer.equals("DIRECT", ignoreCase = true) && isTargetDefinedInProfile(root, dialer)) {
-            tsMap["dialer-proxy"] = dialer
-        }
-
-        meshMap["tailscale"] = tsMap
-        val blockLines = LosslessYamlNodeEditor.dumpSection("mesh", meshMap).split("\n")
-        return YamlBlocks.replaceTopLevel(yaml, "mesh", blockLines)
+        if (dialerProxy != null) tsMap["dialer-proxy"] = dialerProxy
+        return tsMap
     }
 
     /** Prevents switching to a profile that lacks the previously selected dialer-proxy from breaking config.apply. */

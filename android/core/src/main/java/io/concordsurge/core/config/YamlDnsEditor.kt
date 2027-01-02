@@ -14,13 +14,18 @@ object YamlDnsEditor {
     private val VALID_ENHANCED_MODES = setOf("fake-ip", "redir-host", "normal")
     private val VALID_FILTER_MODES = setOf("blacklist", "whitelist", "rule")
     private val VALID_CACHE_ALGOS = setOf("lru", "arc")
+    private val DNS_CHANGED_KEYS = setOf("dns")
 
     fun readDnsConfig(yaml: String): DnsConfigState {
         val root = try {
-            LosslessYamlNodeEditor.parseRootMapStrict(yaml)
+            LosslessYamlNodeEditor.parseRootMapReadOnly(yaml)
         } catch (e: YamlParseException) {
             return DnsConfigState(yamlParseError = e.message ?: "YAML 语法错误")
         }
+        return readDnsConfig(root)
+    }
+
+    fun readDnsConfig(root: Map<String, Any?>): DnsConfigState {
         val rawDns = root["dns"] as? Map<*, *>
             ?: return DnsConfigState(
                 enable = true,
@@ -72,7 +77,7 @@ object YamlDnsEditor {
     }
 
     fun updateDnsConfigInYaml(yaml: String, config: DnsConfigState): String {
-        val root = LosslessYamlNodeEditor.parseRootMapStrict(yaml)
+        val root = LosslessYamlNodeEditor.parseRootMapReadOnly(yaml)
         val enhancedMode = config.enhancedMode.trim().lowercase().also {
             require(it in VALID_ENHANCED_MODES) { "不支持的 DNS 增强模式：$it" }
         }
@@ -166,7 +171,7 @@ object YamlDnsEditor {
 
         val blockLines = LosslessYamlNodeEditor.dumpSection("dns", dnsMap).split("\n")
         val updated = YamlBlocks.replaceTopLevel(yaml, "dns", blockLines)
-        return YamlEditGuard.verify(yaml, updated, setOf("dns"))
+        return YamlEditGuard.verifyWithParsedBefore(root, updated, DNS_CHANGED_KEYS).yaml
     }
 
     private fun buildFallbackFilterMap(

@@ -70,4 +70,48 @@ class ProfileStoreTest {
             ),
         )
     }
+
+    @Test
+    fun blankProfileYamlOmitsGeoipRuleToAvoidColdStartDownloadStall() {
+        val blank = ProfileStore.blankProfileYaml()
+        assertFalse("blank starter profile must not trigger GeoIP download on first launch", blank.contains("GEOIP,"))
+        assertEquals(null, LosslessYamlNodeEditor.parseError(blank))
+        assertEquals(listOf("PROXY", "Auto"), LosslessYamlNodeEditor.extractGroupNames(blank))
+        val rules = YamlRuleEditor.listRules(blank)
+        assertTrue(rules.isNotEmpty())
+        assertEquals("MATCH,PROXY", rules.last())
+    }
+
+    @Test
+    fun cachesIndexAndSelectionsInMemoryAndReloadsWhenFileChangesExternally() {
+        val tempDir = createTempDirectory("profile-store-cache-test").toFile()
+        try {
+            val store = ProfileStore(tempDir)
+            val created = store.createProfile("Cache-Test", ProfileStore.blankProfileYaml(), activate = true)
+            store.saveSelection(created.id, "PROXY", "DIRECT")
+            assertEquals(mapOf("PROXY" to "DIRECT"), store.getSelections(created.id))
+
+            // Repeated reads should return consistent cached values.
+            repeat(5) {
+                assertEquals(created.id, store.activeProfile().id)
+                assertEquals(2, store.listProfiles().second.size)
+                assertEquals(mapOf("PROXY" to "DIRECT"), store.getSelections(created.id))
+            }
+
+            // External modification on disk must invalidate the in-memory cache.
+            val selectionsFile = File(tempDir, "selections.json")
+            val updatedSelections = """{"byProfile":{"${created.id}":{"PROXY":"Auto","Extra":"Node-99"}}}"""
+            selectionsFile.writeText(updatedSelections)
+            selectionsFile.setLastModified(System.currentTimeMillis() + 5_000L)
+            assertEquals(mapOf("PROXY" to "Auto", "Extra" to "Node-99"), store.getSelections(created.id))
+
+            // External index corruption on disk must be detected and recovered.
+            val indexFile = File(tempDir, "profiles_index.json")
+            indexFile.writeText("{corrupt")
+            indexFile.setLastModified(System.currentTimeMillis() + 5_000L)
+            assertEquals(2, store.listProfiles().second.size)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

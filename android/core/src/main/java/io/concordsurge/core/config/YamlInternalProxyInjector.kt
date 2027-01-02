@@ -26,16 +26,27 @@ object YamlInternalProxyInjector {
     /**
      * Overlays [INTERNAL_HTTP_LISTENER_NAME] into `listeners:` in [yaml].
      * Leaves the YAML untouched if [port] is invalid or [yaml] fails to parse.
+     *
+     * Fast-path: when [yaml] is a plain block mapping with no top-level `listeners:` section,
+     * appends the internal listener block directly without invoking SnakeYAML.
      */
     fun applyOverlay(yaml: String, port: Int): String {
         if (port !in 1..65535) return yaml
+        if (canAppendTopLevelSectionWithoutParsing(yaml, "listeners")) {
+            return appendTopLevelBlock(yaml, internalListenerBlock(port))
+        }
         val root = try {
-            LosslessYamlNodeEditor.parseRootMapStrict(yaml)
+            LosslessYamlNodeEditor.parseRootMapReadOnly(yaml)
         } catch (_: YamlParseException) {
             return yaml
         }
+        return applyOverlay(yaml, port, root)
+    }
 
-        val existing = when (val raw = root["listeners"]) {
+    /** Same as [applyOverlay], reusing an already-parsed [parsedRoot] to avoid a redundant YAML parse. */
+    fun applyOverlay(yaml: String, port: Int, parsedRoot: Map<String, Any?>): String {
+        if (port !in 1..65535) return yaml
+        val existing = when (val raw = parsedRoot["listeners"]) {
             null -> emptyList<Any?>()
             is List<*> -> raw
             else -> return yaml
@@ -58,4 +69,12 @@ object YamlInternalProxyInjector {
         val blockLines = LosslessYamlNodeEditor.dumpSection("listeners", merged).split("\n")
         return YamlBlocks.replaceTopLevel(yaml, "listeners", blockLines)
     }
+
+    private fun internalListenerBlock(port: Int): String =
+        "listeners:\n" +
+            "  - name: $INTERNAL_HTTP_LISTENER_NAME\n" +
+            "    type: http\n" +
+            "    listen: 127.0.0.1\n" +
+            "    port: $port\n" +
+            "    users: []"
 }

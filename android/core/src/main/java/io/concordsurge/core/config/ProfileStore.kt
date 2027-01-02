@@ -54,6 +54,16 @@ class ProfileStore(private val profilesDir: File) {
     private val legacyActiveYaml: File = File(profilesDir, "active.yaml")
     private val legacyActiveName: File = File(profilesDir, "active.name")
 
+    private data class FileStamp(val exists: Boolean, val lastModified: Long, val length: Long)
+
+    private var cachedIndex: ProfileStoreIndex? = null
+    private var cachedIndexStamp: FileStamp? = null
+    private var cachedSelections: SelectionsFile? = null
+    private var cachedSelectionsStamp: FileStamp? = null
+
+    private fun File.stamp(): FileStamp =
+        if (exists()) FileStamp(true, lastModified(), length()) else FileStamp(false, 0L, 0L)
+
     init {
         profilesDir.mkdirs()
         ensureInitialized()
@@ -273,9 +283,18 @@ class ProfileStore(private val profilesDir: File) {
         bytes: ByteArray,
         yaml: String,
     ): ProfileEntryRecord {
-        val nodes = runCatching { LosslessYamlNodeEditor.extractProxyNodes(yaml).size }.getOrDefault(0)
-        val groups = runCatching { LosslessYamlNodeEditor.extractGroupNames(yaml).size }.getOrDefault(0)
-        val rules = runCatching { YamlRuleEditor.listRules(yaml).size }.getOrDefault(0)
+        var nodes = 0
+        var groups = 0
+        var rules = 0
+        var parseError: String? = null
+        try {
+            val root = LosslessYamlNodeEditor.parseRootMapReadOnly(yaml)
+            nodes = runCatching { LosslessYamlNodeEditor.countProxyNodes(root) }.getOrDefault(0)
+            groups = runCatching { LosslessYamlNodeEditor.extractGroupNames(root).size }.getOrDefault(0)
+            rules = runCatching { YamlRuleEditor.listRules(root).size }.getOrDefault(0)
+        } catch (e: YamlParseException) {
+            parseError = e.message
+        }
         return ProfileEntryRecord(
             id = id,
             name = name,
@@ -286,7 +305,7 @@ class ProfileStore(private val profilesDir: File) {
             proxyCount = nodes,
             groupCount = groups,
             ruleCount = rules,
-            yamlParseError = LosslessYamlNodeEditor.parseError(yaml),
+            yamlParseError = parseError,
         )
     }
 
@@ -306,27 +325,49 @@ class ProfileStore(private val profilesDir: File) {
     )
 
     private fun readIndexLocked(): ProfileStoreIndex {
-        if (!indexFile.exists()) return ProfileStoreIndex()
-        return runCatching { json.decodeFromString<ProfileStoreIndex>(indexFile.readText()) }
-            .getOrDefault(ProfileStoreIndex())
+        val stamp = indexFile.stamp()
+        val cached = cachedIndex
+        if (cached != null && cachedIndexStamp == stamp) return cached
+        val parsed = if (!stamp.exists) {
+            ProfileStoreIndex()
+        } else {
+            runCatching { json.decodeFromString<ProfileStoreIndex>(indexFile.readText()) }
+                .getOrDefault(ProfileStoreIndex())
+        }
+        cachedIndex = parsed
+        cachedIndexStamp = stamp
+        return parsed
     }
 
     private fun writeIndexLocked(index: ProfileStoreIndex) {
         indexFile.writeAtomically(json.encodeToString(index).toByteArray())
+        cachedIndex = index
+        cachedIndexStamp = indexFile.stamp()
     }
 
     private fun readSelectionsLocked(): SelectionsFile {
-        if (!selectionsFile.exists()) return SelectionsFile()
-        return runCatching { json.decodeFromString<SelectionsFile>(selectionsFile.readText()) }
-            .getOrDefault(SelectionsFile())
+        val stamp = selectionsFile.stamp()
+        val cached = cachedSelections
+        if (cached != null && cachedSelectionsStamp == stamp) return cached
+        val parsed = if (!stamp.exists) {
+            SelectionsFile()
+        } else {
+            runCatching { json.decodeFromString<SelectionsFile>(selectionsFile.readText()) }
+                .getOrDefault(SelectionsFile())
+        }
+        cachedSelections = parsed
+        cachedSelectionsStamp = stamp
+        return parsed
     }
 
     private fun writeSelectionsLocked(file: SelectionsFile) {
         selectionsFile.writeAtomically(json.encodeToString(file).toByteArray())
+        cachedSelections = file
+        cachedSelectionsStamp = selectionsFile.stamp()
     }
 
     private fun sha256Hex(bytes: ByteArray): String =
-        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        bytesToHexLower(MessageDigest.getInstance("SHA-256").digest(bytes))
 
     companion object {
         private val PROFILE_FILE = Regex("(default|p_[0-9a-f]+)\\.yaml")
@@ -339,6 +380,10 @@ class ProfileStore(private val profilesDir: File) {
         /**
          * Deliberately opens no local port: the VPN does not need one, and the usual 7890 would
          * fight over it with any other proxy app on the device.
+         *
+         * Also intentionally omits `GEOIP,CN,DIRECT`: on a fresh install `proxies: []` routes
+         * everything through `DIRECT` anyway, whereas a `GEOIP` rule forces Concord to download
+         * ~8.6 MiB `geoip.metadb` synchronously during the first `config.apply` (up to a 90s stall).
          */
         fun blankProfileYaml(): String =
             """
@@ -378,7 +423,6 @@ class ProfileStore(private val profilesDir: File) {
               - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
               - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
               - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
-              - GEOIP,CN,DIRECT
               - MATCH,PROXY
             """.trimIndent() + "\n"
     }
