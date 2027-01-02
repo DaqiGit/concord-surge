@@ -3,8 +3,13 @@ package io.concordsurge.ui.proxies
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -68,9 +73,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -80,9 +87,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -101,16 +113,13 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.concordsurge.data.ProxyDnsLookupResult
 import io.concordsurge.data.ProxyHttpProbeResult
 import io.concordsurge.data.ProxyOutboundIpResult
+import io.concordsurge.data.ServiceProbeResult
 import io.concordsurge.shared.model.DecodeLinksResult
 import io.concordsurge.shared.model.NodeReferences
 import io.concordsurge.shared.model.PolicyStatsSnapshot
 import io.concordsurge.shared.model.ProxyGroupItem
 import io.concordsurge.shared.model.ProxyNodeItem
 import io.concordsurge.ui.AppTab
-import io.concordsurge.ui.Formatters
-import io.concordsurge.ui.stats.formatCompactCount
-import io.concordsurge.ui.theme.SurgeStroke
-import kotlinx.coroutines.flow.StateFlow
 import io.concordsurge.ui.ChipRow
 import io.concordsurge.ui.ConcordCard
 import io.concordsurge.ui.ConcordChip
@@ -118,6 +127,7 @@ import io.concordsurge.ui.ConcordDialog
 import io.concordsurge.ui.ConcordMenu
 import io.concordsurge.ui.ConcordSheet
 import io.concordsurge.ui.EmptyState
+import io.concordsurge.ui.Formatters
 import io.concordsurge.ui.ListBottomPadding
 import io.concordsurge.ui.MainUiState
 import io.concordsurge.ui.MiniTag
@@ -133,17 +143,144 @@ import io.concordsurge.ui.SurgeSearchBar
 import io.concordsurge.ui.SurgeTextField
 import io.concordsurge.ui.YamlErrorBanner
 import io.concordsurge.ui.pressScale
+import io.concordsurge.ui.stats.formatCompactCount
 import io.concordsurge.ui.theme.ConcordShapes
+import io.concordsurge.ui.theme.LocalReducedMotion
 import io.concordsurge.ui.theme.SurgeAlpha
 import io.concordsurge.ui.theme.SurgeCardBounds
 import io.concordsurge.ui.theme.SurgeHaptics.longPress
 import io.concordsurge.ui.theme.SurgeHaptics.tick
 import io.concordsurge.ui.theme.SurgeInteraction
+import io.concordsurge.ui.theme.SurgeMotion
 import io.concordsurge.ui.theme.SurgeRadius
+import io.concordsurge.ui.theme.SurgeStroke
+import io.concordsurge.ui.theme.TelemetryColors
 import io.concordsurge.ui.theme.extraColors
-import io.concordsurge.ui.theme.surgeFloat
+import io.concordsurge.ui.theme.lerpFloat
+import io.concordsurge.ui.theme.surgeCardMaterial
+import io.concordsurge.ui.theme.telemetryColors
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 
 private enum class ProxyPage(val label: String) { GROUPS("策略组"), NODES("全部节点") }
+
+/** Plain non-snapshot geometry cache so scrolling `PolicyGroupGrid` triggers zero snapshot writes. */
+private class ProxyGridBoundsCache {
+    var containerPosInRoot: Offset = Offset.Zero
+    var gridBoundsInRoot: Rect? = null
+    val cardRootBounds = HashMap<String, Rect>()
+}
+
+/** Precomputed route metadata for a policy group (computed once per overview update, cycle-safe). */
+@Immutable
+internal data class GroupRouteInfo(
+    val finalTarget: String,
+    val leadsThroughProxy: Boolean,
+)
+
+/** Precomputes [GroupRouteInfo] for every group in [groups] without per-recomposition allocations. */
+internal fun computeGroupRoutes(groups: List<ProxyGroupItem>): Map<String, GroupRouteInfo> {
+    if (groups.isEmpty()) return emptyMap()
+    val byName = groups.associateBy { it.name }
+    return buildMap(groups.size) {
+        for (group in groups) {
+            val target = finalTarget(group, byName)
+            val proxied = if (group.now.isBlank()) {
+                group.type.lowercase().replace("-", "") in setOf("loadbalance", "relay")
+            } else {
+                target.uppercase() !in setOf("", "DIRECT", "PASS", "COMPATIBLE")
+            }
+            put(group.name, GroupRouteInfo(finalTarget = target, leadsThroughProxy = proxied))
+        }
+    }
+}
+
+/**
+ * Shared latency scale (ms) across a grid or group so every bar compares on ONE ruler.
+ * Clamps between [minScaleMs] and [maxScaleMs] so a single 3000 ms outlier never crushes fast
+ * nodes into slivers and a 15 ms node never looks full-bar slow.
+ */
+internal fun computeSharedLatencyScaleMs(
+    delays: Collection<Int?>,
+    minScaleMs: Int = 200,
+    maxScaleMs: Int = 800,
+): Int {
+    val safeMin = minScaleMs.coerceAtLeast(1)
+    val safeMax = maxScaleMs.coerceAtLeast(safeMin)
+    val maxPositive = delays.asSequence().filterNotNull().filter { it > 0 }.maxOrNull()
+        ?: return 400.coerceIn(safeMin, safeMax)
+    return maxPositive.coerceIn(safeMin, safeMax)
+}
+
+/** Normalized `0..1` bar fill for [delayMs] on a shared [scaleMs] ruler; `0f` when untested, `1f` on fail/timeout. */
+internal fun latencyBarFraction(delayMs: Int?, scaleMs: Int): Float = when {
+    delayMs == null -> 0f
+    delayMs <= 0 -> 1f
+    else -> (delayMs.toFloat() / scaleMs.coerceAtLeast(1).toFloat()).coerceIn(0.06f, 1f)
+}
+
+/**
+ * Stabilizes member order during active batch delay tests so tiles never jump under the user's
+ * finger every 80 ms, then smoothly settles to delay-sorted order once testing finishes.
+ */
+internal fun stabilizeSortedMembers(
+    all: List<String>,
+    sortByDelay: Boolean,
+    liveDelays: Map<String, Int>,
+    isTesting: Boolean,
+    previousOrder: List<String>,
+): List<String> {
+    if (!sortByDelay) return all
+    if (isTesting && previousOrder.isNotEmpty()) {
+        val allowed = all.toHashSet()
+        val kept = ArrayList<String>(all.size)
+        val seen = HashSet<String>(all.size)
+        for (name in previousOrder) {
+            if (name in allowed && seen.add(name)) kept.add(name)
+        }
+        for (name in all) {
+            if (seen.add(name)) kept.add(name)
+        }
+        return kept
+    }
+    return sortByDelay(all, liveDelays)
+}
+
+/** Tide 2.0 semantic latency color: emerald <150 ms, amber 150–400 ms, coral >400 ms / timeout / fail. */
+internal fun latencyColor(delayMs: Int?, telemetry: TelemetryColors, neutral: Color): Color = when {
+    delayMs == null -> neutral
+    delayMs <= 0 -> telemetry.critical
+    delayMs < 150 -> telemetry.healthy
+    delayMs <= 400 -> telemetry.caution
+    else -> telemetry.critical
+}
+
+@Composable
+internal fun proxyProtocolColor(type: String): Color {
+    val telemetry = MaterialTheme.telemetryColors
+    return when (type.lowercase()) {
+        "vless", "trojan", "hysteria2", "hy2", "hysteria", "hy1", "tuic", "wireguard", "wg", "naive", "anytls" ->
+            telemetry.encrypted
+        "snell", "shadowsocks", "ss", "vmess", "tailscale" ->
+            telemetry.flow
+        "http", "socks", "socks5", "ssh" ->
+            telemetry.dns
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+}
+
+@Composable
+internal fun policyGroupTypeColor(type: String): Color {
+    val telemetry = MaterialTheme.telemetryColors
+    return when (type.lowercase().replace("-", "")) {
+        "urltest" -> telemetry.healthy
+        "fallback" -> telemetry.caution
+        "loadbalance" -> telemetry.dns
+        "relay" -> telemetry.encrypted
+        "select", "selector" -> telemetry.flow
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+}
 
 @Composable
 fun ProxiesScreen(
@@ -172,6 +309,8 @@ fun ProxiesScreen(
     onProbeHttp: suspend (proxyName: String, url: String) -> Result<ProxyHttpProbeResult>,
     onOpenLinkImport: () -> Unit,
     onToast: (String) -> Unit,
+    rttHistory: Map<String, List<Int>> = emptyMap(),
+    onProbeServices: (suspend (proxyName: String, names: List<String>) -> Result<ServiceProbeResult>)? = null,
 ) {
     var page by rememberSaveable { mutableStateOf(ProxyPage.GROUPS) }
     var deleteConfirmNode by remember { mutableStateOf<String?>(null) }
@@ -179,23 +318,50 @@ fun ProxiesScreen(
     var diagnosticsTarget by remember { mutableStateOf<ProxyInspectTarget?>(null) }
     var openGroupName by rememberSaveable { mutableStateOf<String?>(null) }
     var cardExpanded by remember { mutableStateOf(openGroupName != null) }
-    var containerPosInRoot by remember { mutableStateOf(Offset.Zero) }
-    var gridBoundsInRoot by remember { mutableStateOf<Rect?>(null) }
-    val cardRootBounds = remember { mutableStateMapOf<String, Rect>() }
+    var snappedOriginBounds by remember { mutableStateOf<SurgeCardBounds?>(null) }
+    var snappedClipBounds by remember { mutableStateOf<SurgeCardBounds?>(null) }
+    // Plain non-snapshot geometry cache (0 snapshot writes during scroll).
+    val boundsCache = remember { ProxyGridBoundsCache() }
+    // Read strictly inside `graphicsLayer` below for zero-recomposition Apple spatial depth scale.
+    val morphProgress = remember { mutableFloatStateOf(0f) }
     // Groups that share their members would all show the spinner, so the one that was tapped is kept.
     var testedGroup by remember { mutableStateOf<String?>(null) }
 
     val context = LocalContext.current
+    val reducedMotion = LocalReducedMotion.current
     val overview = state.proxyOverview
     val groupsByName = remember(overview.groups) { overview.groups.associateBy { it.name } }
     val nodesByName = remember(overview.nodes) { overview.nodes.associateBy { it.name } }
+    val groupRoutes = remember(overview.groups) { computeGroupRoutes(overview.groups) }
+    val visibleGroups = remember(overview.groups) {
+        overview.groups.filterNot { it.hidden }.sortedBy { it.name.equals("GLOBAL", ignoreCase = true) }
+    }
+    val gridDelayScaleMs = remember(visibleGroups, groupRoutes, state.liveDelays) {
+        computeSharedLatencyScaleMs(
+            visibleGroups.map { g ->
+                val target = groupRoutes[g.name]?.finalTarget.orEmpty()
+                state.liveDelays[g.now] ?: state.liveDelays[target]
+            },
+        )
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .onGloballyPositioned { containerPosInRoot = it.positionInRoot() },
+            .onGloballyPositioned { boundsCache.containerPosInRoot = it.positionInRoot() },
     ) {
-        Column(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    if (!reducedMotion) {
+                        val p = morphProgress.floatValue.coerceIn(0f, 1f)
+                        val s = lerpFloat(1f, 0.965f, p)
+                        scaleX = s
+                        scaleY = s
+                    }
+                },
+        ) {
             SurgeLargeHeader(AppTab.PROXIES.label) {
                 SurgeCircleButton(Icons.Outlined.QueryStats, "策略使用统计", onOpenPolicyStats)
                 SurgeCircleButton(Icons.Outlined.CloudSync, "Providers 订阅集", onOpenProviders)
@@ -222,7 +388,10 @@ fun ProxiesScreen(
                     if (next != ProxyPage.GROUPS) {
                         cardExpanded = false
                         openGroupName = null
-                        cardRootBounds.clear()
+                        snappedOriginBounds = null
+                        snappedClipBounds = null
+                        morphProgress.floatValue = 0f
+                        boundsCache.cardRootBounds.clear()
                     }
                     page = next
                 },
@@ -232,29 +401,49 @@ fun ProxiesScreen(
                 YamlErrorBanner(error, onOpenEditor, Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp))
             }
 
-            when {
-                !state.proxiesLoaded -> EmptyState("正在读取策略组", loading = true)
+            AnimatedContent(
+                targetState = if (!state.proxiesLoaded) null else page,
+                transitionSpec = {
+                    if (reducedMotion) SurgeMotion.reducedFade() else SurgeMotion.sectionCrossfade()
+                },
+                label = "proxiesSubPage",
+                modifier = Modifier.weight(1f),
+            ) { activePage ->
+                when (activePage) {
+                    null -> EmptyState("正在读取策略组", loading = true)
 
-                page == ProxyPage.GROUPS -> PolicyGroupGrid(
-                    state = state,
-                    policyStats = policyStats,
-                    testedGroup = testedGroup,
-                    openGroupName = openGroupName,
-                    onReportGridBounds = { rect -> gridBoundsInRoot = rect },
-                    onReportBounds = { name, rect -> cardRootBounds[name] = rect },
-                    onOpenGroup = { name ->
-                        openGroupName = name
-                        cardExpanded = true
-                    },
-                )
+                    ProxyPage.GROUPS -> PolicyGroupGrid(
+                        groups = visibleGroups,
+                        groupRoutes = groupRoutes,
+                        liveDelays = state.liveDelays,
+                        sharedScaleMs = gridDelayScaleMs,
+                        activeDelayRunId = state.activeDelayRunId,
+                        policyStats = policyStats,
+                        testedGroup = testedGroup,
+                        openGroupName = openGroupName,
+                        onReportGridBounds = { rect -> boundsCache.gridBoundsInRoot = rect },
+                        onReportBounds = { name, rect -> boundsCache.cardRootBounds[name] = rect },
+                        onOpenGroup = { name ->
+                            val originOffset = boundsCache.containerPosInRoot
+                            snappedOriginBounds = boundsCache.cardRootBounds[name]?.let { rect ->
+                                SurgeCardBounds.fromRect(rect.translate(-originOffset.x, -originOffset.y))
+                            }
+                            snappedClipBounds = boundsCache.gridBoundsInRoot?.let { rect ->
+                                SurgeCardBounds.fromRect(rect.translate(-originOffset.x, -originOffset.y))
+                            }
+                            openGroupName = name
+                            cardExpanded = true
+                        },
+                    )
 
-                else -> AllNodesView(
-                    state = state,
-                    onInspectNode = { inspectTarget = ProxyInspectTarget(name = it) },
-                    onTestSingleProxy = { onTestSingleProxy(it, "") },
-                    onRunBatchDelayTest = { names -> onRunBatchDelayTest(names, "") },
-                    onCancelDelayTest = onCancelDelayTest,
-                )
+                    ProxyPage.NODES -> AllNodesView(
+                        state = state,
+                        onInspectNode = { inspectTarget = ProxyInspectTarget(name = it) },
+                        onTestSingleProxy = { onTestSingleProxy(it, "") },
+                        onRunBatchDelayTest = { names -> onRunBatchDelayTest(names, "") },
+                        onCancelDelayTest = onCancelDelayTest,
+                    )
+                }
             }
         }
 
@@ -265,18 +454,24 @@ fun ProxiesScreen(
                 val groupHitCount = remember(statsSnap, group.name) {
                     statsSnap.groupPolicies.firstOrNull { it.name == group.name }?.hits ?: 0L
                 }
-                val target = finalTarget(group, groupsByName)
-                val originBounds = cardRootBounds[group.name]?.let { rect ->
-                    SurgeCardBounds.fromRect(rect.translate(-containerPosInRoot.x, -containerPosInRoot.y))
+                val route = groupRoutes[group.name]
+                val target = route?.finalTarget.orEmpty()
+                val originBounds = snappedOriginBounds ?: boundsCache.cardRootBounds[group.name]?.let { rect ->
+                    val off = boundsCache.containerPosInRoot
+                    SurgeCardBounds.fromRect(rect.translate(-off.x, -off.y))
                 }
-                val originClipBounds = gridBoundsInRoot?.let { rect ->
-                    SurgeCardBounds.fromRect(rect.translate(-containerPosInRoot.x, -containerPosInRoot.y))
+                val originClipBounds = snappedClipBounds ?: boundsCache.gridBoundsInRoot?.let { rect ->
+                    val off = boundsCache.containerPosInRoot
+                    SurgeCardBounds.fromRect(rect.translate(-off.x, -off.y))
                 }
                 PolicyGroupExpandedOverlay(
                     group = group,
                     groupsByName = groupsByName,
-                    proxied = leadsThroughProxy(group, groupsByName),
+                    nodesByName = nodesByName,
+                    groupRoutes = groupRoutes,
+                    proxied = route?.leadsThroughProxy ?: true,
                     delayMs = state.liveDelays[group.now] ?: state.liveDelays[target],
+                    gridScaleMs = gridDelayScaleMs,
                     hitCount = groupHitCount,
                     originBounds = originBounds,
                     originClipBounds = originClipBounds,
@@ -284,8 +479,14 @@ fun ProxiesScreen(
                     state = state,
                     testing = testedGroup == group.name && state.activeDelayRunId != null,
                     editable = overview.yamlParseError == null,
+                    onMorphProgress = { p -> morphProgress.floatValue = p },
                     onDismissRequest = { cardExpanded = false },
-                    onCollapsed = { openGroupName = null },
+                    onCollapsed = {
+                        morphProgress.floatValue = 0f
+                        snappedOriginBounds = null
+                        snappedClipBounds = null
+                        openGroupName = null
+                    },
                     onSelect = { onSelectProxy(group.name, it) },
                     onInspectMember = { memberName ->
                         inspectTarget = ProxyInspectTarget(name = memberName, testUrl = group.testUrl)
@@ -298,6 +499,7 @@ fun ProxiesScreen(
                     onToggleSortByDelay = onToggleSortByDelay,
                     onEditGroup = {
                         cardExpanded = false
+                        morphProgress.floatValue = 0f
                         openGroupName = null
                         onOpenGroupEditor(group.name)
                     },
@@ -348,26 +550,34 @@ fun ProxiesScreen(
                     ?: statsSnap.groupPolicies.firstOrNull { it.name == target.name }
             }
         }
+        val resolvedTargetName = group?.let { groupRoutes[it.name]?.finalTarget?.takeIf(String::isNotBlank) ?: it.now }
         val memberDelay = state.liveDelays[target.name]
-            ?: group?.let { state.liveDelays[it.now] ?: state.liveDelays[finalTarget(it, groupsByName)] }
+            ?: group?.let { state.liveDelays[it.now] }
+            ?: resolvedTargetName?.let { state.liveDelays[it] }
             ?: node?.delayMs
+        val nodeRttHistory = rttHistory[target.name]
+            ?: resolvedTargetName?.let { rttHistory[it] }
+            ?: emptyList()
         ProxyNodeActionDialog(
             name = target.name,
             node = node,
             group = group,
             stats = policyStat,
             delayMs = memberDelay,
+            rttHistory = nodeRttHistory,
             testing = target.name in state.testingProxies,
             yamlEditable = overview.yamlParseError == null,
             onRefreshStats = onRefreshPolicyStats,
             onDismiss = { inspectTarget = null },
             onEditNode = {
                 cardExpanded = false
+                morphProgress.floatValue = 0f
                 openGroupName = null
                 onOpenNodeEditor(target.name, false)
             },
             onEditGroup = {
                 cardExpanded = false
+                morphProgress.floatValue = 0f
                 openGroupName = null
                 onOpenGroupEditor(target.name)
             },
@@ -403,21 +613,28 @@ fun ProxiesScreen(
                     ?: statsSnap.groupPolicies.firstOrNull { it.name == target.name }
             }
         }
+        val resolvedTargetName = group?.let { groupRoutes[it.name]?.finalTarget?.takeIf(String::isNotBlank) ?: it.now }
         val memberDelay = state.liveDelays[target.name]
-            ?: group?.let { state.liveDelays[it.now] ?: state.liveDelays[finalTarget(it, groupsByName)] }
+            ?: group?.let { state.liveDelays[it.now] }
+            ?: resolvedTargetName?.let { state.liveDelays[it] }
             ?: node?.delayMs
+        val nodeRttHistory = rttHistory[target.name]
+            ?: resolvedTargetName?.let { rttHistory[it] }
+            ?: emptyList()
         ProxyDiagnosticsSheet(
             name = target.name,
             node = node,
             group = group,
             stats = policyStat,
             delayMs = memberDelay,
+            rttHistory = nodeRttHistory,
             testingDelay = target.name in state.testingProxies,
             defaultTestUrl = target.testUrl,
             onTestDelay = { onTestSingleProxy(target.name, target.testUrl) },
             onLookupDns = onLookupDns,
             onProbeOutboundIp = onProbeOutboundIp,
             onProbeHttp = onProbeHttp,
+            onProbeServices = onProbeServices,
             onCopyReport = { report ->
                 copyText(context, "Proxy Diagnostics", report)
                 onToast("已复制诊断报告")
@@ -519,13 +736,17 @@ private fun ProxiesMenu(
 
 private val PolicyCardShape = ConcordShapes.compact
 private val PolicyMemberShape = ConcordShapes.tile
-/** 14 + 14 padding, 22 title, 18 node, and at least 14 of air above the 28 figure. */
-private val PolicyCardHeight = 112.dp
+/** 14 + 10 padding, 22 title, 18 node, air above 28 figure, and 4 dp shared-scale bar. */
+private val PolicyCardHeight = 116.dp
 private val PolicyGlyphBox = 28.dp
 
 @Composable
 private fun PolicyGroupGrid(
-    state: MainUiState,
+    groups: List<ProxyGroupItem>,
+    groupRoutes: Map<String, GroupRouteInfo>,
+    liveDelays: Map<String, Int>,
+    sharedScaleMs: Int,
+    activeDelayRunId: String?,
     policyStats: StateFlow<PolicyStatsSnapshot>,
     testedGroup: String?,
     openGroupName: String?,
@@ -537,11 +758,6 @@ private fun PolicyGroupGrid(
     val groupHits = remember(statsSnap.groupPolicies) {
         statsSnap.groupPolicies.associate { it.name to it.hits }
     }
-    val overview = state.proxyOverview
-    val groups = remember(overview.groups) {
-        overview.groups.filterNot { it.hidden }.sortedBy { it.name.equals("GLOBAL", ignoreCase = true) }
-    }
-    val byName = remember(overview.groups) { overview.groups.associateBy { it.name } }
     if (groups.isEmpty()) {
         EmptyState(
             title = "暂无策略组",
@@ -562,15 +778,21 @@ private fun PolicyGroupGrid(
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        items(groups, key = { it.name }) { group ->
-            val target = finalTarget(group, byName)
+        items(
+            items = groups,
+            key = { it.name },
+            contentType = { "policy_group_card" },
+        ) { group ->
+            val route = groupRoutes[group.name]
+            val target = route?.finalTarget.orEmpty()
             val isOrigin = openGroupName == group.name
             PolicyGroupCard(
                 group = group,
-                proxied = leadsThroughProxy(group, byName),
-                delayMs = state.liveDelays[group.now] ?: state.liveDelays[target],
+                proxied = route?.leadsThroughProxy ?: true,
+                delayMs = liveDelays[group.now] ?: liveDelays[target],
+                sharedScaleMs = sharedScaleMs,
                 hitCount = groupHits[group.name] ?: 0L,
-                testing = testedGroup == group.name && state.activeDelayRunId != null,
+                testing = testedGroup == group.name && activeDelayRunId != null,
                 modifier = Modifier
                     .onGloballyPositioned { coords ->
                         val pos = coords.positionInRoot()
@@ -588,15 +810,24 @@ private fun PolicyGroupGrid(
     }
 }
 
+/** Matches `surgeCardMaterial`'s vertical sheen so the morph overlay hands off with zero seam. */
 @Composable
-private fun policyCardBackground(): Modifier =
-    Modifier.background(MaterialTheme.colorScheme.surfaceContainer)
+private fun policyOverlaySheenBackground(): Modifier {
+    val extras = MaterialTheme.extraColors
+    val top = extras.cardSheenTop
+    val bottom = extras.cardSheenBottom
+    return Modifier.drawWithCache {
+        val brush = Brush.verticalGradient(listOf(top, bottom), startY = 0f, endY = size.height)
+        onDrawBehind { drawRect(brush) }
+    }
+}
 
 @Composable
 private fun PolicyGroupCard(
     group: ProxyGroupItem,
     proxied: Boolean,
     delayMs: Int?,
+    sharedScaleMs: Int,
     hitCount: Long,
     testing: Boolean,
     modifier: Modifier = Modifier,
@@ -610,9 +841,7 @@ private fun PolicyGroupCard(
             .fillMaxWidth()
             .height(PolicyCardHeight * growth)
             .pressScale(interaction, pressedScale = SurgeInteraction.ScaleCard)
-            .surgeFloat(PolicyCardShape)
-            .clip(PolicyCardShape)
-            .then(policyCardBackground())
+            .surgeCardMaterial(shape = PolicyCardShape)
             .clickable(
                 interactionSource = interaction,
                 indication = null,
@@ -624,6 +853,7 @@ private fun PolicyGroupCard(
             group = group,
             proxied = proxied,
             delayMs = delayMs,
+            sharedScaleMs = sharedScaleMs,
             hitCount = hitCount,
             testing = testing,
         )
@@ -636,64 +866,125 @@ private fun PolicyGroupCardCollapsedContent(
     group: ProxyGroupItem,
     proxied: Boolean,
     delayMs: Int?,
+    sharedScaleMs: Int,
     hitCount: Long,
     testing: Boolean,
 ) {
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
+    val telemetry = MaterialTheme.telemetryColors
     val (emoji, title) = remember(group.name) { splitLeadingEmoji(group.name) }
     val isReject = group.now.startsWith("REJECT", ignoreCase = true)
-    // The proxied route is the normal one and goes without saying.
     val route: Pair<String, Color>? = when {
-        isReject -> "拒绝" to MaterialTheme.colorScheme.error
+        isReject -> "拒绝" to telemetry.critical
         proxied -> null
-        else -> "直连" to MaterialTheme.extraColors.direct
+        else -> "直连" to telemetry.direct
     }
-    Column(modifier = Modifier.fillMaxSize().padding(start = 16.dp, end = 14.dp, top = 14.dp, bottom = 12.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleMedium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            Spacer(Modifier.width(8.dp))
-            if (emoji != null) {
-                Text(emoji, fontSize = 17.sp, lineHeight = 22.sp, maxLines = 1)
-            } else {
-                Icon(groupIcon(group), contentDescription = null, tint = quiet, modifier = Modifier.size(18.dp))
-            }
-        }
-        Text(
-            text = group.now.ifBlank { groupTypeLabel(group.type) },
-            style = MaterialTheme.typography.bodySmall,
-            color = quiet,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Spacer(Modifier.weight(1f))
-        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
-            Box(Modifier.weight(1f).height(28.dp), contentAlignment = Alignment.BottomStart) {
-                when {
-                    testing -> CircularProgressIndicator(
-                        modifier = Modifier.padding(bottom = 4.dp).size(18.dp),
-                        color = quiet,
-                        strokeWidth = SurgeStroke.focus,
-                    )
-                    delayMs != null -> LatencyFigure(delayMs)
-                    route != null -> RouteMark(route.first, route.second)
-                    else -> Text("未测速", style = MaterialTheme.typography.labelMedium, color = quiet, maxLines = 1)
+    Column(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 14.dp, top = 13.dp, bottom = 8.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(8.dp))
+                if (emoji != null) {
+                    Text(emoji, fontSize = 17.sp, lineHeight = 22.sp, maxLines = 1)
+                } else {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(24.dp)
+                            .clip(ConcordShapes.tag)
+                            .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                    ) {
+                        Icon(
+                            groupIcon(group),
+                            contentDescription = null,
+                            tint = policyGroupTypeColor(group.type),
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
                 }
             }
-            if (hitCount > 0L) {
-                Text(
-                    text = "${formatCompactCount(hitCount)} 次",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = quiet,
-                    maxLines = 1,
-                    modifier = Modifier.padding(start = 6.dp, bottom = 2.dp),
-                )
+            Text(
+                text = group.now.ifBlank { groupTypeLabel(group.type) },
+                style = MaterialTheme.typography.bodySmall,
+                color = quiet,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.weight(1f))
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
+                Box(Modifier.weight(1f).height(28.dp), contentAlignment = Alignment.BottomStart) {
+                    when {
+                        testing -> CircularProgressIndicator(
+                            modifier = Modifier.padding(bottom = 4.dp).size(18.dp),
+                            color = telemetry.flow,
+                            strokeWidth = SurgeStroke.focus,
+                        )
+                        delayMs != null -> LatencyFigure(delayMs)
+                        route != null -> RouteMark(route.first, route.second)
+                        else -> Text("未测速", style = MaterialTheme.typography.labelMedium, color = quiet, maxLines = 1)
+                    }
+                }
+                if (hitCount > 0L) {
+                    Text(
+                        text = "${formatCompactCount(hitCount)} 次",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = quiet,
+                        maxLines = 1,
+                        modifier = Modifier.padding(start = 6.dp, bottom = 2.dp),
+                    )
+                }
             }
+        }
+        LatencyMicroBar(
+            delayMs = delayMs,
+            scaleMs = sharedScaleMs,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 14.dp, bottom = 10.dp)
+                .height(4.dp),
+        )
+    }
+}
+
+/** Shared-scale horizontal micro-latency bar (pure single-Canvas draw, zero recomposition). */
+@Composable
+internal fun LatencyMicroBar(
+    delayMs: Int?,
+    scaleMs: Int,
+    modifier: Modifier = Modifier,
+) {
+    val telemetry = MaterialTheme.telemetryColors
+    val trackColor = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.65f)
+    val neutral = MaterialTheme.colorScheme.onSurfaceVariant
+    val barColor = latencyColor(delayMs, telemetry, neutral)
+    val fraction = latencyBarFraction(delayMs, scaleMs)
+    Canvas(modifier = modifier) {
+        val radius = CornerRadius(size.height / 2f, size.height / 2f)
+        drawRoundRect(
+            color = trackColor,
+            topLeft = Offset.Zero,
+            size = size,
+            cornerRadius = radius,
+        )
+        if (fraction > 0f) {
+            val fillW = (size.width * fraction).coerceIn(size.height, size.width)
+            drawRoundRect(
+                color = barColor,
+                topLeft = Offset.Zero,
+                size = Size(fillW, size.height),
+                cornerRadius = radius,
+            )
         }
     }
 }
@@ -703,12 +994,11 @@ private fun PolicyGroupCardCollapsedContent(
 private fun LatencyFigure(delayMs: Int) {
     val (label, color) = latency(delayMs)
     val (value, unit) = Formatters.splitValueUnit(label)
-    val healthy = color == MaterialTheme.colorScheme.onSurfaceVariant
     Row {
         Text(
             text = value,
             style = if (unit.isEmpty()) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleLarge,
-            color = if (healthy) MaterialTheme.colorScheme.onSurface else color,
+            color = color,
             maxLines = 1,
             modifier = Modifier.alignByBaseline(),
         )
@@ -716,7 +1006,7 @@ private fun LatencyFigure(delayMs: Int) {
             Text(
                 text = unit,
                 style = MaterialTheme.typography.labelSmall,
-                color = color,
+                color = color.copy(alpha = SurgeAlpha.Secondary),
                 maxLines = 1,
                 modifier = Modifier.padding(start = 3.dp).alignByBaseline(),
             )
@@ -746,8 +1036,11 @@ private fun RouteMark(label: String, color: Color) = Row(
 private fun PolicyGroupExpandedOverlay(
     group: ProxyGroupItem,
     groupsByName: Map<String, ProxyGroupItem>,
+    nodesByName: Map<String, ProxyNodeItem>,
+    groupRoutes: Map<String, GroupRouteInfo>,
     proxied: Boolean,
     delayMs: Int?,
+    gridScaleMs: Int,
     hitCount: Long,
     originBounds: SurgeCardBounds?,
     originClipBounds: SurgeCardBounds?,
@@ -755,6 +1048,7 @@ private fun PolicyGroupExpandedOverlay(
     state: MainUiState,
     testing: Boolean,
     editable: Boolean,
+    onMorphProgress: (Float) -> Unit,
     onDismissRequest: () -> Unit,
     onCollapsed: () -> Unit,
     onSelect: (String) -> Unit,
@@ -764,11 +1058,47 @@ private fun PolicyGroupExpandedOverlay(
     onToggleSortByDelay: () -> Unit,
     onEditGroup: () -> Unit,
 ) {
-    val overview = state.proxyOverview
-    val nodesByName = remember(overview.nodes) { overview.nodes.associateBy { it.name } }
-    val members = remember(group.all, state.sortByDelay, state.liveDelays) {
-        if (state.sortByDelay) sortByDelay(group.all, state.liveDelays) else group.all
+    // Freeze delay sort order while an active batch test is running so tiles don't jump under touch.
+    val previousOrder = remember(group.name) { mutableListOf<String>() }
+    val members = remember(group.all, state.sortByDelay, if (testing) null else state.liveDelays, testing) {
+        val next = stabilizeSortedMembers(
+            all = group.all,
+            sortByDelay = state.sortByDelay,
+            liveDelays = state.liveDelays,
+            isTesting = testing,
+            previousOrder = previousOrder,
+        )
+        previousOrder.clear()
+        previousOrder.addAll(next)
+        next
     }
+    val memberDelays = remember(members, groupsByName, nodesByName, groupRoutes, state.liveDelays) {
+        buildMap<String, Int?>(members.size) {
+            for (memberName in members) {
+                val nestedGroup = groupsByName[memberName]
+                val node = nodesByName[memberName]
+                val memberDelay = state.liveDelays[memberName]
+                    ?: nestedGroup?.let { g ->
+                        val resolvedTarget = groupRoutes[g.name]?.finalTarget.orEmpty()
+                        state.liveDelays[g.now] ?: state.liveDelays[resolvedTarget]
+                    }
+                    ?: node?.delayMs
+                put(memberName, memberDelay)
+            }
+        }
+    }
+    val memberScaleMs = remember(memberDelays) { computeSharedLatencyScaleMs(memberDelays.values) }
+
+    // Optimistic immediate selection highlight (0 ms perceived latency while IPC commits).
+    var optimisticSelected by remember(group.name, group.now) { mutableStateOf<String?>(null) }
+    LaunchedEffect(optimisticSelected) {
+        if (optimisticSelected != null) {
+            delay(3_000L)
+            optimisticSelected = null
+        }
+    }
+    val effectiveSelected = optimisticSelected ?: group.now
+
     val (emoji, title) = remember(group.name) { splitLeadingEmoji(group.name) }
     val haptics = LocalHapticFeedback.current
     val titleColor = MaterialTheme.colorScheme.onSurface
@@ -776,7 +1106,7 @@ private fun PolicyGroupExpandedOverlay(
 
     val fontScale = LocalDensity.current.fontScale.coerceIn(1f, 1.35f)
     val headerHeight = (64f * fontScale).dp
-    val tileHeight = (84f * fontScale).dp
+    val tileHeight = (88f * fontScale).dp
     val rowGap = 10.dp
     val gridTopPadding = 2.dp
     val gridBottomPadding = 14.dp
@@ -793,15 +1123,17 @@ private fun PolicyGroupExpandedOverlay(
         desiredExpandedHeight = desiredExpandedHeight,
         onDismissRequest = onDismissRequest,
         onCollapsed = onCollapsed,
-        cardBackground = policyCardBackground(),
+        cardBackground = policyOverlaySheenBackground(),
         collapsedCorner = SurgeRadius.policyCard,
         expandedCorner = SurgeRadius.card,
         horizontalMargin = 16.dp,
+        onMorphProgress = onMorphProgress,
         collapsedContent = {
             PolicyGroupCardCollapsedContent(
                 group = group,
                 proxied = proxied,
                 delayMs = delayMs,
+                sharedScaleMs = gridScaleMs,
                 hitCount = hitCount,
                 testing = testing,
             )
@@ -830,7 +1162,7 @@ private fun PolicyGroupExpandedOverlay(
                             Icon(
                                 groupIcon(group),
                                 contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                tint = policyGroupTypeColor(group.type),
                                 modifier = Modifier.size(24.dp),
                             )
                         }
@@ -846,7 +1178,7 @@ private fun PolicyGroupExpandedOverlay(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = group.now.ifBlank { groupTypeLabel(group.type) },
+                            text = effectiveSelected.ifBlank { groupTypeLabel(group.type) },
                             style = MaterialTheme.typography.bodySmall,
                             color = subColor,
                             maxLines = 1,
@@ -910,13 +1242,13 @@ private fun PolicyGroupExpandedOverlay(
                             if (testing) {
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(26.dp),
-                                    color = MaterialTheme.colorScheme.primary,
+                                    color = MaterialTheme.telemetryColors.flow,
                                     strokeWidth = 2.dp,
                                 )
                                 Icon(
                                     imageVector = Icons.Outlined.Stop,
                                     contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
+                                    tint = MaterialTheme.telemetryColors.flow,
                                     modifier = Modifier.size(13.dp),
                                 )
                             } else {
@@ -958,28 +1290,33 @@ private fun PolicyGroupExpandedOverlay(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(rowGap),
                     ) {
-                        items(members, key = { it }) { name ->
+                        items(
+                            items = members,
+                            key = { it },
+                            contentType = { "policy_member_tile" },
+                        ) { name ->
                             val nestedGroup = groupsByName[name]
                             val node = nodesByName[name]
                             val subtitle = nestedGroup?.now?.takeIf { it.isNotBlank() }
                                 ?: node?.protocolBadge?.takeIf { it.isNotBlank() }
                                 ?: builtinSubtitle(name, nestedGroup != null)
-                            val memberDelay = state.liveDelays[name]
-                                ?: nestedGroup?.let { state.liveDelays[it.now] ?: state.liveDelays[finalTarget(it, groupsByName)] }
-                                ?: node?.delayMs
+                            val memberDelay = memberDelays[name]
                             val nodeTesting = name in state.testingProxies
-                            val selected = name == group.now
+                            val selected = name == effectiveSelected
 
                             PolicyMemberTile(
                                 name = name,
                                 subtitle = subtitle,
                                 delayMs = memberDelay,
+                                sharedScaleMs = memberScaleMs,
                                 testing = nodeTesting,
                                 selected = selected,
                                 height = tileHeight,
                                 enabled = expanded,
+                                modifier = Modifier.animateItem(placementSpec = SurgeMotion.placementSpring()),
                                 onClick = {
                                     haptics.tick()
+                                    optimisticSelected = name
                                     onSelect(name)
                                 },
                                 onLongClick = {
@@ -1028,25 +1365,52 @@ private fun PolicyMemberTile(
     name: String,
     subtitle: String,
     delayMs: Int?,
+    sharedScaleMs: Int,
     testing: Boolean,
     selected: Boolean,
     height: Dp,
     enabled: Boolean,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
-    // The node in use is filled with ink, like every other choice in the app.
-    val ink = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
-    val quiet = if (selected) ink.copy(alpha = SurgeAlpha.Secondary) else MaterialTheme.colorScheme.onSurfaceVariant
+    val telemetry = MaterialTheme.telemetryColors
+    val extras = MaterialTheme.extraColors
+    val baseSurface = MaterialTheme.colorScheme.surfaceContainerHigh
+    val selectedSurface = telemetry.flow.copy(alpha = 0.16f).compositeOver(baseSurface)
+
+    val tileBg by animateColorAsState(
+        targetValue = if (selected) selectedSurface else baseSurface,
+        animationSpec = tween(SurgeMotion.MicroMs, easing = SurgeMotion.SnappyOutCurve),
+        label = "memberTileBg",
+    )
+    val rimColor by animateColorAsState(
+        targetValue = if (selected) telemetry.flow else extras.cardBorder,
+        animationSpec = tween(SurgeMotion.MicroMs, easing = SurgeMotion.SnappyOutCurve),
+        label = "memberTileRim",
+    )
+    val ink = MaterialTheme.colorScheme.onSurface
+    val quiet = MaterialTheme.colorScheme.onSurfaceVariant
 
     Box(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .height(height)
             .pressScale(interaction, pressedScale = 0.965f)
             .clip(PolicyMemberShape)
-            .background(if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh)
+            .background(tileBg)
+            .border(
+                width = if (selected) SurgeStroke.data else SurgeStroke.hairline,
+                brush = Brush.verticalGradient(
+                    colors = if (selected) {
+                        listOf(rimColor, rimColor.copy(alpha = 0.58f))
+                    } else {
+                        listOf(rimColor, rimColor)
+                    },
+                ),
+                shape = PolicyMemberShape,
+            )
             .combinedClickable(
                 interactionSource = interaction,
                 indication = null,
@@ -1056,7 +1420,7 @@ private fun PolicyMemberTile(
                 onLongClick = onLongClick,
                 onClick = onClick,
             )
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 8.dp),
     ) {
         Column(
             modifier = Modifier.fillMaxSize(),
@@ -1065,7 +1429,7 @@ private fun PolicyMemberTile(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.Top,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
                     text = name,
@@ -1077,43 +1441,60 @@ private fun PolicyMemberTile(
                     modifier = Modifier.weight(1f),
                 )
                 if (selected) {
-                    Icon(
-                        imageVector = Icons.Rounded.Check,
-                        contentDescription = "当前选中",
-                        tint = ink,
-                        modifier = Modifier.padding(top = 1.dp).size(16.dp),
-                    )
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .padding(top = 1.dp)
+                            .size(18.dp)
+                            .clip(CircleShape)
+                            .background(telemetry.flow),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Check,
+                            contentDescription = "当前选中",
+                            tint = MaterialTheme.colorScheme.onSecondary,
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
                 }
             }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = quiet,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                if (testing) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(13.dp),
-                        strokeWidth = 1.8.dp,
-                        color = quiet,
-                    )
-                } else if (delayMs != null) {
-                    val (label, color) = latency(delayMs)
+            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     Text(
-                        text = label,
+                        text = subtitle,
                         style = MaterialTheme.typography.labelMedium,
-                        color = if (selected) ink else color,
+                        color = quiet,
                         maxLines = 1,
-                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
+                    if (testing) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(13.dp),
+                            strokeWidth = 1.8.dp,
+                            color = telemetry.flow,
+                        )
+                    } else if (delayMs != null) {
+                        val (label, color) = latency(delayMs)
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = color,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
                 }
+                LatencyMicroBar(
+                    delayMs = delayMs,
+                    scaleMs = sharedScaleMs,
+                    modifier = Modifier.fillMaxWidth().height(3.dp),
+                )
             }
         }
     }
@@ -1194,7 +1575,11 @@ private fun AllNodesView(
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = ListBottomPadding),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(filtered, key = { it.name }) { node ->
+                items(
+                    items = filtered,
+                    key = { it.name },
+                    contentType = { "proxy_node_card" },
+                ) { node ->
                     NodeCard(
                         node = node,
                         delayMs = state.liveDelays[node.name] ?: node.delayMs,
@@ -1218,6 +1603,7 @@ private fun NodeCard(
     onTest: () -> Unit,
 ) {
     val haptics = LocalHapticFeedback.current
+    val protoColor = proxyProtocolColor(node.type)
     ConcordCard {
         Row(
             modifier = Modifier
@@ -1254,7 +1640,7 @@ private fun NodeCard(
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    MiniTag(node.protocolBadge, MaterialTheme.colorScheme.onSurface)
+                    MiniTag(node.protocolBadge, protoColor)
                     node.provider?.takeIf { it.isNotBlank() }?.let {
                         MiniTag("订阅 $it", MaterialTheme.colorScheme.onSurfaceVariant)
                     }
@@ -1296,20 +1682,27 @@ private fun NodeCard(
 }
 
 @Composable
-private fun latency(delayMs: Int?): Pair<String, Color> = when {
-    delayMs == null -> "—" to MaterialTheme.colorScheme.onSurfaceVariant
-    delayMs == -1 -> "超时" to MaterialTheme.colorScheme.error
-    delayMs <= 0 -> "失败" to MaterialTheme.colorScheme.error
-    // Healthy latency is the normal state: neutral. Colour only flags 150–400 ms (amber) and worse (red).
-    delayMs < 150 -> "$delayMs ms" to MaterialTheme.colorScheme.onSurfaceVariant
-    delayMs <= 400 -> "$delayMs ms" to MaterialTheme.colorScheme.tertiary
-    else -> "$delayMs ms" to MaterialTheme.colorScheme.error
+private fun latency(delayMs: Int?): Pair<String, Color> {
+    val telemetry = MaterialTheme.telemetryColors
+    val neutral = MaterialTheme.colorScheme.onSurfaceVariant
+    val color = latencyColor(delayMs, telemetry, neutral)
+    val label = when {
+        delayMs == null -> "—"
+        delayMs == -1 -> "超时"
+        delayMs <= 0 -> "失败"
+        else -> "$delayMs ms"
+    }
+    return label to color
 }
 
 @Composable
 private fun LatencyBadge(delayMs: Int?, testing: Boolean) {
     if (testing) {
-        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+        CircularProgressIndicator(
+            modifier = Modifier.size(14.dp),
+            strokeWidth = 2.dp,
+            color = MaterialTheme.telemetryColors.flow,
+        )
         return
     }
     val (label, color) = latency(delayMs)
@@ -1413,7 +1806,11 @@ fun LinkImportDialog(
                     fontWeight = FontWeight.SemiBold,
                 )
                 LazyColumn(Modifier.fillMaxWidth().heightIn(max = 200.dp)) {
-                    items(result.proxies.size) { idx ->
+                    items(
+                        count = result.proxies.size,
+                        key = { idx -> "${result.proxies[idx].name}#$idx" },
+                        contentType = { "decoded_proxy_row" },
+                    ) { idx ->
                         val p = result.proxies[idx]
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
