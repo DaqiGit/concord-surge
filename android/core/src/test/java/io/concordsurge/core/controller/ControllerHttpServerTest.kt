@@ -1,5 +1,6 @@
 package io.concordsurge.core.controller
 
+import kotlinx.coroutines.delay
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -13,9 +14,14 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.BufferedReader
+import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
+import java.net.Socket
 import java.net.URL
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class ControllerHttpServerTest {
     private val token = "0123456789abcdef0123456789abcdef"
@@ -166,5 +172,112 @@ class ControllerHttpServerTest {
         val badJson = request("POST", "/mcp", "{not-json")
         assertEquals(400, badJson.status)
         assertEquals(-32700, badJson.json().objectAt("error")?.present("code")?.jsonPrimitive?.intOrNull)
+    }
+
+    @Test
+    fun restNormalizesSnakeCaseWhilePreferringExplicitCamelCase() {
+        val snakeOnly = request("GET", "/api/v1/profiles/section?section=rules&offset_line=7&limit_lines=20")
+        assertEquals(200, snakeOnly.status)
+        assertEquals("7", lastArgs?.text("offsetLine"))
+        assertEquals("20", lastArgs?.text("limitLines"))
+
+        val both = request("GET", "/api/v1/profiles/section?section=rules&offset_line=7&offsetLine=99")
+        assertEquals(200, both.status)
+        assertEquals("99", lastArgs?.text("offsetLine"))
+    }
+
+    @Test
+    fun authCheckedBeforeBodyReadAndConflictingContentLengthRejected() {
+        Socket("127.0.0.1", server.listeningPort).use { sock ->
+            sock.soTimeout = 5_000
+            val out = OutputStreamWriter(sock.getOutputStream(), Charsets.US_ASCII)
+            out.write(
+                "POST /api/v1/mode HTTP/1.1\r\n" +
+                    "Host: 127.0.0.1\r\n" +
+                    "Content-Length: 999999999\r\n" +
+                    "Connection: close\r\n\r\n",
+            )
+            out.flush()
+            val statusLine = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.US_ASCII)).readLine()
+            assertTrue("Expected 401 before body read, got $statusLine", statusLine.contains(" 401 "))
+            assertEquals(0L, server.currentBodyBytes)
+        }
+
+        Socket("127.0.0.1", server.listeningPort).use { sock ->
+            sock.soTimeout = 5_000
+            val out = OutputStreamWriter(sock.getOutputStream(), Charsets.US_ASCII)
+            out.write(
+                "POST /api/v1/mode HTTP/1.1\r\n" +
+                    "Host: 127.0.0.1\r\n" +
+                    "Authorization: Bearer $token\r\n" +
+                    "Content-Length: 2\r\n" +
+                    "Content-Length: 4\r\n" +
+                    "Connection: close\r\n\r\n{}",
+            )
+            out.flush()
+            val statusLine = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.US_ASCII)).readLine()
+            assertTrue("Expected 400 on conflicting Content-Length, got $statusLine", statusLine.contains(" 400 "))
+        }
+    }
+
+    @Test
+    fun keepAliveGzipAndEtagHelperParsing() {
+        assertTrue(wantsKeepAlive("HTTP/1.1", null))
+        assertTrue(wantsKeepAlive("HTTP/1.1", "keep-alive"))
+        assertFalse(wantsKeepAlive("HTTP/1.1", "close"))
+        assertFalse(wantsKeepAlive("HTTP/1.0", null))
+        assertTrue(wantsKeepAlive("HTTP/1.0", "Keep-Alive"))
+
+        assertTrue(acceptsGzip("gzip"))
+        assertTrue(acceptsGzip("deflate, gzip;q=0.8"))
+        assertFalse(acceptsGzip("gzip;q=0"))
+        assertFalse(acceptsGzip("deflate, br"))
+        assertFalse(acceptsGzip(null))
+
+        assertTrue(matchesIfNoneMatch("\"inst:10\"", "\"inst:10\""))
+        assertTrue(matchesIfNoneMatch("W/\"inst:10\"", "\"inst:10\""))
+        assertTrue(matchesIfNoneMatch("\"other:1\", \"inst:10\"", "\"inst:10\""))
+        assertTrue(matchesIfNoneMatch("*", "\"inst:10\""))
+        assertFalse(matchesIfNoneMatch("\"inst:9\"", "\"inst:10\""))
+        assertFalse(matchesIfNoneMatch(null, "\"inst:10\""))
+    }
+
+    @Test
+    fun serverStopCancelsInFlightLongPollImmediately() {
+        val entered = CountDownLatch(1)
+        val cancelled = CountDownLatch(1)
+        val slowServer = ControllerHttpServer(
+            bindAddress = "127.0.0.1",
+            port = 0,
+            token = { token },
+            log = {},
+            run = { _, _ ->
+                entered.countDown()
+                try {
+                    delay(30_000L)
+                    jsonOf("ok" to true)
+                } finally {
+                    cancelled.countDown()
+                }
+            },
+        )
+        slowServer.start()
+        val clientThread = Thread {
+            runCatching {
+                val conn = URL("http://127.0.0.1:${slowServer.listeningPort}/api/v1/status").openConnection() as HttpURLConnection
+                conn.connectTimeout = 2_000
+                conn.readTimeout = 5_000
+                conn.setRequestProperty("Authorization", "Bearer $token")
+                conn.responseCode
+            }
+        }.apply { start() }
+
+        assertTrue("Expected handler to enter", entered.await(2, TimeUnit.SECONDS))
+        val stopStart = System.currentTimeMillis()
+        slowServer.stop()
+        assertTrue("Expected in-flight handler to cancel on stop", cancelled.await(2, TimeUnit.SECONDS))
+        val elapsedMs = System.currentTimeMillis() - stopStart
+        assertTrue("Expected stop cancellation <1500ms, got ${elapsedMs}ms", elapsedMs < 1_500L)
+        clientThread.join(2_000)
     }
 }

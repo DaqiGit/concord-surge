@@ -27,6 +27,7 @@ data class ControllerConfig(
     val port: Int = DEFAULT_CONTROLLER_PORT,
     val token: String = "",
     val keepAliveInBackground: Boolean = true,
+    val requestExportEnabled: Boolean = false,
 ) {
     val isLan: Boolean
         get() = bindAddress == CONTROLLER_ANY_ADDRESS
@@ -53,6 +54,13 @@ data class ControllerStatus(
     val tailscaleIps: List<String> = emptyList(),
     val tailscaleState: String = "stopped",
     val tailscaleControllerExposed: Boolean = false,
+    val exportInstanceId: String? = null,
+    val exportBufferedCount: Int = 0,
+    val exportBufferCapacity: Int = 4096,
+    val exportLatestSeq: Long = 0L,
+    val exportTotalServed: Long = 0L,
+    val exportLastPollAtMs: Long = 0L,
+    val exportActiveWaiters: Int = 0,
 )
 
 @Serializable

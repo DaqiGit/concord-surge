@@ -129,6 +129,7 @@ internal object ControllerSettings {
     private const val PORT = "port"
     private const val TOKEN = "token"
     private const val KEEP_ALIVE = "keepAliveInBackground"
+    private const val REQUEST_EXPORT_ENABLED = "requestExportEnabled"
 
     private fun preferences(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
@@ -145,6 +146,7 @@ internal object ControllerSettings {
                 ?: DEFAULT_CONTROLLER_PORT,
             token = token,
             keepAliveInBackground = stored.getBoolean(KEEP_ALIVE, true),
+            requestExportEnabled = stored.getBoolean(REQUEST_EXPORT_ENABLED, false),
         )
     }
 
@@ -163,6 +165,7 @@ internal object ControllerSettings {
             bindAddress?.let { putString(BIND_ADDRESS, it) }
             port?.let { putInt(PORT, it) }
             (patch[KEEP_ALIVE] as? JsonPrimitive)?.booleanOrNull?.let { putBoolean(KEEP_ALIVE, it) }
+            (patch[REQUEST_EXPORT_ENABLED] as? JsonPrimitive)?.booleanOrNull?.let { putBoolean(REQUEST_EXPORT_ENABLED, it) }
         }.commit()
         return get(context)
     }

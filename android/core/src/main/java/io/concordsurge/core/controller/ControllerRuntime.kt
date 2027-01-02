@@ -117,6 +117,7 @@ internal object ControllerRuntime {
         val app = context.applicationContext
         appContext = app
         if (launched.compareAndSet(false, true)) {
+            CoreRuntime.observability.setExportEnabled(ControllerSettings.get(app).requestExportEnabled)
             scope.launch {
                 CoreRuntime.status
                     .map { it.state to it.localProxy }
@@ -140,7 +141,8 @@ internal object ControllerRuntime {
 
     fun updateConfig(context: Context, patch: JsonObject): ControllerState {
         attach(context)
-        ControllerSettings.update(context, patch)
+        val updated = ControllerSettings.update(context, patch)
+        CoreRuntime.observability.setExportEnabled(updated.requestExportEnabled)
         reconcileNow()
         CoreRuntime.onControllerConfigChangedAsync()
         return stateSnapshot(context)
@@ -169,12 +171,20 @@ internal object ControllerRuntime {
             ?: appContext?.let { ControllerSettings.get(it).bindAddress }.orEmpty()
         val exposedViaKernel = hasKernelTs && bindAddress == io.concordsurge.shared.model.CONTROLLER_ANY_ADDRESS
         val localIfaces = enumerated.localInterfaces
+        val exportTelemetry = CoreRuntime.observability.exportTelemetry()
         return base.copy(
             localIps = localIfaces.map { it.address },
             localInterfaces = localIfaces,
             tailscaleIps = tsIps,
             tailscaleState = if (hasKernelTs) "running" else ts.state.wireValue,
             tailscaleControllerExposed = ts.controllerExposed || exposedViaKernel,
+            exportInstanceId = exportTelemetry.instanceId,
+            exportBufferedCount = exportTelemetry.bufferedCount,
+            exportBufferCapacity = exportTelemetry.bufferCapacity,
+            exportLatestSeq = exportTelemetry.latestSeq,
+            exportTotalServed = exportTelemetry.totalServed,
+            exportLastPollAtMs = exportTelemetry.lastPollAtMs,
+            exportActiveWaiters = exportTelemetry.activeWaiters,
         )
     }
 

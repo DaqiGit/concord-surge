@@ -10,6 +10,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
@@ -25,8 +26,10 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 class RpcException(
     val kind: String?,
@@ -36,12 +39,23 @@ class RpcException(
 
 interface StreamHandle {
     val subId: JsonElement
+    val isActive: Boolean
+        get() = true
     fun cancel()
+}
+
+private sealed interface SubOwnership {
+    data object Waiting : SubOwnership
+    data object Registering : SubOwnership
+    data object AbandonRequested : SubOwnership
+    data object Abandoned : SubOwnership
+    class Committed(val sub: JsonElement) : SubOwnership
 }
 
 private class PendingCall(
     /** Runs on the frame loop, before the next frame is looked at. */
     val onResult: ((JsonElement) -> Unit)? = null,
+    val subscribeOwnership: AtomicReference<SubOwnership>? = null,
 ) {
     val reply = CompletableDeferred<JsonElement>()
 }
@@ -51,7 +65,13 @@ private class StreamRegistration(
     val onResync: () -> Unit,
     /** Pre-encoded UTF-8 `$/credit` frame (`n = 1`) reused for every `$/event` batch with zero allocations. */
     val creditFrameBytes: ByteArray,
-)
+) {
+    val active = AtomicBoolean(true)
+    val draining = AtomicBoolean(false)
+    val cancelSent = AtomicBoolean(false)
+    val resynced = AtomicBoolean(false)
+    val deliveredBatches = AtomicLong(0L)
+}
 
 /**
  * Pure-Kotlin JSON-RPC 2.0 client over Concord's callback FFI transport.
@@ -67,6 +87,7 @@ class JsonRpcClient(
     private val clientVersion: String = "0.1.0",
     dispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val logger: (String) -> Unit = {},
+    private val onSessionClosed: (() -> Unit)? = null,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -75,33 +96,99 @@ class JsonRpcClient(
     private val closed = AtomicBoolean(false)
     private val sessionLost = AtomicBoolean(false)
 
+    private sealed interface InboxItem {
+        class Frame(val bytes: ByteArray) : InboxItem
+        class Barrier(val done: CompletableDeferred<Unit>) : InboxItem
+        class UnregisterStream(
+            val subKey: String,
+            val expected: StreamRegistration,
+            val done: CompletableDeferred<Unit>,
+        ) : InboxItem
+    }
+
+    internal data class StreamDrainResult(
+        val flushSent: Boolean,
+        val batchesReceived: Long,
+        val timedOutWhileActive: Boolean,
+        val drainedCleanly: Boolean,
+    )
+
     private val pending = ConcurrentHashMap<Long, PendingCall>()
     private val streams = ConcurrentHashMap<String, StreamRegistration>()
-    private val inbox = Channel<ByteArray>(Channel.UNLIMITED)
+    private val inbox = Channel<InboxItem>(
+        capacity = Channel.UNLIMITED,
+        onUndeliveredElement = { completeControlItem(it) },
+    )
+
+    private fun completeControlItem(item: InboxItem) {
+        when (item) {
+            is InboxItem.Barrier -> item.done.complete(Unit)
+            is InboxItem.UnregisterStream -> {
+                streams.remove(item.subKey, item.expected)
+                item.expected.active.set(false)
+                item.done.complete(Unit)
+            }
+            is InboxItem.Frame -> Unit
+        }
+    }
 
     private val receiver = object : ConcordFrameReceiver {
         override fun onFrame(frame: ByteArray): Boolean {
             if (closed.get()) return false
-            return inbox.trySend(frame).isSuccess
+            return inbox.trySend(InboxItem.Frame(frame)).isSuccess
         }
 
         override fun onClosed() {
             // The core dropped the session: this client is finished, so its owner must open another.
-            sessionLost.set(true)
+            val firstLoss = sessionLost.compareAndSet(false, true)
             failAllPending("Concord RPC session closed")
+            if (firstLoss && !closed.get()) {
+                onSessionClosed?.invoke()
+            }
         }
     }
 
     init {
         scope.launch {
-            for (frame in inbox) {
-                // One malformed frame must not end the loop, and with it every later reply.
-                try {
-                    handleFrame(frame)
-                } catch (t: Throwable) {
-                    logger("Failed to handle RPC frame: $t")
+            try {
+                for (item in inbox) {
+                    when (item) {
+                        is InboxItem.Barrier, is InboxItem.UnregisterStream -> completeControlItem(item)
+                        is InboxItem.Frame -> {
+                            // One malformed frame must not end the loop, and with it every later reply.
+                            try {
+                                handleFrame(item.bytes)
+                            } catch (t: Throwable) {
+                                logger("Failed to handle RPC frame: $t")
+                            }
+                        }
+                    }
+                }
+            } finally {
+                while (true) {
+                    val remaining = inbox.tryReceive().getOrNull() ?: break
+                    completeControlItem(remaining)
                 }
             }
+        }
+    }
+
+    /**
+     * Suspends until all frames already enqueued in [inbox] (and any currently executing callback
+     * on the single frame-loop coroutine) have completed, or returns false if [timeoutMs] elapses.
+     */
+    internal suspend fun drainInbox(timeoutMs: Long = Long.MAX_VALUE): Boolean {
+        if (closed.get()) return true
+        val done = CompletableDeferred<Unit>()
+        if (!inbox.trySend(InboxItem.Barrier(done)).isSuccess) return true
+        return if (timeoutMs == Long.MAX_VALUE) {
+            done.await()
+            true
+        } else {
+            withTimeoutOrNull(timeoutMs.coerceAtLeast(1L)) {
+                done.await()
+                true
+            } ?: false
         }
     }
 
@@ -170,11 +257,14 @@ class JsonRpcClient(
 
         // A plain timeout is a CancellationException, which callers would mistake for their own
         // cancellation and swallow.
+        val keepPendingOnAbort = call.subscribeOwnership != null
         return try {
             withTimeoutOrNull(timeoutMs) { Answer(call.reply.await()) }?.value
                 ?: throw RpcException("timeout", "$method 超时（${timeoutMs / 1000} 秒）")
         } finally {
-            pending.remove(id)
+            if (!keepPendingOnAbort || call.reply.isCompleted) {
+                pending.remove(id, call)
+            }
         }
     }
 
@@ -209,41 +299,195 @@ class JsonRpcClient(
         }
         // Events can follow the reply immediately. Registering the stream and handing over its
         // snapshot on the frame loop itself keeps them from being dropped, or applied before it.
-        val subscribed = PendingCall { result ->
-            val reply = result as? JsonObject
-            val sub = reply?.get("sub") ?: return@PendingCall
-            streams[subKeyOf(sub)] = StreamRegistration(
-                onEvents = onEvents,
-                onResync = onResync,
-                creditFrameBytes = buildCreditFrameBytes(sub, 1),
-            )
-            onSnapshot(reply["snapshot"])
-        }
+        val ownership = AtomicReference<SubOwnership>(SubOwnership.Waiting)
+        val regRef = AtomicReference<StreamRegistration?>(null)
+        val subscribed = PendingCall(
+            onResult = { result ->
+                val reply = result as? JsonObject
+                val sub = reply?.get("sub") ?: return@PendingCall
+                val reg = StreamRegistration(
+                    onEvents = onEvents,
+                    onResync = onResync,
+                    creditFrameBytes = buildCreditFrameBytes(sub, 1),
+                )
+                regRef.set(reg)
+                streams[subKeyOf(sub)] = reg
+                onSnapshot(reply["snapshot"])
+            },
+            subscribeOwnership = ownership,
+        )
         val reply = try {
             request(method, effectiveParams, timeoutMs, subscribed).jsonObject
         } catch (t: Throwable) {
-            // The core may have accepted it just as we gave up; do not leave it streaming.
-            subscribed.reply.takeIf { it.isCompleted && !it.isCancelled }
-                ?.let { runCatching { it.getCompleted().jsonObject["sub"] }.getOrNull() }
-                ?.let(::cancelStream)
+            while (true) {
+                when (val state = ownership.get()) {
+                    is SubOwnership.Waiting -> {
+                        if (ownership.compareAndSet(state, SubOwnership.Abandoned)) break
+                    }
+                    is SubOwnership.Registering -> {
+                        if (ownership.compareAndSet(state, SubOwnership.AbandonRequested)) break
+                    }
+                    is SubOwnership.Committed -> {
+                        if (ownership.compareAndSet(state, SubOwnership.Abandoned)) {
+                            cancelStream(state.sub)
+                            break
+                        }
+                    }
+                    is SubOwnership.AbandonRequested, is SubOwnership.Abandoned -> break
+                }
+            }
             throw t
         }
         val sub = reply["sub"] ?: throw RpcException("protocol", "Missing sub in $method reply")
+        val registration = regRef.get()
 
         return object : StreamHandle {
             private val cancelled = AtomicBoolean(false)
             override val subId: JsonElement = sub
+            override val isActive: Boolean
+                get() = !cancelled.get() && (registration?.active?.get() ?: false)
 
             override fun cancel() {
                 if (cancelled.compareAndSet(false, true)) {
-                    cancelStream(sub)
+                    if (registration == null || registration.active.compareAndSet(true, false)) {
+                        cancelStream(sub)
+                    }
                 }
             }
         }
     }
 
+    /**
+     * Gracefully drains and cancels one or more streams during a subscribe-before-cancel handoff:
+     * 1. Marks each stream draining (keeps `onEvents` and `$/credit(1)` replenishment active; suppresses `onResync`).
+     * 2. Sends `$/credit(n=0)` to end `maxBatchMs` immediately on the server.
+     * 3. Waits [graceMs] while checking whether batches are still arriving in the final tail slice.
+     * 4. Marks `cancelSent` and sends server-side `$/cancel` while local registrations stay active.
+     * 5. Unregisters local handlers strictly AFTER all previously enqueued inbox frames finish.
+     */
+    internal suspend fun flushAndCancelStreams(
+        handles: List<StreamHandle>,
+        graceMs: Long,
+        totalTimeoutMs: Long = DEFAULT_FLUSH_TOTAL_TIMEOUT_MS,
+    ): Map<StreamHandle, StreamDrainResult> {
+        if (handles.isEmpty()) return emptyMap()
+
+        val totalDeadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(totalTimeoutMs.coerceAtLeast(1L))
+        fun remainingTotalMs(): Long = TimeUnit.NANOSECONDS.toMillis(totalDeadlineNs - System.nanoTime())
+
+        data class Tracked(
+            val handle: StreamHandle,
+            val subKey: String,
+            val reg: StreamRegistration?,
+            val startBatches: Long,
+            var flushSent: Boolean = false,
+            var activeAtDeadline: Boolean = false,
+            var timedOutDrain: Boolean = false,
+        )
+
+        val tracked = handles.map { handle ->
+            val key = subKeyOf(handle.subId)
+            val reg = streams[key]
+            reg?.draining?.set(true)
+            Tracked(
+                handle = handle,
+                subKey = key,
+                reg = reg,
+                startBatches = reg?.deliveredBatches?.get() ?: 0L,
+            )
+        }
+
+        for (t in tracked) {
+            if (t.reg != null) {
+                t.flushSent = sendCredit(t.handle.subId, 0)
+            }
+        }
+
+        val activeTracked = tracked.filter { it.reg != null && it.flushSent }
+        if (activeTracked.isNotEmpty() && graceMs > 0L) {
+            val tailMs = minOf(FLUSH_TAIL_OBSERVE_MS, (graceMs / 3L).coerceAtLeast(1L))
+            val mainMs = (graceMs - tailMs).coerceAtLeast(0L)
+            if (mainMs > 0L) {
+                val waitMain = minOf(mainMs, remainingTotalMs().coerceAtLeast(0L))
+                if (waitMain > 0L) delay(waitMain)
+            }
+            val remBeforeTail = remainingTotalMs()
+            if (remBeforeTail <= 0L || !drainInbox(remBeforeTail)) {
+                activeTracked.forEach { it.timedOutDrain = true }
+            }
+            val batchesBeforeTail = LongArray(activeTracked.size) { activeTracked[it].reg!!.deliveredBatches.get() }
+            val waitTail = minOf(tailMs, remainingTotalMs().coerceAtLeast(0L))
+            if (waitTail > 0L) delay(waitTail)
+            val remAfterTail = remainingTotalMs()
+            if (remAfterTail <= 0L || !drainInbox(remAfterTail)) {
+                activeTracked.forEach { it.timedOutDrain = true }
+            } else {
+                for (i in activeTracked.indices) {
+                    if (activeTracked[i].reg!!.deliveredBatches.get() > batchesBeforeTail[i]) {
+                        activeTracked[i].activeAtDeadline = true
+                    }
+                }
+            }
+        } else {
+            val rem = remainingTotalMs()
+            if (rem <= 0L || !drainInbox(rem)) {
+                tracked.forEach { if (it.reg != null) it.timedOutDrain = true }
+            }
+        }
+
+        for (t in tracked) {
+            t.reg?.cancelSent?.set(true)
+            notify(method = "$/cancel", params = buildJsonObject { put("sub", t.handle.subId) })
+        }
+
+        for (t in tracked) {
+            val reg = t.reg ?: continue
+            val done = CompletableDeferred<Unit>()
+            val remMs = remainingTotalMs()
+            val unregistered = if (!closed.get() && remMs > 0L &&
+                inbox.trySend(InboxItem.UnregisterStream(t.subKey, reg, done)).isSuccess
+            ) {
+                withTimeoutOrNull(remMs) {
+                    done.await()
+                    true
+                } ?: false
+            } else {
+                false
+            }
+            if (!unregistered) {
+                streams.remove(t.subKey, reg)
+                reg.active.set(false)
+                if (!closed.get()) t.timedOutDrain = true
+            }
+        }
+
+        val results = LinkedHashMap<StreamHandle, StreamDrainResult>(tracked.size)
+        for (t in tracked) {
+            val reg = t.reg
+            if (reg == null) {
+                results[t.handle] = StreamDrainResult(
+                    flushSent = false,
+                    batchesReceived = 0L,
+                    timedOutWhileActive = false,
+                    drainedCleanly = false,
+                )
+            } else {
+                val received = (reg.deliveredBatches.get() - t.startBatches).coerceAtLeast(0L)
+                results[t.handle] = StreamDrainResult(
+                    flushSent = t.flushSent,
+                    batchesReceived = received,
+                    timedOutWhileActive = t.activeAtDeadline || t.timedOutDrain,
+                    drainedCleanly = t.flushSent && !t.activeAtDeadline && !t.timedOutDrain && !reg.resynced.get(),
+                )
+            }
+        }
+        return results
+    }
+
     private fun cancelStream(sub: JsonElement) {
-        streams.remove(subKeyOf(sub))
+        val removed = streams.remove(subKeyOf(sub))
+        removed?.active?.set(false)
+        removed?.cancelSent?.set(true)
         notify(method = "$/cancel", params = buildJsonObject { put("sub", sub) })
     }
 
@@ -298,12 +542,38 @@ class JsonRpcClient(
             call.reply.completeExceptionally(RpcException(kind = kind, message = message, code = code))
         } else {
             val result = obj["result"] ?: JsonNull
-            try {
-                call.onResult?.invoke(result)
-            } catch (t: Throwable) {
-                logger("Snapshot consumer error: $t")
+            val ownership = call.subscribeOwnership
+            if (ownership != null) {
+                val sub = (result as? JsonObject)?.get("sub")
+                if (sub == null) {
+                    call.reply.complete(result)
+                    return
+                }
+                if (!ownership.compareAndSet(SubOwnership.Waiting, SubOwnership.Registering)) {
+                    notify(method = "$/cancel", params = buildJsonObject { put("sub", sub) })
+                    call.reply.cancel()
+                    return
+                }
+                try {
+                    call.onResult?.invoke(result)
+                } catch (t: Throwable) {
+                    logger("Snapshot consumer error: $t")
+                }
+                if (ownership.compareAndSet(SubOwnership.Registering, SubOwnership.Committed(sub))) {
+                    call.reply.complete(result)
+                } else {
+                    ownership.set(SubOwnership.Abandoned)
+                    cancelStream(sub)
+                    call.reply.cancel()
+                }
+            } else {
+                try {
+                    call.onResult?.invoke(result)
+                } catch (t: Throwable) {
+                    logger("Snapshot consumer error: $t")
+                }
+                call.reply.complete(result)
             }
-            call.reply.complete(result)
         }
     }
 
@@ -327,17 +597,24 @@ class JsonRpcClient(
                 } catch (t: Throwable) {
                     logger("Stream consumer error ($subKey): ${t.message}")
                 } finally {
-                    // Replenish 1 batch credit immediately after consumption using the pre-encoded frame.
-                    sendRawFrame(reg.creditFrameBytes)
+                    reg.deliveredBatches.incrementAndGet()
+                    // Replenish 1 batch credit using pre-encoded frame while active and before $/cancel.
+                    if (!reg.cancelSent.get() && reg.active.get()) {
+                        sendRawFrame(reg.creditFrameBytes)
+                    }
                 }
             }
 
             "$/resync" -> {
-                streams.remove(subKey)
-                try {
-                    reg.onResync()
-                } catch (t: Throwable) {
-                    logger("Stream resync handler error ($subKey): ${t.message}")
+                streams.remove(subKey, reg)
+                reg.resynced.set(true)
+                reg.active.set(false)
+                if (!reg.draining.get()) {
+                    try {
+                        reg.onResync()
+                    } catch (t: Throwable) {
+                        logger("Stream resync handler error ($subKey): ${t.message}")
+                    }
                 }
             }
         }
@@ -359,6 +636,9 @@ class JsonRpcClient(
         }
 
     companion object {
+        internal const val DEFAULT_FLUSH_TOTAL_TIMEOUT_MS = 2_000L
+        private const val FLUSH_TAIL_OBSERVE_MS = 30L
+
         internal fun buildCreditFrameBytes(sub: JsonElement, count: Int = 1): ByteArray =
             buildJsonObject {
                 put("method", "$/credit")

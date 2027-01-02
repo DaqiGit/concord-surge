@@ -176,6 +176,8 @@ data class RequestRecord(
     val failure: ConnectionFailureInfo? = null,
     val end: ConnectionEndInfo? = null,
     val dnsQueries: List<Long> = emptyList(),
+    val interceptMode: String? = null,
+    val synCount: Int? = null,
 ) {
     val displayHost: String
         get() = sniffHost?.takeIf { it.isNotBlank() }
@@ -191,6 +193,16 @@ data class RequestRecord(
 
     val isReject: Boolean
         get() = exitNode.startsWith("REJECT", ignoreCase = true)
+
+    val isRejectDrop: Boolean
+        get() = exitNode.equals("REJECT-DROP", ignoreCase = true)
+
+    val effectiveInterceptMode: String?
+        get() = interceptMode?.takeIf { it.isNotBlank() } ?: when {
+            isRejectDrop -> "post_handshake_hold"
+            isReject -> "reject"
+            else -> null
+        }
 
     val isFailed: Boolean
         get() = when {

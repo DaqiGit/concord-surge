@@ -84,6 +84,20 @@ internal fun mcpFailure(id: JsonElement, code: Int, message: String): JsonObject
     jsonOf("jsonrpc" to "2.0", "id" to id, "error" to mapOf("code" to code, "message" to message))
 
 /** Only the argument names differ from REST; what `headers` or `patch` hold inside keeps its keys. */
-internal fun restArguments(arguments: JsonObject): ControllerArgs = ControllerArgs(
-    JsonObject(arguments.entries.associate { (key, value) -> snakeToCamel(key) to value }),
-)
+internal fun restArguments(arguments: JsonObject): ControllerArgs {
+    if (arguments.isEmpty()) return ControllerArgs(arguments)
+    val normalized = LinkedHashMap<String, JsonElement>(arguments.size)
+    // First insert converted snake_case keys, then overwrite with explicit camelCase keys so camelCase always wins.
+    for ((key, value) in arguments.entries) {
+        val camel = snakeToCamel(key)
+        if (camel != key) {
+            normalized.putIfAbsent(camel, value)
+        }
+    }
+    for ((key, value) in arguments.entries) {
+        if (snakeToCamel(key) == key) {
+            normalized[key] = value
+        }
+    }
+    return ControllerArgs(JsonObject(normalized))
+}

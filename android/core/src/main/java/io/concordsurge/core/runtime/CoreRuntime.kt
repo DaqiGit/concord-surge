@@ -401,28 +401,31 @@ object CoreRuntime {
     @Volatile
     private var internalHttpFaulted: Boolean = false
 
-    private val uiVisible = AtomicBoolean(false)
+    private val watchCoordinator by lazy {
+        WatchSubscriptionCoordinator(
+            scope = scope,
+            observability = observability,
+            onCountsUpdated = ::updateCounts,
+            onScheduleSync = { releaseMemory -> syncWatchesAsync(releaseMemory = releaseMemory) },
+            onResyncResubscribe = { originClient, action ->
+                scope.launch {
+                    watchMutex.withLock {
+                        if (lifecycle.activeInitializedClientOrNull() !== originClient || !originClient.isOpen()) {
+                            return@withLock
+                        }
+                        action(originClient)
+                    }
+                }
+            },
+            log = { msg -> Log.w(TAG, msg) },
+        )
+    }
 
     @Volatile
     private var appContext: Context? = null
 
     @Volatile
     private var profileStore: ProfileStore? = null
-
-    @Volatile
-    private var connectionStream: StreamHandle? = null
-
-    @Volatile
-    private var connectionCountersEnabled: Boolean = false
-
-    @Volatile
-    private var connectionBatchMs: Int = 0
-
-    @Volatile
-    private var dnsStream: StreamHandle? = null
-
-    @Volatile
-    private var dnsBatchMs: Int = 0
 
     @Volatile
     private var trafficStream: StreamHandle? = null
@@ -484,6 +487,7 @@ object CoreRuntime {
             requireProfileStore()
             val settings = settings()
             observability.setLimits(settings.maxRequests, settings.maxDns)
+            observability.setExportEnabled(ControllerSettings.get(app).requestExportEnabled)
             _status.update { it.copy(profileName = getProfileMeta().name, mitmCapture = settings.mitmCapture) }
             MemoryPressureMonitor.start(app, scope)
             io.concordsurge.core.controller.ControllerRuntime.attach(app)
@@ -2083,13 +2087,11 @@ object CoreRuntime {
     }
 
     fun setUiVisible(visible: Boolean) {
-        val changed = uiVisible.getAndSet(visible) != visible
-        if (!changed) return
-        syncWatchesAsync(releaseMemory = !visible)
+        if (!watchCoordinator.setUiVisible(visible)) return
         io.concordsurge.core.controller.ControllerRuntime.onUiVisibilityChanged(visible)
     }
 
-    internal fun isUiVisibleNow(): Boolean = uiVisible.get()
+    internal fun isUiVisibleNow(): Boolean = watchCoordinator.isUiVisibleNow()
 
     internal fun coreStateLabel(): String = when {
         lifecycle.configRunning -> "configured"
@@ -2186,18 +2188,14 @@ object CoreRuntime {
             runCatching { syncWatches(client) }
                 .onFailure { Log.w(TAG, "Updating subscriptions failed: ${it.message}") }
             // Visibility may have changed again while this waited for the lock.
-            if (releaseMemory && !uiVisible.get() && client.isOpen()) {
+            if (releaseMemory && !watchCoordinator.isUiVisibleNow() && client.isOpen()) {
                 runCatching { client.call("core.releaseMemory") }
             }
         }
     }
 
     private suspend fun resetStreams() = watchMutex.withLock {
-        connectionStream = null
-        connectionCountersEnabled = false
-        connectionBatchMs = 0
-        dnsStream = null
-        dnsBatchMs = 0
+        watchCoordinator.resetSession()
         trafficStream = null
         trafficIntervalMs = 0
         logStream = null
@@ -2212,11 +2210,9 @@ object CoreRuntime {
     /** Brings every subscription in line with the current state, whatever order changes came in. */
     private suspend fun syncWatches(client: JsonRpcClient) = watchMutex.withLock {
         if (!client.isOpen()) return@withLock
-        val visible = uiVisible.get()
-        val batchMs = if (visible) 100 else 1_000
-        ensureDnsWatchUnderWatchLock(client, maxBatchMs = batchMs)
-        // Closed connections still deliver exact final totals with counters=false (per api.json).
-        ensureConnectionWatchUnderWatchLock(client, counters = visible, maxBatchMs = batchMs)
+        // Closed connections still deliver exact final totals with counters=false (per api.json);
+        // WatchSubscriptionCoordinator handles lossless subscribe-before-cancel handoff.
+        watchCoordinator.syncLocked(client)
         ensureTrafficWatchUnderWatchLock(client)
         ensureLogWatchUnderWatchLock(client)
         ensureMeshWatchUnderWatchLock(client)
@@ -2258,7 +2254,7 @@ object CoreRuntime {
     }
 
     private suspend fun ensureProxyWatchUnderWatchLock(client: JsonRpcClient) {
-        val wantProxyWatch = uiVisible.get() && lifecycle.configRunning
+        val wantProxyWatch = watchCoordinator.isEffectiveForegroundNow() && lifecycle.configRunning
         if (!wantProxyWatch) {
             proxyStream?.cancel()
             proxyStream = null
@@ -2833,60 +2829,6 @@ object CoreRuntime {
         return warnings.take(MAX_WARNINGS)
     }
 
-    private suspend fun ensureConnectionWatchUnderWatchLock(
-        client: JsonRpcClient,
-        counters: Boolean,
-        maxBatchMs: Int,
-    ) {
-        if (connectionStream != null && connectionCountersEnabled == counters && connectionBatchMs == maxBatchMs) return
-        connectionStream?.cancel()
-        connectionStream = null
-        connectionStream = client.subscribe(
-            method = "connection.watch",
-            params = buildJsonObject {
-                put("counters", counters)
-                put("maxBatchMs", maxBatchMs)
-            },
-            onSnapshot = { snapshot ->
-                updateCounts(observability.applyConnectionSnapshot(snapshot))
-            },
-            onEvents = { events, _ ->
-                applyConnectionEventBatch(observability, events, ::updateCounts)
-            },
-            onResync = {
-                Log.w(TAG, "connection.watch requested resync; resubscribing")
-                scope.launch {
-                    watchMutex.withLock {
-                        // A newer subscription may already have replaced the one that fell behind.
-                        if (lifecycle.rpc !== client || !client.isOpen()) return@withLock
-                        connectionStream?.cancel()
-                        connectionStream = null
-                        val visible = uiVisible.get()
-                        val batchMs = if (visible) 100 else 1_000
-                        runCatching { ensureConnectionWatchUnderWatchLock(client, counters = visible, maxBatchMs = batchMs) }
-                            .onFailure { Log.w(TAG, "Resubscribing failed: ${it.message}") }
-                    }
-                }
-            },
-        )
-        connectionCountersEnabled = counters
-        connectionBatchMs = maxBatchMs
-    }
-
-    private suspend fun ensureDnsWatchUnderWatchLock(client: JsonRpcClient, maxBatchMs: Int) {
-        if (dnsStream != null && dnsBatchMs == maxBatchMs) return
-        dnsStream?.cancel()
-        dnsStream = null
-        dnsStream = client.subscribe(
-            method = "dns.watch",
-            params = buildJsonObject { put("maxBatchMs", maxBatchMs) },
-            onEvents = { events, _ ->
-                updateCounts(observability.appendDnsEntries(events))
-            },
-        )
-        dnsBatchMs = maxBatchMs
-    }
-
     private suspend fun ensureTrafficWatch(client: JsonRpcClient) = watchMutex.withLock {
         ensureTrafficWatchUnderWatchLock(client)
     }
@@ -2894,7 +2836,7 @@ object CoreRuntime {
     /** Interval 0 means no subscription: nobody looks at the numbers. */
     private suspend fun ensureTrafficWatchUnderWatchLock(client: JsonRpcClient) {
         val intervalMs = when {
-            uiVisible.get() -> 1000
+            watchCoordinator.isEffectiveForegroundNow() -> 1000
             _status.value.state == VpnRunState.RUNNING || _status.value.localProxy == VpnRunState.RUNNING -> 2000
             else -> 0
         }
@@ -2923,7 +2865,7 @@ object CoreRuntime {
     }
 
     private suspend fun ensureLogWatchUnderWatchLock(client: JsonRpcClient) {
-        val visible = uiVisible.get()
+        val visible = watchCoordinator.isEffectiveForegroundNow()
         val (level, batchMs) = when {
             logPageOpen.get() && visible -> "debug" to 250
             visible -> "info" to 1_000

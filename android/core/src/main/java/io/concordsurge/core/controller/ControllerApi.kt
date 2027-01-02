@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.VpnService
 import io.concordsurge.core.config.LosslessYamlNodeEditor
 import io.concordsurge.core.config.YamlTailscaleInjector
+import io.concordsurge.core.observability.ObservabilityStore
 import io.concordsurge.core.rpc.RpcException
 import io.concordsurge.core.runtime.CoreRuntime
 import io.concordsurge.core.service.ConcordVpnService
@@ -30,22 +31,30 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.time.Instant
 import java.util.Base64
+import java.util.concurrent.TimeUnit
 
 private const val VPN_TIMEOUT_MILLIS = 30_000L
 private const val PARALLEL_DELAY_TESTS = 32
 private const val DEFAULT_TEST_URL = "https://www.gstatic.com/generate_204"
 private const val BODY_PREVIEW_BYTES = 16 * 1024
 private const val MAX_PACKAGE_CACHE_SIZE = 1024
+internal const val MAX_EXPORT_WAIT_MS = 30_000L
+internal const val MAX_LONG_POLL_WAITERS = 8
+private const val EXPORT_DISABLED_MESSAGE =
+    "请求增量导出未开启，请在「远程控制」设置中开启「请求增量导出」后重试"
 private val MODES = setOf("rule", "global", "direct")
 private val CONNECTION_STATES = setOf("active", "closed", "all")
 
@@ -116,6 +125,7 @@ internal class ControllerApi(private val context: Context) {
             "memoryBytes" to statsObj?.present("rss"),
             "tempRuleCount" to tempCount,
             "controllerVersion" to CONTROLLER_VERSION,
+            "requestExportEnabled" to ctrlCfg.requestExportEnabled,
             "localIps" to localIps,
             "tailscaleIps" to tsIps,
             "tailscale" to jsonOf(
@@ -586,7 +596,23 @@ internal class ControllerApi(private val context: Context) {
             put("endedAt", formatIso(rec.end!!.endedAt))
             put("endReason", rec.end!!.reason)
         }
+        rec.effectiveInterceptMode?.let { put("interceptMode", it) }
+        rec.synCount?.let { put("synCount", it) }
     }.let(::jsonMap)
+
+    suspend fun exportConnections(args: ControllerArgs): JsonObject {
+        val enabled = ControllerSettings.get(appContext).requestExportEnabled
+        CoreRuntime.observability.setExportEnabled(enabled)
+        return exportConnectionsResponse(
+            store = CoreRuntime.observability,
+            exportEnabled = {
+                ControllerSettings.get(appContext).requestExportEnabled &&
+                    CoreRuntime.observability.isExportEnabled()
+            },
+            args = args,
+            packageResolver = ::packageOf,
+        )
+    }
 
     suspend fun killConnection(args: ControllerArgs): JsonObject {
         val id = args.text("id")
@@ -1286,8 +1312,163 @@ internal class ControllerApi(private val context: Context) {
     private fun warningsToJson(warnings: List<CoreWarning>): List<JsonObject> =
         warnings.map { w -> jsonOf("code" to w.code, "level" to w.level.name.lowercase(), "message" to w.message) }
 
-    private fun formatIso(epochMs: Long): String? =
-        epochMs.takeIf { it > 0L }?.let { Instant.ofEpochMilli(it).toString() }
+    private fun formatIso(epochMs: Long): String? = formatEpochIso(epochMs)
+}
+
+internal fun formatEpochIso(epochMs: Long): String? =
+    epochMs.takeIf { it > 0L }?.let { Instant.ofEpochMilli(it).toString() }
+
+internal suspend fun exportConnectionsResponse(
+    store: ObservabilityStore,
+    exportEnabled: Boolean,
+    args: ControllerArgs,
+    packageResolver: (Int) -> String? = { null },
+    maxLongPollWaiters: Int = MAX_LONG_POLL_WAITERS,
+): JsonObject = exportConnectionsResponse(
+    store = store,
+    exportEnabled = { exportEnabled },
+    args = args,
+    packageResolver = packageResolver,
+    maxLongPollWaiters = maxLongPollWaiters,
+)
+
+internal suspend fun exportConnectionsResponse(
+    store: ObservabilityStore,
+    exportEnabled: () -> Boolean,
+    args: ControllerArgs,
+    packageResolver: (Int) -> String? = { null },
+    maxLongPollWaiters: Int = MAX_LONG_POLL_WAITERS,
+): JsonObject {
+    if (!exportEnabled()) {
+        throw ControllerException(403, "export_disabled", EXPORT_DISABLED_MESSAGE)
+    }
+    val cursor = args.long("cursor") ?: 0L
+    if (cursor < 0L) {
+        throw invalidArgument("cursor must be >= 0")
+    }
+    val rawWaitMs = args.long("waitMs") ?: 0L
+    if (rawWaitMs < 0L) {
+        throw invalidArgument("waitMs must be >= 0")
+    }
+    val waitMs = rawWaitMs.coerceAtMost(MAX_EXPORT_WAIT_MS)
+    val limit = args.limit(ObservabilityStore.DEFAULT_EXPORT_LIMIT, ObservabilityStore.MAX_EXPORT_LIMIT)
+    val expectedInstanceId = args.text("instanceId")
+
+    var read = store.exportClosedConnectionsWithSignal(
+        cursor = cursor,
+        limit = limit,
+        expectedInstanceId = expectedInstanceId,
+    )
+
+    if (waitMs > 0L && read.page.items.isEmpty() && !read.page.gap &&
+        store.tryAcquireExportWaiter(maxLongPollWaiters)
+    ) {
+        try {
+            val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs)
+            while (read.page.items.isEmpty() && !read.page.gap) {
+                if (!exportEnabled()) {
+                    throw ControllerException(403, "export_disabled", EXPORT_DISABLED_MESSAGE)
+                }
+                val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
+                if (remainingMs <= 0L) break
+                val woken = store.awaitExportChange(read.changeSignal, remainingMs)
+                if (!exportEnabled()) {
+                    throw ControllerException(403, "export_disabled", EXPORT_DISABLED_MESSAGE)
+                }
+                read = store.exportClosedConnectionsWithSignal(
+                    cursor = cursor,
+                    limit = limit,
+                    expectedInstanceId = expectedInstanceId,
+                )
+                if (!woken) break
+            }
+        } finally {
+            store.releaseExportWaiter()
+        }
+    }
+
+    val page = read.page
+    store.recordExportServed(page.items.size)
+    return buildJsonObject {
+        put("instanceId", page.instanceId)
+        put("cursor", page.cursor)
+        put("nextCursor", page.nextCursor)
+        put("hasMore", page.hasMore)
+        put("gap", page.gap)
+        put("gapReason", page.gapReason)
+        put("droppedCount", page.droppedCount)
+        put("oldestSeq", page.oldestSeq)
+        put("latestSeq", page.latestSeq)
+        put("bufferedCount", page.bufferedCount)
+        put("bufferCapacity", page.bufferCapacity)
+        put(
+            "connections",
+            JsonArray(
+                page.items.map { item ->
+                    exportConnectionRecordToJson(
+                        item = item,
+                        packageName = item.record.uid?.let(packageResolver),
+                    )
+                },
+            ),
+        )
+    }
+}
+
+internal fun exportConnectionRecordToJson(
+    item: ObservabilityStore.ExportConnectionRecord,
+    packageName: String? = null,
+): JsonObject {
+    val rec = item.record
+    val beganMs = rec.beganMs
+    val endedAtMs = rec.end?.endedAt ?: 0L
+    val failure = rec.failure
+    return buildJsonObject {
+        put("seq", item.seq)
+        put("id", rec.id.toString())
+        put("start", formatEpochIso(beganMs))
+        put("startMs", beganMs)
+        put("endedAt", formatEpochIso(endedAtMs))
+        put("endedAtMs", endedAtMs)
+        put("durationMs", rec.durationMs(endedAtMs))
+        put("network", rec.network)
+        put("protocol", rec.displayProtocol)
+        put("inboundType", rec.inboundType)
+        put("sourceIp", rec.sourceIp)
+        put("sourcePort", rec.sourcePort)
+        put("destinationIp", rec.destinationIp)
+        put("destinationPort", rec.destinationPort)
+        put("host", rec.host)
+        put("sniffHost", rec.sniffHost)
+        put("displayHost", rec.displayHost)
+        put("dnsMode", rec.dnsMode)
+        put("process", rec.process)
+        put("uid", rec.uid)
+        put("packageName", packageName)
+        put("rule", rec.rule)
+        put("rulePayload", rec.rulePayload)
+        put("ruleIndex", rec.ruleIndex)
+        put("chains", JsonArray(rec.chains.map(::JsonPrimitive)))
+        put("exitNode", rec.exitNode)
+        put("upload", rec.upload)
+        put("download", rec.download)
+        put("mitm", rec.mitm)
+        put(
+            "failure",
+            if (failure != null) {
+                buildJsonObject {
+                    put("kind", failure.kind)
+                    put("message", failure.message)
+                }
+            } else {
+                JsonNull
+            },
+        )
+        put("endReason", rec.end?.reason)
+        put("endMessage", rec.end?.message?.takeIf { it.isNotBlank() })
+        put("interceptMode", rec.effectiveInterceptMode)
+        put("synCount", rec.synCount)
+    }
 }
 
 internal fun previewOf(bytes: ByteArray, truncated: Boolean, encoding: String? = null): JsonObject {
