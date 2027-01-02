@@ -26,11 +26,34 @@ import javax.net.ssl.X509TrustManager
 object MitmTrustChecker {
     private const val PROBE_HOST = "trust-check.concordsurge.local"
 
-    suspend fun probe(client: JsonRpcClient): MitmTrustStatus {
+    private data class CachedProbe(
+        val fingerprint: String,
+        val status: MitmTrustStatus,
+    )
+
+    @Volatile
+    private var cachedProbe: CachedProbe? = null
+
+    internal fun clearCache() {
+        cachedProbe = null
+    }
+
+    suspend fun probe(client: JsonRpcClient): MitmTrustStatus =
+        probe(client = client, forceRefresh = false)
+
+    suspend fun probe(client: JsonRpcClient, forceRefresh: Boolean): MitmTrustStatus =
+        probe(client = client, forceRefresh = forceRefresh, verifyLeaf = ::verifyLeafChainTrusted)
+
+    internal suspend fun probe(
+        client: JsonRpcClient,
+        forceRefresh: Boolean,
+        verifyLeaf: (String) -> Boolean,
+    ): MitmTrustStatus {
         return try {
             val certResp = client.call("mitm.certificate").jsonObject
             val certObj = certResp["certificate"] as? JsonObject
             if (certObj == null || certResp["certificate"] is JsonNull) {
+                cachedProbe = null
                 return MitmTrustStatus(caExists = false, trusted = false)
             }
             val pem = certObj["pem"]?.jsonPrimitive?.content.orEmpty()
@@ -39,18 +62,25 @@ object MitmTrustChecker {
             val notBefore = certObj["not-before"]?.jsonPrimitive?.content
             val notAfter = certObj["not-after"]?.jsonPrimitive?.content
 
+            if (!forceRefresh && fingerprint.isNotEmpty()) {
+                val cached = cachedProbe
+                if (cached != null && cached.fingerprint == fingerprint) {
+                    return cached.status
+                }
+            }
+
             val trusted = try {
                 val issueResp = client.call(
                     "mitm.issueCertificate",
                     buildJsonObject { put("host", PROBE_HOST) },
                 ).jsonObject
                 val leafPem = issueResp["pem"]?.jsonPrimitive?.content.orEmpty()
-                if (leafPem.isNotBlank()) verifyLeafChainTrusted(leafPem) else false
+                if (leafPem.isNotBlank()) verifyLeaf(leafPem) else false
             } catch (_: Throwable) {
                 false
             }
 
-            MitmTrustStatus(
+            val result = MitmTrustStatus(
                 caExists = true,
                 trusted = trusted,
                 subject = subject,
@@ -59,6 +89,10 @@ object MitmTrustChecker {
                 notAfter = notAfter,
                 pem = pem,
             )
+            if (fingerprint.isNotEmpty()) {
+                cachedProbe = CachedProbe(fingerprint = fingerprint, status = result)
+            }
+            result
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {

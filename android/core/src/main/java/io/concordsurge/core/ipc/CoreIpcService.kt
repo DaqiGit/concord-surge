@@ -112,7 +112,13 @@ class CoreIpcService : Service() {
             if (callback != null) callbacks.unregister(callback)
         }
 
-        override fun setUiVisible(visible: Boolean) = CoreRuntime.setUiVisible(visible)
+        override fun setUiVisible(visible: Boolean) {
+            CoreRuntime.setUiVisible(visible)
+            if (visible && callbacks.registeredCallbackCount > 0) {
+                val trafficPayload = codec.encodeToString(CoreRuntime.traffic.value)
+                broadcast { it.onTrafficUpdated(trafficPayload) }
+            }
+        }
 
         override fun getStatusJson(): String = codec.encodeToString(CoreRuntime.statusSnapshot())
 
@@ -508,12 +514,15 @@ class CoreIpcService : Service() {
         }
         scope.launch {
             CoreRuntime.status.collect {
+                if (callbacks.registeredCallbackCount == 0) return@collect
                 val payload = codec.encodeToString(CoreRuntime.statusSnapshot())
                 broadcast { it.onStatusChanged(payload) }
             }
         }
         scope.launch {
             CoreRuntime.traffic.collect { snap ->
+                // Avoid waking the `:app` UI process over Binder every 2s while backgrounded.
+                if (!CoreRuntime.isUiVisibleNow() || callbacks.registeredCallbackCount == 0) return@collect
                 val payload = codec.encodeToString(snap)
                 broadcast { it.onTrafficUpdated(payload) }
             }
@@ -522,7 +531,7 @@ class CoreIpcService : Service() {
             CoreRuntime.counts.collect { c ->
                 // Keep counting in `:core` while backgrounded, but avoid waking the UI process
                 // over Binder until it returns to the foreground.
-                if (CoreRuntime.isUiVisibleNow()) {
+                if (CoreRuntime.isUiVisibleNow() && callbacks.registeredCallbackCount > 0) {
                     broadcast {
                         it.onObservabilityChanged(
                             c.activeConnections,
