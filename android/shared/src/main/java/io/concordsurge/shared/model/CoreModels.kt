@@ -7,7 +7,7 @@ import kotlinx.serialization.json.Json
 object SharedJson {
     val codec: Json = Json {
         ignoreUnknownKeys = true
-        encodeDefaults = true
+        encodeDefaults = false
         explicitNulls = false
     }
 }
@@ -199,7 +199,7 @@ data class RequestRecord(
             failure != null -> true
             // A UDP flow has no other end than going idle.
             end?.reason == "timeout" -> !network.equals("udp", ignoreCase = true)
-            else -> end?.reason in setOf("failed", "reset", "error")
+            else -> end?.reason in FAILED_END_REASONS
         }
 
     /** When the client connected. Concord sets `start` only once the dial is over. */
@@ -251,6 +251,10 @@ data class RequestRecord(
 
     val totalTrafficBytes: Long
         get() = upload + download
+
+    companion object {
+        private val FAILED_END_REASONS = setOf("failed", "reset", "error")
+    }
 }
 
 @Serializable

@@ -1,5 +1,6 @@
 package io.concordsurge.data
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -7,8 +8,10 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
 
+@Immutable
 data class ProxyDnsLookupResult(
     val query: String,
     val addresses: List<String> = emptyList(),
@@ -19,6 +22,7 @@ data class ProxyDnsLookupResult(
     val rcode: String = "",
 )
 
+@Immutable
 data class ProxyOutboundIpResult(
     val ip: String = "",
     val url: String = "",
@@ -30,6 +34,7 @@ data class ProxyOutboundIpResult(
     val error: String? = null,
 )
 
+@Immutable
 data class ProxyHttpProbeResult(
     val url: String,
     val finalUrl: String = url,
@@ -40,6 +45,153 @@ data class ProxyHttpProbeResult(
     val errorKind: String? = null,
     val error: String? = null,
 )
+
+/** One service unlock probe item from Concord's `probe.services` (`ServiceList.items`). */
+@Immutable
+data class ServiceProbeItem(
+    val name: String,
+    val status: String,
+    val region: String = "",
+    val ip: String? = null,
+    val delayMs: Long? = null,
+    val chains: List<String> = emptyList(),
+    val checkedAtMs: Long = 0L,
+) {
+    val isUnlocked: Boolean
+        get() = status.equals("yes", ignoreCase = true) ||
+            status.equals("unlocked", ignoreCase = true) ||
+            status.equals("available", ignoreCase = true) ||
+            status.equals("ok", ignoreCase = true)
+}
+
+/** Result of Concord's `probe.services` RPC for a proxy node/group. */
+@Immutable
+data class ServiceProbeResult(
+    val proxyName: String,
+    val items: List<ServiceProbeItem> = emptyList(),
+    val error: String? = null,
+)
+
+/** Matched rule details from Concord's `rule.match` (`MatchedRule`). */
+@Immutable
+data class MatchedRuleInfo(
+    val type: String,
+    val payload: String,
+    val target: String,
+    val index: Int? = null,
+    val source: String = "",
+)
+
+/** One routing hop from Concord's `rule.match` (`RouteHop`). */
+@Immutable
+data class RouteHopInfo(
+    val name: String,
+    val kind: String,
+    val picked: String? = null,
+    val delayMs: Int? = null,
+    val reason: String = "",
+)
+
+/** Dry-run routing evaluation result from Concord's `rule.match` RPC. */
+@Immutable
+data class RuleMatchResult(
+    val target: String,
+    val port: Int = 0,
+    val protocol: String = "tcp",
+    val mode: String = "",
+    val resolvedIps: List<String> = emptyList(),
+    val fakeIp: String? = null,
+    val matched: Boolean = false,
+    val rule: MatchedRuleInfo? = null,
+    val finalOutbound: String = "",
+    val outboundKind: String = "",
+    val chains: List<String> = emptyList(),
+    val hops: List<RouteHopInfo> = emptyList(),
+    val notes: List<String> = emptyList(),
+)
+
+/** Pure JSON parsers for Concord's diagnostics RPC responses (`probe.services`, `rule.match`). */
+object ProxyDiagnosticsParser {
+
+    fun parseServiceProbeResult(proxyName: String, obj: JsonObject): ServiceProbeResult {
+        val rawItems = obj["items"] as? JsonArray
+        val items = rawItems?.mapNotNull { el ->
+            val item = el as? JsonObject ?: return@mapNotNull null
+            val name = item.str("name").orEmpty()
+            val status = item.str("status").orEmpty()
+            if (name.isEmpty() && status.isEmpty()) return@mapNotNull null
+            ServiceProbeItem(
+                name = name,
+                status = status,
+                region = item.str("region").orEmpty(),
+                ip = item.str("ip")?.takeIf { it.isNotBlank() },
+                delayMs = item.long("delay"),
+                chains = item.strList("chains"),
+                checkedAtMs = item.long("checkedAt") ?: 0L,
+            )
+        } ?: emptyList()
+        return ServiceProbeResult(
+            proxyName = proxyName,
+            items = items,
+            error = obj.str("error")?.takeIf { it.isNotBlank() },
+        )
+    }
+
+    fun parseRuleMatchResult(obj: JsonObject, fallbackTarget: String = ""): RuleMatchResult {
+        val ruleObj = obj["rule"] as? JsonObject
+        val matchedRule = ruleObj?.let { r ->
+            MatchedRuleInfo(
+                type = r.str("type").orEmpty(),
+                payload = r.str("payload").orEmpty(),
+                target = r.str("target").orEmpty(),
+                index = r.int("index"),
+                source = r.str("source").orEmpty(),
+            )
+        }
+        val hops = (obj["hops"] as? JsonArray)?.mapNotNull { el ->
+            val hop = el as? JsonObject ?: return@mapNotNull null
+            RouteHopInfo(
+                name = hop.str("name").orEmpty(),
+                kind = hop.str("kind").orEmpty(),
+                picked = hop.str("picked")?.takeIf { it.isNotBlank() },
+                delayMs = hop.int("delayMs"),
+                reason = hop.str("reason").orEmpty(),
+            )
+        } ?: emptyList()
+        return RuleMatchResult(
+            target = obj.str("target") ?: fallbackTarget,
+            port = obj.int("port") ?: 0,
+            protocol = obj.str("protocol") ?: "tcp",
+            mode = obj.str("mode").orEmpty(),
+            resolvedIps = obj.strList("resolvedIps"),
+            fakeIp = obj.str("fakeIp")?.takeIf { it.isNotBlank() },
+            matched = obj.bool("matched") ?: (matchedRule != null),
+            rule = matchedRule,
+            finalOutbound = obj.str("finalOutbound").orEmpty(),
+            outboundKind = obj.str("outboundKind").orEmpty(),
+            chains = obj.strList("chains"),
+            hops = hops,
+            notes = obj.strList("notes"),
+        )
+    }
+
+    private fun JsonObject.str(key: String): String? =
+        (this[key] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.content
+
+    private fun JsonObject.int(key: String): Int? =
+        (this[key] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.intOrNull
+
+    private fun JsonObject.long(key: String): Long? =
+        (this[key] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.longOrNull
+
+    private fun JsonObject.bool(key: String): Boolean? =
+        (this[key] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.booleanOrNull
+
+    private fun JsonObject.strList(key: String): List<String> =
+        (this[key] as? JsonArray)
+            ?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p !is JsonNull }?.content?.takeIf(String::isNotBlank) }
+            ?: emptyList()
+}
 
 /**
  * Formats a proxy JSON definition as a compact, single-line YAML sequence entry

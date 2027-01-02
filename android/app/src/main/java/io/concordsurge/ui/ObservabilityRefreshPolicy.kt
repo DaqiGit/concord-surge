@@ -16,9 +16,50 @@ internal sealed interface ObservabilityRefreshAction {
 internal object ObservabilityRefreshPolicy {
     const val ACTIVE_OVERLAY_INTERVAL_MS = 250L
     const val SUMMARY_TAB_INTERVAL_MS = 1_500L
+    const val POLICY_STATS_DECAY_POLL_MS = 2_000L
+    const val POLICY_STATS_DECAY_SKIP_MS = 1_800L
+    const val SEARCH_DEBOUNCE_MS = 150L
 
     fun needsDetailedPolicyStats(overlay: OverlayScreen): Boolean =
         overlay is OverlayScreen.PolicyStats
+
+    /**
+     * Avoids firing a redundant 2s decay poll when an event-driven `statsRevision` tick already
+     * refreshed policy stats within [POLICY_STATS_DECAY_SKIP_MS].
+     */
+    fun shouldRunPolicyStatsDecayPoll(
+        nowElapsedMs: Long,
+        lastRefreshElapsedMs: Long,
+    ): Boolean = lastRefreshElapsedMs <= 0L || (nowElapsedMs - lastRefreshElapsedMs) >= POLICY_STATS_DECAY_SKIP_MS
+
+    /** Debounces non-empty search text to coalesce typing bursts; clears immediately when empty. */
+    fun searchDebounceDelayMs(query: String): Long =
+        if (query.isEmpty()) 0L else SEARCH_DEBOUNCE_MS
+
+    /**
+     * Computes an accurate paused-new-requests badge count across conflated `StateFlow` revision
+     * jumps, ring-buffer count growth, and `:core` process restarts.
+     */
+    fun computePausedNewRequests(
+        currentPausedCount: Int,
+        previousRevision: Long,
+        currentRevision: Long,
+        baseRecentCount: Int = 0,
+        currentRecentCount: Int = 0,
+    ): Int {
+        val revDelta = when {
+            previousRevision <= 0L -> if (currentRevision > 0L) 1L else 0L
+            currentRevision > previousRevision -> currentRevision - previousRevision
+            // Core restarted and reset its monotonic counter; count the fresh ticks safely.
+            currentRevision in 1L until previousRevision -> currentRevision
+            else -> 0L
+        }
+        val byRevision = (currentPausedCount.coerceAtLeast(0).toLong() + revDelta)
+            .coerceAtMost(Int.MAX_VALUE.toLong())
+            .toInt()
+        val byCount = (currentRecentCount - baseRecentCount).coerceAtLeast(0)
+        return maxOf(byRevision, byCount)
+    }
 
     fun decideRequestsTick(
         uiVisible: Boolean,

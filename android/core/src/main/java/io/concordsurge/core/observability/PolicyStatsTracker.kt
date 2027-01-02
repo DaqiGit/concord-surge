@@ -14,6 +14,7 @@ private const val MAX_SEEN_IDS = 8_192
 private const val MAX_HOSTS_PER_POLICY = 256
 private const val MAX_APPS_PER_POLICY = 128
 private const val MAX_DNS_DOMAINS = 256
+private const val PRUNE_SLACK = 64
 private const val TOP_PER_POLICY = 10
 private const val TOP_REJECT_TARGETS = 25
 private const val TOP_REJECT_APPS = 15
@@ -49,6 +50,9 @@ internal class PolicyStatsTracker(
     private val seenIds = LinkedHashSet<Long>()
     private var maxSeenId: Long = 0L
 
+    // Scratch set reused by write-locked mutators (`recordOpened`, `recordTrafficDelta`, `recordClosed`).
+    private val scratchSeenGroups = HashSet<String>(8)
+
     private val exitBuckets = LinkedHashMap<String, PolicyBucket>()
     private val groupBuckets = LinkedHashMap<String, PolicyBucket>()
     private val rejectHostBuckets = LinkedHashMap<String, TargetBucket>()
@@ -80,10 +84,7 @@ internal class PolicyStatsTracker(
         exitBucket.recordHit(nowMs, nowSec, hostKey, appKey, rec.uid)
 
         // Concord chains are leaf-first: chains[0] is exit node, chains[1..] are policy groups.
-        val seenGroups = HashSet<String>(4)
-        for (i in 1 until rec.chains.size) {
-            val groupName = rec.chains[i].trim()
-            if (groupName.isEmpty() || !seenGroups.add(groupName)) continue
+        forEachUniqueGroupWrite(rec.chains) { groupName ->
             val groupCategory = classifyPolicy(groupName)
             val bucket = groupBuckets.getOrPut(groupName) {
                 PolicyBucket(groupName, groupCategory, isGroup = true)
@@ -129,10 +130,7 @@ internal class PolicyStatsTracker(
         val exitBucket = exitBuckets.getOrPut(exitName) { PolicyBucket(exitName, exitCategory, isGroup = false) }
         exitBucket.recordTrafficDelta(bucketSec, up, down, elapsedMs)
 
-        val seenGroups = HashSet<String>(4)
-        for (i in 1 until rec.chains.size) {
-            val groupName = rec.chains[i].trim()
-            if (groupName.isEmpty() || !seenGroups.add(groupName)) continue
+        forEachUniqueGroupWrite(rec.chains) { groupName ->
             val groupCategory = classifyPolicy(groupName)
             val bucket = groupBuckets.getOrPut(groupName) {
                 PolicyBucket(groupName, groupCategory, isGroup = true)
@@ -153,10 +151,7 @@ internal class PolicyStatsTracker(
         val exitName = rec.exitNode.ifBlank { "UNKNOWN" }
         exitBuckets[exitName]?.addClosedBytes(up, down)
 
-        val seenGroups = HashSet<String>(4)
-        for (i in 1 until rec.chains.size) {
-            val groupName = rec.chains[i].trim()
-            if (groupName.isEmpty() || !seenGroups.add(groupName)) continue
+        forEachUniqueGroupWrite(rec.chains) { groupName ->
             groupBuckets[groupName]?.addClosedBytes(up, down)
         }
     }
@@ -198,6 +193,36 @@ internal class PolicyStatsTracker(
         // on the next snapshot resync, while every newly opened connection after reset counts from 0.
     }
 
+    /** Count of [SlidingMinuteCounter] instances that have materialized a 60-slot ring array. */
+    internal fun allocatedSlidingArraysCount(): Int {
+        var count = 0
+        if (rejectRate.hasAllocatedArray) count++
+        if (dnsRate.hasAllocatedArray) count++
+        for (b in exitBuckets.values) {
+            if (b.rate.hasAllocatedArray) count++
+            for (h in b.hosts.values) if (h.rate.hasAllocatedArray) count++
+            for (a in b.apps.values) if (a.rate.hasAllocatedArray) count++
+        }
+        for (b in groupBuckets.values) {
+            if (b.rate.hasAllocatedArray) count++
+            for (h in b.hosts.values) if (h.rate.hasAllocatedArray) count++
+            for (a in b.apps.values) if (a.rate.hasAllocatedArray) count++
+        }
+        for (h in rejectHostBuckets.values) if (h.rate.hasAllocatedArray) count++
+        for (a in rejectAppBuckets.values) if (a.rate.hasAllocatedArray) count++
+        for (d in dnsDomainBuckets.values) if (d.rate.hasAllocatedArray) count++
+        return count
+    }
+
+    /** Total number of [SlidingMinuteCounter] instances currently live across all buckets. */
+    internal fun totalSlidingCountersCount(): Int {
+        var count = 2 + exitBuckets.size + groupBuckets.size +
+            rejectHostBuckets.size + rejectAppBuckets.size + dnsDomainBuckets.size
+        for (b in exitBuckets.values) count += b.hosts.size + b.apps.size
+        for (b in groupBuckets.values) count += b.hosts.size + b.apps.size
+        return count
+    }
+
     fun snapshot(
         activeRecords: Collection<RequestRecord>,
         includeDetails: Boolean = true,
@@ -211,60 +236,73 @@ internal class PolicyStatsTracker(
         val activeGroupUp = HashMap<String, Long>()
         val activeGroupDown = HashMap<String, Long>()
 
+        var seenGroups: HashSet<String>? = null
         for (rec in activeRecords) {
             val exitName = rec.exitNode.ifBlank { "UNKNOWN" }
+            val up = rec.upload.coerceAtLeast(0L)
+            val down = rec.download.coerceAtLeast(0L)
             activeExitCount[exitName] = (activeExitCount[exitName] ?: 0) + 1
-            activeExitUp[exitName] = (activeExitUp[exitName] ?: 0L) + rec.upload.coerceAtLeast(0L)
-            activeExitDown[exitName] = (activeExitDown[exitName] ?: 0L) + rec.download.coerceAtLeast(0L)
+            activeExitUp[exitName] = (activeExitUp[exitName] ?: 0L) + up
+            activeExitDown[exitName] = (activeExitDown[exitName] ?: 0L) + down
 
-            val seenGroups = HashSet<String>(4)
-            for (i in 1 until rec.chains.size) {
-                val g = rec.chains[i].trim()
-                if (g.isEmpty() || !seenGroups.add(g)) continue
-                activeGroupCount[g] = (activeGroupCount[g] ?: 0) + 1
-                activeGroupUp[g] = (activeGroupUp[g] ?: 0L) + rec.upload.coerceAtLeast(0L)
-                activeGroupDown[g] = (activeGroupDown[g] ?: 0L) + rec.download.coerceAtLeast(0L)
+            val chains = rec.chains
+            val chainSize = chains.size
+            if (chainSize == 2) {
+                val g = chains[1].trim()
+                if (g.isNotEmpty()) {
+                    activeGroupCount[g] = (activeGroupCount[g] ?: 0) + 1
+                    activeGroupUp[g] = (activeGroupUp[g] ?: 0L) + up
+                    activeGroupDown[g] = (activeGroupDown[g] ?: 0L) + down
+                }
+            } else if (chainSize > 2) {
+                val set = seenGroups ?: HashSet<String>(4).also { seenGroups = it }
+                set.clear()
+                for (i in 1 until chainSize) {
+                    val g = chains[i].trim()
+                    if (g.isEmpty() || !set.add(g)) continue
+                    activeGroupCount[g] = (activeGroupCount[g] ?: 0) + 1
+                    activeGroupUp[g] = (activeGroupUp[g] ?: 0L) + up
+                    activeGroupDown[g] = (activeGroupDown[g] ?: 0L) + down
+                }
             }
         }
 
-        val exits = exitBuckets.values
-            .map { b ->
+        val exits = ArrayList<PolicyHitItem>(exitBuckets.size)
+        for (b in exitBuckets.values) {
+            exits.add(
                 b.toModel(
                     nowSec = nowSec,
                     activeCount = activeExitCount[b.name] ?: 0,
                     activeUp = activeExitUp[b.name] ?: 0L,
                     activeDown = activeExitDown[b.name] ?: 0L,
                     includeDetails = includeDetails,
-                )
-            }
-            .sortedWith(compareByDescending<PolicyHitItem> { it.hits }.thenByDescending { it.recentMinuteHits }.thenBy { it.name })
+                ),
+            )
+        }
+        exits.sortWith(POLICY_HIT_COMPARATOR)
 
-        val groups = groupBuckets.values
-            .map { b ->
+        val groups = ArrayList<PolicyHitItem>(groupBuckets.size)
+        for (b in groupBuckets.values) {
+            groups.add(
                 b.toModel(
                     nowSec = nowSec,
                     activeCount = activeGroupCount[b.name] ?: 0,
                     activeUp = activeGroupUp[b.name] ?: 0L,
                     activeDown = activeGroupDown[b.name] ?: 0L,
                     includeDetails = includeDetails,
-                )
-            }
-            .sortedWith(compareByDescending<PolicyHitItem> { it.hits }.thenByDescending { it.recentMinuteHits }.thenBy { it.name })
+                ),
+            )
+        }
+        groups.sortWith(POLICY_HIT_COMPARATOR)
 
         val hotRejectTargets = if (includeDetails) {
-            rejectHostBuckets.values
-                .map { it.toModel(nowSec) }
-                .sortedWith(compareByDescending<HitTargetItem> { it.recentMinuteHits }.thenByDescending { it.hits })
-                .take(TOP_REJECT_TARGETS)
+            selectTopTargets(rejectHostBuckets.values, TOP_REJECT_TARGETS, nowSec)
         } else {
             emptyList()
         }
 
         val hotRejectApps = if (includeDetails) {
-            rejectAppBuckets.values
-                .map { it.toModel(nowSec) }
-                .sortedWith(compareByDescending<HitTargetItem> { it.recentMinuteHits }.thenByDescending { it.hits })
-                .take(TOP_REJECT_APPS)
+            selectTopTargets(rejectAppBuckets.values, TOP_REJECT_APPS, nowSec)
         } else {
             emptyList()
         }
@@ -279,16 +317,12 @@ internal class PolicyStatsTracker(
                     else -> null
                 } ?: continue
                 val topHost = if (includeDetails) {
-                    item.topHosts.maxWithOrNull(
-                        compareBy<HitTargetItem> { it.recentMinuteHits }.thenBy { it.hits },
-                    )
+                    item.topHosts.firstOrNull()
                 } else {
                     exitBuckets[item.name]?.topHostSummary(nowSec)
                 }
                 val topApp = if (includeDetails) {
-                    item.topApps.maxWithOrNull(
-                        compareBy<HitTargetItem> { it.recentMinuteHits }.thenBy { it.hits },
-                    )
+                    item.topApps.firstOrNull()
                 } else {
                     exitBuckets[item.name]?.topAppSummary(nowSec)
                 }
@@ -306,13 +340,10 @@ internal class PolicyStatsTracker(
                     ),
                 )
             }
-        }.sortedWith(compareByDescending<StormAlert> { it.recentMinuteHits }.thenByDescending { it.peakPerMinute })
+        }.sortedWith(STORM_ALERT_COMPARATOR)
 
         val hotDnsDomains = if (includeDetails) {
-            dnsDomainBuckets.values
-                .map { it.toModel(nowSec) }
-                .sortedWith(compareByDescending<DnsStormTarget> { it.recentMinuteHits }.thenByDescending { it.hits })
-                .take(TOP_DNS_DOMAINS)
+            selectTopDnsDomains(dnsDomainBuckets.values, TOP_DNS_DOMAINS, nowSec)
         } else {
             emptyList()
         }
@@ -336,6 +367,22 @@ internal class PolicyStatsTracker(
             dnsFailedHits = dnsFailedHits,
             hotDnsDomains = hotDnsDomains,
         )
+    }
+
+    private inline fun forEachUniqueGroupWrite(chains: List<String>, action: (String) -> Unit) {
+        val size = chains.size
+        if (size <= 1) return
+        if (size == 2) {
+            val g = chains[1].trim()
+            if (g.isNotEmpty()) action(g)
+            return
+        }
+        scratchSeenGroups.clear()
+        for (i in 1 until size) {
+            val g = chains[i].trim()
+            if (g.isEmpty() || !scratchSeenGroups.add(g)) continue
+            action(g)
+        }
     }
 
     private fun markSeen(id: Long): Boolean {
@@ -428,19 +475,18 @@ internal class PolicyStatsTracker(
             maxTargetSummary(apps.values, nowSec)
 
         private fun maxTargetSummary(targets: Collection<TargetBucket>, nowSec: Long): HitTargetItem? {
-            var best: HitTargetItem? = null
+            var best: TargetBucket? = null
+            var bestRecent = -1
+            var bestHits = -1L
             for (tb in targets) {
-                val candidate = tb.toModel(nowSec)
-                val cur = best
-                if (
-                    cur == null ||
-                    candidate.recentMinuteHits > cur.recentMinuteHits ||
-                    (candidate.recentMinuteHits == cur.recentMinuteHits && candidate.hits > cur.hits)
-                ) {
-                    best = candidate
+                val recent = tb.rate.sum(nowSec)
+                if (best == null || recent > bestRecent || (recent == bestRecent && tb.hits > bestHits)) {
+                    best = tb
+                    bestRecent = recent
+                    bestHits = tb.hits
                 }
             }
-            return best
+            return best?.toModelWithRecent(bestRecent)
         }
 
         fun toModel(
@@ -453,18 +499,12 @@ internal class PolicyStatsTracker(
             val recent = rate.sum(nowSec)
             val effectivePeak = maxOf(peakPerMinute, recent)
             val topHosts = if (includeDetails) {
-                hosts.values
-                    .map { it.toModel(nowSec) }
-                    .sortedWith(compareByDescending<HitTargetItem> { it.recentMinuteHits }.thenByDescending { it.hits })
-                    .take(TOP_PER_POLICY)
+                selectTopTargets(hosts.values, TOP_PER_POLICY, nowSec)
             } else {
                 emptyList()
             }
             val topApps = if (includeDetails) {
-                apps.values
-                    .map { it.toModel(nowSec) }
-                    .sortedWith(compareByDescending<HitTargetItem> { it.recentMinuteHits }.thenByDescending { it.hits })
-                    .take(TOP_PER_POLICY)
+                selectTopTargets(apps.values, TOP_PER_POLICY, nowSec)
             } else {
                 emptyList()
             }
@@ -499,15 +539,15 @@ internal class PolicyStatsTracker(
         fun recordHit(nowMs: Long, nowSec: Long) {
             hits++
             if (nowMs > lastHitMs) lastHitMs = nowMs
-            rate.increment(nowSec)
+            rate.incrementOnly(nowSec)
         }
 
-        fun toModel(nowSec: Long): HitTargetItem = HitTargetItem(
+        fun toModelWithRecent(recentMinuteHits: Int): HitTargetItem = HitTargetItem(
             key = key,
             uid = uid,
             policy = policy,
             hits = hits,
-            recentMinuteHits = rate.sum(nowSec),
+            recentMinuteHits = recentMinuteHits,
             lastHitMs = lastHitMs,
         )
     }
@@ -526,59 +566,263 @@ internal class PolicyStatsTracker(
             if (failed) failedHits++
             if (cached) cachedHits++
             if (nowMs > lastHitMs) lastHitMs = nowMs
-            rate.increment(nowSec)
+            rate.incrementOnly(nowSec)
         }
 
-        fun toModel(nowSec: Long): DnsStormTarget = DnsStormTarget(
+        fun toModelWithRecent(recentMinuteHits: Int): DnsStormTarget = DnsStormTarget(
             domain = domain,
             hits = hits,
-            recentMinuteHits = rate.sum(nowSec),
+            recentMinuteHits = recentMinuteHits,
             failedHits = failedHits,
             cachedHits = cachedHits,
             lastHitMs = lastHitMs,
         )
     }
 
-    /** Zero-allocation 60-second sliding counter backed by 1-second buckets. */
-    private class SlidingMinuteCounter {
-        private val counts = IntArray(WINDOW_SECONDS)
-        private val secs = LongArray(WINDOW_SECONDS)
+    /**
+     * Compact O(1)-amortized 60-second sliding counter.
+     *
+     * Lazily allocates its `IntArray(60)` ring only once hits span at least two distinct seconds
+     * inside the 60-second window, keeping cold single-second buckets at ~32 B instead of ~752 B.
+     * [sum] is strictly read-only so concurrent `rwLock.read` snapshotters never race.
+     */
+    internal class SlidingMinuteCounter {
+        private var lastSec: Long = Long.MIN_VALUE
+        private var windowSum: Int = 0
+        private var counts: IntArray? = null
+
+        val hasAllocatedArray: Boolean
+            get() = counts != null
 
         fun increment(nowSec: Long): Int {
-            val slot = ((nowSec % WINDOW_SECONDS) + WINDOW_SECONDS).toInt() % WINDOW_SECONDS
-            if (secs[slot] != nowSec) {
-                secs[slot] = nowSec
-                counts[slot] = 1
-            } else {
-                counts[slot]++
-            }
+            incrementOnly(nowSec)
             return sum(nowSec)
         }
 
-        fun sum(nowSec: Long): Int {
-            val cutoff = nowSec - (WINDOW_SECONDS - 1)
-            var total = 0
-            for (i in 0 until WINDOW_SECONDS) {
-                if (secs[i] in cutoff..nowSec) total += counts[i]
+        fun incrementOnly(nowSec: Long) {
+            if (lastSec == Long.MIN_VALUE) {
+                lastSec = nowSec
+                windowSum = 1
+                return
             }
-            return total
+
+            val delta = nowSec - lastSec
+            if (delta == 0L) {
+                windowSum++
+                counts?.let { arr -> arr[slotOf(nowSec)]++ }
+                return
+            }
+
+            if (delta > 0L) {
+                if (delta >= WINDOW_SECONDS) {
+                    // Previous window completely expired; drop the ring array back to lazy null.
+                    counts = null
+                    lastSec = nowSec
+                    windowSum = 1
+                    return
+                }
+                val arr = counts ?: IntArray(WINDOW_SECONDS).also { fresh ->
+                    fresh[slotOf(lastSec)] = windowSum
+                    counts = fresh
+                }
+                val steps = delta.toInt()
+                var s = slotOf(lastSec)
+                for (k in 1..steps) {
+                    s++
+                    if (s == WINDOW_SECONDS) s = 0
+                    val old = arr[s]
+                    if (old != 0) {
+                        windowSum -= old
+                        arr[s] = 0
+                    }
+                }
+                arr[s] = 1
+                windowSum++
+                lastSec = nowSec
+                return
+            }
+
+            // Out-of-order older timestamp (`nowSec < lastSec`).
+            val age = -delta
+            if (age >= WINDOW_SECONDS) return
+            val arr = counts ?: IntArray(WINDOW_SECONDS).also { fresh ->
+                fresh[slotOf(lastSec)] = windowSum
+                counts = fresh
+            }
+            arr[slotOf(nowSec)]++
+            windowSum++
+        }
+
+        fun sum(nowSec: Long): Int {
+            if (lastSec == Long.MIN_VALUE || windowSum == 0) return 0
+            val delta = nowSec - lastSec
+            if (delta == 0L) return windowSum
+            if (delta > 0L) {
+                if (delta >= WINDOW_SECONDS) return 0
+                val arr = counts ?: return windowSum
+                val steps = delta.toInt()
+                if (steps <= WINDOW_SECONDS / 2) {
+                    var expired = 0
+                    var s = slotOf(lastSec)
+                    for (k in 1..steps) {
+                        s++
+                        if (s == WINDOW_SECONDS) s = 0
+                        expired += arr[s]
+                    }
+                    return windowSum - expired
+                } else {
+                    val remaining = WINDOW_SECONDS - steps
+                    var total = 0
+                    var s = slotOf(lastSec)
+                    for (k in 0 until remaining) {
+                        total += arr[s]
+                        s--
+                        if (s < 0) s = WINDOW_SECONDS - 1
+                    }
+                    return total
+                }
+            }
+
+            // Query timestamp earlier than `lastSec`: exclude slots in `(nowSec, lastSec]`.
+            val ahead = -delta
+            if (ahead >= WINDOW_SECONDS) return 0
+            val arr = counts ?: return 0
+            val steps = ahead.toInt()
+            var excluded = 0
+            var s = slotOf(lastSec)
+            for (k in 0 until steps) {
+                excluded += arr[s]
+                s--
+                if (s < 0) s = WINDOW_SECONDS - 1
+            }
+            return windowSum - excluded
         }
 
         fun clear() {
-            counts.fill(0)
-            secs.fill(0L)
+            lastSec = Long.MIN_VALUE
+            windowSum = 0
+            counts = null
         }
+
+        private fun slotOf(sec: Long): Int =
+            ((sec % WINDOW_SECONDS).toInt() + WINDOW_SECONDS) % WINDOW_SECONDS
     }
 
     companion object {
+        private val POLICY_HIT_COMPARATOR = Comparator<PolicyHitItem> { a, b ->
+            val cmpHits = b.hits.compareTo(a.hits)
+            if (cmpHits != 0) return@Comparator cmpHits
+            val cmpRecent = b.recentMinuteHits.compareTo(a.recentMinuteHits)
+            if (cmpRecent != 0) return@Comparator cmpRecent
+            a.name.compareTo(b.name)
+        }
+
+        private val STORM_ALERT_COMPARATOR = Comparator<StormAlert> { a, b ->
+            val cmpRecent = b.recentMinuteHits.compareTo(a.recentMinuteHits)
+            if (cmpRecent != 0) return@Comparator cmpRecent
+            b.peakPerMinute.compareTo(a.peakPerMinute)
+        }
+
         internal fun classifyPolicy(name: String): PolicyCategory = when {
             name.startsWith("REJECT", ignoreCase = true) -> PolicyCategory.REJECT
             name.equals("DIRECT", ignoreCase = true) -> PolicyCategory.DIRECT
             else -> PolicyCategory.PROXY
         }
 
+        /**
+         * Selects the top [limit] [TargetBucket]s ordered by descending `(recentMinuteHits, hits)`
+         * before allocating [HitTargetItem] DTOs.
+         */
+        private fun selectTopTargets(
+            targets: Collection<TargetBucket>,
+            limit: Int,
+            nowSec: Long,
+        ): List<HitTargetItem> {
+            if (targets.isEmpty() || limit <= 0) return emptyList()
+            val cap = minOf(limit, targets.size)
+            val topBuckets = arrayOfNulls<TargetBucket>(cap)
+            val topRecent = IntArray(cap)
+            val topHits = LongArray(cap)
+            var size = 0
+
+            for (tb in targets) {
+                val recent = tb.rate.sum(nowSec)
+                val hits = tb.hits
+                if (size == cap) {
+                    val last = cap - 1
+                    if (recent < topRecent[last] || (recent == topRecent[last] && hits <= topHits[last])) {
+                        continue
+                    }
+                }
+                var pos = if (size < cap) size++ else cap - 1
+                while (pos > 0) {
+                    val prev = pos - 1
+                    if (recent < topRecent[prev] || (recent == topRecent[prev] && hits <= topHits[prev])) {
+                        break
+                    }
+                    topBuckets[pos] = topBuckets[prev]
+                    topRecent[pos] = topRecent[prev]
+                    topHits[pos] = topHits[prev]
+                    pos = prev
+                }
+                topBuckets[pos] = tb
+                topRecent[pos] = recent
+                topHits[pos] = hits
+            }
+
+            val result = ArrayList<HitTargetItem>(size)
+            for (i in 0 until size) {
+                result.add(topBuckets[i]!!.toModelWithRecent(topRecent[i]))
+            }
+            return result
+        }
+
+        private fun selectTopDnsDomains(
+            domains: Collection<DnsDomainBucket>,
+            limit: Int,
+            nowSec: Long,
+        ): List<DnsStormTarget> {
+            if (domains.isEmpty() || limit <= 0) return emptyList()
+            val cap = minOf(limit, domains.size)
+            val topBuckets = arrayOfNulls<DnsDomainBucket>(cap)
+            val topRecent = IntArray(cap)
+            val topHits = LongArray(cap)
+            var size = 0
+
+            for (db in domains) {
+                val recent = db.rate.sum(nowSec)
+                val hits = db.hits
+                if (size == cap) {
+                    val last = cap - 1
+                    if (recent < topRecent[last] || (recent == topRecent[last] && hits <= topHits[last])) {
+                        continue
+                    }
+                }
+                var pos = if (size < cap) size++ else cap - 1
+                while (pos > 0) {
+                    val prev = pos - 1
+                    if (recent < topRecent[prev] || (recent == topRecent[prev] && hits <= topHits[prev])) {
+                        break
+                    }
+                    topBuckets[pos] = topBuckets[prev]
+                    topRecent[pos] = topRecent[prev]
+                    topHits[pos] = topHits[prev]
+                    pos = prev
+                }
+                topBuckets[pos] = db
+                topRecent[pos] = recent
+                topHits[pos] = hits
+            }
+
+            val result = ArrayList<DnsStormTarget>(size)
+            for (i in 0 until size) {
+                result.add(topBuckets[i]!!.toModelWithRecent(topRecent[i]))
+            }
+            return result
+        }
+
         private fun pruneTargetsIfNeeded(map: LinkedHashMap<String, TargetBucket>, cap: Int) {
-            if (map.size <= cap * 2) return
+            if (map.size <= cap + PRUNE_SLACK) return
             val keep = map.values
                 .sortedWith(compareByDescending<TargetBucket> { it.hits }.thenByDescending { it.lastHitMs })
                 .take(cap)
@@ -587,7 +831,7 @@ internal class PolicyStatsTracker(
         }
 
         private fun pruneDnsDomainsIfNeeded(map: LinkedHashMap<String, DnsDomainBucket>, cap: Int) {
-            if (map.size <= cap * 2) return
+            if (map.size <= cap + PRUNE_SLACK) return
             val keep = map.values
                 .sortedWith(compareByDescending<DnsDomainBucket> { it.hits }.thenByDescending { it.lastHitMs })
                 .take(cap)

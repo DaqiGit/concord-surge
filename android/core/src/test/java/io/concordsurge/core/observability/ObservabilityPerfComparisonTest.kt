@@ -319,4 +319,93 @@ class ObservabilityPerfComparisonTest {
                 connOnlyReqRevDelta == 100L && connOnlyDnsRevDelta == 0L,
         )
     }
+
+    @Test
+    fun benchmarkBatchDeltasO1LookupsAndLazyCounters() {
+        val store = buildPopulatedStore()
+
+        // 1. O(1) getRequestById lookups across active & closed IDs.
+        repeat(500) { idx -> store.getRequestById(1L + (idx % 4000)) }
+        val lookupStart = System.nanoTime()
+        var foundCount = 0
+        repeat(10_000) { idx ->
+            if (store.getRequestById(1L + (idx % 4000)) != null) foundCount++
+        }
+        val lookupMs = (System.nanoTime() - lookupStart) / 1_000_000.0
+
+        // 2. Batch applyConnectionDeltas (including no-op counter ticks).
+        val noOpBatch = List(20) { k ->
+            buildJsonObject {
+                put("counters", buildJsonArray {
+                    add(buildJsonObject {
+                        put("id", 3501L + k)
+                        put("upload", 2048L)
+                        put("download", 8192L)
+                    })
+                })
+            }
+        }
+        val revBeforeNoOp = store.counts().requestsRevision
+        val noOpChanged = store.applyConnectionDeltas(noOpBatch)
+        val revAfterNoOp = store.counts().requestsRevision
+
+        val batchStart = System.nanoTime()
+        var appliedBatches = 0
+        repeat(500) { b ->
+            val deltas = List(10) { k ->
+                buildJsonObject {
+                    put("counters", buildJsonArray {
+                        add(buildJsonObject {
+                            put("id", 3501L + k)
+                            put("upload", 10_000L + (b + 1) * 64L)
+                            put("download", 20_000L + (b + 1) * 128L)
+                        })
+                    })
+                }
+            }
+            if (store.applyConnectionDeltas(deltas)) appliedBatches++
+        }
+        val batchMs = (System.nanoTime() - batchStart) / 1_000_000.0
+
+        // 3. Lazy SlidingMinuteCounter memory efficiency across 20 policies x 200 cold hosts.
+        val coldStore = ObservabilityStore(maxRequests = 4_500, maxDns = 500)
+        val coldOpened = mutableListOf<JsonObject>()
+        var nextId = 1L
+        val fixedStart = 1_700_000_000_000L
+        for (p in 1..20) {
+            val policy = "Cold-Node-%02d".format(p)
+            for (h in 1..200) {
+                val id = nextId++
+                coldOpened.add(
+                    buildJsonObject {
+                        put("id", id)
+                        put("start", fixedStart)
+                        put("host", "cold-$p-$h.example.com")
+                        put("process", "com.example.cold${h % 20}")
+                        put("uid", 10000 + (h % 20))
+                        put("chains", buildJsonArray {
+                            add(JsonPrimitive(policy))
+                            add(JsonPrimitive("Cold-Group"))
+                        })
+                        put("rule", "MATCH")
+                    },
+                )
+            }
+        }
+        coldStore.applyConnectionDeltas(listOf(buildJsonObject { put("opened", JsonArray(coldOpened)) }))
+        val (allocatedArrays, totalCounters) = coldStore.policyStatsSlidingArrayStats()
+        val (internedStrings, internedChains) = ObservabilityStore.internPoolSizes()
+
+        println("=== BENCHMARK_EXTENDED ===")
+        println("getRequestById_10k_ms=%.2f found=%d".format(lookupMs, foundCount))
+        println("applyConnectionDeltas_500x10_ms=%.2f applied=%d noOpChanged=%b".format(batchMs, appliedBatches, noOpChanged))
+        println("lazySlidingArrays=%d/%d internedStrings=%d internedChains=%d".format(allocatedArrays, totalCounters, internedStrings, internedChains))
+        println("==========================")
+
+        assertTrue(foundCount == 10_000)
+        assertTrue(!noOpChanged && revBeforeNoOp == revAfterNoOp)
+        assertTrue(appliedBatches == 500)
+        assertTrue("Expected zero sliding arrays for single-second cold store, got $allocatedArrays/$totalCounters", allocatedArrays == 0 && totalCounters > 4_000)
+        assertTrue(internedStrings <= 512 && internedChains <= 128)
+    }
 }

@@ -63,6 +63,7 @@ import io.concordsurge.shared.model.ThemeMode
 import io.concordsurge.shared.model.ThemePalette
 import io.concordsurge.shared.model.TrafficSnapshot
 import io.concordsurge.shared.model.VpnRunState
+import io.concordsurge.ui.ActivityCounts
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -77,7 +78,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -104,7 +104,6 @@ data class DelayUpdateEvent(
 class CoreRepository(private val appContext: Context) {
 
     private val codec = SharedJson.codec
-    private val json = Json { ignoreUnknownKeys = true }
 
     @Volatile
     private var service: ICoreService? = null
@@ -114,6 +113,9 @@ class CoreRepository(private val appContext: Context) {
 
     private val _status = MutableStateFlow(CoreStatus())
     val status: StateFlow<CoreStatus> = _status.asStateFlow()
+
+    private val _counts = MutableStateFlow(ActivityCounts())
+    val counts: StateFlow<ActivityCounts> = _counts.asStateFlow()
 
     private val _traffic = MutableStateFlow(TrafficSnapshot())
     val traffic: StateFlow<TrafficSnapshot> = _traffic.asStateFlow()
@@ -134,11 +136,26 @@ class CoreRepository(private val appContext: Context) {
     private val _notices = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val notices: SharedFlow<String> = _notices.asSharedFlow()
 
+    private fun publishStatus(live: CoreStatus): CoreStatus {
+        _counts.value = ActivityCounts(live.activeConnections, live.recentRequestsCount, live.recentDnsCount)
+        val normalized = if (
+            live.activeConnections == 0 &&
+            live.recentRequestsCount == 0 &&
+            live.recentDnsCount == 0
+        ) {
+            live
+        } else {
+            live.copy(activeConnections = 0, recentRequestsCount = 0, recentDnsCount = 0)
+        }
+        _status.value = normalized
+        return live
+    }
+
     private val callback = object : ICoreCallback.Stub() {
         override fun onStatusChanged(statusJson: String?) {
             if (statusJson.isNullOrBlank()) return
             runCatching { codec.decodeFromString<CoreStatus>(statusJson) }
-                .onSuccess { _status.value = it }
+                .onSuccess(::publishStatus)
         }
 
         override fun onTrafficUpdated(trafficJson: String?) {
@@ -155,13 +172,7 @@ class CoreRepository(private val appContext: Context) {
             dnsRevision: Long,
             statsRevision: Long,
         ) {
-            _status.update {
-                it.copy(
-                    activeConnections = activeConnections,
-                    recentRequestsCount = recentRequests,
-                    recentDnsCount = recentDns,
-                )
-            }
+            _counts.value = ActivityCounts(activeConnections, recentRequests, recentDns)
             _requestsRevision.value = requestsRevision
             _dnsRevision.value = dnsRevision
             _statsRevision.value = statsRevision
@@ -184,11 +195,13 @@ class CoreRepository(private val appContext: Context) {
             val proxy = ICoreService.Stub.asInterface(binder)
             service = proxy
             _connected.value = true
-            runCatching {
-                proxy.registerCallback(callback)
-                proxy.setUiVisible(uiVisible)
+            scope.launch {
+                runCatching {
+                    proxy.registerCallback(callback)
+                    proxy.setUiVisible(uiVisible)
+                }
+                recovery.onReconnected()?.let { plan -> recover(plan) }
             }
-            recovery.onReconnected()?.let { plan -> scope.launch { recover(plan) } }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -208,12 +221,15 @@ class CoreRepository(private val appContext: Context) {
         recovery.onLost(_status.value)
         service = null
         _connected.value = false
+        _counts.value = ActivityCounts()
         _status.update {
             it.copy(
                 state = VpnRunState.STOPPED,
                 localProxy = VpnRunState.STOPPED,
                 engine = EngineInfo(),
                 activeConnections = 0,
+                recentRequestsCount = 0,
+                recentDnsCount = 0,
                 startedAtMs = 0L,
                 lastError = null,
                 errorSeq = 0L,
@@ -249,18 +265,23 @@ class CoreRepository(private val appContext: Context) {
         val proxy = service
         service = null
         _connected.value = false
-        if (proxy != null) {
-            runCatching {
-                proxy.setUiVisible(false)
-                proxy.unregisterCallback(callback)
+        scope.launch {
+            if (proxy != null) {
+                runCatching {
+                    proxy.setUiVisible(false)
+                    proxy.unregisterCallback(callback)
+                }
             }
+            runCatching { appContext.unbindService(connection) }
         }
-        runCatching { appContext.unbindService(connection) }
     }
 
     fun setUiVisible(visible: Boolean) {
         uiVisible = visible
-        runCatching { service?.setUiVisible(visible) }
+        val proxy = service ?: return
+        scope.launch {
+            runCatching { proxy.setUiVisible(uiVisible) }
+        }
     }
 
     /** Walks every mapping of the process, which is far too slow for the main thread. */
@@ -270,9 +291,7 @@ class CoreRepository(private val appContext: Context) {
 
     suspend fun fetchStatus(): CoreStatus? = withContext(Dispatchers.IO) {
         val raw = runCatching { service?.getStatusJson() }.getOrNull() ?: return@withContext null
-        runCatching { codec.decodeFromString<CoreStatus>(raw) }.getOrNull()?.also {
-            _status.value = it
-        }
+        runCatching { codec.decodeFromString<CoreStatus>(raw) }.getOrNull()?.let(::publishStatus)
     }
 
     suspend fun fetchMemorySnapshot(): MemorySnapshot? = withContext(Dispatchers.IO) {
@@ -289,9 +308,7 @@ class CoreRepository(private val appContext: Context) {
         withContext(Dispatchers.IO) {
             val raw = runCatching { service?.saveAndApplyProfile(name, LargeText(yamlContent)) }.getOrNull()
                 ?: return@withContext null
-            runCatching { codec.decodeFromString<CoreStatus>(raw) }.getOrNull()?.also {
-                _status.value = it
-            }
+            runCatching { codec.decodeFromString<CoreStatus>(raw) }.getOrNull()?.let(::publishStatus)
         }
 
     // ---- Multi-Profile & Subscription Management ----
@@ -394,7 +411,8 @@ class CoreRepository(private val appContext: Context) {
     }
 
     fun cancelDelayRun(runId: String) {
-        runCatching { service?.cancelDelayRun(runId) }
+        val proxy = service ?: return
+        scope.launch { runCatching { proxy.cancelDelayRun(runId) } }
     }
 
     suspend fun getNodeEditData(nodeName: String): NodeEditData = withContext(Dispatchers.IO) {
@@ -481,7 +499,7 @@ class CoreRepository(private val appContext: Context) {
     suspend fun fetchProxyConfigLine(nodeName: String): Result<String> = withContext(Dispatchers.IO) {
         val editData = getNodeEditData(nodeName)
         val proxyObj = if (editData.found && editData.jsonObject.isNotBlank() && editData.jsonObject != "{}") {
-            runCatching { json.parseToJsonElement(editData.jsonObject).jsonObject }.getOrNull()
+            runCatching { codec.parseToJsonElement(editData.jsonObject).jsonObject }.getOrNull()
         } else {
             null
         } ?: run {
@@ -489,7 +507,7 @@ class CoreRepository(private val appContext: Context) {
             val rpc = invokeRpc("proxy.definition", params)
             if (rpc.ok && !rpc.resultJson.isNullOrBlank()) {
                 runCatching {
-                    json.parseToJsonElement(rpc.resultJson!!).jsonObject["proxy"] as? JsonObject
+                    codec.parseToJsonElement(rpc.resultJson!!).jsonObject["proxy"] as? JsonObject
                 }.getOrNull()
             } else {
                 null
@@ -514,7 +532,7 @@ class CoreRepository(private val appContext: Context) {
             return Result.failure(IllegalStateException(res.errorMessage ?: "DNS 解析失败"))
         }
         return runCatching {
-            val obj = json.parseToJsonElement(res.resultJson!!).jsonObject
+            val obj = codec.parseToJsonElement(res.resultJson!!).jsonObject
             val addresses = (obj["addresses"] as? JsonArray)
                 ?.mapNotNull { (it as? JsonPrimitive)?.content?.takeIf(String::isNotBlank) }
                 ?: emptyList()
@@ -545,7 +563,7 @@ class CoreRepository(private val appContext: Context) {
             return Result.failure(IllegalStateException(res.errorMessage ?: "出口 IP 探测失败"))
         }
         return runCatching {
-            val obj = json.parseToJsonElement(res.resultJson!!).jsonObject
+            val obj = codec.parseToJsonElement(res.resultJson!!).jsonObject
             val body = obj["body"]?.jsonPrimitive?.content.orEmpty()
             val error = (obj["error"] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.content?.takeIf(String::isNotBlank)
             val delay = obj["delay"]?.jsonPrimitive?.longOrNull ?: 0L
@@ -563,7 +581,7 @@ class CoreRepository(private val appContext: Context) {
                 val geoRes = invokeRpc("geo.lookup", geoParams)
                 if (geoRes.ok && !geoRes.resultJson.isNullOrBlank()) {
                     runCatching {
-                        val geoObj = json.parseToJsonElement(geoRes.resultJson!!).jsonObject
+                        val geoObj = codec.parseToJsonElement(geoRes.resultJson!!).jsonObject
                         val codes = (geoObj["countryCodes"] as? JsonArray)
                             ?.mapNotNull { (it as? JsonPrimitive)?.content?.takeIf(String::isNotBlank) }
                             ?: emptyList()
@@ -611,7 +629,7 @@ class CoreRepository(private val appContext: Context) {
             )
         }
         return runCatching {
-            val obj = json.parseToJsonElement(res.resultJson!!).jsonObject
+            val obj = codec.parseToJsonElement(res.resultJson!!).jsonObject
             val chains = (obj["chains"] as? JsonArray)
                 ?.mapNotNull { (it as? JsonPrimitive)?.content?.takeIf(String::isNotBlank) }
                 ?: emptyList()
@@ -661,7 +679,7 @@ class CoreRepository(private val appContext: Context) {
             return Result.failure(IllegalStateException(res.errorMessage ?: "HTTP 探测失败"))
         }
         return runCatching {
-            val obj = json.parseToJsonElement(res.resultJson!!).jsonObject
+            val obj = codec.parseToJsonElement(res.resultJson!!).jsonObject
             val chains = (obj["chains"] as? JsonArray)
                 ?.mapNotNull { (it as? JsonPrimitive)?.content?.takeIf(String::isNotBlank) }
                 ?: emptyList()
@@ -682,6 +700,76 @@ class CoreRepository(private val appContext: Context) {
             )
         }
     }
+
+    /** Probes streaming / AI service unlock status via Concord's `probe.services` RPC. */
+    suspend fun probeServices(
+        proxyName: String,
+        names: List<String> = emptyList(),
+        timeoutMs: Int = 8_000,
+    ): Result<ServiceProbeResult> {
+        val cleanProxy = proxyName.trim()
+        if (cleanProxy.isEmpty()) return Result.failure(IllegalArgumentException("代理名称不能为空"))
+        val cleanNames = names.map(String::trim).filter(String::isNotEmpty)
+        val params = buildJsonObject {
+            put("proxy", cleanProxy)
+            put("names", buildJsonArray { cleanNames.forEach { add(JsonPrimitive(it)) } })
+            put("timeout", timeoutMs.coerceIn(1_000, 30_000))
+        }.toString()
+        val res = invokeRpc("probe.services", params)
+        if (!res.ok || res.resultJson.isNullOrBlank()) {
+            return Result.failure(IllegalStateException(res.errorMessage ?: "流媒体与 AI 解锁探测失败"))
+        }
+        return runCatching {
+            val obj = codec.parseToJsonElement(res.resultJson!!).jsonObject
+            ProxyDiagnosticsParser.parseServiceProbeResult(cleanProxy, obj)
+        }
+    }
+
+    /** Dry-runs Concord's rule engine via `rule.match` to inspect the winning rule and route hops. */
+    suspend fun matchRule(
+        host: String,
+        port: Int = 443,
+        network: String = "tcp",
+        process: String? = null,
+        resolve: Boolean = true,
+        explain: Boolean = true,
+    ): Result<RuleMatchResult> {
+        val cleanTarget = host.trim()
+        if (cleanTarget.isEmpty()) return Result.failure(IllegalArgumentException("目标域名或 IP 不能为空"))
+        val cleanProto = if (network.equals("udp", ignoreCase = true)) "udp" else "tcp"
+        val cleanProcess = process?.trim()?.takeIf(String::isNotEmpty)
+        val resolvedUid = withContext(Dispatchers.IO) {
+            cleanProcess?.takeIf { '.' in it }?.let { pkg ->
+                runCatching { appContext.packageManager.getPackageUid(pkg, 0) }.getOrNull()
+            }
+        }
+        val params = buildJsonObject {
+            put("target", cleanTarget)
+            put("port", port.coerceIn(0, 65535))
+            put("protocol", cleanProto)
+            if (cleanProcess != null) put("process", cleanProcess)
+            if (resolvedUid != null && resolvedUid >= 0) put("uid", resolvedUid)
+            put("resolve", resolve)
+            put("explain", explain)
+        }.toString()
+        val res = invokeRpc("rule.match", params)
+        if (!res.ok || res.resultJson.isNullOrBlank()) {
+            return Result.failure(IllegalStateException(res.errorMessage ?: "规则匹配测试失败"))
+        }
+        return runCatching {
+            val obj = codec.parseToJsonElement(res.resultJson!!).jsonObject
+            ProxyDiagnosticsParser.parseRuleMatchResult(obj, fallbackTarget = cleanTarget)
+        }
+    }
+
+    /** Closes every currently active connection in Concord (`connection.close` with `all: true`). */
+    suspend fun closeAllConnections(): RpcCallResult {
+        val params = buildJsonObject { put("all", true) }.toString()
+        return invokeRpc("connection.close", params)
+    }
+
+    /** Resets Concord's network/socket pools (`network.reset`). */
+    suspend fun resetNetwork(): RpcCallResult = invokeRpc("network.reset")
 
     suspend fun getProxyGroupEditData(groupName: String?): ProxyGroupEditData = withContext(Dispatchers.IO) {
         val raw = runCatching { service?.getProxyGroupEditDataJson(groupName.orEmpty())?.value }.getOrNull()
@@ -744,9 +832,7 @@ class CoreRepository(private val appContext: Context) {
     suspend fun prependRuleAndApply(ruleLine: String): CoreStatus? = withContext(Dispatchers.IO) {
         val raw = runCatching { service?.prependRuleAndApply(ruleLine) }.getOrNull()
             ?: return@withContext null
-        runCatching { codec.decodeFromString<CoreStatus>(raw) }.getOrNull()?.also {
-            _status.value = it
-        }
+        runCatching { codec.decodeFromString<CoreStatus>(raw) }.getOrNull()?.let(::publishStatus)
     }
 
     suspend fun addTemporaryRule(ruleLine: String): OperationResult = withContext(Dispatchers.IO) {
@@ -773,9 +859,7 @@ class CoreRepository(private val appContext: Context) {
         val raw = runCatching {
             service?.updateMitmConfigAndApply(enable, decryptTls, caFingerprint, hostnames.toTypedArray())
         }.getOrNull() ?: return@withContext null
-        runCatching { codec.decodeFromString<CoreStatus>(raw) }.getOrNull()?.also {
-            _status.value = it
-        }
+        runCatching { codec.decodeFromString<CoreStatus>(raw) }.getOrNull()?.let(::publishStatus)
     }
 
     // ---- Surge / Loon / QX / Stash MITM Modules ----
@@ -822,16 +906,12 @@ class CoreRepository(private val appContext: Context) {
             _status.update { if (it.state == VpnRunState.STARTING) before else it }
             return@withContext null
         }
-        runCatching { codec.decodeFromString<CoreStatus>(raw) }.getOrNull()?.also {
-            _status.value = it
-        }
+        runCatching { codec.decodeFromString<CoreStatus>(raw) }.getOrNull()?.let(::publishStatus)
     }
 
     suspend fun stopVpn(): CoreStatus? = withContext(Dispatchers.IO) {
         val raw = runCatching { service?.stopVpn() }.getOrNull() ?: return@withContext null
-        runCatching { codec.decodeFromString<CoreStatus>(raw) }.getOrNull()?.also {
-            _status.value = it
-        }
+        runCatching { codec.decodeFromString<CoreStatus>(raw) }.getOrNull()?.let(::publishStatus)
     }
 
     suspend fun startLocalProxy(): OperationResult = withContext(Dispatchers.IO) {
@@ -854,16 +934,12 @@ class CoreRepository(private val appContext: Context) {
 
     suspend fun setMode(mode: ProxyMode): CoreStatus? = withContext(Dispatchers.IO) {
         val raw = runCatching { service?.setMode(mode.wireValue) }.getOrNull() ?: return@withContext null
-        runCatching { codec.decodeFromString<CoreStatus>(raw) }.getOrNull()?.also {
-            _status.value = it
-        }
+        runCatching { codec.decodeFromString<CoreStatus>(raw) }.getOrNull()?.let(::publishStatus)
     }
 
     suspend fun setMitmCapture(enabled: Boolean): CoreStatus? = withContext(Dispatchers.IO) {
         val raw = runCatching { service?.setMitmCapture(enabled) }.getOrNull() ?: return@withContext null
-        runCatching { codec.decodeFromString<CoreStatus>(raw) }.getOrNull()?.also {
-            _status.value = it
-        }
+        runCatching { codec.decodeFromString<CoreStatus>(raw) }.getOrNull()?.let(::publishStatus)
     }
 
     suspend fun releaseMemory(): MemorySnapshot? = withContext(Dispatchers.IO) {
@@ -930,7 +1006,7 @@ class CoreRepository(private val appContext: Context) {
             return Result.failure(IllegalStateException(res.errorMessage ?: "DNS query failed"))
         }
         return runCatching {
-            val obj = json.parseToJsonElement(res.resultJson!!).jsonObject
+            val obj = codec.parseToJsonElement(res.resultJson!!).jsonObject
             DnsProbeResult(
                 rcode = obj["rcode"]?.jsonPrimitive?.intOrNull ?: 0,
                 truncated = obj["truncated"]?.jsonPrimitive?.booleanOrNull ?: false,
@@ -965,7 +1041,7 @@ class CoreRepository(private val appContext: Context) {
             return Result.failure(IllegalStateException(res.errorMessage ?: "Failed to load exchanges"))
         }
         return runCatching {
-            val obj = json.parseToJsonElement(res.resultJson!!).jsonObject
+            val obj = codec.parseToJsonElement(res.resultJson!!).jsonObject
             val listObj = obj["result"] as? JsonObject ?: return@runCatching emptyList()
             val arr = listObj["exchanges"] as? JsonArray ?: return@runCatching emptyList()
             arr.mapNotNull { (it as? JsonObject)?.let(::parseMitmExchangeSummary) }
@@ -996,7 +1072,7 @@ class CoreRepository(private val appContext: Context) {
             return Result.failure(IllegalStateException(res.errorMessage ?: "mitm.query failed"))
         }
         return runCatching {
-            val obj = json.parseToJsonElement(res.resultJson!!).jsonObject
+            val obj = codec.parseToJsonElement(res.resultJson!!).jsonObject
             val exchanges = (obj["exchanges"] as? JsonArray)
                 ?.mapNotNull { (it as? JsonObject)?.let(::parseMitmExchangeSummary) }
                 ?: emptyList()
@@ -1019,7 +1095,7 @@ class CoreRepository(private val appContext: Context) {
             return Result.failure(IllegalStateException(res.errorMessage ?: "mitm.exchange failed"))
         }
         return runCatching {
-            val root = json.parseToJsonElement(res.resultJson!!).jsonObject
+            val root = codec.parseToJsonElement(res.resultJson!!).jsonObject
             val item = root["result"] as? JsonObject ?: return@runCatching null
             val summary = parseMitmExchangeSummary(item)
             val actions = (item["actions"] as? JsonArray)?.mapNotNull { el ->
@@ -1065,7 +1141,7 @@ class CoreRepository(private val appContext: Context) {
             return Result.failure(IllegalStateException(res.errorMessage ?: "mitm.body failed"))
         }
         return runCatching {
-            val root = json.parseToJsonElement(res.resultJson!!).jsonObject
+            val root = codec.parseToJsonElement(res.resultJson!!).jsonObject
             val bodyObj = root["result"] as? JsonObject ?: return@runCatching null
             MitmBodyPayload(
                 dataBase64 = bodyObj.str("data").orEmpty(),

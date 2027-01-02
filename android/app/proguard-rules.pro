@@ -6,21 +6,19 @@
 -keep class io.concordsurge.shared.ipc.** { *; }
 -keep interface io.concordsurge.shared.ipc.** { *; }
 
-# Keep kotlinx.serialization generated serializers for app/shared models
--keepattributes *Annotation*, InnerClasses
+# kotlinx-serialization-core ships bundled consumer ProGuard rules covering @Serializable models
+# and generated $$serializer classes; suppress harmless annotation note.
 -dontnote kotlinx.serialization.AnnotationsKt
--keepclassmembers class kotlinx.serialization.json.** {
-    *** Companion;
+
+# Strip Kotlin null-check assertion strings and verbose/debug Log calls in Release builds.
+-assumenosideeffects class kotlin.jvm.internal.Intrinsics {
+    public static void checkNotNullParameter(java.lang.Object, java.lang.String);
+    public static void checkParameterIsNotNull(java.lang.Object, java.lang.String);
+    public static void checkExpressionValueIsNotNull(java.lang.Object, java.lang.String);
 }
--keepclasseswithmembers class kotlinx.serialization.json.** {
-    kotlinx.serialization.KSerializer serializer(...);
-}
--keep,includedescriptorclasses class io.concordsurge.**$$serializer { *; }
--keepclassmembers class io.concordsurge.** {
-    *** Companion;
-}
--keepclasseswithmembers class io.concordsurge.** {
-    kotlinx.serialization.KSerializer serializer(...);
+-assumenosideeffects class android.util.Log {
+    public static int v(...);
+    public static int d(...);
 }
 
 # Readable stack traces.

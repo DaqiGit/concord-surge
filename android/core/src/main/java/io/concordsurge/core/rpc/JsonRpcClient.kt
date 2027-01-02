@@ -46,9 +46,11 @@ private class PendingCall(
     val reply = CompletableDeferred<JsonElement>()
 }
 
-private data class StreamRegistration(
+private class StreamRegistration(
     val onEvents: (List<JsonElement>, Int) -> Unit,
     val onResync: () -> Unit,
+    /** Pre-encoded UTF-8 `$/credit` frame (`n = 1`) reused for every `$/event` batch with zero allocations. */
+    val creditFrameBytes: ByteArray,
 )
 
 /**
@@ -210,7 +212,11 @@ class JsonRpcClient(
         val subscribed = PendingCall { result ->
             val reply = result as? JsonObject
             val sub = reply?.get("sub") ?: return@PendingCall
-            streams[subKeyOf(sub)] = StreamRegistration(onEvents = onEvents, onResync = onResync)
+            streams[subKeyOf(sub)] = StreamRegistration(
+                onEvents = onEvents,
+                onResync = onResync,
+                creditFrameBytes = buildCreditFrameBytes(sub, 1),
+            )
             onSnapshot(reply["snapshot"])
         }
         val reply = try {
@@ -241,14 +247,19 @@ class JsonRpcClient(
         notify(method = "$/cancel", params = buildJsonObject { put("sub", sub) })
     }
 
-    fun sendCredit(sub: JsonElement, count: Int = 1): Boolean =
-        notify(
-            method = "$/credit",
-            params = buildJsonObject {
-                put("sub", sub)
-                put("n", count)
-            },
-        )
+    fun sendCredit(sub: JsonElement, count: Int = 1): Boolean {
+        if (count == 1) {
+            val cached = streams[subKeyOf(sub)]?.creditFrameBytes
+            if (cached != null) return sendRawFrame(cached)
+        }
+        return sendRawFrame(buildCreditFrameBytes(sub, count))
+    }
+
+    private fun sendRawFrame(bytes: ByteArray): Boolean {
+        val sid = sessionId.get()
+        if (!isOpen()) return false
+        return transport.send(sid, bytes) != 0
+    }
 
     fun close() {
         if (!closed.compareAndSet(false, true)) return
@@ -316,8 +327,8 @@ class JsonRpcClient(
                 } catch (t: Throwable) {
                     logger("Stream consumer error ($subKey): ${t.message}")
                 } finally {
-                    // Replenish 1 batch credit immediately after consumption.
-                    sendCredit(sub, 1)
+                    // Replenish 1 batch credit immediately after consumption using the pre-encoded frame.
+                    sendRawFrame(reg.creditFrameBytes)
                 }
             }
 
@@ -346,4 +357,18 @@ class JsonRpcClient(
             is JsonPrimitive -> sub.content
             else -> sub.toString()
         }
+
+    companion object {
+        internal fun buildCreditFrameBytes(sub: JsonElement, count: Int = 1): ByteArray =
+            buildJsonObject {
+                put("method", "$/credit")
+                put(
+                    "params",
+                    buildJsonObject {
+                        put("sub", sub)
+                        put("n", count)
+                    },
+                )
+            }.toString().toByteArray(Charsets.UTF_8)
+    }
 }

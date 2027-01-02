@@ -40,18 +40,22 @@ import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.time.Instant
 import java.util.Base64
-import java.util.concurrent.ConcurrentHashMap
 
 private const val VPN_TIMEOUT_MILLIS = 30_000L
 private const val PARALLEL_DELAY_TESTS = 32
 private const val DEFAULT_TEST_URL = "https://www.gstatic.com/generate_204"
 private const val BODY_PREVIEW_BYTES = 16 * 1024
+private const val MAX_PACKAGE_CACHE_SIZE = 1024
 private val MODES = setOf("rule", "global", "direct")
+private val CONNECTION_STATES = setOf("active", "closed", "all")
 
 /** What REST and MCP both answer from, talking in-process directly to [CoreRuntime]. */
 internal class ControllerApi(private val context: Context) {
     private val appContext = context.applicationContext
-    private val packageNames = ConcurrentHashMap<Int, String>()
+    private val packageNames = object : LinkedHashMap<Int, String>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, String>?): Boolean =
+            size > MAX_PACKAGE_CACHE_SIZE
+    }
     private val temporaryRulesLock = Mutex()
     private val vpnLock = Mutex()
 
@@ -77,7 +81,9 @@ internal class ControllerApi(private val context: Context) {
 
         val tsCfg = settings.tailscale
         val tsStatus = CoreRuntime.tailscaleStatus.value
-        val tsIps = tailscaleAddresses()
+        val enumerated = enumerateNetworkAddresses()
+        val tsIps = enumerated.tailscaleIps
+        val localIps = enumerated.localInterfaces.map { it.address }
         val ctrlCfg = ControllerSettings.get(appContext)
         val tsInbound = YamlTailscaleInjector.effectiveInboundPorts(tsCfg, ctrlCfg)
 
@@ -110,7 +116,7 @@ internal class ControllerApi(private val context: Context) {
             "memoryBytes" to statsObj?.present("rss"),
             "tempRuleCount" to tempCount,
             "controllerVersion" to CONTROLLER_VERSION,
-            "localIps" to localAddresses(),
+            "localIps" to localIps,
             "tailscaleIps" to tsIps,
             "tailscale" to jsonOf(
                 "enabled" to tsCfg.enable,
@@ -370,7 +376,7 @@ internal class ControllerApi(private val context: Context) {
 
     suspend fun policyStats(args: ControllerArgs): JsonObject {
         val includeDetails = args.boolean("includeDetails") ?: true
-        val snap = CoreRuntime.getPolicyStatsSnapshot()
+        val snap = CoreRuntime.getPolicyStatsSnapshot(includeDetails = includeDetails)
         fun targetJson(t: io.concordsurge.shared.model.HitTargetItem): JsonObject = buildMap<String, Any?> {
             put("key", t.key)
             t.uid?.let { uid ->
@@ -459,11 +465,11 @@ internal class ControllerApi(private val context: Context) {
 
     suspend fun connections(args: ControllerArgs): JsonObject {
         val state = args.text("state") ?: "active"
-        if (state !in setOf("active", "closed", "all")) throw invalidArgument("state must be active, closed or all")
-        val keyword = args.text("keyword")?.lowercase()
-        val processFilter = args.text("process")?.lowercase()
-        val ruleFilter = args.text("rule")?.lowercase()
-        val chainFilter = args.text("chain")?.lowercase()
+        if (state !in CONNECTION_STATES) throw invalidArgument("state must be active, closed or all")
+        val keyword = args.text("keyword")
+        val processFilter = args.text("process")
+        val ruleFilter = args.text("rule")
+        val chainFilter = args.text("chain")
         val failedOnly = args.boolean("failedOnly") ?: false
 
         val active = CoreRuntime.observability.activeRecords()
@@ -493,33 +499,65 @@ internal class ControllerApi(private val context: Context) {
         failedOnly: Boolean,
     ): Boolean {
         if (failedOnly && !rec.isFailed) return false
-        val pkg = rec.uid?.let(::packageOf)
+        var resolvedPkg: String? = null
+        var pkgResolved = false
+        fun resolvePkg(): String? {
+            if (!pkgResolved) {
+                resolvedPkg = rec.uid?.let(::packageOf)
+                pkgResolved = true
+            }
+            return resolvedPkg
+        }
+
         if (processFilter != null) {
-            val hay = listOfNotNull(rec.process, pkg).joinToString(" ").lowercase()
-            if (processFilter !in hay) return false
+            val matchedProcess = rec.process?.contains(processFilter, ignoreCase = true) == true ||
+                resolvePkg()?.contains(processFilter, ignoreCase = true) == true
+            if (!matchedProcess) return false
         }
         if (ruleFilter != null) {
-            val hay = "${rec.rule},${rec.rulePayload}".lowercase()
-            if (ruleFilter !in hay) return false
+            val matchedRule = rec.rule.contains(ruleFilter, ignoreCase = true) ||
+                rec.rulePayload.contains(ruleFilter, ignoreCase = true) ||
+                (ruleFilter.contains(',') && "${rec.rule},${rec.rulePayload}".contains(ruleFilter, ignoreCase = true))
+            if (!matchedRule) return false
         }
         if (chainFilter != null) {
-            if (rec.chains.none { chainFilter in it.lowercase() }) return false
+            if (rec.chains.none { it.contains(chainFilter, ignoreCase = true) }) return false
         }
         if (keyword != null) {
-            val hay = listOfNotNull(
-                rec.host,
-                rec.sniffHost,
-                rec.destinationIp,
-                rec.destinationPort.toString(),
-                rec.process,
-                pkg,
-                rec.rule,
-                rec.rulePayload,
-                rec.chains.joinToString(" "),
-            ).joinToString(" ").lowercase()
-            if (keyword !in hay) return false
+            val matchedField = rec.host?.contains(keyword, ignoreCase = true) == true ||
+                rec.sniffHost?.contains(keyword, ignoreCase = true) == true ||
+                rec.destinationIp?.contains(keyword, ignoreCase = true) == true ||
+                rec.process?.contains(keyword, ignoreCase = true) == true ||
+                rec.rule.contains(keyword, ignoreCase = true) ||
+                rec.rulePayload.contains(keyword, ignoreCase = true) ||
+                rec.chains.any { it.contains(keyword, ignoreCase = true) } ||
+                portContains(rec.destinationPort, keyword) ||
+                resolvePkg()?.contains(keyword, ignoreCase = true) == true
+            if (!matchedField) {
+                if (' ' !in keyword) return false
+                val hay = listOfNotNull(
+                    rec.host,
+                    rec.sniffHost,
+                    rec.destinationIp,
+                    rec.destinationPort.toString(),
+                    rec.process,
+                    resolvePkg(),
+                    rec.rule,
+                    rec.rulePayload,
+                    rec.chains.joinToString(" "),
+                ).joinToString(" ")
+                if (!hay.contains(keyword, ignoreCase = true)) return false
+            }
         }
         return true
+    }
+
+    private fun portContains(port: Int, keyword: String): Boolean {
+        if (keyword.isEmpty() || keyword.length > 5) return false
+        for (i in keyword.indices) {
+            if (keyword[i] !in '0'..'9') return false
+        }
+        return port.toString().contains(keyword)
     }
 
     private fun connectionToJson(rec: RequestRecord): JsonObject = buildMap<String, Any?> {
@@ -552,8 +590,8 @@ internal class ControllerApi(private val context: Context) {
 
     suspend fun killConnection(args: ControllerArgs): JsonObject {
         val id = args.text("id")
-        val keyword = args.text("keyword")?.lowercase()
-        val process = args.text("process")?.lowercase()
+        val keyword = args.text("keyword")
+        val process = args.text("process")
         val active = CoreRuntime.observability.activeRecords()
         val ids = when {
             args.boolean("all") == true -> {
@@ -576,17 +614,24 @@ internal class ControllerApi(private val context: Context) {
         return jsonOf("closedIds" to ids.map(Long::toString), "count" to ids.size)
     }
 
-    private fun packageOf(uid: Int): String? = packageNames.getOrPut(uid) {
-        runCatching { appContext.packageManager.getPackagesForUid(uid)?.firstOrNull().orEmpty() }.getOrDefault("")
-    }.takeIf { it.isNotEmpty() }
+    private fun packageOf(uid: Int): String? {
+        synchronized(packageNames) {
+            packageNames[uid]?.let { return it.takeIf(String::isNotEmpty) }
+        }
+        val pkg = runCatching { appContext.packageManager.getPackagesForUid(uid)?.firstOrNull().orEmpty() }.getOrDefault("")
+        synchronized(packageNames) {
+            packageNames[uid] = pkg
+        }
+        return pkg.takeIf(String::isNotEmpty)
+    }
 
     suspend fun logs(args: ControllerArgs): JsonObject {
-        val levelFilter = args.text("level")?.lowercase()
-        val keyword = args.text("keyword")?.lowercase()
+        val levelFilter = args.text("level")
+        val keyword = args.text("keyword")
         val page = CoreRuntime.logs.since(0L)
         val filtered = page.items.filter { entry ->
             (levelFilter == null || entry.level.wireValue.equals(levelFilter, ignoreCase = true)) &&
-                (keyword == null || keyword in entry.text.lowercase())
+                (keyword == null || entry.text.contains(keyword, ignoreCase = true))
         }
         val returned = filtered.takeLast(args.limit(100, 500))
         return jsonOf(

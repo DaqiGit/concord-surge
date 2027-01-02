@@ -14,6 +14,27 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Deduplicates consecutive identical pressure levels so `core.setPressure` RPCs are only emitted
+ * on actual transitions.
+ */
+internal class PressureLevelDeduplicator(initialLevel: Int = MemoryPressureMonitor.NONE) {
+    private val lastReported = AtomicInteger(initialLevel.coerceIn(MemoryPressureMonitor.NONE, MemoryPressureMonitor.RELAY))
+
+    /** Returns true only when the clamped [level] differs from the last reported value. */
+    fun shouldReport(level: Int): Boolean {
+        val clamped = level.coerceIn(MemoryPressureMonitor.NONE, MemoryPressureMonitor.RELAY)
+        return lastReported.getAndSet(clamped) != clamped
+    }
+
+    fun current(): Int = lastReported.get()
+
+    fun reset(level: Int = MemoryPressureMonitor.NONE) {
+        lastReported.set(level.coerceIn(MemoryPressureMonitor.NONE, MemoryPressureMonitor.RELAY))
+    }
+}
 
 /**
  * Passes Android's memory signals of the `:core` process on to Concord, whether or not the VPN is
@@ -30,6 +51,11 @@ internal object MemoryPressureMonitor {
     const val RELAY = 3
 
     private val underPressure = MutableStateFlow(false)
+    private val deduplicator = PressureLevelDeduplicator(NONE)
+
+    fun onRpcSessionOpened() {
+        deduplicator.reset(NONE)
+    }
 
     fun start(context: Context, scope: CoroutineScope) {
         val activityManager = context.getSystemService(ActivityManager::class.java)
@@ -51,7 +77,9 @@ internal object MemoryPressureMonitor {
                     delay(POLL_INTERVAL_MS)
                     activityManager.getMemoryInfo(info)
                     val level = levelForDevice(info.lowMemory, info.availMem, info.threshold)
-                    CoreRuntime.setPressureAsync(level)
+                    if (deduplicator.shouldReport(level)) {
+                        CoreRuntime.setPressureAsync(level)
+                    }
                     if (level >= NO_BODIES) CoreRuntime.releaseMemory()
                     underPressure.value = level != NONE
                 }
@@ -62,7 +90,9 @@ internal object MemoryPressureMonitor {
     private fun raise(level: Int, scope: CoroutineScope) {
         Log.i(TAG, "Trim request, pressure level $level")
         if (level != NONE) {
-            CoreRuntime.setPressureAsync(level)
+            if (deduplicator.shouldReport(level)) {
+                CoreRuntime.setPressureAsync(level)
+            }
             underPressure.value = true
         }
         scope.launch { CoreRuntime.releaseMemory() }

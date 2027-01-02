@@ -1,7 +1,10 @@
 package io.concordsurge.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -11,8 +14,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.CloudSync
@@ -42,6 +45,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.concordsurge.shared.model.EngineInfo
@@ -53,6 +57,9 @@ import io.concordsurge.shared.model.ProxyOverview
 import io.concordsurge.shared.model.VpnRunState
 import io.concordsurge.ui.theme.ConcordShapes
 import io.concordsurge.ui.theme.LockSlash
+import io.concordsurge.ui.theme.SurgeAlpha
+import io.concordsurge.ui.theme.SurgeInteraction
+import io.concordsurge.ui.theme.telemetryColors
 
 internal enum class ConfigureMitmStatus(val label: String) {
     CAPTURING("正在抓包"),
@@ -155,8 +162,8 @@ internal fun perAppLabel(config: PerAppConfig?): String = when (config?.mode) {
 }
 
 /**
- * The profile in force as the title, then its editable sections in one grouped list. Rows stay
- * neutral; only live or abnormal states carry a colour (`DESIGN.md` §1).
+ * Tide 2.0 Configure screen: active profile selector header with tactile press-scale, specular
+ * inset groups, and harmonized semantic status pills (`healthy`, `flow`, `encrypted`, `caution`, `critical`).
  */
 @Composable
 fun ConfigureScreen(
@@ -175,6 +182,7 @@ fun ConfigureScreen(
 ) {
     var portDialogOpen by remember { mutableStateOf(false) }
     val group = Modifier.padding(horizontal = 16.dp)
+    val telemetry = MaterialTheme.telemetryColors
 
     val activeProfile = state.profiles.firstOrNull { it.active }
         ?: state.profiles.firstOrNull { it.id == state.activeProfileId }
@@ -199,8 +207,9 @@ fun ConfigureScreen(
         mitmTrusted = state.status.mitmTrusted,
     )
     val mitmStatusColor = when (mitmStatus) {
-        ConfigureMitmStatus.CAPTURING, ConfigureMitmStatus.ENABLED -> MaterialTheme.colorScheme.secondary
-        ConfigureMitmStatus.UNTRUSTED -> MaterialTheme.colorScheme.tertiary
+        ConfigureMitmStatus.CAPTURING -> telemetry.encrypted
+        ConfigureMitmStatus.ENABLED -> telemetry.flow
+        ConfigureMitmStatus.UNTRUSTED -> telemetry.caution
         ConfigureMitmStatus.DISABLED -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 
@@ -224,10 +233,10 @@ fun ConfigureScreen(
         localProxyRunning -> "运行中"
         else -> "无需系统 VPN，供本机或局域网应用连接"
     }
-    val localProxySubtitleColor = if (state.status.localProxy == VpnRunState.ERROR) {
-        MaterialTheme.colorScheme.error
-    } else {
-        MaterialTheme.colorScheme.onSurfaceVariant
+    val localProxySubtitleColor = when {
+        state.status.localProxy == VpnRunState.ERROR -> telemetry.critical
+        localProxyRunning -> telemetry.healthy
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
     val runningPort = extractRunningLocalPort(engine.listeners)
     val displayedListeners = resolveDisplayedLocalListeners(
@@ -244,7 +253,7 @@ fun ConfigureScreen(
             contentPadding = PaddingValues(bottom = ListBottomPadding),
             verticalArrangement = Arrangement.spacedBy(24.dp),
         ) {
-            item(key = "routing") {
+            item(key = "routing", contentType = "config_section") {
                 ConfigureHeader(
                     profileName = state.status.profileName,
                     onOpenProfilesManager = onOpenProfilesManager,
@@ -257,7 +266,7 @@ fun ConfigureScreen(
                         icon = Icons.Outlined.Route,
                         value = proxyValue,
                         trailing = if (proxyParseError != null) {
-                            { StatusTrailing("配置异常", MaterialTheme.colorScheme.error) }
+                            { StatusTrailing("配置异常", telemetry.critical) }
                         } else {
                             null
                         },
@@ -268,7 +277,7 @@ fun ConfigureScreen(
                         icon = Icons.Outlined.PushPin,
                         value = if (rulesParseError == null) "${state.rulesOverview.yamlRules.size} 条" else "",
                         trailing = if (rulesParseError != null) {
-                            { StatusTrailing("配置异常", MaterialTheme.colorScheme.error) }
+                            { StatusTrailing("配置异常", telemetry.critical) }
                         } else {
                             null
                         },
@@ -290,11 +299,12 @@ fun ConfigureScreen(
                 }
             }
 
-            item(key = "capture_rewrite") {
+            item(key = "capture_rewrite", contentType = "config_section") {
                 SurgeInsetGroup(title = "抓包与改写", modifier = group) {
                     SurgeGroupedRow(
                         title = "MitM 与抓包",
                         icon = LockSlash,
+                        iconColor = if (mitmStatus != ConfigureMitmStatus.DISABLED) mitmStatusColor else Color.Unspecified,
                         value = if (mitmStatus == ConfigureMitmStatus.DISABLED) mitmStatus.label else "",
                         trailing = if (mitmStatus != ConfigureMitmStatus.DISABLED) {
                             { StatusTrailing(mitmStatus.label, mitmStatusColor) }
@@ -308,7 +318,7 @@ fun ConfigureScreen(
                         icon = Icons.Outlined.Extension,
                         value = if (modulesParseError == null) "$enabledModules / $totalModules" else "",
                         trailing = if (modulesParseError != null) {
-                            { StatusTrailing("配置异常", MaterialTheme.colorScheme.error) }
+                            { StatusTrailing("配置异常", telemetry.critical) }
                         } else {
                             null
                         },
@@ -318,12 +328,13 @@ fun ConfigureScreen(
                 }
             }
 
-            item(key = "local_access") {
+            item(key = "local_access", contentType = "config_section") {
                 val hasExtraRows = displayedListeners.isNotEmpty() || engineFaults.isNotEmpty()
                 SurgeInsetGroup(title = "本机接入", footer = localAccessFooter, modifier = group) {
                     SurgeGroupedRow(
                         title = "本地代理端口",
                         icon = Icons.Outlined.Lan,
+                        iconColor = if (localProxyRunning) telemetry.healthy else Color.Unspecified,
                         subtitle = localProxySubtitle,
                         subtitleColor = localProxySubtitleColor,
                         onClick = null,
@@ -356,9 +367,9 @@ fun ConfigureScreen(
                     engineFaults.forEachIndexed { index, fault ->
                         SurgeGroupedRow(
                             title = "${fault.title}：${fault.reasonText}",
-                            titleColor = MaterialTheme.colorScheme.error,
+                            titleColor = telemetry.critical,
                             icon = Icons.Outlined.ErrorOutline,
-                            iconColor = MaterialTheme.colorScheme.error,
+                            iconColor = telemetry.critical,
                             divider = index < engineFaults.lastIndex,
                             onClick = null,
                         )
@@ -389,6 +400,7 @@ private fun ConfigureHeader(
     onImportYaml: () -> Unit,
     onOpenEditor: () -> Unit,
 ) {
+    val profileInteraction = remember { MutableInteractionSource() }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -396,13 +408,20 @@ private fun ConfigureHeader(
             .padding(start = 20.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // The page is the profile, so its name is the title and switching starts there.
+        // The page is the profile, so its name is the title and switching starts there with tactile press feedback.
         Row(
             modifier = Modifier
                 .weight(1f)
                 .heightIn(min = 48.dp)
+                .pressScale(profileInteraction, pressedScale = SurgeInteraction.ScaleWideCard)
                 .clip(ConcordShapes.icon)
-                .clickable(role = Role.Button, onClickLabel = "切换配置", onClick = onOpenProfilesManager),
+                .clickable(
+                    interactionSource = profileInteraction,
+                    indication = null,
+                    role = Role.Button,
+                    onClickLabel = "切换配置",
+                    onClick = onOpenProfilesManager,
+                ),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -428,15 +447,25 @@ private fun ConfigureHeader(
 @Composable
 private fun StatusTrailing(text: String, color: Color) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.bodyMedium,
-            color = color,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.widthIn(max = 160.dp),
-        )
-        Spacer(Modifier.width(6.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(color.copy(alpha = SurgeAlpha.Tint))
+                .padding(horizontal = 9.dp, vertical = 3.dp),
+        ) {
+            Box(Modifier.size(6.dp).background(color, CircleShape))
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = color,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(Modifier.width(4.dp))
         SurgeChevron()
     }
 }

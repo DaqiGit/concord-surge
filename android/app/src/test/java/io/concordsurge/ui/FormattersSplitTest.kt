@@ -1,5 +1,8 @@
 package io.concordsurge.ui
 
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -48,5 +51,38 @@ class FormattersSplitTest {
             "What's new\n• Version: 1.2.7 (versionCode: 102070)\n• a - b * c\n\nFull Changelog: https://example.com/v1...v2",
             Formatters.plainReleaseNotes(notes),
         )
+    }
+
+    @Test
+    fun fastNumericAndDurationFormattersMatchExactDecimalFormatting() {
+        assertEquals("0 B", Formatters.formatBytes(0L))
+        assertEquals("1023 B", Formatters.formatBytes(1023L))
+        assertEquals("1.0 KB", Formatters.formatBytes(1024L))
+        assertEquals("1.5 KB", Formatters.formatBytes(1536L))
+        assertEquals("1.0 MB", Formatters.formatBytes(1024L * 1024))
+        assertEquals("1.05 GB", Formatters.formatBytes((1.05 * 1024 * 1024 * 1024).toLong()))
+        assertEquals("2.00 MB/s", Formatters.formatRate(2L * 1024 * 1024))
+        assertEquals("12.5 MB", Formatters.formatKbAsMb(12 * 1024 + 512))
+        assertEquals("0.0 MB", Formatters.formatBytesAsMb(0L))
+        assertEquals("<1 ms", Formatters.formatElapsedMs(0L))
+        assertEquals("42 ms", Formatters.formatElapsedMs(42L))
+        assertEquals("1.5 s", Formatters.formatDurationMs(1_500L))
+        assertEquals("2m 5s", Formatters.formatDurationMs(125_000L))
+    }
+
+    @Test
+    fun fastFormatClockMatchesSimpleDateFormatAcrossTimestamps() {
+        assertEquals("--:--:--", Formatters.formatClock(0L))
+        assertEquals("--:--:--", Formatters.formatClock(-100L))
+        val reference = SimpleDateFormat("HH:mm:ss", Locale.US)
+        val timestamps = listOf(
+            1_704_067_200_000L, // 2024-01-01T00:00:00Z (winter)
+            1_719_835_199_000L, // 2024-07-01T11:59:59Z (summer DST)
+            1_735_689_599_000L, // 2024-12-31T23:59:59Z
+            1_767_256_425_123L, // 2026-01-01T08:33:45.123Z
+        )
+        for (ts in timestamps) {
+            assertEquals("Mismatch for epochMs=$ts", reference.format(Date(ts)), Formatters.formatClock(ts))
+        }
     }
 }
