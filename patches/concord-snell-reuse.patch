@@ -1,8 +1,8 @@
 diff --git a/crates/proxy/src/snell/mod.rs b/crates/proxy/src/snell/mod.rs
-index 1edf3600..2a2ee714 100644
+index 1edf3600..efd780ae 100644
 --- a/crates/proxy/src/snell/mod.rs
 +++ b/crates/proxy/src/snell/mod.rs
-@@ -1,31 +1,38 @@
+@@ -1,31 +1,41 @@
  mod codec;
  mod frame;
 +mod pool;
@@ -26,7 +26,10 @@ index 1edf3600..2a2ee714 100644
  
  use async_trait::async_trait;
 -use concord_common::{Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketSession};
-+use concord_common::{Address, BoxStream, DialCx, DialEnv, Initiator, Outbound, OutboundInfo, PacketSession};
++use concord_common::resets::{Ticket, overtaken};
++use concord_common::{
++    Address, BoxStream, DialCx, DialEnv, Initiator, Outbound, OutboundInfo, PacketSession,
++};
  use concord_config::proxy::{ProxyDef, SnellOpts};
  use concord_transport::{Layer, ObfsMode, ObfsOptions, TransportStack};
  use tokio::io::AsyncWriteExt;
@@ -43,7 +46,7 @@ index 1edf3600..2a2ee714 100644
  #[cfg(feature = "server")]
  pub(crate) use self::stream::{READ_CHUNK, REPLY_ERROR, REPLY_TUNNEL};
  pub(crate) use self::udp::SnellPackets;
-@@ -46,15 +53,40 @@ pub(crate) const CONNECT: u8 = 1;
+@@ -46,15 +56,40 @@ pub(crate) const CONNECT: u8 = 1;
  pub(crate) const CONNECT_V2: u8 = 5;
  pub(crate) const UDP: u8 = 6;
  
@@ -87,7 +90,7 @@ index 1edf3600..2a2ee714 100644
      fn scheme(&self) -> Scheme {
          match self.version {
              1 => Scheme::Chacha,
-@@ -62,6 +94,76 @@ impl Snell {
+@@ -62,6 +97,82 @@ impl Snell {
              _ => Scheme::V4,
          }
      }
@@ -97,10 +100,13 @@ index 1edf3600..2a2ee714 100644
 +        cx: &DialCx<'_>,
 +        dst: &Address,
 +        pool: &Arc<SnellPool<Sealer, frame::Opener>>,
++        ticket: Ticket,
 +        replay_buf: &[u8],
 +        replay_shutdown: bool,
 +    ) -> io::Result<Rebuilt<Sealer, frame::Opener>> {
-+        let ticket = pool.ticket();
++        if !ticket.current() {
++            return Err(overtaken());
++        }
 +        let raw = ticket.dial(self.link.open(cx)).await?;
 +        let scheme = self.scheme();
 +        let mut stream = SnellStream::with_codecs_reuse(
@@ -116,6 +122,9 @@ index 1edf3600..2a2ee714 100644
 +            ticket.dial(stream.shutdown()).await?;
 +        } else {
 +            ticket.dial(stream.flush()).await?;
++        }
++        if !ticket.current() {
++            return Err(overtaken());
 +        }
 +        let lease = ReuseLease::new(pool.clone(), ticket, Instant::now(), SystemTime::now(), 1);
 +        Ok(Rebuilt { stream, lease })
@@ -152,11 +161,11 @@ index 1edf3600..2a2ee714 100644
 +        let inner = self.inner.clone();
 +        let pool = pool.clone();
 +        let dial = OwnedDial::from_cx(cx);
-+        Box::new(move |replay_buf, replay_shutdown| {
++        Box::new(move |ticket, replay_buf, replay_shutdown| {
 +            Box::pin(async move {
 +                let cx = dial.cx();
 +                inner
-+                    .open_fresh_reuse(&cx, &dst, &pool, &replay_buf, replay_shutdown)
++                    .open_fresh_reuse(&cx, &dst, &pool, ticket, &replay_buf, replay_shutdown)
 +                    .await
 +            })
 +        })
@@ -164,7 +173,7 @@ index 1edf3600..2a2ee714 100644
  }
  
  fn request(dst: &Address, command: u8) -> io::Result<Vec<u8>> {
-@@ -83,21 +185,63 @@ impl Outbound for Snell {
+@@ -83,21 +194,63 @@ impl Outbound for Snell {
      }
  
      fn underlay(&self) -> concord_common::Underlay<'_> {
@@ -221,15 +230,15 @@ index 1edf3600..2a2ee714 100644
 +                    }
 +                    pool.note_reused_stale(idle_elapsed);
 +                    if pool.should_bypass() {
-+                        let ticket = pool.ticket();
-+                        return ticket.dial(self.connect_plain(cx, dst)).await;
++                        return entry.ticket.dial(self.connect_plain(cx, dst)).await;
 +                    }
 +                }
 +            }
 +        }
++        let ticket = pool.ticket();
 +        let rebuilt = self
 +            .inner
-+            .open_fresh_reuse(cx, dst, pool, &[], false)
++            .open_fresh_reuse(cx, dst, pool, ticket, &[], false)
 +            .await?;
 +        Ok(Box::new(ReusedSnellStream::new(
 +            rebuilt.stream,
@@ -239,7 +248,7 @@ index 1edf3600..2a2ee714 100644
      }
  
      async fn associate(
-@@ -105,22 +249,35 @@ impl Outbound for Snell {
+@@ -105,22 +258,35 @@ impl Outbound for Snell {
          cx: &DialCx<'_>,
          _hint: &Address,
      ) -> io::Result<Arc<dyn PacketSession>> {
@@ -280,7 +289,7 @@ index 1edf3600..2a2ee714 100644
  }
  
  enum Version {
-@@ -239,20 +396,28 @@ pub(crate) fn build(
+@@ -239,20 +405,28 @@ pub(crate) fn build(
      );
      let psk = opts.psk.as_bytes().to_vec();
      Ok(match version {
@@ -786,10 +795,10 @@ index 00000000..1a83df42
 +}
 diff --git a/crates/proxy/src/snell/reuse_tests.rs b/crates/proxy/src/snell/reuse_tests.rs
 new file mode 100644
-index 00000000..0b57073d
+index 00000000..6591c16e
 --- /dev/null
 +++ b/crates/proxy/src/snell/reuse_tests.rs
-@@ -0,0 +1,1492 @@
+@@ -0,0 +1,2049 @@
 +#![allow(
 +    clippy::unwrap_used,
 +    clippy::expect_used,
@@ -798,13 +807,20 @@ index 00000000..0b57073d
 +)]
 +
 +use std::collections::HashMap;
++use std::future::Future;
 +use std::io;
++use std::pin::Pin;
 +use std::sync::atomic::{AtomicUsize, Ordering};
 +use std::sync::{Arc, Mutex};
-+use std::time::Duration;
++use std::task::{Context, Waker};
++use std::time::{Duration, SystemTime};
 +
++use async_trait::async_trait;
 +use bytes::{Buf, BytesMut};
-+use concord_common::{Address, BoxStream, CoreError, DialCx, Initiator, Outbound, PacketBuf};
++use concord_common::{
++    Address, BoxStream, CoreError, DialCx, DialEnv, HostResolver, Initiator, IpVersion, LookupIps,
++    Outbound, PacketBuf,
++};
 +use concord_config::proxy::ProxyKind;
 +use concord_config::{Capabilities, ProxyParse, parse_proxy};
 +use concord_tls::TrustStore;
@@ -819,11 +835,15 @@ index 00000000..0b57073d
 +
 +use super::codec::{Decode, Encode};
 +use super::frame::{Chunk, Opener, Scheme, Sealer};
-+use super::stream::{REPLAY_CAP, REPLY_ERROR, REPLY_TUNNEL};
++use super::pool::SnellPool;
++use super::stream::{
++    Fallback, REPLAY_CAP, REPLY_ERROR, REPLY_TUNNEL, Reply, ReuseLease, ReusedSnellStream,
++    SnellStream,
++};
 +use super::v6_frame::{Mode as V6Mode, Opener as V6Opener, Sealer as V6Sealer};
 +use super::{CONNECT, CONNECT_V2, PROTOCOL, UDP};
 +use crate::ctx::BuildCtx;
-+use crate::testing::{HeldLookup, test_env, test_tasks};
++use crate::testing::{HeldLookup, IpOnly, test_env, test_tasks};
 +use crate::util::lock;
 +
 +const TEST_PSK: &str = "snell-reuse-test-psk-0123456789";
@@ -843,10 +863,19 @@ index 00000000..0b57073d
 +    ServerHalfCloseFirst,
 +    NoZeroChunk,
 +    ReplyErrorOnSecond,
++    PartialReplyErrorOnSecond {
++        prefix: Vec<u8>,
++        drain_bytes: usize,
++    },
 +    CloseIdleImmediately,
 +    DropReusedBeforeReply {
 +        linger_rst: bool,
 +        drain_bytes: usize,
++    },
++    DropReusedOnNotify {
++        drain_bytes: usize,
++        req2_seen: Arc<Notify>,
++        drop_now: Arc<Notify>,
 +    },
 +    ServerSpeaksFirstDropReused,
 +    HoldIdleUntilNotify(Arc<Notify>, bool),
@@ -1143,6 +1172,50 @@ index 00000000..0b57073d
 +                let mut err_frame = vec![REPLY_ERROR, 0x65, msg.len() as u8];
 +                err_frame.extend_from_slice(msg);
 +                let _ = write_sealed(&mut io, &mut sealer, &err_frame).await;
++                return;
++            }
++            ServerMode::PartialReplyErrorOnSecond {
++                prefix,
++                drain_bytes,
++            } if req_on_conn == 2 => {
++                let mut body = Vec::new();
++                while body.len() < *drain_bytes {
++                    match fill_plain(&mut io, &mut opener, &mut input, &mut plain).await {
++                        Ok(Some(true)) => body.extend_from_slice(&plain.split()),
++                        _ => break,
++                    }
++                }
++                lock(&requests).push(SeenReq {
++                    cmd,
++                    userkey,
++                    host,
++                    port,
++                    body,
++                });
++                let _ = write_sealed(&mut io, &mut sealer, prefix).await;
++                return;
++            }
++            ServerMode::DropReusedOnNotify {
++                drain_bytes,
++                req2_seen,
++                drop_now,
++            } if req_on_conn == 2 => {
++                let mut body = Vec::new();
++                while body.len() < *drain_bytes {
++                    match fill_plain(&mut io, &mut opener, &mut input, &mut plain).await {
++                        Ok(Some(true)) => body.extend_from_slice(&plain.split()),
++                        _ => break,
++                    }
++                }
++                lock(&requests).push(SeenReq {
++                    cmd,
++                    userkey,
++                    host,
++                    port,
++                    body,
++                });
++                req2_seen.notify_one();
++                drop_now.notified().await;
 +                return;
 +            }
 +            ServerMode::ServerHalfCloseFirst => {
@@ -2282,17 +2355,510 @@ index 00000000..0b57073d
 +        );
 +    }
 +}
++
++
++/// Resolves like [`IpOnly`], but holds the `hold_on`-th (1-based) lookup until [`release`].
++struct HoldNthLookup {
++    hold_on: usize,
++    count: AtomicUsize,
++    entered: Notify,
++    released: Notify,
++}
++
++impl HoldNthLookup {
++    fn new(hold_on: usize) -> Arc<Self> {
++        Arc::new(Self {
++            hold_on,
++            count: AtomicUsize::new(0),
++            entered: Notify::new(),
++            released: Notify::new(),
++        })
++    }
++
++    async fn entered(&self) {
++        tokio::time::timeout(Duration::from_secs(5), self.entered.notified())
++            .await
++            .expect("expected held DNS lookup to be entered");
++    }
++
++    fn release(&self) {
++        self.released.notify_one();
++    }
++
++    fn env(self: &Arc<Self>) -> DialEnv {
++        DialEnv {
++            resolver: self.clone(),
++            ..test_env()
++        }
++    }
++}
++
++#[async_trait]
++impl HostResolver for HoldNthLookup {
++    async fn lookup(
++        &self,
++        host: &str,
++        version: IpVersion,
++        initiator: Initiator,
++    ) -> io::Result<LookupIps> {
++        let n = self.count.fetch_add(1, Ordering::SeqCst) + 1;
++        if n == self.hold_on {
++            let notified = self.released.notified();
++            tokio::pin!(notified);
++            notified.as_mut().enable();
++            self.entered.notify_one();
++            notified.await;
++        }
++        IpOnly.lookup(host, version, initiator).await
++    }
++}
++
++// --- Regression [P0 #6]: Partial REPLY_ERROR + TCP drop must NEVER rebuild, replay, or recycle ---
++#[tokio::test]
++async fn reuse_partial_reply_error_never_rebuilds_replays_or_recycles() {
++    let env = test_env();
++    let cx = DialCx::new(&env, Initiator::Direct, None);
++
++    // Direct Reply::is_start() state-machine invariant check.
++    let mut r = Reply::default();
++    assert!(r.is_start());
++    let mut b = BytesMut::from(&[REPLY_ERROR][..]);
++    assert!(!r.feed(&mut b).unwrap());
++    assert!(!r.is_start());
++
++    let mut r_err = Reply::default();
++    assert!(r_err.feed(&mut BytesMut::from(&[0x99u8][..])).is_err());
++    assert!(!r_err.is_start());
++
++    let partial_frames: &[(&str, &[u8])] = &[
++        ("reply_error_first_byte_only", &[REPLY_ERROR]),
++        ("reply_error_code_only", &[REPLY_ERROR, 0x65]),
++        (
++            "reply_error_truncated_message",
++            &[REPLY_ERROR, 0x65, 10, b'R', b'e'],
++        ),
++    ];
++
++    for (codec_label, codec, extra) in [
++        (
++            "v4",
++            ServerCodec::Legacy(Scheme::V4),
++            json!({"version": 4, "reuse": true}),
++        ),
++        (
++            "v6",
++            ServerCodec::V6(V6Mode::new(TEST_PSK, "default").unwrap()),
++            json!({"version": 6, "mode": "default", "reuse": true}),
++        ),
++    ] {
++        for &(case_name, prefix) in partial_frames {
++            let srv = spawn_snell_server(
++                codec.clone(),
++                TEST_PSK,
++                WireFront::Plain,
++                ServerMode::PartialReplyErrorOnSecond {
++                    prefix: prefix.to_vec(),
++                    drain_bytes: 9,
++                },
++            )
++            .await;
++            let out = build_outbound(srv.port, extra.clone());
++
++            // Request #1 populates the idle pool (accept == 1).
++            assert_eq!(
++                round_trip_tcp(&out, &cx, "warm.test", 80, b"warm").await,
++                b"warm",
++                "{codec_label}/{case_name}"
++            );
++            assert_eq!(srv.accepts.load(Ordering::SeqCst), 1);
++
++            // Request #2 borrows conn #1, writes payload, then receives partial REPLY_ERROR + EOF.
++            let mut s = out
++                .connect(&cx, &Address::new("partial-err.test", 443))
++                .await
++                .unwrap();
++            s.write_all(b"no-replay").await.unwrap();
++            s.flush().await.unwrap();
++            let mut resp = Vec::new();
++            let err = s.read_to_end(&mut resp).await.unwrap_err();
++            assert!(
++                matches!(
++                    err.kind(),
++                    io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
++                ),
++                "{codec_label}/{case_name}: unexpected error {err:?}"
++            );
++            assert!(resp.is_empty(), "{codec_label}/{case_name}");
++
++            // Must NOT rebuild dial and must NOT replay request #2.
++            assert_eq!(
++                srv.accepts.load(Ordering::SeqCst),
++                1,
++                "{codec_label}/{case_name}: must not rebuild"
++            );
++            assert_eq!(
++                lock(&srv.requests).len(),
++                2,
++                "{codec_label}/{case_name}: request #2 must not be replayed"
++            );
++
++            // Terminal error state: follow-up write/flush must error and never activate rebuild.
++            let write_res = async {
++                s.write_all(b"after-partial-err").await?;
++                s.flush().await
++            }
++            .await;
++            assert!(
++                write_res.is_err(),
++                "{codec_label}/{case_name}: follow-up write must fail in terminal error state"
++            );
++            assert_eq!(
++                srv.accepts.load(Ordering::SeqCst),
++                1,
++                "{codec_label}/{case_name}: follow-up write must not trigger rebuild"
++            );
++            assert_eq!(lock(&srv.requests).len(), 2);
++            drop(s);
++
++            // Request #3 must open a brand new TCP connection (conn #1 was NOT recycled).
++            assert_eq!(
++                round_trip_tcp(&out, &cx, "after.test", 80, b"fresh").await,
++                b"fresh",
++                "{codec_label}/{case_name}"
++            );
++            assert_eq!(
++                srv.accepts.load(Ordering::SeqCst),
++                2,
++                "{codec_label}/{case_name}: failed conn must not be recycled"
++            );
++        }
++    }
++}
++
++#[tokio::test]
++async fn reuse_pending_partial_reply_error_disarms_fallback_before_write_error() {
++    let pool = SnellPool::<Sealer, Opener>::new(test_tasks());
++    let (client_io, mut server_io) = tokio::io::duplex(4096);
++    let mut server_sealer = Sealer::new(Scheme::V4, TEST_PSK.as_bytes());
++    let client_stream = SnellStream::with_codecs_reuse(
++        Box::new(client_io) as BoxStream,
++        Sealer::new(Scheme::V4, TEST_PSK.as_bytes()),
++        Opener::new(Scheme::V4, TEST_PSK.as_bytes()),
++    );
++    let rebuild_calls = Arc::new(AtomicUsize::new(0));
++    let rebuild_calls_bg = rebuild_calls.clone();
++    let fallback = Fallback::new(
++        Duration::from_millis(10),
++        Box::new(move |_ticket, _buf, _shutdown| {
++            rebuild_calls_bg.fetch_add(1, Ordering::SeqCst);
++            Box::pin(async { Err(io::Error::other("rebuild must never be invoked")) })
++        }),
++    );
++    let lease = ReuseLease::new(
++        pool.clone(),
++        pool.ticket(),
++        tokio::time::Instant::now(),
++        SystemTime::now(),
++        2,
++    );
++    let mut reused = ReusedSnellStream::new(client_stream, lease, Some(fallback));
++
++    // Server sends only the REPLY_ERROR first byte while keeping the transport open.
++    write_sealed(&mut server_io, &mut server_sealer, &[REPLY_ERROR])
++        .await
++        .unwrap();
++
++    // A single poll_read consumes REPLY_ERROR (Reply::Start -> Reply::Code) and returns Pending,
++    // which must immediately disarm fallback.
++    let mut cx = Context::from_waker(Waker::noop());
++    let mut tmp = [0u8; 16];
++    let mut rbuf = tokio::io::ReadBuf::new(&mut tmp);
++    assert!(Pin::new(&mut reused).poll_read(&mut cx, &mut rbuf).is_pending());
++
++    // Now the server drops the connection before finishing the error frame; a subsequent write
++    // hits BrokenPipe and must fail directly without invoking rebuild.
++    drop(server_io);
++    let err = async {
++        reused.write_all(b"post-partial-error").await?;
++        reused.flush().await
++    }
++    .await
++    .unwrap_err();
++    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
++    assert_eq!(rebuild_calls.load(Ordering::SeqCst), 0);
++    drop(reused);
++    assert_eq!(pool.idle_count(), 0);
++}
++
++// --- Regression [P1 #7]: Rebuild respects original Ticket across reset_sessions() ---
++#[tokio::test]
++async fn reuse_reset_sessions_before_first_read_failure_does_not_rebuild() {
++    let env = test_env();
++    let cx = DialCx::new(&env, Initiator::Direct, None);
++
++    for (label, codec, extra) in [
++        (
++            "v4",
++            ServerCodec::Legacy(Scheme::V4),
++            json!({"version": 4, "reuse": true}),
++        ),
++        (
++            "v6",
++            ServerCodec::V6(V6Mode::new(TEST_PSK, "default").unwrap()),
++            json!({"version": 6, "mode": "default", "reuse": true}),
++        ),
++    ] {
++        let req2_seen = Arc::new(Notify::new());
++        let drop_now = Arc::new(Notify::new());
++        let srv = spawn_snell_server(
++            codec,
++            TEST_PSK,
++            WireFront::Plain,
++            ServerMode::DropReusedOnNotify {
++                drain_bytes: 5,
++                req2_seen: req2_seen.clone(),
++                drop_now: drop_now.clone(),
++            },
++        )
++        .await;
++        let out = build_outbound(srv.port, extra);
++
++        // Warm up conn #1.
++        assert_eq!(
++            round_trip_tcp(&out, &cx, "warm.test", 80, b"warm").await,
++            b"warm",
++            "{label}"
++        );
++        assert_eq!(srv.accepts.load(Ordering::SeqCst), 1, "{label}");
++
++        // Borrow conn #1 with Fallback armed; wait until server has received request #2.
++        let mut s = out
++            .connect(&cx, &Address::new("stale-before-reset.test", 443))
++            .await
++            .unwrap();
++        assert_eq!(srv.accepts.load(Ordering::SeqCst), 1, "{label}");
++        s.write_all(b"hello").await.unwrap();
++        s.flush().await.unwrap();
++        tokio::time::timeout(Duration::from_secs(3), req2_seen.notified())
++            .await
++            .expect("server should observe request #2");
++
++        // Invalidate the pool ticket BEFORE the first read fails.
++        out.reset_sessions();
++        drop_now.notify_one();
++
++        let mut resp = Vec::new();
++        let err = s.read_to_end(&mut resp).await.unwrap_err();
++        assert!(
++            matches!(
++                err.kind(),
++                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
++            ),
++            "{label}: unexpected err {err:?}"
++        );
++        assert_eq!(
++            srv.accepts.load(Ordering::SeqCst),
++            1,
++            "{label}: stale ticket must prevent rebuild dial"
++        );
++        assert_eq!(
++            lock(&srv.requests).len(),
++            2,
++            "{label}: stale ticket must prevent replay"
++        );
++
++        // Follow-up write must also fail without triggering rebuild.
++        assert!(s.write_all(b"after").await.is_err() || s.flush().await.is_err());
++        assert_eq!(srv.accepts.load(Ordering::SeqCst), 1, "{label}");
++        drop(s);
++
++        // Post-reset requests still work cleanly on a fresh connection.
++        assert_eq!(
++            round_trip_tcp(&out, &cx, "post-reset.test", 80, b"ok").await,
++            b"ok",
++            "{label}"
++        );
++        assert_eq!(srv.accepts.load(Ordering::SeqCst), 2, "{label}");
++    }
++}
++
++#[tokio::test]
++async fn reuse_reset_sessions_during_rebuild_dial_aborts_immediately() {
++    for (label, codec, extra) in [
++        (
++            "v4",
++            ServerCodec::Legacy(Scheme::V4),
++            json!({"server": "localhost", "version": 4, "reuse": true}),
++        ),
++        (
++            "v6",
++            ServerCodec::V6(V6Mode::new(TEST_PSK, "default").unwrap()),
++            json!({"server": "localhost", "version": 6, "mode": "default", "reuse": true}),
++        ),
++    ] {
++        let hold = HoldNthLookup::new(2);
++        let env = hold.env();
++        let cx = DialCx::new(&env, Initiator::Direct, None);
++
++        let srv = spawn_snell_server(
++            codec,
++            TEST_PSK,
++            WireFront::Plain,
++            ServerMode::DropReusedBeforeReply {
++                linger_rst: false,
++                drain_bytes: 5,
++            },
++        )
++        .await;
++        let out = build_outbound(srv.port, extra);
++
++        // Warm up conn #1 (lookup #1 passes immediately).
++        assert_eq!(
++            round_trip_tcp(&out, &cx, "warm.test", 80, b"warm").await,
++            b"warm",
++            "{label}"
++        );
++        assert_eq!(srv.accepts.load(Ordering::SeqCst), 1, "{label}");
++
++        // Request #2 borrows conn #1; server drains 5 bytes then drops conn #1 before reply.
++        let mut s = out
++            .connect(&cx, &Address::new("mid-rebuild-reset.test", 443))
++            .await
++            .unwrap();
++        s.write_all(b"hello").await.unwrap();
++        s.flush().await.unwrap();
++
++        let read_task = tokio::spawn(async move {
++            let mut resp = Vec::new();
++            s.read_to_end(&mut resp).await
++        });
++
++        // Wait until rebuild dial enters lookup #2, then fire reset_sessions().
++        hold.entered().await;
++        out.reset_sessions();
++
++        let err = tokio::time::timeout(Duration::from_secs(3), read_task)
++            .await
++            .expect("rebuild dial must be aborted promptly by reset_sessions()")
++            .unwrap()
++            .unwrap_err();
++        assert_eq!(
++            err.kind(),
++            io::ErrorKind::ConnectionAborted,
++            "{label}: expected ConnectionAborted (overtaken), got {err:?}"
++        );
++        assert_eq!(
++            srv.accepts.load(Ordering::SeqCst),
++            1,
++            "{label}: aborted rebuild must not establish a second TCP connection"
++        );
++        hold.release();
++    }
++}
++
++// --- Regression [P1 #8]: into_split() aggregate Waker survives cancelled writer during Rebuilding ---
++#[tokio::test]
++async fn reuse_into_split_read_wakes_after_cancelled_writer_polled_rebuilding() {
++    for (label, codec, extra) in [
++        (
++            "v4",
++            ServerCodec::Legacy(Scheme::V4),
++            json!({"server": "localhost", "version": 4, "reuse": true}),
++        ),
++        (
++            "v6",
++            ServerCodec::V6(V6Mode::new(TEST_PSK, "default").unwrap()),
++            json!({"server": "localhost", "version": 6, "mode": "default", "reuse": true}),
++        ),
++    ] {
++        let hold = HoldNthLookup::new(2);
++        let env = hold.env();
++        let cx = DialCx::new(&env, Initiator::Direct, None);
++
++        let srv = spawn_snell_server(
++            codec,
++            TEST_PSK,
++            WireFront::Plain,
++            ServerMode::DropReusedBeforeReply {
++                linger_rst: false,
++                drain_bytes: 11,
++            },
++        )
++        .await;
++        let out = build_outbound(srv.port, extra);
++
++        // Warm up conn #1 (lookup #1 passes immediately).
++        assert_eq!(
++            round_trip_tcp(&out, &cx, "warm.test", 80, b"warm").await,
++            b"warm",
++            "{label}"
++        );
++        assert_eq!(srv.accepts.load(Ordering::SeqCst), 1, "{label}");
++
++        // Request #2 borrows conn #1 and splits into read/write halves.
++        let stream = out
++            .connect(&cx, &Address::new("split-rebuild.test", 443))
++            .await
++            .unwrap();
++        assert_eq!(srv.accepts.load(Ordering::SeqCst), 1, "{label}");
++        let (mut rd, mut wr) = stream.into_split();
++
++        // Send payload + shutdown so server drops conn #1 and rebuild can replay the full request.
++        wr.write_all(b"split-hello").await.unwrap();
++        wr.shutdown().await.unwrap();
++
++        // Read half hits EOF on conn #1, enters Rebuilding, and parks on held lookup #2.
++        let read_task = tokio::spawn(async move {
++            let mut resp = Vec::new();
++            rd.read_to_end(&mut resp).await?;
++            Ok::<_, io::Error>(resp)
++        });
++        hold.entered().await;
++
++        // Write half polls Rebuilding (which previously overwrote the inner future's waker),
++        // then the write task is cancelled before rebuild completes.
++        let write_polled = Arc::new(Notify::new());
++        let write_polled_bg = write_polled.clone();
++        let write_task = tokio::spawn(async move {
++            let mut fut = std::pin::pin!(wr.flush());
++            std::future::poll_fn(|pcx| {
++                let poll = fut.as_mut().poll(pcx);
++                if poll.is_pending() {
++                    write_polled_bg.notify_one();
++                }
++                poll
++            })
++            .await
++        });
++        tokio::time::timeout(Duration::from_secs(3), write_polled.notified())
++            .await
++            .expect("write half should poll Rebuilding");
++        write_task.abort();
++        let _ = write_task.await;
++
++        // Release lookup #2: aggregate RebuildWaker must still wake the parked read half.
++        hold.release();
++
++        let resp = tokio::time::timeout(Duration::from_secs(3), read_task)
++            .await
++            .expect("read half must wake within timeout after cancelled writer polled Rebuilding")
++            .unwrap()
++            .unwrap();
++        assert_eq!(resp, b"split-hello", "{label}");
++        assert_eq!(srv.accepts.load(Ordering::SeqCst), 2, "{label}");
++    }
++}
 diff --git a/crates/proxy/src/snell/stream.rs b/crates/proxy/src/snell/stream.rs
-index fa578f23..fa68a609 100644
+index fa578f23..a655406b 100644
 --- a/crates/proxy/src/snell/stream.rs
 +++ b/crates/proxy/src/snell/stream.rs
-@@ -1,18 +1,26 @@
+@@ -1,18 +1,27 @@
  use std::io;
 +use std::net::SocketAddr;
  use std::pin::Pin;
 -use std::task::{Context, Poll, ready};
-+use std::sync::Arc;
-+use std::task::{Context, Poll, Waker, ready};
++use std::sync::{Arc, Mutex};
++use std::task::{Context, Poll, Wake, Waker, ready};
 +use std::time::{Duration, SystemTime};
  
  use bytes::{Buf, BytesMut};
@@ -2307,6 +2873,7 @@ index fa578f23..fa68a609 100644
  use super::codec::{Decode, Encode};
  use super::frame::{Chunk, MAX_CHUNK, Opener, Scheme, Sealer};
 +use super::pool::{MAX_CONN_LIFETIME, MAX_CONN_USES, PooledConn, SnellPool};
++use crate::util::lock;
  
  pub(crate) const READ_CHUNK: usize = 17 * 1024;
  pub(crate) const REPLY_TUNNEL: u8 = 0;
@@ -2315,7 +2882,39 @@ index fa578f23..fa68a609 100644
  
  #[derive(Default)]
  pub(super) enum Reply {
-@@ -53,20 +61,32 @@ impl Reply {
+@@ -22,15 +31,23 @@ pub(super) enum Reply {
+     Length(u8),
+     Message(u8, usize, Vec<u8>),
+     Done,
++    Failed,
+ }
+ 
+ impl Reply {
++    pub(super) fn is_start(&self) -> bool {
++        matches!(self, Reply::Start)
++    }
++
+     /// Consumes reply bytes from `plain`; `Ok(true)` once the tunnel is open.
+     pub(super) fn feed(&mut self, plain: &mut BytesMut) -> io::Result<bool> {
++        if matches!(self, Reply::Failed) {
++            return Err(io::Error::other("reply already failed"));
++        }
+         while !plain.is_empty() && !matches!(self, Reply::Done) {
+             let byte = plain.first().copied().unwrap_or(0);
+             plain.advance(1);
+-            *self = match std::mem::take(self) {
++            *self = match std::mem::replace(self, Reply::Failed) {
+                 Reply::Start => match byte {
+                     REPLY_TUNNEL => Reply::Done,
+                     REPLY_ERROR => Reply::Code,
+@@ -47,26 +64,39 @@ impl Reply {
+                     Reply::Message(code, len, message)
+                 }
+                 Reply::Done => Reply::Done,
++                Reply::Failed => return Err(io::Error::other("reply already failed")),
+             };
+         }
+         Ok(matches!(self, Reply::Done))
      }
  }
  
@@ -2350,7 +2949,7 @@ index fa578f23..fa68a609 100644
  }
  
  pub(super) struct SnellStream<S, E = Sealer, D = Opener> {
-@@ -83,6 +103,14 @@ impl<S> SnellStream<S> {
+@@ -83,6 +113,14 @@ impl<S> SnellStream<S> {
  
  impl<S, E: Encode, D: Decode> SnellStream<S, E, D> {
      pub(super) fn with_codecs(inner: S, sealer: E, opener: D) -> Self {
@@ -2365,7 +2964,7 @@ index fa578f23..fa68a609 100644
          SnellStream {
              inner,
              incoming: Incoming {
-@@ -91,13 +119,18 @@ impl<S, E: Encode, D: Decode> SnellStream<S, E, D> {
+@@ -91,13 +129,18 @@ impl<S, E: Encode, D: Decode> SnellStream<S, E, D> {
                  plain: BytesMut::new(),
                  reply: Reply::Start,
                  awaiting_reply: true,
@@ -2386,7 +2985,7 @@ index fa578f23..fa68a609 100644
              },
          }
      }
-@@ -109,13 +142,43 @@ impl<S, E: Encode, D: Decode> SnellStream<S, E, D> {
+@@ -109,13 +152,58 @@ impl<S, E: Encode, D: Decode> SnellStream<S, E, D> {
      /// mihomo ends a stream with the zero chunk only for a CONNECT_V2 request; a plain
      /// CONNECT half-closes the TCP connection and nothing more.
      pub(super) fn without_end_chunk(&mut self) {
@@ -2396,6 +2995,21 @@ index fa578f23..fa68a609 100644
 +
 +    pub(super) fn is_awaiting_reply(&self) -> bool {
 +        self.incoming.awaiting_reply
++    }
++
++    /// True only while the reply parser is strictly in `Reply::Start` with no server
++    /// reply or framing bytes observed yet.
++    pub(super) fn is_reply_start(&self) -> bool {
++        self.incoming.awaiting_reply
++            && self.incoming.reply.is_start()
++            && self.incoming.peer_end != PeerEnd::ZeroChunk
++            && self.incoming.input.is_empty()
++            && self.incoming.plain.is_empty()
++            && self.incoming.opener.at_chunk_boundary()
++    }
++
++    fn is_shutdown_started(&self) -> bool {
++        self.outgoing.shutdown_started
 +    }
 +
 +    /// Verifies protocol-level recycle invariants 1–5 (invariant 6 lives on [`ReuseLease`]):
@@ -2432,7 +3046,7 @@ index fa578f23..fa68a609 100644
      }
  
      fn drain<W: AsyncWrite + Unpin>(
-@@ -124,8 +187,15 @@ impl<E: Encode> Outgoing<E> {
+@@ -124,8 +212,15 @@ impl<E: Encode> Outgoing<E> {
          io: &mut W,
      ) -> Poll<io::Result<()>> {
          while let Some(rest) = self.out.get(self.sent..).filter(|rest| !rest.is_empty()) {
@@ -2449,7 +3063,7 @@ index fa578f23..fa68a609 100644
                  return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
              }
              self.sent += n;
-@@ -141,7 +211,14 @@ impl<E: Encode> Outgoing<E> {
+@@ -141,7 +236,14 @@ impl<E: Encode> Outgoing<E> {
          io: &mut W,
          data: &[u8],
      ) -> Poll<io::Result<usize>> {
@@ -2464,7 +3078,7 @@ index fa578f23..fa68a609 100644
          let take = data.len().min(4 * MAX_CHUNK);
          self.queue(data.get(..take).unwrap_or_default())?;
          if let Poll::Ready(Err(err)) = self.drain(cx, io) {
-@@ -156,7 +233,11 @@ impl<E: Encode> Outgoing<E> {
+@@ -156,7 +258,11 @@ impl<E: Encode> Outgoing<E> {
          io: &mut W,
      ) -> Poll<io::Result<()>> {
          ready!(self.drain(cx, io))?;
@@ -2477,7 +3091,7 @@ index fa578f23..fa68a609 100644
      }
  
      fn poll_shutdown<W: AsyncWrite + Unpin>(
-@@ -164,12 +245,30 @@ impl<E: Encode> Outgoing<E> {
+@@ -164,12 +270,30 @@ impl<E: Encode> Outgoing<E> {
          cx: &mut Context<'_>,
          io: &mut W,
      ) -> Poll<io::Result<()>> {
@@ -2512,7 +3126,7 @@ index fa578f23..fa68a609 100644
      }
  }
  
-@@ -183,23 +282,34 @@ impl<D: Decode> Incoming<D> {
+@@ -183,23 +307,34 @@ impl<D: Decode> Incoming<D> {
              if !self.plain.is_empty() {
                  return Poll::Ready(Ok(true));
              }
@@ -2554,7 +3168,7 @@ index fa578f23..fa68a609 100644
                  return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
              }
              self.input.extend_from_slice(read.filled());
-@@ -212,10 +322,16 @@ impl<D: Decode> Incoming<D> {
+@@ -212,10 +347,16 @@ impl<D: Decode> Incoming<D> {
          io: &mut R,
      ) -> Poll<io::Result<()>> {
          loop {
@@ -2573,7 +3187,7 @@ index fa578f23..fa68a609 100644
                  return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
              }
          }
-@@ -231,7 +347,7 @@ impl<D: Decode> Incoming<D> {
+@@ -231,7 +372,7 @@ impl<D: Decode> Incoming<D> {
              ready!(self.poll_reply(cx, io))?;
              self.awaiting_reply = false;
          }
@@ -2582,7 +3196,7 @@ index fa578f23..fa68a609 100644
              return Poll::Ready(Ok(()));
          }
          if !ready!(self.poll_fill(cx, io))? {
-@@ -359,3 +475,420 @@ impl<S: Stream, E: Encode, D: Decode> Stream for SnellStream<S, E, D> {
+@@ -359,3 +500,569 @@ impl<S: Stream, E: Encode, D: Decode> Stream for SnellStream<S, E, D> {
          )
      }
  }
@@ -2654,8 +3268,9 @@ index fa578f23..fa68a609 100644
 +    pub(super) lease: ReuseLease<E, D>,
 +}
 +
-+pub(super) type RebuildFn<E, D> =
-+    Box<dyn FnOnce(Vec<u8>, bool) -> BoxFuture<'static, io::Result<Rebuilt<E, D>>> + Send>;
++pub(super) type RebuildFn<E, D> = Box<
++    dyn FnOnce(Ticket, Vec<u8>, bool) -> BoxFuture<'static, io::Result<Rebuilt<E, D>>> + Send,
++>;
 +
 +/// Transparent single-shot rebuild context kept ONLY for streams borrowed from [`SnellPool`]
 +/// until `REPLY_TUNNEL` arrives or the written payload exceeds [`REPLAY_CAP`].
@@ -2698,19 +3313,102 @@ index fa578f23..fa68a609 100644
 +    )
 +}
 +
++struct RebuildWakers {
++    read: Option<Waker>,
++    write: Option<Waker>,
++}
++
++/// Shared aggregate waker that holds both read-half and write-half wakers so polling
++/// `Rebuilding` from one half of `into_split()` never overwrites and drops the other
++/// half's wakeup when the polling task is subsequently cancelled.
++struct RebuildWaker {
++    wakers: Mutex<RebuildWakers>,
++}
++
++impl RebuildWaker {
++    fn new(read: Option<Waker>, write: Option<Waker>) -> Arc<Self> {
++        Arc::new(Self {
++            wakers: Mutex::new(RebuildWakers { read, write }),
++        })
++    }
++
++    fn register(&self, is_read: bool, waker: &Waker) {
++        let mut guard = lock(&self.wakers);
++        let slot = if is_read {
++            &mut guard.read
++        } else {
++            &mut guard.write
++        };
++        store_waker(slot, waker);
++    }
++
++    fn finish(&self, is_read: bool) -> Option<Waker> {
++        let mut guard = lock(&self.wakers);
++        let read = guard.read.take();
++        let write = guard.write.take();
++        if is_read { write } else { read }
++    }
++}
++
++impl Wake for RebuildWaker {
++    fn wake(self: Arc<Self>) {
++        self.wake_by_ref();
++    }
++
++    fn wake_by_ref(self: &Arc<Self>) {
++        let (read, write) = {
++            let mut guard = lock(&self.wakers);
++            (guard.read.take(), guard.write.take())
++        };
++        if let Some(waker) = read {
++            waker.wake();
++        }
++        if let Some(waker) = write {
++            waker.wake();
++        }
++    }
++}
++
++fn store_waker(slot: &mut Option<Waker>, waker: &Waker) {
++    match slot {
++        Some(existing) => existing.clone_from(waker),
++        None => *slot = Some(waker.clone()),
++    }
++}
++
++struct RebuildingState<E: Encode, D: Decode> {
++    fut: BoxFuture<'static, io::Result<Rebuilt<E, D>>>,
++    waker_state: Arc<RebuildWaker>,
++    waker: Waker,
++}
++
++impl<E: Encode, D: Decode> RebuildingState<E, D> {
++    fn new(
++        fut: BoxFuture<'static, io::Result<Rebuilt<E, D>>>,
++        read_waker: Option<Waker>,
++        write_waker: Option<Waker>,
++    ) -> Self {
++        let waker_state = RebuildWaker::new(read_waker, write_waker);
++        let waker = Waker::from(waker_state.clone());
++        Self {
++            fut,
++            waker_state,
++            waker,
++        }
++    }
++}
++
 +struct ActiveStream<E: Encode, D: Decode> {
 +    stream: SnellStream<BoxStream, E, D>,
 +    lease: ReuseLease<E, D>,
 +    fallback: Option<Fallback<E, D>>,
++    read_waker: Option<Waker>,
++    write_waker: Option<Waker>,
 +}
 +
 +enum StreamState<E: Encode, D: Decode> {
 +    Active(Box<ActiveStream<E, D>>),
-+    Rebuilding {
-+        fut: BoxFuture<'static, io::Result<Rebuilt<E, D>>>,
-+        read_waker: Option<Waker>,
-+        write_waker: Option<Waker>,
-+    },
++    Rebuilding(Box<RebuildingState<E, D>>),
 +    Closed,
 +}
 +
@@ -2731,19 +3429,45 @@ index fa578f23..fa68a609 100644
 +                stream,
 +                lease,
 +                fallback,
++                read_waker: None,
++                write_waker: None,
 +            })),
 +        }
 +    }
 +
-+    fn try_start_rebuild(&mut self, err: io::Error) -> Result<(), io::Error> {
-+        let can_rebuild = matches!(
-+            &self.state,
-+            StreamState::Active(active)
-+                if active.fallback.is_some()
-+                    && active.stream.is_awaiting_reply()
-+                    && is_retryable_stale_error(&err)
-+        );
-+        if !can_rebuild {
++    fn fail_closed(&mut self, is_read: bool) {
++        let prev = std::mem::replace(&mut self.state, StreamState::Closed);
++        if let StreamState::Active(mut active) = prev {
++            active.fallback = None;
++            let other = if is_read {
++                active.write_waker.take()
++            } else {
++                active.read_waker.take()
++            };
++            drop(active);
++            if let Some(waker) = other {
++                waker.wake();
++            }
++        }
++    }
++
++    fn try_start_rebuild(&mut self, err: io::Error, is_read: bool) -> Result<(), io::Error> {
++        let should_rebuild = match &mut self.state {
++            StreamState::Active(active) => {
++                if !active.stream.is_reply_start()
++                    || !is_retryable_stale_error(&err)
++                    || !active.lease.ticket.current()
++                {
++                    active.fallback = None;
++                    false
++                } else {
++                    active.fallback.is_some()
++                }
++            }
++            StreamState::Rebuilding(_) | StreamState::Closed => false,
++        };
++        if !should_rebuild {
++            self.fail_closed(is_read);
 +            return Err(err);
 +        }
 +        let prev = std::mem::replace(&mut self.state, StreamState::Closed);
@@ -2754,52 +3478,50 @@ index fa578f23..fa68a609 100644
 +            stream,
 +            lease,
 +            fallback: Some(fb),
++            read_waker,
++            write_waker,
 +        } = *active
 +        else {
 +            return Err(err);
 +        };
-+        lease.pool.note_reused_stale(fb.idle_elapsed);
++        let ReuseLease { pool, ticket, .. } = lease;
++        if !ticket.current() {
++            let other = if is_read { write_waker } else { read_waker };
++            drop(stream);
++            if let Some(waker) = other {
++                waker.wake();
++            }
++            return Err(err);
++        }
++        pool.note_reused_stale(fb.idle_elapsed);
 +        drop(stream);
-+        drop(lease);
-+        let fut = (fb.rebuild)(fb.replay_buf, fb.replay_shutdown);
-+        self.state = StreamState::Rebuilding {
++        let fut = (fb.rebuild)(ticket, fb.replay_buf, fb.replay_shutdown);
++        self.state = StreamState::Rebuilding(Box::new(RebuildingState::new(
 +            fut,
-+            read_waker: None,
-+            write_waker: None,
-+        };
++            read_waker,
++            write_waker,
++        )));
 +        Ok(())
 +    }
 +
 +    fn poll_rebuilding(&mut self, cx: &mut Context<'_>, is_read: bool) -> Poll<io::Result<()>> {
-+        let StreamState::Rebuilding {
-+            fut,
-+            read_waker,
-+            write_waker,
-+        } = &mut self.state
-+        else {
++        let StreamState::Rebuilding(rebuilding) = &mut self.state else {
 +            return Poll::Ready(Ok(()));
 +        };
-+        match fut.as_mut().poll(cx) {
-+            Poll::Pending => {
-+                let slot = if is_read { read_waker } else { write_waker };
-+                match slot {
-+                    Some(existing) => existing.clone_from(cx.waker()),
-+                    None => *slot = Some(cx.waker().clone()),
-+                }
-+                Poll::Pending
-+            }
++        rebuilding.waker_state.register(is_read, cx.waker());
++        let mut sub_cx = Context::from_waker(&rebuilding.waker);
++        match rebuilding.fut.as_mut().poll(&mut sub_cx) {
++            Poll::Pending => Poll::Pending,
 +            Poll::Ready(result) => {
-+                let other = if is_read {
-+                    write_waker.take()
-+                } else {
-+                    read_waker.take()
-+                };
++                let other = rebuilding.waker_state.finish(is_read);
 +                match result {
 +                    Ok(rebuilt) => {
 +                        self.state = StreamState::Active(Box::new(ActiveStream {
 +                            stream: rebuilt.stream,
 +                            lease: rebuilt.lease,
 +                            fallback: None,
++                            read_waker: None,
++                            write_waker: None,
 +                        }));
 +                        if let Some(waker) = other {
 +                            waker.wake();
@@ -2820,8 +3542,12 @@ index fa578f23..fa68a609 100644
 +}
 +
 +fn settle_reply_if_open<E: Encode, D: Decode>(active: &mut ActiveStream<E, D>) {
-+    if !active.stream.is_awaiting_reply() && active.fallback.take().is_some() {
-+        active.lease.pool.note_reused_ok();
++    if !active.stream.is_awaiting_reply() {
++        if active.fallback.take().is_some() {
++            active.lease.pool.note_reused_ok();
++        }
++    } else if !active.stream.is_reply_start() {
++        active.fallback = None;
 +    }
 +}
 +
@@ -2855,15 +3581,24 @@ index fa578f23..fa68a609 100644
 +                        .poll_read(cx, &mut active.stream.inner, buf);
 +                    settle_reply_if_open(active);
 +                    match res {
-+                        Poll::Pending => return Poll::Pending,
-+                        Poll::Ready(Ok(())) => return Poll::Ready(Ok(())),
-+                        Poll::Ready(Err(err)) => match this.try_start_rebuild(err) {
-+                            Ok(()) => continue,
-+                            Err(err) => return Poll::Ready(Err(err)),
-+                        },
++                        Poll::Pending => {
++                            store_waker(&mut active.read_waker, cx.waker());
++                            return Poll::Pending;
++                        }
++                        Poll::Ready(Ok(())) => {
++                            active.read_waker = None;
++                            return Poll::Ready(Ok(()));
++                        }
++                        Poll::Ready(Err(err)) => {
++                            active.read_waker = None;
++                            match this.try_start_rebuild(err, true) {
++                                Ok(()) => continue,
++                                Err(err) => return Poll::Ready(Err(err)),
++                            }
++                        }
 +                    }
 +                }
-+                StreamState::Rebuilding { .. } => {
++                StreamState::Rebuilding(_) => {
 +                    ready!(this.poll_rebuilding(cx, true))?;
 +                }
 +                StreamState::Closed => {
@@ -2885,13 +3620,18 @@ index fa578f23..fa68a609 100644
 +            match &mut this.state {
 +                StreamState::Active(active) => {
 +                    settle_reply_if_open(active);
++                    let already_shutdown = active.stream.is_shutdown_started();
 +                    match active
 +                        .stream
 +                        .outgoing
 +                        .poll_write(cx, &mut active.stream.inner, data)
 +                    {
-+                        Poll::Pending => return Poll::Pending,
++                        Poll::Pending => {
++                            store_waker(&mut active.write_waker, cx.waker());
++                            return Poll::Pending;
++                        }
 +                        Poll::Ready(Ok(n)) => {
++                            active.write_waker = None;
 +                            if let Some(fb) = active.fallback.as_mut()
 +                                && !fb.record_written(data.get(..n).unwrap_or_default())
 +                            {
@@ -2899,13 +3639,20 @@ index fa578f23..fa68a609 100644
 +                            }
 +                            return Poll::Ready(Ok(n));
 +                        }
-+                        Poll::Ready(Err(err)) => match this.try_start_rebuild(err) {
-+                            Ok(()) => continue,
-+                            Err(err) => return Poll::Ready(Err(err)),
-+                        },
++                        Poll::Ready(Err(err)) => {
++                            active.write_waker = None;
++                            if already_shutdown {
++                                this.fail_closed(false);
++                                return Poll::Ready(Err(err));
++                            }
++                            match this.try_start_rebuild(err, false) {
++                                Ok(()) => continue,
++                                Err(err) => return Poll::Ready(Err(err)),
++                            }
++                        }
 +                    }
 +                }
-+                StreamState::Rebuilding { .. } => {
++                StreamState::Rebuilding(_) => {
 +                    ready!(this.poll_rebuilding(cx, false))?;
 +                }
 +                StreamState::Closed => {
@@ -2926,15 +3673,24 @@ index fa578f23..fa68a609 100644
 +                        .outgoing
 +                        .poll_flush(cx, &mut active.stream.inner)
 +                    {
-+                        Poll::Pending => return Poll::Pending,
-+                        Poll::Ready(Ok(())) => return Poll::Ready(Ok(())),
-+                        Poll::Ready(Err(err)) => match this.try_start_rebuild(err) {
-+                            Ok(()) => continue,
-+                            Err(err) => return Poll::Ready(Err(err)),
-+                        },
++                        Poll::Pending => {
++                            store_waker(&mut active.write_waker, cx.waker());
++                            return Poll::Pending;
++                        }
++                        Poll::Ready(Ok(())) => {
++                            active.write_waker = None;
++                            return Poll::Ready(Ok(()));
++                        }
++                        Poll::Ready(Err(err)) => {
++                            active.write_waker = None;
++                            match this.try_start_rebuild(err, false) {
++                                Ok(()) => continue,
++                                Err(err) => return Poll::Ready(Err(err)),
++                            }
++                        }
 +                    }
 +                }
-+                StreamState::Rebuilding { .. } => {
++                StreamState::Rebuilding(_) => {
 +                    ready!(this.poll_rebuilding(cx, false))?;
 +                }
 +                StreamState::Closed => {
@@ -2955,20 +3711,27 @@ index fa578f23..fa68a609 100644
 +                        .outgoing
 +                        .poll_shutdown(cx, &mut active.stream.inner)
 +                    {
-+                        Poll::Pending => return Poll::Pending,
++                        Poll::Pending => {
++                            store_waker(&mut active.write_waker, cx.waker());
++                            return Poll::Pending;
++                        }
 +                        Poll::Ready(Ok(())) => {
++                            active.write_waker = None;
 +                            if let Some(fb) = active.fallback.as_mut() {
 +                                fb.replay_shutdown = true;
 +                            }
 +                            return Poll::Ready(Ok(()));
 +                        }
-+                        Poll::Ready(Err(err)) => match this.try_start_rebuild(err) {
-+                            Ok(()) => continue,
-+                            Err(err) => return Poll::Ready(Err(err)),
-+                        },
++                        Poll::Ready(Err(err)) => {
++                            active.write_waker = None;
++                            match this.try_start_rebuild(err, false) {
++                                Ok(()) => continue,
++                                Err(err) => return Poll::Ready(Err(err)),
++                            }
++                        }
 +                    }
 +                }
-+                StreamState::Rebuilding { .. } => {
++                StreamState::Rebuilding(_) => {
 +                    ready!(this.poll_rebuilding(cx, false))?;
 +                }
 +                StreamState::Closed => {
@@ -2988,14 +3751,14 @@ index fa578f23..fa68a609 100644
 +    fn peer_addr(&self) -> Option<SocketAddr> {
 +        match &self.state {
 +            StreamState::Active(active) => active.stream.peer_addr(),
-+            StreamState::Rebuilding { .. } | StreamState::Closed => None,
++            StreamState::Rebuilding(_) | StreamState::Closed => None,
 +        }
 +    }
 +
 +    fn write_requirements(&self) -> BufferRequirements {
 +        match &self.state {
 +            StreamState::Active(active) => active.stream.write_requirements(),
-+            StreamState::Rebuilding { .. } | StreamState::Closed => BufferRequirements::default(),
++            StreamState::Rebuilding(_) | StreamState::Closed => BufferRequirements::default(),
 +        }
 +    }
 +
@@ -3004,16 +3767,17 @@ index fa578f23..fa68a609 100644
 +    }
 +}
 diff --git a/crates/proxy/src/snell/v6.rs b/crates/proxy/src/snell/v6.rs
-index 127458cb..bc83d389 100644
+index 127458cb..ad8feb87 100644
 --- a/crates/proxy/src/snell/v6.rs
 +++ b/crates/proxy/src/snell/v6.rs
-@@ -1,24 +1,125 @@
+@@ -1,24 +1,132 @@
  use std::io;
  use std::sync::Arc;
 +use std::time::SystemTime;
  
  use async_trait::async_trait;
 -use concord_common::{Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketSession};
++use concord_common::resets::{Ticket, overtaken};
 +use concord_common::{Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketSession, Tasks};
  use tokio::io::AsyncWriteExt;
 +use tokio::time::Instant;
@@ -3042,10 +3806,13 @@ index 127458cb..bc83d389 100644
 +        cx: &DialCx<'_>,
 +        dst: &Address,
 +        pool: &Arc<SnellPool<Sealer, Opener>>,
++        ticket: Ticket,
 +        replay_buf: &[u8],
 +        replay_shutdown: bool,
 +    ) -> io::Result<Rebuilt<Sealer, Opener>> {
-+        let ticket = pool.ticket();
++        if !ticket.current() {
++            return Err(overtaken());
++        }
 +        let raw = ticket.dial(self.link.open(cx)).await?;
 +        let mut stream = SnellStream::with_codecs_reuse(
 +            raw,
@@ -3060,6 +3827,9 @@ index 127458cb..bc83d389 100644
 +            ticket.dial(stream.shutdown()).await?;
 +        } else {
 +            ticket.dial(stream.flush()).await?;
++        }
++        if !ticket.current() {
++            return Err(overtaken());
 +        }
 +        let lease = ReuseLease::new(pool.clone(), ticket, Instant::now(), SystemTime::now(), 1);
 +        Ok(Rebuilt { stream, lease })
@@ -3129,11 +3899,11 @@ index 127458cb..bc83d389 100644
 +        let inner = self.inner.clone();
 +        let pool = pool.clone();
 +        let dial = OwnedDial::from_cx(cx);
-+        Box::new(move |replay_buf, replay_shutdown| {
++        Box::new(move |ticket, replay_buf, replay_shutdown| {
 +            Box::pin(async move {
 +                let cx = dial.cx();
 +                inner
-+                    .open_fresh_reuse(&cx, &dst, &pool, &replay_buf, replay_shutdown)
++                    .open_fresh_reuse(&cx, &dst, &pool, ticket, &replay_buf, replay_shutdown)
 +                    .await
 +            })
 +        })
@@ -3141,7 +3911,7 @@ index 127458cb..bc83d389 100644
  }
  
  pub(super) fn header(command: u8, userkey: &[u8], dst: Option<&Address>) -> io::Result<Vec<u8>> {
-@@ -39,25 +140,61 @@ impl Outbound for SnellV6 {
+@@ -39,25 +147,61 @@ impl Outbound for SnellV6 {
      }
  
      fn underlay(&self) -> concord_common::Underlay<'_> {
@@ -3200,15 +3970,15 @@ index 127458cb..bc83d389 100644
 +                    }
 +                    pool.note_reused_stale(idle_elapsed);
 +                    if pool.should_bypass() {
-+                        let ticket = pool.ticket();
-+                        return ticket.dial(self.connect_plain(cx, dst)).await;
++                        return entry.ticket.dial(self.connect_plain(cx, dst)).await;
 +                    }
 +                }
 +            }
 +        }
++        let ticket = pool.ticket();
 +        let rebuilt = self
 +            .inner
-+            .open_fresh_reuse(cx, dst, pool, &[], false)
++            .open_fresh_reuse(cx, dst, pool, ticket, &[], false)
 +            .await?;
 +        Ok(Box::new(ReusedSnellStream::new(
 +            rebuilt.stream,
@@ -3218,7 +3988,7 @@ index 127458cb..bc83d389 100644
      }
  
      async fn associate(
-@@ -65,19 +202,26 @@ impl Outbound for SnellV6 {
+@@ -65,19 +209,26 @@ impl Outbound for SnellV6 {
          cx: &DialCx<'_>,
          _hint: &Address,
      ) -> io::Result<Arc<dyn PacketSession>> {

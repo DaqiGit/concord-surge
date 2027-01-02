@@ -16,6 +16,10 @@ import io.concordsurge.core.settings.SettingsStore
 import io.concordsurge.shared.model.LanProxyConfig
 import io.concordsurge.shared.model.SubscriptionAutoUpdateMode
 import java.io.File
+import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import io.concordsurge.data.AppConcordScriptingHost
 import io.concordsurge.data.AppInfoCache
 import io.concordsurge.scripting.host.ScriptingHostRegistry
@@ -115,7 +119,9 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -131,8 +137,28 @@ import kotlinx.serialization.json.JsonArray
 
 private const val MAX_LOG_LINES = 500
 private const val TRAFFIC_HISTORY_POINTS = 60
+private const val MAX_HAR_BATCH_ENTRIES = 50
+private const val MAX_HAR_TOTAL_BODY_BYTES = 16L * 1024L * 1024L // 16 MiB body budget
+private const val MAX_HAR_SINGLE_REQ_BODY_BYTES = 262_144L
+private const val MAX_HAR_SINGLE_RESP_BODY_BYTES = 524_288L
 
 const val ALL_PROVIDERS = "*"
+
+@Immutable
+data class PendingConsentModule(
+    val module: MitmModuleItem,
+    val contentSha256: String,
+)
+
+/**
+ * Short-lived in-memory export parameters frozen before launching SAF `CreateDocument`.
+ * Never persisted to `SavedStateHandle` or `Bundle` to avoid writing plaintext passwords.
+ */
+internal data class PendingBackupExportRequest(
+    val encrypt: Boolean,
+    val password: String?,
+    val includeCaKey: Boolean,
+)
 
 enum class AppTab(val label: String) {
     DASHBOARD("首页"),
@@ -333,15 +359,19 @@ data class MainUiState(
     val mitmSearchApp: String? = null,
     val mitmSearchRewritten: Boolean? = null,
     val mitmSearchSlowMs: Long? = null,
+    val mitmSearchLoading: Boolean = false,
+    val mitmSearchGeneration: Long = 0L,
     val mitmHarExporting: Boolean = false,
     val mitmRewriteConfig: MitmRewriteConfig = MitmRewriteConfig(),
+    val mitmRewriteLoaded: Boolean = false,
+    val mitmRewriteConfigVersion: Long = 0L,
     val mitmRewriteSaving: Boolean = false,
     val mitmRewriteValidating: Boolean = false,
     val mitmRewriteValidation: MitmValidateOutput? = null,
     val pendingRewriteSeed: RewriteDraftSeed? = null,
     val mitmModuleView: MitmModuleViewInfo? = null,
     val mitmModuleViewLoading: Boolean = false,
-    val pendingConsentModule: MitmModuleItem? = null,
+    val pendingConsentModule: PendingConsentModule? = null,
     val networkScripts: NetworkScriptsOverview = NetworkScriptsOverview(),
     val networkScriptsLoading: Boolean = false,
     val runningScriptName: String? = null,
@@ -349,11 +379,13 @@ data class MainUiState(
     val mitmQueryPage: MitmQueryPage = MitmQueryPage(),
     val mitmGlobalExchanges: List<MitmExchangeSummary> = emptyList(),
 
+    val exchangeDetailId: Long? = null,
     val exchangeDetail: MitmExchangeDetail? = null,
     val exchangeDetailLoading: Boolean = false,
     val exchangeRequestBody: MitmBodyPayload? = null,
     val exchangeResponseBody: MitmBodyPayload? = null,
-    val exchangeBodyLoading: Boolean = false,
+    val exchangeRequestBodyLoading: Boolean = false,
+    val exchangeResponseBodyLoading: Boolean = false,
 
     // Proxies, streaming delay tests, node editor, link import
     val proxyOverview: ProxyOverview = ProxyOverview(),
@@ -894,13 +926,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val current = _uiState.value.overlay
         when (current) {
             OverlayScreen.None -> Unit
-            is OverlayScreen.ExchangeDetail -> _uiState.update {
-                it.copy(
-                    overlay = current.returnTo,
-                    exchangeDetail = null,
-                    exchangeRequestBody = null,
-                    exchangeResponseBody = null,
-                )
+            is OverlayScreen.ExchangeDetail -> {
+                cancelExchangeDetailJobs()
+                _uiState.update {
+                    it.copy(
+                        overlay = current.returnTo,
+                        exchangeDetailId = null,
+                        exchangeDetail = null,
+                        exchangeDetailLoading = false,
+                        exchangeRequestBody = null,
+                        exchangeResponseBody = null,
+                        exchangeRequestBodyLoading = false,
+                        exchangeResponseBodyLoading = false,
+                    )
+                }
             }
 
             is OverlayScreen.RequestDetail -> _uiState.update {
@@ -1115,8 +1154,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun setMitmModuleEnabled(name: String, enabled: Boolean) =
-        runModuleAction { repository.setMitmModuleEnabled(name, enabled) }
+    fun setMitmModuleEnabled(name: String, enabled: Boolean, consentSha256: String? = null) =
+        runModuleAction { repository.setMitmModuleEnabled(name, enabled, consentSha256) }
 
     fun updateMitmModule(name: String) =
         runModuleAction {
@@ -1902,6 +1941,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 themePalette = loaded.settings.themePalette,
             )
         }
+        syncSubscriptionScheduleIfReady()
     }
 
     fun openNodeEditor(originalName: String?, initialYamlMode: Boolean = false) {
@@ -2021,38 +2061,66 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private var exchangeDetailJob: Job? = null
+    private var exchangeRequestBodyJob: Job? = null
+    private var exchangeResponseBodyJob: Job? = null
+
+    private fun cancelExchangeDetailJobs() {
+        exchangeDetailJob?.cancel()
+        exchangeDetailJob = null
+        exchangeRequestBodyJob?.cancel()
+        exchangeRequestBodyJob = null
+        exchangeResponseBodyJob?.cancel()
+        exchangeResponseBodyJob = null
+    }
+
     fun openExchangeDetail(exchangeId: Long) {
+        cancelExchangeDetailJobs()
         val returnTo = _uiState.value.overlay
         _uiState.update {
             it.copy(
                 overlay = OverlayScreen.ExchangeDetail(exchangeId, returnTo),
+                exchangeDetailId = exchangeId,
                 exchangeDetail = null,
                 exchangeDetailLoading = true,
                 exchangeRequestBody = null,
                 exchangeResponseBody = null,
-                exchangeBodyLoading = false,
+                exchangeRequestBodyLoading = false,
+                exchangeResponseBodyLoading = false,
             )
         }
-        viewModelScope.launch {
+        exchangeDetailJob = viewModelScope.launch {
             val res = repository.fetchMitmExchangeDetail(exchangeId)
-            _uiState.update {
-                it.copy(
-                    exchangeDetail = res.getOrNull(),
+            _uiState.update { state ->
+                if (state.exchangeDetailId != exchangeId) return@update state
+                val fetched = res.getOrNull()?.takeIf { it.summary.id == exchangeId }
+                state.copy(
+                    exchangeDetail = fetched,
                     exchangeDetailLoading = false,
-                    snackbarMessage = res.exceptionOrNull()?.message ?: it.snackbarMessage,
+                    snackbarMessage = res.exceptionOrNull()?.message ?: state.snackbarMessage,
                 )
             }
         }
     }
 
     fun loadExchangeBody(exchangeId: Long, response: Boolean) {
-        viewModelScope.launch {
-            _uiState.update { it.copy(exchangeBodyLoading = true) }
+        if (_uiState.value.exchangeDetailId != exchangeId) return
+        val job = viewModelScope.launch {
+            _uiState.update { state ->
+                if (state.exchangeDetailId != exchangeId) return@update state
+                if (response) {
+                    state.copy(exchangeResponseBodyLoading = true)
+                } else {
+                    state.copy(exchangeRequestBodyLoading = true)
+                }
+            }
             val res = repository.fetchMitmBody(exchangeId, response)
             _uiState.update { state ->
+                if (state.exchangeDetailId != exchangeId) return@update state
                 val payload = res.getOrNull()
                 state.copy(
-                    exchangeBodyLoading = false,
+                    exchangeRequestBodyLoading = if (!response) false else state.exchangeRequestBodyLoading,
+                    exchangeResponseBodyLoading = if (response) false else state.exchangeResponseBodyLoading,
                     exchangeRequestBody = if (!response) payload else state.exchangeRequestBody,
                     exchangeResponseBody = if (response) payload else state.exchangeResponseBody,
                     snackbarMessage = when {
@@ -2062,6 +2130,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     },
                 )
             }
+        }
+        if (response) {
+            exchangeResponseBodyJob?.cancel()
+            exchangeResponseBodyJob = job
+        } else {
+            exchangeRequestBodyJob?.cancel()
+            exchangeRequestBodyJob = job
         }
     }
 
@@ -2262,6 +2337,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     suspend fun traceDnsForTester(name: String, qtype: String = "ALL") = repository.traceDnsLookup(name, qtype)
 
+    private var usageStatsJob: Job? = null
+    private var usageStatsRequestSeq: Long = 0L
+
     fun openTrafficStats() {
         val returnTo = _uiState.value.overlay
         _uiState.update { it.copy(overlay = OverlayScreen.TrafficStats(returnTo = returnTo)) }
@@ -2274,26 +2352,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshUsageStats(range: UsageRange = _uiState.value.usageRange) {
-        viewModelScope.launch {
-            _uiState.update { it.copy(usageLoading = true) }
+        usageStatsJob?.cancel()
+        val seq = ++usageStatsRequestSeq
+        _uiState.update { it.copy(usageLoading = true) }
+        usageStatsJob = viewModelScope.launch {
             val report = repository.fetchUsageStats(range.days)
+            if (seq != usageStatsRequestSeq) return@launch
             _uiState.update { cur ->
-                if (cur.usageRange == range) {
-                    cur.copy(usageReport = report, usageLoading = false)
-                } else {
-                    cur.copy(usageLoading = false)
-                }
+                if (seq != usageStatsRequestSeq) return@update cur
+                cur.copy(usageReport = report, usageLoading = false)
             }
         }
     }
 
     fun clearUsageStats() {
-        viewModelScope.launch {
-            _uiState.update { it.copy(usageLoading = true) }
+        usageStatsJob?.cancel()
+        val seq = ++usageStatsRequestSeq
+        _uiState.update { it.copy(usageLoading = true) }
+        usageStatsJob = viewModelScope.launch {
             val res = repository.clearUsageStats()
-            val report = repository.fetchUsageStats(_uiState.value.usageRange.days)
-            _uiState.update {
-                it.copy(
+            val activeRange = _uiState.value.usageRange
+            val report = repository.fetchUsageStats(activeRange.days)
+            if (seq != usageStatsRequestSeq) return@launch
+            _uiState.update { cur ->
+                if (seq != usageStatsRequestSeq) return@update cur
+                cur.copy(
                     usageReport = report,
                     usageLoading = false,
                     snackbarMessage = res.message,
@@ -2989,7 +3072,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val prevText = _uiState.value.mitmSearchText
         val immediate = before != null || text.isEmpty() || text == prevText
+        var nextGen = 0L
         _uiState.update {
+            nextGen = it.mitmSearchGeneration + 1L
             it.copy(
                 mitmSearchText = text,
                 mitmSearchMethod = method,
@@ -2999,8 +3084,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 mitmSearchApp = app,
                 mitmSearchRewritten = rewritten,
                 mitmSearchSlowMs = slowMs,
+                mitmSearchLoading = true,
+                mitmSearchGeneration = nextGen,
             )
         }
+        val queryGen = nextGen
         mitmSearchController.submit(immediate = immediate) {
             val res = repository.queryMitmExchanges(
                 text = text,
@@ -3016,28 +3104,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 limit = 64,
             )
             val latest = _uiState.value
-            if (latest.mitmSearchText != text ||
-                latest.mitmSearchMethod != method ||
-                latest.mitmSearchStatus != status ||
-                latest.mitmSearchKind != kind ||
-                latest.mitmSearchHost != host ||
-                latest.mitmSearchApp != app ||
-                latest.mitmSearchRewritten != rewritten ||
-                latest.mitmSearchSlowMs != slowMs
-            ) {
+            if (latest.mitmSearchGeneration != queryGen) {
                 return@submit
             }
             res.onSuccess { page ->
                 _uiState.update { cur ->
+                    if (cur.mitmSearchGeneration != queryGen) return@update cur
                     val merged = if (before == null) {
                         page.exchanges
                     } else {
                         (cur.mitmGlobalExchanges + page.exchanges).distinctBy { it.id }
                     }
-                    cur.copy(mitmQueryPage = page, mitmGlobalExchanges = merged)
+                    cur.copy(
+                        mitmQueryPage = page,
+                        mitmGlobalExchanges = merged,
+                        mitmSearchLoading = false,
+                    )
                 }
             }.onFailure { err ->
-                _uiState.update { it.copy(snackbarMessage = err.message ?: "查询 MITM 抓包失败") }
+                _uiState.update { cur ->
+                    if (cur.mitmSearchGeneration != queryGen) return@update cur
+                    cur.copy(
+                        mitmSearchLoading = false,
+                        snackbarMessage = err.message ?: "查询 MITM 抓包失败",
+                    )
+                }
             }
         }
     }
@@ -3048,7 +3139,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun refreshMitmAdvancedConfig() {
         val cfg = repository.getMitmAdvancedConfig()
-        _uiState.update { it.copy(mitmRewriteConfig = cfg) }
+        _uiState.update { cur ->
+            cur.copy(
+                mitmRewriteConfig = cfg,
+                mitmRewriteLoaded = true,
+                mitmRewriteConfigVersion = cur.mitmRewriteConfigVersion + 1L,
+            )
+        }
     }
 
     fun openRewriteManager(seed: RewriteDraftSeed? = null) {
@@ -3056,6 +3153,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 overlay = OverlayScreen.RewriteManager(returnTo = returnTo),
+                mitmRewriteLoaded = false,
                 mitmRewriteValidation = null,
                 pendingRewriteSeed = seed,
             )
@@ -3095,15 +3193,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         bodyRewrite: List<String>,
         mapLocal: List<String>,
     ) {
+        if (!_uiState.value.mitmRewriteLoaded) {
+            showToast("重写配置尚未加载完成，无法保存")
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(mitmRewriteSaving = true) }
             val validation = repository.validateMitmRewrites(urlRewrite, headerRewrite, bodyRewrite, mapLocal)
-            if (validation.issues.isNotEmpty()) {
+            if (!validation.isValid) {
+                val msg = when {
+                    !validation.error.isNullOrBlank() -> "校验通信失败（${validation.error}），已保留草稿，请重试"
+                    else -> "发现 ${validation.issues.size} 处语法问题，已保留草稿，请修正后再保存"
+                }
                 _uiState.update {
                     it.copy(
                         mitmRewriteSaving = false,
                         mitmRewriteValidation = validation,
-                        snackbarMessage = "发现 ${validation.issues.size} 处语法问题，请修正后再保存",
+                        snackbarMessage = msg,
                     )
                 }
                 return@launch
@@ -3182,18 +3288,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             val targetMod = _uiState.value.mitmModules.modules.firstOrNull { it.name == name }
+            if (targetMod == null) {
+                showToast("未找到模块「$name」，请刷新列表后重试")
+                return@launch
+            }
             val view = repository.readMitmModuleView(name)
-            if (view.asksConsent && targetMod != null) {
-                _uiState.update { it.copy(pendingConsentModule = targetMod) }
+            // Fail-closed: refuse enabling when permission check fails or module identity mismatches.
+            if (view.error != null || view.moduleName != name || view.contentSha256.isBlank()) {
+                showToast("无法读取模块权限信息（${view.error ?: "模块身份不匹配"}），已拒绝启用，请重试")
+                return@launch
+            }
+            if (view.asksConsent) {
+                _uiState.update {
+                    it.copy(
+                        pendingConsentModule = PendingConsentModule(
+                            module = targetMod,
+                            contentSha256 = view.contentSha256,
+                        ),
+                    )
+                }
             } else {
-                setMitmModuleEnabled(name, true)
+                setMitmModuleEnabled(name, true, consentSha256 = view.contentSha256)
             }
         }
     }
 
-    fun confirmConsentEnableModule(name: String) {
+    fun confirmConsentEnableModule(name: String, expectedSha256: String) {
+        val pending = _uiState.value.pendingConsentModule
         _uiState.update { it.copy(pendingConsentModule = null) }
-        setMitmModuleEnabled(name, true)
+        if (pending == null || pending.module.name != name || pending.contentSha256 != expectedSha256) {
+            showToast("模块授权确认已失效，请重新尝试启用")
+            return
+        }
+        setMitmModuleEnabled(name, true, consentSha256 = expectedSha256)
     }
 
     fun dismissConsentEnableModule() {
@@ -3294,40 +3421,111 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun exportFilteredMitmHar() {
-        if (_uiState.value.mitmHarExporting) return
-        val targets = _uiState.value.mitmGlobalExchanges.take(50)
+        val snap = _uiState.value
+        if (snap.mitmHarExporting) return
+        if (snap.mitmSearchLoading) {
+            showToast("正在更新筛选结果，请稍候再导出")
+            return
+        }
+        val queryGen = snap.mitmSearchGeneration
+        val totalMatched = snap.mitmGlobalExchanges.size
+        val targets = snap.mitmGlobalExchanges.take(MAX_HAR_BATCH_ENTRIES)
         if (targets.isEmpty()) {
             showToast("当前筛选结果为空")
             return
         }
+        val truncatedByCount = totalMatched > targets.size
         viewModelScope.launch {
             _uiState.update { it.copy(mitmHarExporting = true) }
             try {
-                val inputs = withContext(Dispatchers.IO) {
-                    val out = ArrayList<HarExchangeInput>(targets.size)
-                    for (ex in targets) {
-                        val detail = repository.fetchMitmExchangeDetail(ex.id).getOrNull() ?: continue
-                        val reqBody = if (detail.summary.requestSize in 1..262_144) {
-                            repository.fetchMitmBody(ex.id, response = false).getOrNull()
-                        } else {
-                            null
+                var writtenCount = 0
+                var budgetExhaustedCount = 0
+                val shareRes = HarShareHelper.shareHarStreaming(
+                    context = getApplication(),
+                    filePrefix = "mitm-capture-${targets.size}",
+                ) { writer ->
+                    HttpExportFormatter.HarStreamWriter(writer).use { harWriter ->
+                        var remainingBodyBudget = MAX_HAR_TOTAL_BODY_BYTES
+                        for (ex in targets) {
+                            currentCoroutineContext().ensureActive()
+                            val detail = repository.fetchMitmExchangeDetail(ex.id).getOrNull() ?: continue
+
+                            var reqBody: MitmBodyPayload? = null
+                            var reqOmitted: String? = null
+                            if (detail.summary.requestSize > 0L) {
+                                when {
+                                    detail.summary.requestSize > MAX_HAR_SINGLE_REQ_BODY_BYTES -> {
+                                        reqOmitted = "request body omitted: exceeds ${MAX_HAR_SINGLE_REQ_BODY_BYTES / 1024} KiB per-entry cap (${detail.summary.requestSize} B)"
+                                    }
+                                    detail.summary.requestSize > remainingBodyBudget -> {
+                                        budgetExhaustedCount++
+                                        reqOmitted = "request body omitted: exceeded 16 MiB batch export budget"
+                                    }
+                                    else -> {
+                                        val fetched = repository.fetchMitmBody(ex.id, response = false)
+                                        reqBody = fetched.getOrNull()
+                                        if (reqBody != null) {
+                                            remainingBodyBudget = (remainingBodyBudget - detail.summary.requestSize).coerceAtLeast(0L)
+                                        } else {
+                                            reqOmitted = fetched.exceptionOrNull()?.message
+                                                ?.let { "request body read failed: $it" }
+                                                ?: "request body unavailable or evicted"
+                                        }
+                                    }
+                                }
+                            }
+
+                            var respBody: MitmBodyPayload? = null
+                            var respOmitted: String? = null
+                            if (detail.summary.responseSize > 0L) {
+                                when {
+                                    detail.summary.responseSize > MAX_HAR_SINGLE_RESP_BODY_BYTES -> {
+                                        respOmitted = "response body omitted: exceeds ${MAX_HAR_SINGLE_RESP_BODY_BYTES / 1024} KiB per-entry cap (${detail.summary.responseSize} B)"
+                                    }
+                                    detail.summary.responseSize > remainingBodyBudget -> {
+                                        budgetExhaustedCount++
+                                        respOmitted = "response body omitted: exceeded 16 MiB batch export budget"
+                                    }
+                                    else -> {
+                                        val fetched = repository.fetchMitmBody(ex.id, response = true)
+                                        respBody = fetched.getOrNull()
+                                        if (respBody != null) {
+                                            remainingBodyBudget = (remainingBodyBudget - detail.summary.responseSize).coerceAtLeast(0L)
+                                        } else {
+                                            respOmitted = fetched.exceptionOrNull()?.message
+                                                ?.let { "response body read failed: $it" }
+                                                ?: "response body unavailable or evicted"
+                                        }
+                                    }
+                                }
+                            }
+
+                            harWriter.writeEntry(
+                                HarExchangeInput(
+                                    detail = detail,
+                                    requestBody = reqBody,
+                                    responseBody = respBody,
+                                    requestBodyOmittedReason = reqOmitted,
+                                    responseBodyOmittedReason = respOmitted,
+                                ),
+                            )
                         }
-                        val respBody = if (detail.summary.responseSize in 1..524_288) {
-                            repository.fetchMitmBody(ex.id, response = true).getOrNull()
-                        } else {
-                            null
+                        writtenCount = harWriter.count
+                        if (writtenCount == 0) {
+                            throw IOException("抓包记录已过期，无法导出 HAR")
                         }
-                        out += HarExchangeInput(detail = detail, requestBody = reqBody, responseBody = respBody)
                     }
-                    out
                 }
-                if (inputs.isEmpty()) {
-                    showToast("抓包记录已过期，无法导出 HAR")
-                    return@launch
-                }
-                val har = withContext(Dispatchers.Default) { HttpExportFormatter.formatHar(inputs) }
-                HarShareHelper.shareHarText(getApplication(), har, filePrefix = "mitm-capture-${inputs.size}")
-                    .onSuccess { name -> showToast("已导出 ${inputs.size} 条记录至 $name") }
+                shareRes
+                    .onSuccess { name ->
+                        val notes = buildList {
+                            if (truncatedByCount) add("已按上限截取前 $MAX_HAR_BATCH_ENTRIES 条")
+                            if (budgetExhaustedCount > 0) add("部分正文超出 16 MiB 预算已记入注释")
+                            if (_uiState.value.mitmSearchGeneration != queryGen) add("基于导出触发时的筛选快照")
+                        }
+                        val suffix = if (notes.isNotEmpty()) "（${notes.joinToString("，")}）" else ""
+                        showToast("已导出 $writtenCount 条记录至 $name$suffix")
+                    }
                     .onFailure { err -> showToast("导出 HAR 失败：${err.message}") }
             } finally {
                 _uiState.update { it.copy(mitmHarExporting = false) }
@@ -3538,10 +3736,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     activeProfileId = res.activeId,
                 )
             }
+            syncSubscriptionScheduleIfReady()
         }
     }
 
+    private fun syncSubscriptionScheduleIfReady() {
+        val cur = _uiState.value
+        val cfg = cur.settings?.settings?.subscriptionAutoUpdate ?: return
+        if (cur.profiles.isEmpty()) return
+        repository.syncSubscriptionSchedule(cfg, cur.profiles)
+    }
+
     // --- Package D ---
+
+    // Frozen short-lived backup export request held strictly in ViewModel RAM (never SavedStateHandle/Bundle).
+    private var pendingBackupExport: PendingBackupExportRequest? = null
 
     fun openBackupRestore() {
         val returnTo = _uiState.value.overlay
@@ -3556,7 +3765,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setSubscriptionAutoUpdate(enabled: Boolean, mode: SubscriptionAutoUpdateMode) {
         viewModelScope.launch {
             _uiState.update { it.copy(settingsBusy = true) }
-            val res = repository.setSubscriptionAutoUpdate(enabled, mode)
+            val res = repository.setSubscriptionAutoUpdate(
+                enabled = enabled,
+                mode = mode,
+                profiles = _uiState.value.profiles.takeIf { it.isNotEmpty() },
+            )
             refreshSettings()
             _uiState.update { it.copy(settingsBusy = false, snackbarMessage = res.message) }
         }
@@ -3650,6 +3863,56 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Freezes export parameters in ViewModel memory before launching SAF `CreateDocument`.
+     * Returns the suggested filename when valid, or null if validation fails.
+     */
+    fun prepareBackupExport(
+        encrypt: Boolean,
+        password: String?,
+        includeCaKey: Boolean,
+    ): String? {
+        val effectiveEncrypt = encrypt || includeCaKey
+        val cleanPwd = password?.takeIf { it.isNotEmpty() }
+        if (effectiveEncrypt && cleanPwd == null) {
+            showToast(if (includeCaKey) "包含 CA 私钥时必须设置加密密码" else "加密备份密码不能为空")
+            return null
+        }
+        pendingBackupExport = PendingBackupExportRequest(
+            encrypt = effectiveEncrypt,
+            password = if (effectiveEncrypt) cleanPwd else null,
+            includeCaKey = includeCaKey,
+        )
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
+        val ext = if (effectiveEncrypt) "csbk" else "zip"
+        return "ConcordSurge-backup-$stamp.$ext"
+    }
+
+    /**
+     * Completes a previously frozen SAF export. If the Activity was recreated while SAF was open
+     * and the in-memory request is missing, aborts instead of downgrading to plaintext.
+     */
+    fun completePendingBackupExport(uri: Uri?) {
+        val req = pendingBackupExport
+        pendingBackupExport = null
+        if (uri == null) return
+        if (req == null) {
+            val msg = "导出参数已丢失，请重新输入密码后再导出备份"
+            _uiState.update { it.copy(backupLastMessage = msg, snackbarMessage = msg) }
+            return
+        }
+        if ((req.encrypt || req.includeCaKey) && req.password.isNullOrEmpty()) {
+            val msg = "加密导出密码缺失，已中止导出，请重新输入密码"
+            _uiState.update { it.copy(backupLastMessage = msg, snackbarMessage = msg) }
+            return
+        }
+        exportFullBackupToUri(
+            uri = uri,
+            password = if (req.encrypt) req.password else null,
+            includeCaKey = req.includeCaKey,
+        )
+    }
+
     fun exportFullBackupToUri(
         uri: Uri,
         password: String?,
@@ -3699,8 +3962,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val stream = getApplication<Application>().contentResolver.openInputStream(uri)
                         ?: error("无法读取备份文件")
                     val header = ByteArray(64)
-                    val read = stream.use { it.read(header) }.coerceAtLeast(0)
-                    val slice = header.copyOf(read)
+                    val totalRead = stream.use { ins ->
+                        var offset = 0
+                        while (offset < header.size) {
+                            val n = ins.read(header, offset, header.size - offset)
+                            if (n < 0) break
+                            offset += n
+                        }
+                        offset
+                    }
+                    val slice = header.copyOf(totalRead)
                     when {
                         BackupManager.isEncryptedBackup(slice) -> true
                         BackupManager.isPlainZip(slice) -> false
@@ -3715,16 +3986,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun restoreFullBackupFromUri(uri: Uri, password: String?) {
+    fun restoreFullBackupFromUri(uri: Uri, password: String?, restoreCaKey: Boolean = false) {
         viewModelScope.launch {
             _uiState.update { it.copy(backupBusy = true, backupLastMessage = null) }
-            val stagedFile = File(getApplication<Application>().cacheDir, "backup_restore_${System.currentTimeMillis()}.tmp")
+            val cacheDir = getApplication<Application>().cacheDir
+            val stagedFile = File(cacheDir, "backup_restore_${System.currentTimeMillis()}.tmp")
             try {
                 val copied = withContext(Dispatchers.IO) {
                     runCatching {
+                        val maxBytes = BackupManager.MAX_ARCHIVE_BYTES
+                        val usable = cacheDir.usableSpace
+                        if (usable in 1L until (4L * 1024L * 1024L)) {
+                            throw IOException("设备可用缓存空间不足，无法暂存备份文件")
+                        }
                         val input = getApplication<Application>().contentResolver.openInputStream(uri)
                             ?: error("无法读取备份文件")
-                        input.use { ins -> stagedFile.outputStream().use { ins.copyTo(it) } }
+                        input.use { ins ->
+                            stagedFile.outputStream().use { fos ->
+                                val buf = ByteArray(16 * 1024)
+                                var total = 0L
+                                while (true) {
+                                    currentCoroutineContext().ensureActive()
+                                    val read = ins.read(buf)
+                                    if (read < 0) break
+                                    total += read
+                                    if (total > maxBytes) {
+                                        throw IOException("备份文件超过上限（${maxBytes / (1024 * 1024)} MiB），已中止读取")
+                                    }
+                                    fos.write(buf, 0, read)
+                                }
+                                if (total == 0L) {
+                                    throw IOException("所选备份文件为空")
+                                }
+                            }
+                        }
                     }
                 }
                 if (copied.isFailure) {
@@ -3732,7 +4027,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _uiState.update { it.copy(backupBusy = false, backupLastMessage = msg, snackbarMessage = msg) }
                     return@launch
                 }
-                val res = repository.restoreBackupFromFile(stagedFile.absolutePath, password)
+                val res = repository.restoreBackupFromFile(
+                    srcPath = stagedFile.absolutePath,
+                    password = password,
+                    restoreCaKey = restoreCaKey,
+                )
                 if (res.ok) {
                     res.uiPrefsJson?.let { uiJson ->
                         prefs.importSnapshotJson(uiJson)
@@ -3745,13 +4044,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                     inParallel(
-                        ::refreshProfiles,
+                        ::refreshAfterProfileChange,
                         ::refreshSettings,
-                        ::refreshProxies,
                         ::refreshRules,
                         ::refreshMitmModules,
+                        ::refreshMitmAdvancedConfig,
                         ::refreshLanProxyConfig,
                     )
+                    syncSubscriptionScheduleIfReady()
                 }
                 _uiState.update {
                     it.copy(

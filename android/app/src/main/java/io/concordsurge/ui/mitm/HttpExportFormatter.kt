@@ -5,29 +5,35 @@ import io.concordsurge.shared.model.MitmExchangeDetail
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.io.Writer
 import java.net.URI
 import java.net.URLDecoder
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
 import java.util.Base64
 
 data class HarExchangeInput(
     val detail: MitmExchangeDetail,
     val requestBody: MitmBodyPayload? = null,
     val responseBody: MitmBodyPayload? = null,
+    val requestBodyOmittedReason: String? = null,
+    val responseBodyOmittedReason: String? = null,
 )
 
 /**
  * Pure-JVM formatter for HTTP exchange exports:
- * - POSIX shell-safe cURL command generation
- * - HAR 1.2 JSON serialization (single or batch, text & base64 bodies)
+ * - POSIX shell-safe cURL command generation (full-byte binary detection with stdin base64 replay)
+ * - HAR 1.2 JSON serialization (single, batch, and streaming writer)
  * - Quick Rewrite / Map Local rule template generation from captured exchanges
  */
 object HttpExportFormatter {
 
     private val prettyJson = Json { prettyPrint = true }
+    private val compactJson = Json { prettyPrint = false }
 
     private val SKIP_CURL_HEADERS = setOf(
         "content-length",
@@ -44,6 +50,9 @@ object HttpExportFormatter {
 
     /**
      * Formats [detail] and optional [requestBody] as a runnable POSIX `curl` command.
+     * Binary request bodies (any NUL byte, invalid UTF-8, or high control-char ratio across the
+     * full payload) are emitted as `printf '%s' '<base64>' | base64 -d | curl ... --data-binary @-`
+     * so raw bytes replay faithfully without shell corruption.
      */
     fun formatCurl(
         detail: MitmExchangeDetail,
@@ -51,8 +60,18 @@ object HttpExportFormatter {
     ): String {
         val method = detail.summary.method.ifBlank { "GET" }.uppercase()
         val url = detail.summary.url
+        val decoded = decodeBodyBytes(requestBody)
+        val hasBody = decoded != null && decoded.isNotEmpty()
+        val isBinary = hasBody && looksBinary(decoded!!)
+
         val parts = mutableListOf<String>()
-        parts += "curl -X ${shellSingleQuote(method)} ${shellSingleQuote(url)}"
+        val curlPrefix = if (isBinary) {
+            val b64 = Base64.getEncoder().encodeToString(decoded!!)
+            "printf '%s' ${shellSingleQuote(b64)} | base64 -d | curl -X ${shellSingleQuote(method)} ${shellSingleQuote(url)}"
+        } else {
+            "curl -X ${shellSingleQuote(method)} ${shellSingleQuote(url)}"
+        }
+        parts += curlPrefix
 
         for ((rawName, values) in detail.requestHeaders) {
             val lower = rawName.trim().lowercase()
@@ -62,13 +81,11 @@ object HttpExportFormatter {
             }
         }
 
-        val decoded = decodeBodyBytes(requestBody)
-        if (decoded != null && decoded.isNotEmpty()) {
-            if (looksBinary(decoded)) {
-                val b64 = Base64.getEncoder().encodeToString(decoded)
-                parts += "  --data-binary ${shellSingleQuote("base64:$b64")}"
+        if (hasBody) {
+            if (isBinary) {
+                parts += "  --data-binary @-"
             } else {
-                val text = decoded.toString(Charsets.UTF_8)
+                val text = decoded!!.toString(Charsets.UTF_8)
                 parts += "  --data-raw ${shellSingleQuote(text)}"
             }
         }
@@ -101,7 +118,56 @@ object HttpExportFormatter {
         return prettyJson.encodeToString(JsonObject.serializer(), root)
     }
 
-    private fun buildHarEntry(input: HarExchangeInput): JsonObject {
+    /**
+     * Streaming HAR 1.2 writer that serializes each entry directly into [writer] without holding
+     * the full JSON document or all decoded bodies simultaneously in heap memory.
+     */
+    class HarStreamWriter(
+        private val writer: Writer,
+        creatorName: String = "Concord Surge",
+        creatorVersion: String = "1.2",
+    ) : AutoCloseable {
+        private var headerWritten = false
+        private var entryCount = 0
+        private var closed = false
+
+        val count: Int
+            get() = entryCount
+
+        private val creatorObj = buildJsonObject {
+            put("name", creatorName)
+            put("version", creatorVersion)
+        }
+
+        private fun ensureHeader() {
+            if (headerWritten) return
+            headerWritten = true
+            writer.write("{\"log\":{\"version\":\"1.2\",\"creator\":")
+            writer.write(compactJson.encodeToString(JsonObject.serializer(), creatorObj))
+            writer.write(",\"entries\":[")
+        }
+
+        fun writeEntry(input: HarExchangeInput) {
+            check(!closed) { "HarStreamWriter already closed" }
+            ensureHeader()
+            if (entryCount > 0) {
+                writer.write(",")
+            }
+            val entryObj = buildHarEntry(input)
+            writer.write(compactJson.encodeToString(JsonObject.serializer(), entryObj))
+            entryCount++
+        }
+
+        override fun close() {
+            if (closed) return
+            closed = true
+            ensureHeader()
+            writer.write("]}}")
+            writer.flush()
+        }
+    }
+
+    internal fun buildHarEntry(input: HarExchangeInput): JsonObject {
         val detail = input.detail
         val s = detail.summary
         val reqBytes = decodeBodyBytes(input.requestBody)
@@ -139,6 +205,11 @@ object HttpExportFormatter {
                             put("text", reqBytes.toString(Charsets.UTF_8))
                         }
                     })
+                } else if (!input.requestBodyOmittedReason.isNullOrBlank()) {
+                    put("postData", buildJsonObject {
+                        put("mimeType", reqMime.ifBlank { "application/octet-stream" })
+                        put("comment", input.requestBodyOmittedReason)
+                    })
                 }
             })
             put("response", buildJsonObject {
@@ -150,15 +221,27 @@ object HttpExportFormatter {
                 put("content", buildJsonObject {
                     put("size", s.responseSize)
                     put("mimeType", respMime)
-                    if (respBytes != null && respBytes.isNotEmpty()) {
-                        if (looksBinary(respBytes)) {
-                            put("text", Base64.getEncoder().encodeToString(respBytes))
-                            put("encoding", "base64")
-                        } else {
-                            put("text", respBytes.toString(Charsets.UTF_8))
+                    when {
+                        respBytes != null && respBytes.isNotEmpty() -> {
+                            if (looksBinary(respBytes)) {
+                                put("text", Base64.getEncoder().encodeToString(respBytes))
+                                put("encoding", "base64")
+                            } else {
+                                put("text", respBytes.toString(Charsets.UTF_8))
+                            }
                         }
-                    } else {
-                        put("text", "")
+
+                        !input.responseBodyOmittedReason.isNullOrBlank() -> {
+                            put("comment", input.responseBodyOmittedReason)
+                        }
+
+                        s.responseSize > 0L -> {
+                            put("comment", "response body unavailable or evicted")
+                        }
+
+                        else -> {
+                            put("text", "")
+                        }
                     }
                 })
                 put("redirectURL", firstHeaderValue(detail.responseHeaders.orEmpty(), "location").orEmpty())
@@ -252,17 +335,32 @@ object HttpExportFormatter {
         return runCatching { Base64.getMimeDecoder().decode(b64) }.getOrNull()
     }
 
+    /**
+     * Scans the ENTIRE byte array for binary indicators:
+     * 1. Any NUL (`0x00`) byte anywhere in the payload immediately marks it binary.
+     * 2. Strict UTF-8 validation (malformed or unmappable byte sequences -> binary).
+     * 3. Excessive C0 control characters (outside `\t`, `\n`, `\r`) -> binary.
+     */
     fun looksBinary(bytes: ByteArray): Boolean {
         if (bytes.isEmpty()) return false
-        val sample = minOf(bytes.size, 512)
-        var nonText = 0
-        for (i in 0 until sample) {
-            val u = bytes[i].toInt() and 0xFF
-            if (u == 0 || (u < 0x09) || (u in 0x0E..0x1F)) {
-                nonText++
+        var controlChars = 0
+        for (b in bytes) {
+            val u = b.toInt() and 0xFF
+            if (u == 0) return true
+            if (u < 0x09 || (u in 0x0E..0x1F) || u == 0x7F) {
+                controlChars++
             }
         }
-        return nonText > 12 || (sample > 0 && nonText * 10 > sample)
+        if (controlChars > 12 || controlChars * 10 > bytes.size) return true
+        val decoder = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+        return try {
+            decoder.decode(ByteBuffer.wrap(bytes))
+            false
+        } catch (_: CharacterCodingException) {
+            true
+        }
     }
 
     fun parseJsonElementOrNull(text: String): JsonElement? {

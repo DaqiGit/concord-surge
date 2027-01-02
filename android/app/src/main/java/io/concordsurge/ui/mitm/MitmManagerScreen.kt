@@ -208,9 +208,17 @@ fun MitmManagerScreen(
                             onDismissRequest = { sessionMenuOpen = false },
                         ) {
                             DropdownMenuItem(
-                                text = { Text(if (state.mitmHarExporting) "正在导出 HAR…" else "导出当前筛选结果为 HAR") },
+                                text = {
+                                    Text(
+                                        when {
+                                            state.mitmHarExporting -> "正在导出 HAR…"
+                                            state.mitmSearchLoading -> "正在更新筛选结果…"
+                                            else -> "导出筛选结果为 HAR（最多 50 条 / 16 MiB）"
+                                        },
+                                    )
+                                },
                                 leadingIcon = { Icon(Icons.Outlined.IosShare, contentDescription = null) },
-                                enabled = !state.mitmHarExporting && state.mitmGlobalExchanges.isNotEmpty(),
+                                enabled = !state.mitmHarExporting && !state.mitmSearchLoading && state.mitmGlobalExchanges.isNotEmpty(),
                                 onClick = {
                                     sessionMenuOpen = false
                                     onExportFilteredHar()

@@ -708,6 +708,7 @@ fun SheetRow(
     destructive: Boolean = false,
     showChevron: Boolean = true,
     useContainer: Boolean = summary.isNotBlank(),
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val tint = if (destructive) MaterialTheme.colorScheme.error else iconColor
@@ -718,7 +719,7 @@ fun SheetRow(
             .surgeFloat(ConcordShapes.compact)
             .clip(ConcordShapes.compact)
             .background(MaterialTheme.colorScheme.surfaceContainer)
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .heightIn(min = if (useContainer) 64.dp else 52.dp)
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -730,7 +731,11 @@ fun SheetRow(
                 text = title,
                 style = MaterialTheme.typography.bodyLarge,
                 fontWeight = FontWeight.Medium,
-                color = if (destructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                color = when {
+                    !enabled -> MaterialTheme.colorScheme.onSurfaceVariant
+                    destructive -> MaterialTheme.colorScheme.error
+                    else -> MaterialTheme.colorScheme.onSurface
+                },
             )
             if (summary.isNotBlank()) {
                 Spacer(Modifier.height(1.dp))

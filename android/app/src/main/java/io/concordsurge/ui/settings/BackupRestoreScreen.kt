@@ -6,6 +6,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -24,6 +25,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -39,12 +41,14 @@ import io.concordsurge.ui.SurgeSwitch
 import io.concordsurge.ui.SurgeTextField
 import io.concordsurge.ui.theme.SurgeHaptics.tick
 import io.concordsurge.ui.theme.SurgeSpacing
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 /**
  * Full-device encrypted/plaintext ZIP backup & restore page (`DESIGN.md` Tide secondary page).
+ *
+ * Export parameters are frozen in `MainViewModel` memory via [onPrepareExportBackup] BEFORE
+ * launching the SAF document creator, and consumed by [onCompleteExportBackup]. If the Activity
+ * is recreated during SAF selection and the in-memory request is lost, export aborts cleanly
+ * instead of silently downgrading an encrypted backup to plaintext.
  */
 @Composable
 fun BackupRestoreScreen(
@@ -52,9 +56,10 @@ fun BackupRestoreScreen(
     ipcConnected: Boolean,
     lastMessage: String?,
     onBack: () -> Unit,
-    onExportBackup: (uri: Uri, password: String?, includeCaKey: Boolean) -> Unit,
+    onPrepareExportBackup: (encrypt: Boolean, password: String?, includeCaKey: Boolean) -> String?,
+    onCompleteExportBackup: (uri: Uri?) -> Unit,
     onInspectBackupEncrypted: (uri: Uri, onResult: (encrypted: Boolean, error: String?) -> Unit) -> Unit,
-    onRestoreBackup: (uri: Uri, password: String?) -> Unit,
+    onRestoreBackup: (uri: Uri, password: String?, restoreCaKey: Boolean) -> Unit,
     onToast: (String) -> Unit,
 ) {
     val haptics = LocalHapticFeedback.current
@@ -64,6 +69,8 @@ fun BackupRestoreScreen(
     var exportPasswordConfirm by remember { mutableStateOf("") }
 
     var pendingRestoreUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingRestoreEncrypted by remember { mutableStateOf(false) }
+    var restoreCaKeyOptIn by remember { mutableStateOf(false) }
     var restorePasswordDialogOpen by remember { mutableStateOf(false) }
     var restorePasswordInput by remember { mutableStateOf("") }
     var restoreConfirmOpen by remember { mutableStateOf(false) }
@@ -76,10 +83,7 @@ fun BackupRestoreScreen(
     val createBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/octet-stream"),
     ) { uri ->
-        if (uri != null) {
-            val pwd = if (encryptEnabled || includeCaKey) exportPassword else null
-            onExportBackup(uri, pwd, includeCaKey)
-        }
+        onCompleteExportBackup(uri)
     }
 
     val openBackupLauncher = rememberLauncherForActivityResult(
@@ -91,6 +95,8 @@ fun BackupRestoreScreen(
                     onToast(error)
                 } else {
                     pendingRestoreUri = uri
+                    pendingRestoreEncrypted = encrypted
+                    restoreCaKeyOptIn = false
                     restorePasswordInput = ""
                     if (encrypted) {
                         restorePasswordDialogOpen = true
@@ -208,11 +214,16 @@ fun BackupRestoreScreen(
                                 enabled = exportReady,
                                 modifier = Modifier.fillMaxWidth(),
                                 onClick = {
-                                    val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
-                                    val ext = if (encryptEnabled || includeCaKey) "csbk" else "zip"
+                                    val effectiveEncrypt = encryptEnabled || includeCaKey
+                                    val pwd = if (effectiveEncrypt) exportPassword else null
+                                    val suggestedName = onPrepareExportBackup(effectiveEncrypt, pwd, includeCaKey)
+                                        ?: return@SurgePillButton
                                     runCatching {
-                                        createBackupLauncher.launch("ConcordSurge-backup-$stamp.$ext")
-                                    }.onFailure { onToast("系统没有提供文件保存器") }
+                                        createBackupLauncher.launch(suggestedName)
+                                    }.onFailure {
+                                        onCompleteExportBackup(null)
+                                        onToast("系统没有提供文件保存器")
+                                    }
                                 },
                             )
                         }
@@ -222,12 +233,12 @@ fun BackupRestoreScreen(
                 item(key = "restore") {
                     SurgeInsetGroup(
                         title = "从备份恢复",
-                        footer = "恢复前会自动校验完整性与路径安全，并在本机留存一份恢复前快照；恢复后将立即重新加载配置。",
+                        footer = "恢复前会自动校验完整性与路径安全，并在本机留存一份恢复前快照；恢复后将立即重新加载配置。默认不覆盖本机 MITM CA 私钥。",
                     ) {
                         SurgeGroupedRow(
                             title = "选择备份文件恢复",
                             icon = Icons.Outlined.Restore,
-                            subtitle = "自动识别加密（.csbk）或明文（.zip）整机备份",
+                            subtitle = "自动识别加密（.csbk）或明文（.zip）整机备份（上限 50 MiB）",
                             enabled = ipcConnected && !busy,
                             divider = !lastMessage.isNullOrBlank(),
                             onClick = {
@@ -259,6 +270,7 @@ fun BackupRestoreScreen(
                 restorePasswordDialogOpen = false
                 pendingRestoreUri = null
                 restorePasswordInput = ""
+                restoreCaKeyOptIn = false
             },
             dismissOnClickOutside = false,
             confirmButton = {
@@ -278,6 +290,7 @@ fun BackupRestoreScreen(
                         restorePasswordDialogOpen = false
                         pendingRestoreUri = null
                         restorePasswordInput = ""
+                        restoreCaKeyOptIn = false
                     },
                 ) { Text("取消") }
             },
@@ -300,24 +313,97 @@ fun BackupRestoreScreen(
     if (restoreConfirmOpen && pendingRestoreUri != null) {
         val targetUri = pendingRestoreUri
         val targetPwd = restorePasswordInput.takeIf { it.isNotEmpty() }
-        ConfirmDialog(
-            title = "确认从备份恢复？",
-            text = "此操作将用备份中的配置、策略选择、模块、脚本和应用设置替换当前数据。\n\n恢复前会自动在本机保存一份安全回滚快照，恢复完成后将立即重载配置。",
-            confirm = "确认恢复",
-            destructive = true,
-            onDismiss = {
-                restoreConfirmOpen = false
-                pendingRestoreUri = null
-                restorePasswordInput = ""
-            },
-            onConfirm = {
-                restoreConfirmOpen = false
-                pendingRestoreUri = null
-                restorePasswordInput = ""
-                if (targetUri != null) {
-                    onRestoreBackup(targetUri, targetPwd)
+        val isEncrypted = pendingRestoreEncrypted
+        if (isEncrypted) {
+            ConcordDialog(
+                title = "确认从加密备份恢复？",
+                onDismiss = {
+                    restoreConfirmOpen = false
+                    pendingRestoreUri = null
+                    restorePasswordInput = ""
+                    restoreCaKeyOptIn = false
+                },
+                dismissOnClickOutside = false,
+                confirmButton = {
+                    SurgePillButton(
+                        text = "确认恢复",
+                        filled = true,
+                        onClick = {
+                            val optInCa = restoreCaKeyOptIn
+                            restoreConfirmOpen = false
+                            pendingRestoreUri = null
+                            restorePasswordInput = ""
+                            restoreCaKeyOptIn = false
+                            if (targetUri != null) {
+                                onRestoreBackup(targetUri, targetPwd, optInCa)
+                            }
+                        },
+                    )
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = {
+                            restoreConfirmOpen = false
+                            pendingRestoreUri = null
+                            restorePasswordInput = ""
+                            restoreCaKeyOptIn = false
+                        },
+                    ) { Text("取消") }
+                },
+            ) {
+                Text(
+                    text = "此操作将用备份中的配置、策略选择、模块、脚本和应用设置替换当前数据。\n\n恢复前会自动在本机保存完整安全快照；若重载失败将自动回滚。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "同时恢复 MITM CA 私钥",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = "默认关闭；仅当备份含成对 CA 证书/私钥且需跨设备复用信任时开启",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    SurgeSwitch(
+                        checked = restoreCaKeyOptIn,
+                        onCheckedChange = {
+                            haptics.tick()
+                            restoreCaKeyOptIn = it
+                        },
+                    )
                 }
-            },
-        )
+            }
+        } else {
+            ConfirmDialog(
+                title = "确认从备份恢复？",
+                text = "此操作将用备份中的配置、策略选择、模块、脚本和应用设置替换当前数据（明文备份不会恢复 MITM CA 私钥）。\n\n恢复前会自动在本机保存完整安全快照；若重载失败将自动回滚。",
+                confirm = "确认恢复",
+                destructive = true,
+                onDismiss = {
+                    restoreConfirmOpen = false
+                    pendingRestoreUri = null
+                    restorePasswordInput = ""
+                    restoreCaKeyOptIn = false
+                },
+                onConfirm = {
+                    restoreConfirmOpen = false
+                    pendingRestoreUri = null
+                    restorePasswordInput = ""
+                    restoreCaKeyOptIn = false
+                    if (targetUri != null) {
+                        onRestoreBackup(targetUri, null, false)
+                    }
+                },
+            )
+        }
     }
 }

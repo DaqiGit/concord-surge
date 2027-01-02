@@ -5,14 +5,18 @@ import io.concordsurge.shared.model.LanProxyConfig
 /**
  * Lossless YAML editor for top-level LAN proxy sharing settings:
  * `allow-lan`, `bind-address`, and `authentication`.
+ *
+ * Preserves multi-account `authentication` lists without deleting secondary accounts, never
+ * trims trailing spaces from passwords, and leaves the `authentication` YAML block completely
+ * untouched when credentials were not modified.
  */
 object YamlLanConfigEditor {
 
     private val ALLOWED_MUTATED_KEYS = setOf("allow-lan", "bind-address", "authentication")
 
     /**
-     * Reads `allow-lan`, `bind-address`, `authentication` (first `user:pass` entry), and local
-     * proxy ports from [yaml]. Preserves parse errors cleanly when YAML is malformed.
+     * Reads `allow-lan`, `bind-address`, `authentication` (first `user:pass` entry without
+     * trimming password whitespace), and local proxy ports from [yaml].
      */
     fun read(yaml: String): LanProxyConfig {
         val root = try {
@@ -38,9 +42,20 @@ object YamlLanConfigEditor {
         )
     }
 
+    /** Returns the full raw `authentication` entries parsed from [yaml]. */
+    fun readAuthenticationEntries(yaml: String): List<String> {
+        val root = runCatching { LosslessYamlNodeEditor.parseRootMapReadOnly(yaml) }.getOrNull() ?: return emptyList()
+        return parseAuthenticationEntries(root["authentication"])
+    }
+
     /**
      * Losslessly updates `allow-lan`, `bind-address`, and `authentication` in [yaml], verifying
      * via [YamlEditGuard] that no unrelated sections or comments are damaged.
+     *
+     * - If `(username, password)` matches the existing primary account, the `authentication:` block
+     *   is kept verbatim (including all secondary accounts and comments).
+     * - If credentials are updated, only the primary account entry is updated/removed while all
+     *   additional accounts in `authentication:` are preserved.
      */
     fun write(
         yaml: String,
@@ -49,14 +64,18 @@ object YamlLanConfigEditor {
         username: String = "",
         password: String = "",
     ): String {
-        LosslessYamlNodeEditor.parseRootMapReadOnly(yaml)
+        val root = LosslessYamlNodeEditor.parseRootMapReadOnly(yaml)
         val cleanUser = username.trim()
-        val cleanPass = password
-        if (cleanUser.isNotEmpty() || cleanPass.isNotEmpty()) {
-            require(cleanUser.isNotEmpty() && cleanPass.isNotEmpty()) { "启用鉴权时用户名和密码均不能为空" }
+        val rawPass = password
+        if (cleanUser.isNotEmpty() || rawPass.isNotEmpty()) {
+            require(cleanUser.isNotEmpty() && rawPass.isNotEmpty()) { "启用鉴权时用户名和密码均不能为空" }
             require(':' !in cleanUser) { "用户名不能包含冒号 (:)" }
         }
         val cleanBind = bindAddress.trim().ifEmpty { "*" }
+
+        val existingEntries = parseAuthenticationEntries(root["authentication"])
+        val (existingUser, existingPass) = parseFirstAuthentication(root["authentication"])
+        val credentialsUnchanged = (cleanUser == existingUser && rawPass == existingPass)
 
         var updated = YamlBlocks.replaceTopLevel(yaml, "allow-lan", listOf("allow-lan: $allowLan"))
         updated = if (allowLan) {
@@ -69,21 +88,44 @@ object YamlLanConfigEditor {
                 updated
             }
         }
-        updated = if (cleanUser.isNotEmpty()) {
-            val entry = "$cleanUser:$cleanPass"
-            YamlBlocks.replaceTopLevel(
-                updated,
-                "authentication",
-                listOf(
-                    "authentication:",
-                    "  - ${quoteScalar(entry)}",
-                ),
-            )
-        } else {
-            YamlBlocks.removeTopLevel(updated, "authentication")
+
+        if (!credentialsUnchanged) {
+            val nextEntries = mergePrimaryAccount(existingEntries, cleanUser, rawPass)
+            updated = if (nextEntries.isNotEmpty()) {
+                YamlBlocks.replaceTopLevel(
+                    updated,
+                    "authentication",
+                    buildList(nextEntries.size + 1) {
+                        add("authentication:")
+                        nextEntries.forEach { add("  - ${quoteScalar(it)}") }
+                    },
+                )
+            } else {
+                YamlBlocks.removeTopLevel(updated, "authentication")
+            }
         }
 
         return YamlEditGuard.verify(yaml, updated, ALLOWED_MUTATED_KEYS)
+    }
+
+    private fun mergePrimaryAccount(
+        existingEntries: List<String>,
+        newUser: String,
+        newPass: String,
+    ): List<String> {
+        val firstValidIdx = existingEntries.indexOfFirst { parseCredentialLine(it) != null }
+        val mutable = existingEntries.toMutableList()
+        if (newUser.isNotEmpty()) {
+            val replacement = "$newUser:$newPass"
+            if (firstValidIdx >= 0) {
+                mutable[firstValidIdx] = replacement
+            } else {
+                mutable.add(0, replacement)
+            }
+        } else if (firstValidIdx >= 0) {
+            mutable.removeAt(firstValidIdx)
+        }
+        return mutable
     }
 
     private fun parseBoolean(raw: Any?): Boolean = when (raw) {
@@ -99,20 +141,29 @@ object YamlLanConfigEditor {
         return if (v in 1..65535) v else 0
     }
 
+    private fun parseAuthenticationEntries(raw: Any?): List<String> {
+        val list = raw as? List<*> ?: return emptyList()
+        return list.mapNotNull { item ->
+            item?.toString()?.takeIf { it.isNotEmpty() }
+        }
+    }
+
     private fun parseFirstAuthentication(raw: Any?): Pair<String, String> {
-        val list = raw as? List<*> ?: return "" to ""
-        for (item in list) {
-            val line = item?.toString()?.trim() ?: continue
-            val colon = line.indexOf(':')
-            if (colon > 0 && colon < line.length - 1) {
-                val user = line.substring(0, colon)
-                val pass = line.substring(colon + 1)
-                if (user.isNotBlank() && pass.isNotEmpty()) {
-                    return user to pass
-                }
-            }
+        for (line in parseAuthenticationEntries(raw)) {
+            val parsed = parseCredentialLine(line)
+            if (parsed != null) return parsed
         }
         return "" to ""
+    }
+
+    private fun parseCredentialLine(rawLine: String): Pair<String, String>? {
+        val colon = rawLine.indexOf(':')
+        if (colon <= 0 || colon >= rawLine.length - 1) return null
+        val user = rawLine.substring(0, colon)
+        val pass = rawLine.substring(colon + 1)
+        // Do NOT trim password: trailing or leading spaces in passwords are significant.
+        if (user.isBlank() || pass.isEmpty()) return null
+        return user to pass
     }
 
     private fun quoteScalar(value: String): String {

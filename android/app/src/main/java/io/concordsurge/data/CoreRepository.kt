@@ -9,6 +9,7 @@ import android.os.IBinder
 import android.os.SystemClock
 import android.util.Log
 import io.concordsurge.core.ipc.CoreIpcService
+import io.concordsurge.core.runtime.SubscriptionScheduleManager
 import io.concordsurge.data.dns.ProxyDohProbeResponse
 import io.concordsurge.shared.ipc.ICoreCallback
 import io.concordsurge.shared.ipc.ICoreService
@@ -884,8 +885,16 @@ class CoreRepository(private val appContext: Context) {
         decodeOpResult(runCatching { service?.installMitmModuleTextJson(name, LargeText(text), sourceUrl) }.getOrNull())
     }
 
-    suspend fun setMitmModuleEnabled(name: String, enabled: Boolean): OperationResult = withContext(Dispatchers.IO) {
-        decodeOpResult(runCatching { service?.setMitmModuleEnabledJson(name, enabled) }.getOrNull())
+    suspend fun setMitmModuleEnabled(
+        name: String,
+        enabled: Boolean,
+        consentSha256: String? = null,
+    ): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(
+            runCatching {
+                service?.setMitmModuleEnabledWithConsentJson(name, enabled, consentSha256.orEmpty())
+            }.getOrNull(),
+        )
     }
 
     suspend fun updateMitmModule(name: String): OperationResult = withContext(Dispatchers.IO) {
@@ -1623,12 +1632,42 @@ class CoreRepository(private val appContext: Context) {
 
     // --- Package D ---
 
+    /**
+     * Synchronizes WorkManager periodic subscription updates in the **main process** (never `:core`).
+     * Propagates any scheduling failure to callers instead of swallowing it.
+     */
+    fun syncSubscriptionSchedule(
+        config: io.concordsurge.shared.model.SubscriptionAutoUpdateConfig,
+        profiles: List<io.concordsurge.shared.model.ProfileItem>,
+    ): Result<Int?> = SubscriptionScheduleManager.syncSchedule(appContext, config, profiles)
+
     suspend fun setSubscriptionAutoUpdate(
         enabled: Boolean,
         mode: SubscriptionAutoUpdateMode,
+        profiles: List<io.concordsurge.shared.model.ProfileItem>? = null,
     ): OperationResult = withContext(Dispatchers.IO) {
-        decodeOpResult(
+        val coreRes = decodeOpResult(
             runCatching { service?.setSubscriptionAutoUpdateJson(enabled, mode.name) }.getOrNull(),
+        )
+        if (!coreRes.ok) return@withContext coreRes
+        val effectiveProfiles = profiles ?: listProfiles().profiles
+        val effectiveEnabled = enabled && mode != SubscriptionAutoUpdateMode.OFF
+        val effectiveMode = if (effectiveEnabled) mode else SubscriptionAutoUpdateMode.OFF
+        val scheduleRes = syncSubscriptionSchedule(
+            config = io.concordsurge.shared.model.SubscriptionAutoUpdateConfig(
+                enabled = effectiveEnabled,
+                mode = effectiveMode,
+            ),
+            profiles = effectiveProfiles,
+        )
+        scheduleRes.fold(
+            onSuccess = { coreRes },
+            onFailure = { err ->
+                OperationResult(
+                    ok = false,
+                    message = "后台自动更新调度失败：${err.message ?: "WorkManager 不可用"}",
+                )
+            },
         )
     }
 
@@ -1680,9 +1719,10 @@ class CoreRepository(private val appContext: Context) {
     suspend fun restoreBackupFromFile(
         srcPath: String,
         password: String?,
+        restoreCaKey: Boolean = false,
     ): BackupRestoreResult = withContext(Dispatchers.IO) {
         val raw = runCatching {
-            service?.restoreBackupFromFileJson(srcPath, password.orEmpty())?.value
+            service?.restoreBackupFromFileWithOptionsJson(srcPath, password.orEmpty(), restoreCaKey)?.value
         }.getOrNull() ?: return@withContext BackupRestoreResult(ok = false, message = NOT_CONNECTED)
         runCatching { codec.decodeFromString<BackupRestoreResult>(raw) }
             .getOrElse { BackupRestoreResult(ok = false, message = it.message ?: "恢复解码失败") }

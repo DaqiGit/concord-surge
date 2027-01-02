@@ -1,5 +1,7 @@
 package io.concordsurge.core.observability
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
@@ -18,7 +20,7 @@ class UsageCollectorAndDatabaseTest {
         baseDate.plusDays(dayOffset).atTime(hour, 0).toInstant(utc).toEpochMilli()
 
     @Test
-    fun parsesUsageBatchFromRpcJson() {
+    fun parsesUsageBatchFromRpcJsonWithoutFabricatingConnections() {
         val raw = Json.parseToJsonElement(
             """
             {
@@ -55,7 +57,7 @@ class UsageCollectorAndDatabaseTest {
         assertEquals(2, batch.entries.size)
         assertEquals("com.example.browser", batch.entries[0].app)
         assertEquals("openai.com", batch.entries[0].domain)
-        assertEquals(1L, batch.entries[0].connections)
+        assertEquals(0L, batch.entries[0].connections)
         assertEquals(3L, batch.entries[1].connections)
         assertTrue(batch.entries[1].direct)
     }
@@ -65,10 +67,10 @@ class UsageCollectorAndDatabaseTest {
         val store = InMemoryUsageStore(retentionDays = 90, zoneId = utc)
         store.recordBatch(
             listOf(
-                UsageRecordRow(baseDayEpoch, "com.app.a", "openai.com", "HK-01", false, 100, 900, 2),
-                UsageRecordRow(baseDayEpoch, "com.app.a", "OPENAI.COM", "HK-01", false, 50, 150, 1),
-                UsageRecordRow(baseDayEpoch, "com.app.b", "cn.example.com", "DIRECT", true, 200, 300, 4),
-                UsageRecordRow(baseDayEpoch - 2, "com.app.a", "github.com", "JP-01", false, 500, 1500, 3),
+                UsageRecordRow(baseDayEpoch, "com.app.a", "openai.com", "HK-01", false, 100, 900, 0),
+                UsageRecordRow(baseDayEpoch, "com.app.a", "OPENAI.COM", "HK-01", false, 50, 150, 0),
+                UsageRecordRow(baseDayEpoch, "com.app.b", "cn.example.com", "DIRECT", true, 200, 300, 0),
+                UsageRecordRow(baseDayEpoch - 2, "com.app.a", "github.com", "JP-01", false, 500, 1500, 0),
             ),
             nowDayEpoch = baseDayEpoch,
         )
@@ -79,10 +81,8 @@ class UsageCollectorAndDatabaseTest {
         assertEquals(1200L, todayReport.proxyBytes)
         assertEquals(500L, todayReport.directBytes)
         assertEquals(1700L, todayReport.totalBytes)
-        assertEquals(7L, todayReport.totalConnections)
         assertEquals("com.app.a", todayReport.topApps.first().key)
         assertEquals(1200L, todayReport.topApps.first().totalBytes)
-        assertEquals(3L, todayReport.topApps.first().connections)
 
         val weekReport = store.queryReport(days = 7, nowMs = msAtDay(0))
         assertEquals(7, weekReport.daily.size)
@@ -97,14 +97,14 @@ class UsageCollectorAndDatabaseTest {
     }
 
     @Test
-    fun prunesRecordsOlderThanNinetyDays() {
+    fun prunesRecordsOlderThanNinetyDaysOnWriteAndDailyFirstQuery() {
         val store = InMemoryUsageStore(retentionDays = 90, zoneId = utc)
         // Day -89 is the oldest day retained for 90-day retention; Day -90 must be evicted.
         store.recordBatch(
             listOf(
-                UsageRecordRow(baseDayEpoch - 90, "com.old", "old.test", "HK-01", false, 100, 100, 1),
-                UsageRecordRow(baseDayEpoch - 89, "com.boundary", "keep.test", "HK-01", false, 200, 200, 1),
-                UsageRecordRow(baseDayEpoch, "com.now", "now.test", "HK-01", false, 300, 300, 1),
+                UsageRecordRow(baseDayEpoch - 90, "com.old", "old.test", "HK-01", false, 100, 100, 0),
+                UsageRecordRow(baseDayEpoch - 89, "com.boundary", "keep.test", "HK-01", false, 200, 200, 0),
+                UsageRecordRow(baseDayEpoch, "com.now", "now.test", "HK-01", false, 300, 300, 0),
             ),
             nowDayEpoch = baseDayEpoch,
         )
@@ -112,13 +112,10 @@ class UsageCollectorAndDatabaseTest {
         val remainingDays = store.snapshotRows().map { it.dayEpoch }.toSet()
         assertEquals(setOf(baseDayEpoch - 89, baseDayEpoch), remainingDays)
 
-        // Advance time by 1 day -> previous boundary day (baseDayEpoch - 89) is now 90 days old and gets pruned.
-        store.recordBatch(
-            listOf(UsageRecordRow(baseDayEpoch + 1, "com.next", "next.test", "HK-01", false, 10, 20, 1)),
-            nowDayEpoch = baseDayEpoch + 1,
-        )
-        val afterAdvance = store.snapshotRows().map { it.dayEpoch }.toSet()
-        assertEquals(setOf(baseDayEpoch, baseDayEpoch + 1), afterAdvance)
+        // Advance time by 2 days with NO new traffic writes; querying triggers daily retention pruning.
+        store.queryReport(days = 7, nowMs = msAtDay(2))
+        val afterQueryPrune = store.snapshotRows().map { it.dayEpoch }.toSet()
+        assertEquals(setOf(baseDayEpoch), afterQueryPrune)
     }
 
     @Test
@@ -144,16 +141,21 @@ class UsageCollectorAndDatabaseTest {
         val backing = InMemoryUsageStore(zoneId = utc)
         var shouldFailStore = true
         val flakyStore = object : UsageStore by backing {
-            override fun recordBatch(rows: List<UsageRecordRow>, nowDayEpoch: Long) {
+            override fun recordBatchIfAbsent(
+                coreInstanceId: String,
+                batchId: Long,
+                rows: List<UsageRecordRow>,
+                nowDayEpoch: Long,
+            ): Boolean {
                 if (shouldFailStore) throw IOException("disk full")
-                backing.recordBatch(rows, nowDayEpoch)
+                return backing.recordBatchIfAbsent(coreInstanceId, batchId, rows, nowDayEpoch)
             }
         }
         val acked = mutableListOf<Long>()
         val pendingBatch = UsageBatchPayload(
             id = 7L,
             entries = listOf(
-                UsageRawEntry(msAtDay(0), "com.test", "example.com", "www.example.com", "SG-01", false, 400, 600, 2),
+                UsageRawEntry(msAtDay(0), "com.test", "example.com", "www.example.com", "SG-01", false, 400, 600, 0),
             ),
         )
         val collector = UsageCollector(
@@ -178,80 +180,121 @@ class UsageCollectorAndDatabaseTest {
     }
 
     @Test
-    fun collectorIsIdempotentWhenAckFailsAndSameBatchIsRedelivered() = runTest {
+    fun rpcReconnectRedeliveryDoesNotDoubleCountSameCoreInstanceBatch() = runTest {
         val store = InMemoryUsageStore(zoneId = utc)
         var failAck = true
         val acked = mutableListOf<Long>()
         var currentBatch = UsageBatchPayload(
             id = 11L,
             entries = listOf(
-                UsageRawEntry(msAtDay(0), "com.test", "", "api.service.io", "US-01", false, 250, 750, 1),
+                UsageRawEntry(msAtDay(0), "com.test", "", "api.service.io", "US-01", false, 250, 750, 0),
             ),
         )
         val collector = UsageCollector(
             takeBatch = { currentBatch },
             ackBatch = { id ->
-                if (failAck) throw IOException("rpc hiccup")
+                if (failAck) throw IOException("rpc disconnected before ack")
                 acked.add(id)
             },
             store = store,
             nowMs = { msAtDay(0) },
             zoneId = { utc },
+            initialCoreInstanceId = "core-instance-1",
         )
 
-        // Attempt 1: persisted to store, but ack fails.
+        // Attempt 1: persisted atomically with (core-instance-1, 11), then RPC disconnects before ack.
         val first = collector.collectOnce()
         assertTrue(first is UsageCollectOutcome.AckFailed)
         assertTrue(acked.isEmpty())
         assertEquals(1000L, store.queryReport(1, msAtDay(0)).totalBytes)
 
-        // Attempt 2: Core redelivers same batch id 11; collector must NOT double-count, only retry ack.
+        // Attempt 2: RPC reconnects (same Core instance, NO onCoreInstanceStarted), Core redelivers batch 11.
+        // Collector must NOT double-count, only retry ack.
         failAck = false
         val second = collector.collectOnce()
         assertEquals(UsageCollectOutcome.AckedRetry(11L), second)
         assertEquals(listOf(11L), acked)
         assertEquals(1000L, store.queryReport(1, msAtDay(0)).totalBytes)
-        // Host fallback used when domain was empty.
         assertEquals("api.service.io", store.queryReport(1, msAtDay(0)).topDomains.first().key)
 
-        // Attempt 3: Next batch id 12 is persisted normally.
-        currentBatch = UsageBatchPayload(
-            id = 12L,
-            entries = listOf(
-                UsageRawEntry(msAtDay(0), "com.test", "service.io", "api.service.io", "US-01", false, 100, 400, 1),
-            ),
-        )
-        val third = collector.flushBeforeStop()
-        assertEquals(UsageCollectOutcome.Collected(12L, 1), third)
-        assertEquals(listOf(11L, 12L), acked)
-        assertEquals(1500L, store.queryReport(1, msAtDay(0)).totalBytes)
-    }
-
-    @Test
-    fun coreSessionResetAllowsReusedBatchIdsAfterRestart() = runTest {
-        val store = InMemoryUsageStore(zoneId = utc)
-        var failAck = true
-        val batch = UsageBatchPayload(
-            id = 1L,
-            entries = listOf(
-                UsageRawEntry(msAtDay(0), "com.app", "a.com", "a.com", "HK-01", false, 100, 200, 1),
-            ),
-        )
-        val collector = UsageCollector(
-            takeBatch = { batch },
-            ackBatch = { if (failAck) throw IOException("disconnected") },
+        // Even if a fresh collector attaches to the same Core instance & DB, dedup persists in store.
+        val reattachedCollector = UsageCollector(
+            takeBatch = { currentBatch },
+            ackBatch = { acked.add(it) },
             store = store,
             nowMs = { msAtDay(0) },
             zoneId = { utc },
+            initialCoreInstanceId = "core-instance-1",
+        )
+        assertEquals(UsageCollectOutcome.AckedRetry(11L), reattachedCollector.collectOnce())
+        assertEquals(1000L, store.queryReport(1, msAtDay(0)).totalBytes)
+
+        // Actual Core restart rotates instance generation -> batch id 11 from new Core is recorded.
+        collector.onCoreInstanceStarted("core-instance-2")
+        val afterRestart = collector.collectOnce()
+        assertEquals(UsageCollectOutcome.Collected(11L, 1), afterRestart)
+        assertEquals(2000L, store.queryReport(1, msAtDay(0)).totalBytes)
+    }
+
+    @Test
+    fun clearAllSerializedDrainsPendingBatchesAndSerializesWithCollectOnce() = runTest {
+        val store = InMemoryUsageStore(zoneId = utc)
+        val takeEntered = CompletableDeferred<Unit>()
+        val allowTakeFinish = CompletableDeferred<Unit>()
+        var pendingQueue = ArrayDeque(
+            listOf(
+                UsageBatchPayload(
+                    id = 5L,
+                    entries = listOf(
+                        UsageRawEntry(msAtDay(0), "com.pre", "old.com", "old.com", "HK-01", false, 500, 500, 0),
+                    ),
+                ),
+                UsageBatchPayload(
+                    id = 6L,
+                    entries = listOf(
+                        UsageRawEntry(msAtDay(0), "com.pre", "old2.com", "old2.com", "HK-01", false, 200, 300, 0),
+                    ),
+                ),
+            ),
+        )
+        val acked = mutableListOf<Long>()
+        var firstTake = true
+
+        val collector = UsageCollector(
+            takeBatch = {
+                if (firstTake) {
+                    firstTake = false
+                    takeEntered.complete(Unit)
+                    allowTakeFinish.await()
+                }
+                pendingQueue.firstOrNull() ?: UsageBatchPayload(0L, emptyList())
+            },
+            ackBatch = { id ->
+                acked += id
+                if (pendingQueue.firstOrNull()?.id == id) {
+                    pendingQueue.removeFirst()
+                }
+            },
+            store = store,
+            nowMs = { msAtDay(0) },
+            zoneId = { utc },
+            initialCoreInstanceId = "core-instance-clear",
         )
 
-        assertTrue(collector.collectOnce() is UsageCollectOutcome.AckFailed)
-        assertEquals(300L, store.queryReport(1, msAtDay(0)).totalBytes)
+        // Start a collectOnce that is paused mid-flight inside collectMutex.
+        val collectJob = async { collector.collectOnce() }
+        takeEntered.await()
 
-        // Simulate core restart: batch id starts from 1 again.
-        collector.onCoreSessionReset()
-        failAck = false
-        assertEquals(UsageCollectOutcome.Collected(1L, 1), collector.collectOnce())
-        assertEquals(600L, store.queryReport(1, msAtDay(0)).totalBytes)
+        // Invoke clearAllSerialized concurrently: it must wait for collectOnce, drain remaining
+        // batch 6 from Core, and wipe both usage rows and committed batch records.
+        val clearJob = async { collector.clearAllSerialized() }
+        allowTakeFinish.complete(Unit)
+
+        assertEquals(UsageCollectOutcome.Collected(5L, 1), collectJob.await())
+        clearJob.await()
+
+        assertEquals(listOf(5L, 6L), acked)
+        assertEquals(0L, store.queryReport(1, msAtDay(0)).totalBytes)
+        assertEquals(0, store.committedBatchCount())
     }
 }

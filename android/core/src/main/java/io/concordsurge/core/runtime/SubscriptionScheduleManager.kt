@@ -1,7 +1,6 @@
 package io.concordsurge.core.runtime
 
 import android.content.Context
-import android.util.Log
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
@@ -16,11 +15,15 @@ import java.util.concurrent.TimeUnit
 /**
  * Battery-friendly `WorkManager` scheduler for background subscription updates.
  *
- * Uses `PeriodicWorkRequest` with `NetworkType.CONNECTED` and `requiresBatteryNotLow = true`
- * so updates never run offline or under low-battery pressure.
+ * IMPORTANT (Android multi-process contract):
+ * [syncSchedule] and [cancel] MUST only be invoked from the main app process where WorkManager's
+ * App Startup initializer runs. Never call them from the `:core` process, and never swallow
+ * WorkManager scheduling errors silently.
+ *
+ * Pure policy helpers ([resolveIntervalHours], [effectiveIntervalHoursForProfile],
+ * [isProfileDueForUpdate]) are safe to call from any process (including `:core`).
  */
 object SubscriptionScheduleManager {
-    private const val TAG = "SubscriptionSchedule"
     const val WORK_NAME = "concord_subscription_auto_update"
     const val DEFAULT_FALLBACK_INTERVAL_HOURS = 24
     const val MIN_INTERVAL_HOURS = 1
@@ -89,19 +92,20 @@ object SubscriptionScheduleManager {
         return (nowMs - profile.updatedAtMs) >= (intervalMs - graceMs)
     }
 
+    /**
+     * Synchronizes the unique periodic WorkManager job from the main app process.
+     * Returns [Result.failure] instead of swallowing errors when WorkManager is unavailable.
+     */
     fun syncSchedule(
         context: Context,
         config: SubscriptionAutoUpdateConfig,
         profiles: List<ProfileItem>,
-    ) {
-        val wm = runCatching { WorkManager.getInstance(context) }.getOrElse { err ->
-            Log.w(TAG, "WorkManager unavailable: ${err.message}")
-            return
-        }
+    ): Result<Int?> = runCatching {
+        val wm = WorkManager.getInstance(context.applicationContext)
         val intervalHours = resolveIntervalHours(config, profiles)
         if (intervalHours == null) {
             wm.cancelUniqueWork(WORK_NAME)
-            return
+            return@runCatching null
         }
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -119,9 +123,11 @@ object SubscriptionScheduleManager {
             ExistingPeriodicWorkPolicy.UPDATE,
             request,
         )
+        intervalHours
     }
 
-    fun cancel(context: Context) {
-        runCatching { WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME) }
+    fun cancel(context: Context): Result<Unit> = runCatching {
+        WorkManager.getInstance(context.applicationContext).cancelUniqueWork(WORK_NAME)
+        Unit
     }
 }

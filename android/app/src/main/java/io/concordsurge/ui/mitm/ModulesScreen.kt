@@ -92,6 +92,7 @@ import io.concordsurge.ui.SurgeInsetShape
 import io.concordsurge.ui.SurgeKeyValueRow
 import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgeQuietAction
+import io.concordsurge.ui.PendingConsentModule
 import io.concordsurge.ui.SurgeSearchBar
 import io.concordsurge.ui.SurgeSecondaryPage
 import io.concordsurge.ui.SurgeSwitch
@@ -112,13 +113,13 @@ fun ModulesScreen(
     moduleViewLoading: Boolean = false,
     modulePolicy: Map<String, String> = emptyMap(),
     availablePolicyTargets: List<String> = emptyList(),
-    pendingConsentModule: MitmModuleItem? = null,
+    pendingConsentModule: PendingConsentModule? = null,
     onBack: () -> Unit,
     onInstallFromUrl: (url: String, customName: String) -> Unit,
     onInstallFromText: (name: String, text: String) -> Unit,
     onImportLocalFile: () -> Unit,
     onToggleEnabled: (name: String, enabled: Boolean) -> Unit,
-    onConfirmConsentEnable: (name: String) -> Unit = { name -> onToggleEnabled(name, true) },
+    onConfirmConsentEnable: (name: String, contentSha256: String) -> Unit = { _, _ -> },
     onDismissConsentEnable: () -> Unit = {},
     onUpdateModule: (name: String) -> Unit,
     onDeleteModule: (name: String) -> Unit,
@@ -173,11 +174,6 @@ fun ModulesScreen(
         },
         onBack = onBack,
         actions = {
-            SurgeCircleButton(
-                icon = Icons.Outlined.Code,
-                contentDescription = "网络脚本",
-                onClick = onOpenNetworkScripts,
-            )
             SurgeCircleButton(
                 icon = Icons.Rounded.Add,
                 contentDescription = "安装模块",
@@ -605,14 +601,16 @@ fun ModulesScreen(
         )
     }
 
-    pendingConsentModule?.let { mod ->
+    pendingConsentModule?.let { consent ->
+        val mod = consent.module
+        val digestTag = consent.contentSha256.take(12)
         ConfirmDialog(
             title = "启用高权限模块「${mod.displayTitle}」？",
-            text = "核心检测到该模块会修改全局 DNS、Hosts、路由策略、跳过服务器证书校验或扩大解密范围，可能影响当前配置的非重写流量。确认信任并启用此模块？",
+            text = "核心检测到该模块会修改全局 DNS、Hosts、路由策略、跳过服务器证书校验或扩大解密范围，可能影响当前配置的非重写流量。\n\n模块版本摘要：$digestTag\n确认信任并启用此模块？",
             confirm = "确认启用",
             destructive = true,
             onDismiss = onDismissConsentEnable,
-            onConfirm = { onConfirmConsentEnable(mod.name) },
+            onConfirm = { onConfirmConsentEnable(mod.name, consent.contentSha256) },
         )
     }
 
@@ -990,7 +988,7 @@ private fun ModuleViewDetailSheet(
                         SurgeInsetGroup(title = "远程脚本与资源状态 (${view.resources.size})") {
                             view.resources.forEachIndexed { idx, res ->
                                 val stateColor = when (res.state.lowercase()) {
-                                    "ok" -> MaterialTheme.colorScheme.secondary
+                                    "ok" -> MaterialTheme.colorScheme.onSurface
                                     "fetching" -> MaterialTheme.colorScheme.tertiary
                                     "failed", "missing" -> MaterialTheme.colorScheme.error
                                     else -> MaterialTheme.colorScheme.onSurfaceVariant

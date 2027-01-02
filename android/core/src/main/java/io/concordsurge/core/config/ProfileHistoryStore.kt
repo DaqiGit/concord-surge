@@ -44,19 +44,20 @@ class ProfileHistoryStore(
         }
     }
 
-    private fun validateId(id: String, label: String): String {
-        val clean = id.trim()
-        require(SAFE_ID_PATTERN.matches(clean)) { "非法的$label: $id" }
-        return clean
-    }
+    private fun validateId(id: String, label: String): String =
+        ProfileIdValidator.requireValidId(id, label)
 
     private fun profileHistoryDir(profileId: String): File =
-        File(historyRootDir, validateId(profileId, "配置 ID"))
+        ProfileIdValidator.resolveDirectChild(historyRootDir, profileId, "配置 ID")
 
     private fun indexFile(profileDir: File): File = File(profileDir, INDEX_FILE_NAME)
 
-    private fun snapshotFile(profileDir: File, versionId: String): File =
-        File(profileDir, "${validateId(versionId, "版本 ID")}$SNAPSHOT_SUFFIX")
+    private fun snapshotFile(profileDir: File, versionId: String): File {
+        val cleanVersion = validateId(versionId, "版本 ID")
+        val target = File(profileDir, "$cleanVersion$SNAPSHOT_SUFFIX")
+        ProfileIdValidator.assertDirectChildOf(target, profileDir, "历史快照")
+        return target
+    }
 
     /**
      * Archives [previousYaml] right before [newYaml] overwrites it.
@@ -128,7 +129,7 @@ class ProfileHistoryStore(
         if (!dir.isDirectory) return emptyList()
         readIndexLocked(dir).entries.filter { entry ->
             entry.profileId == cleanProfileId &&
-                SAFE_ID_PATTERN.matches(entry.id) &&
+                ProfileIdValidator.isValidId(entry.id) &&
                 snapshotFile(dir, entry.id).isFile
         }
     }
@@ -150,8 +151,9 @@ class ProfileHistoryStore(
     /** Deletes the entire history directory for [profileId]. */
     fun deleteProfileHistory(profileId: String) = synchronized(lock) {
         val clean = profileId.trim()
-        if (!SAFE_ID_PATTERN.matches(clean)) return
+        if (!ProfileIdValidator.isValidId(clean)) return
         val dir = File(historyRootDir, clean)
+        ProfileIdValidator.assertDirectChildOf(dir, historyRootDir, "配置历史目录")
         if (dir.exists()) {
             dir.deleteRecursively()
         }
@@ -211,6 +213,5 @@ class ProfileHistoryStore(
         const val MAX_SUBSCRIPTION_ENTRIES = 5
         private const val INDEX_FILE_NAME = "index.json"
         private const val SNAPSHOT_SUFFIX = ".yaml.gz"
-        private val SAFE_ID_PATTERN = Regex("[A-Za-z0-9._-]+")
     }
 }

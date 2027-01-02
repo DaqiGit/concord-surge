@@ -169,6 +169,7 @@ data class MitmModuleViewInfo(
     val issues: List<MitmValidateIssue> = emptyList(),
     val resources: List<MitmModuleResourceInfo> = emptyList(),
     val refusedRules: List<String> = emptyList(),
+    val contentSha256: String = "",
     val error: String? = null,
 )
 

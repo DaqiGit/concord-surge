@@ -85,4 +85,63 @@ class YamlLanConfigEditorTest {
         }
         assertTrue(colonThrew)
     }
+
+    @Test
+    fun preservesMultiAccountListTrailingPasswordSpacesAndUnchangedAuthBlock() {
+        val multiYaml = """
+            mixed-port: 7890
+            allow-lan: false
+            # Keep my auth comment
+            authentication:
+              - "alice:p@ss  "
+              - "bob:second-secret"
+            proxies: []
+            rules:
+              - MATCH,DIRECT
+        """.trimIndent() + "\n"
+
+        // Reading preserves trailing spaces in password without trimming.
+        val parsed = YamlLanConfigEditor.read(multiYaml)
+        assertEquals("alice", parsed.username)
+        assertEquals("p@ss  ", parsed.password)
+        assertEquals(listOf("alice:p@ss  ", "bob:second-secret"), YamlLanConfigEditor.readAuthenticationEntries(multiYaml))
+
+        // Toggling allow-lan without changing credentials preserves authentication block & comments verbatim.
+        val toggled = YamlLanConfigEditor.write(
+            yaml = multiYaml,
+            allowLan = true,
+            bindAddress = "*",
+            username = parsed.username,
+            password = parsed.password,
+        )
+        assertTrue(toggled.contains("# Keep my auth comment"))
+        assertTrue(toggled.contains("alice:p@ss  "))
+        assertTrue(toggled.contains("bob:second-secret"))
+        assertEquals(listOf("alice:p@ss  ", "bob:second-secret"), YamlLanConfigEditor.readAuthenticationEntries(toggled))
+
+        // Editing primary credentials updates only the first entry and keeps secondary accounts intact.
+        val updatedPrimary = YamlLanConfigEditor.write(
+            yaml = toggled,
+            allowLan = true,
+            bindAddress = "*",
+            username = "alice2",
+            password = "new pass ",
+        )
+        val afterUpdate = YamlLanConfigEditor.read(updatedPrimary)
+        assertEquals("alice2", afterUpdate.username)
+        assertEquals("new pass ", afterUpdate.password)
+        assertEquals(listOf("alice2:new pass ", "bob:second-secret"), YamlLanConfigEditor.readAuthenticationEntries(updatedPrimary))
+
+        // Clearing primary account leaves remaining secondary account intact.
+        val clearedPrimary = YamlLanConfigEditor.write(
+            yaml = updatedPrimary,
+            allowLan = true,
+            bindAddress = "*",
+            username = "",
+            password = "",
+        )
+        assertEquals(listOf("bob:second-secret"), YamlLanConfigEditor.readAuthenticationEntries(clearedPrimary))
+        assertEquals("bob", YamlLanConfigEditor.read(clearedPrimary).username)
+        assertEquals("second-secret", YamlLanConfigEditor.read(clearedPrimary).password)
+    }
 }

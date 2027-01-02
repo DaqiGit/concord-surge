@@ -39,6 +39,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -79,9 +80,16 @@ import io.concordsurge.ui.theme.ConcordShapes
 import io.concordsurge.ui.theme.SurgeHaptics.tick
 import io.concordsurge.ui.theme.SurgeRadius
 import io.concordsurge.ui.theme.SurgeSpacing
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+
+private data class RouteTestSnapshot(
+    val parsed: ParsedRouteTarget,
+    val protocol: RouteTestProtocol,
+    val process: String?,
+)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -109,7 +117,11 @@ fun RouteTesterScreen(
 
     var testing by remember { mutableStateOf(false) }
     var inputError by remember { mutableStateOf<String?>(null) }
-    var lastParsed by remember { mutableStateOf<ParsedRouteTarget?>(null) }
+    var testGeneration by remember { mutableLongStateOf(0L) }
+    var activeTestJob by remember { mutableStateOf<Job?>(null) }
+    var activeHttpJob by remember { mutableStateOf<Job?>(null) }
+
+    var committedSnapshot by remember { mutableStateOf<RouteTestSnapshot?>(null) }
     var routeResult by remember { mutableStateOf<RouteMatchResultModel?>(null) }
     var routeError by remember { mutableStateOf<String?>(null) }
     var dnsResult by remember { mutableStateOf<DnsTraceResultModel?>(null) }
@@ -135,54 +147,79 @@ fun RouteTesterScreen(
             inputError = "请输入有效的域名、IP[:端口] 或 URL"
             return
         }
+        // Cancel any previous route test & HTTP probe and advance generation to prevent stale commits.
+        activeTestJob?.cancel()
+        activeHttpJob?.cancel()
+        activeHttpJob = null
+        val myGen = testGeneration + 1L
+        testGeneration = myGen
+
+        val frozen = RouteTestSnapshot(
+            parsed = parsed,
+            protocol = protocol,
+            process = selectedPackage,
+        )
         inputError = null
-        lastParsed = parsed
+        committedSnapshot = null
+        routeResult = null
+        routeError = null
+        dnsResult = null
+        dnsError = null
+        httpProbing = false
         httpResult = null
         httpError = null
-        scope.launch {
-            testing = true
-            routeError = null
-            dnsError = null
+        testing = true
+
+        activeTestJob = scope.launch {
             val request = RouteMatchRequest(
-                target = parsed.host,
-                port = parsed.port,
-                protocol = protocol,
-                process = selectedPackage,
-                sni = if (parsed.scheme == "https" && !ProxyConfigLineFormatter.isIpLiteral(parsed.host)) parsed.host else null,
-                httpHost = if (parsed.scheme == "http" && !ProxyConfigLineFormatter.isIpLiteral(parsed.host)) parsed.host else null,
+                target = frozen.parsed.host,
+                port = frozen.parsed.port,
+                protocol = frozen.protocol,
+                process = frozen.process,
+                sni = if (frozen.parsed.scheme == "https" && !ProxyConfigLineFormatter.isIpLiteral(frozen.parsed.host)) frozen.parsed.host else null,
+                httpHost = if (frozen.parsed.scheme == "http" && !ProxyConfigLineFormatter.isIpLiteral(frozen.parsed.host)) frozen.parsed.host else null,
                 resolve = true,
                 explain = true,
             )
-            coroutineScope {
+            val (routeRes, dnsRes) = coroutineScope {
                 val routeDeferred = async { onMatchRoute(request) }
-                val dnsDeferred = async { onTraceDns(parsed.host, "ALL") }
-                routeDeferred.await()
-                    .onSuccess { routeResult = it }
-                    .onFailure {
-                        routeResult = null
-                        routeError = it.message ?: "路由匹配失败"
-                    }
-                dnsDeferred.await()
-                    .onSuccess { dnsResult = it }
-                    .onFailure {
-                        dnsResult = null
-                        dnsError = it.message ?: "DNS 解析溯源失败"
-                    }
+                val dnsDeferred = async { onTraceDns(frozen.parsed.host, "ALL") }
+                routeDeferred.await() to dnsDeferred.await()
             }
+            if (myGen != testGeneration) return@launch
+            committedSnapshot = frozen
+            routeRes
+                .onSuccess { routeResult = it }
+                .onFailure {
+                    routeResult = null
+                    routeError = it.message ?: "路由匹配失败"
+                }
+            dnsRes
+                .onSuccess { dnsResult = it }
+                .onFailure {
+                    dnsResult = null
+                    dnsError = it.message ?: "DNS 解析溯源失败"
+                }
             testing = false
         }
     }
 
     fun runHttpProbeForResult() {
-        val parsed = lastParsed ?: return
+        if (testing) return
+        val snap = committedSnapshot ?: return
         val match = routeResult ?: return
         val outbound = match.finalOutbound.trim()
         if (outbound.isEmpty()) return
-        val url = RouteTesterParser.buildProbeUrl(parsed)
-        scope.launch {
-            httpProbing = true
-            httpError = null
-            onProbeHttp(outbound, url)
+        val myGen = testGeneration
+        val url = RouteTesterParser.buildProbeUrl(snap.parsed)
+        activeHttpJob?.cancel()
+        httpProbing = true
+        httpResult = null
+        httpError = null
+        activeHttpJob = scope.launch {
+            val res = onProbeHttp(outbound, url)
+            if (myGen != testGeneration) return@launch
+            res
                 .onSuccess { httpResult = it }
                 .onFailure { httpError = it.message ?: "HTTP 探测失败" }
             httpProbing = false
@@ -223,7 +260,7 @@ fun RouteTesterScreen(
                             },
                             label = "目标地址",
                             placeholder = "域名、IP[:端口] 或 URL（如 api.openai.com:443）",
-                            supportingText = inputError ?: lastParsed?.let { p ->
+                            supportingText = inputError ?: committedSnapshot?.parsed?.let { p ->
                                 buildString {
                                     append("解析目标：${p.host}:${p.port}")
                                     p.scheme?.let { append(" · $it") }
@@ -564,7 +601,8 @@ fun RouteTesterScreen(
                             horizontalArrangement = Arrangement.spacedBy(SurgeSpacing.xs),
                             verticalArrangement = Arrangement.spacedBy(SurgeSpacing.xs),
                         ) {
-                            val canProbe = match.finalOutbound.isNotBlank() &&
+                            val canProbe = !testing && committedSnapshot != null &&
+                                match.finalOutbound.isNotBlank() &&
                                 !match.finalOutbound.startsWith("REJECT", ignoreCase = true)
                             SurgeQuietAction(
                                 text = if (httpProbing) "探测中…" else "经此策略做 HTTP 探测",
@@ -578,14 +616,15 @@ fun RouteTesterScreen(
                             SurgeQuietAction(
                                 text = "添加规则…",
                                 icon = Icons.AutoMirrored.Outlined.Rule,
+                                enabled = !testing && committedSnapshot != null,
                                 onClick = {
                                     haptics.tick()
-                                    val parsed = lastParsed
+                                    val snap = committedSnapshot ?: return@SurgeQuietAction
                                     val firstIp = (dnsResult?.addresses.orEmpty() + match.resolvedIps).firstOrNull()
                                     quickRuleTarget = QuickRuleTargetContext(
-                                        host = parsed?.host,
+                                        host = snap.parsed.host,
                                         ip = firstIp,
-                                        process = selectedPackage,
+                                        process = snap.process,
                                         suggestedPolicy = match.chains.firstOrNull()
                                             ?: match.finalOutbound.takeIf { it.isNotBlank() },
                                     )

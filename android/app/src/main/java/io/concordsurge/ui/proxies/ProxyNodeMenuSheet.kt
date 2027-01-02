@@ -900,7 +900,7 @@ fun ProxyDiagnosticsSheet(
                                 Icon(
                                     imageVector = if (okStatus) Icons.Outlined.CheckCircle else Icons.Outlined.ErrorOutline,
                                     contentDescription = null,
-                                    tint = if (okStatus) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.tertiary,
+                                    tint = if (okStatus) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.tertiary,
                                     modifier = Modifier.size(16.dp),
                                 )
                                 Text(
@@ -910,7 +910,7 @@ fun ProxyDiagnosticsSheet(
                                     },
                                     style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"),
                                     fontWeight = FontWeight.SemiBold,
-                                    color = if (okStatus) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurface,
+                                    color = if (okStatus) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.tertiary,
                                 )
                             }
                             if (h.chains.isNotEmpty()) {

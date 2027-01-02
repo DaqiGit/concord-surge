@@ -51,6 +51,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -258,14 +259,18 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
     }
 
     // --- Package D ---
-    var exportProfileId by remember { mutableStateOf<String?>(null) }
+    var exportProfileId by rememberSaveable { mutableStateOf<String?>(null) }
     val exportProfileYamlLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/x-yaml"),
     ) { uri: Uri? ->
         val id = exportProfileId
         exportProfileId = null
-        if (uri != null && id != null) {
-            viewModel.exportProfileYamlToUri(id, uri)
+        if (uri != null) {
+            if (id != null) {
+                viewModel.exportProfileYamlToUri(id, uri)
+            } else {
+                viewModel.showToast("导出配置标识已丢失，请重新选择导出")
+            }
         }
     }
 
@@ -439,6 +444,8 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                 is OverlayScreen.RewriteManager -> {
                     RewriteManagerScreen(
                         config = state.mitmRewriteConfig,
+                        loaded = state.mitmRewriteLoaded,
+                        configVersion = state.mitmRewriteConfigVersion,
                         saving = state.mitmRewriteSaving,
                         validating = state.mitmRewriteValidating,
                         validationOutput = state.mitmRewriteValidation,
@@ -580,13 +587,16 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                 }
 
                 is OverlayScreen.ExchangeDetail -> {
+                    val detailForId = state.exchangeDetail?.takeIf { it.summary.id == overlay.exchangeId }
+                    val matchesId = state.exchangeDetailId == overlay.exchangeId
                     HttpExchangeDetailScreen(
                         exchangeId = overlay.exchangeId,
-                        detail = keepLast(state.exchangeDetail, overlay.exchangeId),
-                        loading = state.exchangeDetailLoading,
-                        requestBody = keepLast(state.exchangeRequestBody, overlay.exchangeId),
-                        responseBody = keepLast(state.exchangeResponseBody, overlay.exchangeId),
-                        bodyLoading = state.exchangeBodyLoading,
+                        detail = keepLast(detailForId, overlay.exchangeId),
+                        loading = if (matchesId) state.exchangeDetailLoading else true,
+                        requestBody = keepLast(state.exchangeRequestBody.takeIf { matchesId }, overlay.exchangeId),
+                        responseBody = keepLast(state.exchangeResponseBody.takeIf { matchesId }, overlay.exchangeId),
+                        requestBodyLoading = if (matchesId) state.exchangeRequestBodyLoading else false,
+                        responseBodyLoading = if (matchesId) state.exchangeResponseBodyLoading else false,
                         onBack = viewModel::navigateBack,
                         onLoadBody = viewModel::loadExchangeBody,
                         onCopied = viewModel::showToast,
@@ -820,7 +830,8 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                         ipcConnected = state.ipcConnected,
                         lastMessage = state.backupLastMessage,
                         onBack = viewModel::navigateBack,
-                        onExportBackup = viewModel::exportFullBackupToUri,
+                        onPrepareExportBackup = viewModel::prepareBackupExport,
+                        onCompleteExportBackup = viewModel::completePendingBackupExport,
                         onInspectBackupEncrypted = viewModel::inspectBackupEncrypted,
                         onRestoreBackup = viewModel::restoreFullBackupFromUri,
                         onToast = viewModel::showToast,

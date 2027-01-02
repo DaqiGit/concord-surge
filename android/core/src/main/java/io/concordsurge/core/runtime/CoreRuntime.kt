@@ -151,6 +151,7 @@ import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.security.MessageDigest
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -310,6 +311,9 @@ object CoreRuntime {
     @Volatile
     private var usageCollector: UsageCollector? = null
 
+    @Volatile
+    private var coreInstanceId: String = UUID.randomUUID().toString()
+
     private val _status = MutableStateFlow(CoreStatus())
     val status: StateFlow<CoreStatus> = _status.asStateFlow()
 
@@ -333,13 +337,6 @@ object CoreRuntime {
             _status.update { it.copy(profileName = getProfileMeta().name, mitmCapture = settings.mitmCapture) }
             MemoryPressureMonitor.start(app, scope)
             io.concordsurge.core.controller.ControllerRuntime.attach(app)
-            runCatching {
-                SubscriptionScheduleManager.syncSchedule(
-                    context = app,
-                    config = settings.subscriptionAutoUpdate,
-                    profiles = requireProfileStore().listProfiles().second,
-                )
-            }
         }
     }
 
@@ -532,7 +529,6 @@ object CoreRuntime {
             )
             runCatching { requireSubscriptionBaseStore().saveBase(created.id, finalYaml) }
                 .onFailure { Log.w(TAG, "save initial subscription base warning: ${it.javaClass.simpleName}") }
-            syncSubscriptionScheduleSafe()
             OperationResult(ok = true, message = "订阅已导入并生效", warnings = warnings, data = created.id)
         }
     }
@@ -571,7 +567,6 @@ object CoreRuntime {
                     )
                 },
             )
-            syncSubscriptionScheduleSafe()
             result
         }
     }
@@ -635,9 +630,7 @@ object CoreRuntime {
     suspend fun deleteProfile(profileId: String): OperationResult = lifecycleMutex.withLock {
         ProfileDeletion(requireProfileStore()) { profile, yaml ->
             applyProfileLocked(ensureReadyLocked(), profile.id, yaml, profile.name)
-        }.delete(profileId).also {
-            if (it.ok) syncSubscriptionScheduleSafe()
-        }
+        }.delete(profileId)
     }
 
     suspend fun saveProfileYamlById(
@@ -1411,10 +1404,29 @@ object CoreRuntime {
         name: String,
         enabled: Boolean,
         source: ProfileHistorySource = ProfileHistorySource.MANUAL,
+        consentSha256: String? = null,
     ): OperationResult {
         val label = runCatching {
             listMitmModules().modules.firstOrNull { it.name == name }?.displayTitle
         }.getOrNull().orEmpty().ifBlank { name }
+        if (enabled) {
+            val view = readMitmModuleView(name)
+            if (view.error != null || view.contentSha256.isBlank()) {
+                return OperationResult(
+                    ok = false,
+                    message = "无法验证模块「$label」权限（${view.error ?: "读取模块详情失败"}），已拒绝启用，请重试",
+                )
+            }
+            if (view.asksConsent) {
+                val supplied = consentSha256?.trim().orEmpty()
+                if (supplied.isEmpty() || supplied != view.contentSha256) {
+                    return OperationResult(
+                        ok = false,
+                        message = "高权限模块「$label」需要明确确认授权后才能启用",
+                    )
+                }
+            }
+        }
         editActiveProfile(source = source) { yaml ->
             val current = YamlConfigEditor.parseMitmModules(yaml)
             val updated = current.map { if (it.name == name) it.copy(enabled = enabled) else it }
@@ -1633,6 +1645,7 @@ object CoreRuntime {
                 error = "未找到模块或模块内容不可读",
             )
         val (item, rawText) = loaded
+        val contentSha = sha256Hex(rawText.toByteArray(Charsets.UTF_8))
         val liveStatusObj = runningRpcOrNull()?.let { client ->
             runCatching {
                 val res = client.call("mitm.moduleStatus", timeoutMs = READ_RPC_TIMEOUT_MS).jsonObject
@@ -1659,11 +1672,12 @@ object CoreRuntime {
                 viewObj = view,
                 statusObj = liveStatusObj,
                 sourceLabel = label,
-            ).copy(enabled = item.enabled)
+            ).copy(enabled = item.enabled, contentSha256 = contentSha)
         }.getOrElse { err ->
             MitmModuleViewInfo(
                 moduleName = item.name,
                 enabled = item.enabled,
+                contentSha256 = contentSha,
                 error = err.message ?: "读取模块详情失败",
             )
         }
@@ -2635,7 +2649,6 @@ object CoreRuntime {
             if (cleanUrl != null) {
                 runCatching { requireSubscriptionBaseStore().saveBase(created.id, yaml) }
                     .onFailure { Log.w(TAG, "save initial remote base warning: ${it.javaClass.simpleName}") }
-                syncSubscriptionScheduleSafe()
             }
             inspectProfileLocked(client, created.id, yaml)
             created to warnings
@@ -3014,6 +3027,9 @@ object CoreRuntime {
                 startedCore.set(false)
                 error("concord_start failed with code $rc")
             }
+            val nextInstanceId = UUID.randomUUID().toString()
+            coreInstanceId = nextInstanceId
+            usageCollector?.onCoreInstanceStarted(nextInstanceId)
         }
         val client = if (existing != null && existing.isOpen()) {
             existing
@@ -3066,8 +3082,8 @@ object CoreRuntime {
         // --- Package D ---
         coreWatches.clearAll()
         mitmTrustTracker.resetSession()
-        // --- Package B ---
-        usageCollector?.onCoreSessionReset()
+        // Note: ordinary RPC reconnect must NOT reset usageCollector batch deduplication
+        // because Concord shares one usage ledger across RPC sessions for the Core instance.
         rpcReconnectCoordinator.onUnexpectedDisconnect()
     }
 
@@ -3351,6 +3367,7 @@ object CoreRuntime {
                 },
                 store = requireUsageDatabase(),
                 onWarning = { msg -> Log.w(TAG, msg) },
+                initialCoreInstanceId = coreInstanceId,
             ).also { usageCollector = it }
         }
     }
@@ -3385,22 +3402,11 @@ object CoreRuntime {
     }
 
     suspend fun clearUsageStats(): OperationResult {
-        requireUsageDatabase().clearAll()
+        requireUsageCollector().clearAllSerialized()
         return OperationResult(ok = true, message = "流量统计已清空")
     }
 
     // --- Package D ---
-
-    private fun syncSubscriptionScheduleSafe() {
-        val ctx = appContext ?: return
-        runCatching {
-            SubscriptionScheduleManager.syncSchedule(
-                context = ctx,
-                config = settings().subscriptionAutoUpdate,
-                profiles = requireProfileStore().listProfiles().second,
-            )
-        }.onFailure { Log.w(TAG, "syncSubscriptionSchedule warning: ${it.message}") }
-    }
 
     fun setSubscriptionAutoUpdate(
         enabled: Boolean,
@@ -3416,7 +3422,6 @@ object CoreRuntime {
                 ),
             )
         }
-        syncSubscriptionScheduleSafe()
         val msg = if (effectiveEnabled) {
             "已开启订阅自动更新（${effectiveMode.label}）"
         } else {
@@ -3472,7 +3477,6 @@ object CoreRuntime {
             append(parts.joinToString(" · ").ifEmpty { "已完成检查" })
         }
         recordAutoUpdateOutcome(nowMs, summary)
-        syncSubscriptionScheduleSafe()
         val allFailed = updatedCount == 0 && skippedConfirmCount == 0 && failedCount > 0
         return OperationResult(
             ok = !allFailed,
@@ -3535,7 +3539,7 @@ object CoreRuntime {
         requireValidLocked(client, updatedYaml)
 
         if (configRunning) {
-            val authList = if (cleanUser.isNotEmpty()) listOf("$cleanUser:$password") else emptyList()
+            val authList = YamlLanConfigEditor.readAuthenticationEntries(updatedYaml)
             val patch = buildJsonObject {
                 put("allowLan", allowLan)
                 if (allowLan) put("bindAddress", cleanBind)
@@ -3596,11 +3600,22 @@ object CoreRuntime {
     suspend fun restoreBackupFromFile(
         srcPath: String,
         password: String?,
+        restoreCaKey: Boolean = false,
     ): BackupRestoreResult = lifecycleMutex.withLock {
         val ctx = requireContext()
         val srcFile = File(srcPath)
         if (!srcFile.isFile) {
             return@withLock BackupRestoreResult(ok = false, message = "备份文件不存在")
+        }
+        val fileLen = srcFile.length()
+        if (fileLen <= 0L) {
+            return@withLock BackupRestoreResult(ok = false, message = "备份文件为空")
+        }
+        if (fileLen > BackupManager.MAX_ARCHIVE_BYTES) {
+            return@withLock BackupRestoreResult(
+                ok = false,
+                message = "备份文件超过上限（${BackupManager.MAX_ARCHIVE_BYTES / (1024 * 1024)} MiB）",
+            )
         }
         val bytes = srcFile.readBytes()
         if (BackupManager.isEncryptedBackup(bytes) && password.isNullOrEmpty()) {
@@ -3610,11 +3625,12 @@ object CoreRuntime {
                 needsPassword = true,
             )
         }
-        val outcome = try {
-            BackupManager.restoreBackup(
+        val pending = try {
+            BackupManager.beginRestore(
                 filesDir = ctx.filesDir,
                 archiveBytes = bytes,
                 password = password,
+                restoreCaKey = restoreCaKey,
                 createRollbackSnapshot = true,
             )
         } catch (err: BackupManager.BackupDecryptionException) {
@@ -3630,28 +3646,52 @@ object CoreRuntime {
             )
         }
 
-        // Reload in-memory stores & caches immediately, then reapply the restored active profile.
-        profileMetadataCache.clear()
-        requireProfileStore().reloadFromDisk()
-        val restoredSettings = requireSettingsStore().reloadFromDisk()
-        observability.setLimits(restoredSettings.maxRequests, restoredSettings.maxDns)
-        _status.update {
-            it.copy(
-                profileName = getProfileMeta().name,
-                mitmCapture = restoredSettings.mitmCapture,
-            )
-        }
-        syncSubscriptionScheduleSafe()
-
-        val reloadWarning = runCatching {
+        // Reload in-memory stores & reapply active profile BEFORE committing/cleaning .old backups.
+        try {
+            profileMetadataCache.clear()
+            requireProfileStore().reloadFromDisk()
+            val restoredSettings = requireSettingsStore().reloadFromDisk()
+            observability.setLimits(restoredSettings.maxRequests, restoredSettings.maxDns)
+            _status.update {
+                it.copy(
+                    profileName = getProfileMeta().name,
+                    mitmCapture = restoredSettings.mitmCapture,
+                )
+            }
             val client = ensureReadyLocked(requireConfig = false)
             reapplyActiveLocked(client)
-            null
-        }.getOrElse { it.message }
+        } catch (reloadErr: Throwable) {
+            val rollbackErr = runCatching { pending.rollback() }.exceptionOrNull()
+            // Reload stores back to rolled-back disk state so in-memory caches stay consistent.
+            runCatching {
+                profileMetadataCache.clear()
+                requireProfileStore().reloadFromDisk()
+                val prevSettings = requireSettingsStore().reloadFromDisk()
+                observability.setLimits(prevSettings.maxRequests, prevSettings.maxDns)
+                _status.update {
+                    it.copy(
+                        profileName = getProfileMeta().name,
+                        mitmCapture = prevSettings.mitmCapture,
+                    )
+                }
+            }
+            val msg = buildString {
+                append("恢复后配置重载失败，")
+                if (rollbackErr == null) {
+                    append("已自动回滚到恢复前状态：")
+                } else {
+                    append("且回滚出现异常（${rollbackErr.message}），原始错误：")
+                }
+                append(reloadErr.message ?: "未知错误")
+            }
+            return@withLock BackupRestoreResult(ok = false, message = msg)
+        }
 
+        pending.commit()
+        val outcome = pending.outcome
         val msg = buildString {
             append("已恢复 ${outcome.restoredFileCount} 个文件并重新加载配置")
-            if (reloadWarning != null) append("（重载提示：$reloadWarning）")
+            if (outcome.includedCaKey) append("（含 MITM CA 凭据）")
         }
         BackupRestoreResult(
             ok = true,

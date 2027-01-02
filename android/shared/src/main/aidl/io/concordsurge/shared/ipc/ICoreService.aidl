@@ -163,4 +163,6 @@ interface ICoreService {
     String updateLanProxyConfigJson(boolean allowLan, String bindAddress, String username, String password);
     String createBackupToFileJson(String destPath, String password, boolean includeCaKey, in LargeText uiPrefsJson);
     LargeText restoreBackupFromFileJson(String srcPath, String password);
+    LargeText restoreBackupFromFileWithOptionsJson(String srcPath, String password, boolean restoreCaKey);
+    String setMitmModuleEnabledWithConsentJson(String name, boolean enabled, String consentSha256);
 }

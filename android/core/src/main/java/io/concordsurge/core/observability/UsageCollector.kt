@@ -1,6 +1,7 @@
 package io.concordsurge.core.observability
 
 import java.time.ZoneId
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -45,11 +46,13 @@ object UsageBatchParser {
             val e = item as? JsonObject ?: return@mapNotNull null
             val up = e.longOrZero("up").coerceAtLeast(0L)
             val down = e.longOrZero("down").coerceAtLeast(0L)
-            val explicitConns = (e["connections"] as? JsonPrimitive)
+            // Do NOT fabricate connection counts from sample entry count; only record an explicit
+            // value if the Core protocol supplies one.
+            val conns = (e["connections"] as? JsonPrimitive)
                 ?.takeIf { it !is JsonNull }
                 ?.longOrNull
                 ?.coerceAtLeast(0L)
-            val conns = explicitConns ?: if (up > 0L || down > 0L) 1L else 0L
+                ?: 0L
             UsageRawEntry(
                 slotMs = e.longOrZero("slot"),
                 app = e.stringOrEmpty("app"),
@@ -83,12 +86,17 @@ sealed interface UsageCollectOutcome {
 
 /**
  * Periodically pulls traffic accounting batches from Concord (`usage.take`), commits them
- * atomically into [UsageStore], and only then acknowledges (`usage.ack`).
+ * atomically into [UsageStore] together with a `(coreInstanceId, batchId)` deduplication record
+ * in the same transaction, and only then acknowledges (`usage.ack`).
  *
  * Guarantees:
  * - If persistence fails, `usage.ack` is never called so Concord keeps the batch for retry.
- * - If `usage.ack` fails after persistence succeeded, [lastCommittedBatchId] prevents
- *   double-writing the same batch when Concord re-delivers it on the next `usage.take`.
+ * - Ordinary RPC disconnect/reconnect NEVER resets batch deduplication because Concord shares one
+ *   usage ledger across RPC sessions for the lifetime of a Core instance.
+ * - Only when the native Core instance itself is recreated should [onCoreInstanceStarted] advance
+ *   the instance generation.
+ * - [clearAllSerialized] shares [collectMutex] with [collectOnce] so clearing drains pending
+ *   batches before wiping the ledger and deduplication table.
  */
 class UsageCollector(
     private val takeBatch: suspend () -> UsageBatchPayload?,
@@ -98,17 +106,16 @@ class UsageCollector(
     private val zoneId: () -> ZoneId = ZoneId::systemDefault,
     private val intervalMs: Long = DEFAULT_INTERVAL_MS,
     private val onWarning: (String) -> Unit = {},
+    initialCoreInstanceId: String = UUID.randomUUID().toString(),
 ) {
     private val collectMutex = Mutex()
     private val jobLock = Any()
     private var periodicJob: Job? = null
 
-    /**
-     * Tracks a batch id that was already committed to [store] in the current Core session
-     * but whose `usage.ack` has not succeeded yet. Cleared once `ack` succeeds or on session reset.
-     */
     @Volatile
-    private var lastCommittedBatchId: Long = NO_BATCH_ID
+    private var currentCoreInstanceId: String = initialCoreInstanceId.ifBlank { UUID.randomUUID().toString() }
+
+    fun coreInstanceId(): String = currentCoreInstanceId
 
     fun startPeriodic(scope: CoroutineScope) {
         synchronized(jobLock) {
@@ -131,9 +138,38 @@ class UsageCollector(
 
     fun isRunning(): Boolean = synchronized(jobLock) { periodicJob?.isActive == true }
 
-    /** Must be called when the Core RPC session resets so batch id tracking starts fresh. */
-    fun onCoreSessionReset() {
-        lastCommittedBatchId = NO_BATCH_ID
+    /**
+     * Advances the Core instance generation ONLY when the native Core engine itself has been
+     * freshly created/restarted (not on ordinary RPC reconnects).
+     */
+    fun onCoreInstanceStarted(newInstanceId: String = UUID.randomUUID().toString()) {
+        currentCoreInstanceId = newInstanceId.ifBlank { UUID.randomUUID().toString() }
+    }
+
+    /**
+     * Serializes stats clearing with ongoing [collectOnce] calls under [collectMutex]:
+     * first drains & acknowledges pending batches from Core to advance the ledger boundary,
+     * then atomically clears persisted traffic rows and batch deduplication records.
+     */
+    suspend fun clearAllSerialized() = collectMutex.withLock {
+        for (attempt in 0 until MAX_DRAIN_BATCHES_ON_CLEAR) {
+            val pending = try {
+                takeBatch()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
+            } ?: break
+            if (pending.id <= 0L) break
+            try {
+                ackBatch(pending.id)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                break
+            }
+        }
+        store.clearAll()
     }
 
     /** Best-effort final collection right before the Core engine or TUN stops. */
@@ -154,20 +190,7 @@ class UsageCollector(
             return@withLock UsageCollectOutcome.Empty
         }
 
-        // Previous attempt persisted this exact batch, then ack failed. Retry ack without re-inserting.
-        if (batch.id == lastCommittedBatchId) {
-            return@withLock try {
-                ackBatch(batch.id)
-                lastCommittedBatchId = NO_BATCH_ID
-                UsageCollectOutcome.AckedRetry(batch.id)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                onWarning("usage.ack retry failed for batch ${batch.id}: ${t.message}")
-                UsageCollectOutcome.AckFailed(batch.id, t)
-            }
-        }
-
+        val instanceId = currentCoreInstanceId
         val currentMs = nowMs()
         val zone = zoneId()
         val nowDay = UsageAggregator.dayEpochOf(currentMs, zone)
@@ -186,11 +209,13 @@ class UsageCollector(
             )
         }
 
-        try {
-            if (rows.isNotEmpty()) {
-                store.recordBatch(rows, nowDay)
-            }
-            lastCommittedBatchId = batch.id
+        val committedNow = try {
+            store.recordBatchIfAbsent(
+                coreInstanceId = instanceId,
+                batchId = batch.id,
+                rows = rows,
+                nowDayEpoch = nowDay,
+            )
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
@@ -200,8 +225,11 @@ class UsageCollector(
 
         try {
             ackBatch(batch.id)
-            lastCommittedBatchId = NO_BATCH_ID
-            UsageCollectOutcome.Collected(batch.id, rows.size)
+            if (committedNow) {
+                UsageCollectOutcome.Collected(batch.id, rows.size)
+            } else {
+                UsageCollectOutcome.AckedRetry(batch.id)
+            }
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
@@ -212,6 +240,6 @@ class UsageCollector(
 
     companion object {
         const val DEFAULT_INTERVAL_MS = 120_000L
-        private const val NO_BATCH_ID = -1L
+        private const val MAX_DRAIN_BATCHES_ON_CLEAR = 8
     }
 }

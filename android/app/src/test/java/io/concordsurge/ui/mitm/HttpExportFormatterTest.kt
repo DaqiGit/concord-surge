@@ -1,17 +1,22 @@
 package io.concordsurge.ui.mitm
 
+import io.concordsurge.data.UiPrefs
 import io.concordsurge.shared.model.MitmBodyPayload
 import io.concordsurge.shared.model.MitmExchangeDetail
 import io.concordsurge.shared.model.MitmExchangeSummary
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.StringWriter
 import java.util.Base64
 
 class HttpExportFormatterTest {
@@ -150,5 +155,126 @@ class HttpExportFormatterTest {
         assertTrue(mapLocalTpl.contains("data-type=text"))
         assertTrue(mapLocalTpl.contains("status-code=200"))
         assertTrue(mapLocalTpl.contains("""data="{\"ads\":[]}""""))
+    }
+
+    @Test
+    fun formatCurlHandlesNewlinesSparseNulNulAtByte513AndInvalidUtf8Safely() {
+        val detail = sampleDetail()
+
+        // Multiline text with single quotes stays single-quoted --data-raw.
+        val multiline = "line1 'quoted'\nline2\nline3"
+        val multilineCurl = HttpExportFormatter.formatCurl(
+            detail,
+            MitmBodyPayload(Base64.getEncoder().encodeToString(multiline.toByteArray(Charsets.UTF_8))),
+        )
+        assertTrue(multilineCurl.contains("--data-raw 'line1 '\\''quoted'\\''\nline2\nline3'"))
+        assertFalse(multilineCurl.contains("base64 -d"))
+
+        // Sparse NUL (1 NUL in 1000 ASCII bytes) must be detected as binary and piped via printf | base64 -d.
+        val sparseNul = ByteArray(1000) { 'x'.code.toByte() }.also { it[50] = 0x00 }
+        assertTrue(HttpExportFormatter.looksBinary(sparseNul))
+        val sparseCurl = HttpExportFormatter.formatCurl(
+            detail,
+            MitmBodyPayload(Base64.getEncoder().encodeToString(sparseNul)),
+        )
+        val sparseB64 = Base64.getEncoder().encodeToString(sparseNul)
+        assertTrue(sparseCurl.startsWith("printf '%s' '$sparseB64' | base64 -d | curl -X 'POST'"))
+        assertTrue(sparseCurl.endsWith("--data-binary @-"))
+
+        // NUL at 513th byte (index 512, past old 512B sampling window) must be detected as binary.
+        val nulAt513 = ByteArray(600) { 'a'.code.toByte() }.also { it[512] = 0x00 }
+        assertTrue(HttpExportFormatter.looksBinary(nulAt513))
+        val curl513 = HttpExportFormatter.formatCurl(
+            detail,
+            MitmBodyPayload(Base64.getEncoder().encodeToString(nulAt513)),
+        )
+        assertTrue(curl513.contains("| base64 -d | curl "))
+        assertTrue(curl513.endsWith("--data-binary @-"))
+
+        // Invalid UTF-8 bytes must be detected as binary.
+        val invalidUtf8 = byteArrayOf('h'.code.toByte(), 'i'.code.toByte(), 0xFF.toByte(), 0xFE.toByte())
+        assertTrue(HttpExportFormatter.looksBinary(invalidUtf8))
+        val invalidUtf8Curl = HttpExportFormatter.formatCurl(
+            detail,
+            MitmBodyPayload(Base64.getEncoder().encodeToString(invalidUtf8)),
+        )
+        assertTrue(invalidUtf8Curl.contains("| base64 -d | curl "))
+        assertTrue(invalidUtf8Curl.endsWith("--data-binary @-"))
+    }
+
+    @Test
+    fun harStreamingAndMissingBodyCommentsDifferentiateEmptyFromOmitted() {
+        val detailWithOmitted = sampleDetail()
+        val detailEmptyResp = sampleDetail().copy(
+            summary = sampleDetail().summary.copy(id = 43L, requestSize = 0L, responseSize = 0L),
+        )
+
+        val sw = StringWriter()
+        HttpExportFormatter.HarStreamWriter(sw).use { writer ->
+            writer.writeEntry(
+                HarExchangeInput(
+                    detail = detailWithOmitted,
+                    requestBody = null,
+                    responseBody = null,
+                    requestBodyOmittedReason = "request body omitted: exceeded budget",
+                    responseBodyOmittedReason = "response body omitted: exceeded budget",
+                ),
+            )
+            writer.writeEntry(
+                HarExchangeInput(
+                    detail = detailEmptyResp,
+                    requestBody = null,
+                    responseBody = null,
+                ),
+            )
+            assertEquals(2, writer.count)
+        }
+
+        val root = Json.parseToJsonElement(sw.toString()).jsonObject
+        val entries = root["log"]!!.jsonObject["entries"]!!.jsonArray
+        assertEquals(2, entries.size)
+
+        // Entry 0: omitted bodies have explicit comments instead of fake text="".
+        val e0ReqPost = entries[0].jsonObject["request"]!!.jsonObject["postData"]!!.jsonObject
+        assertEquals("request body omitted: exceeded budget", e0ReqPost["comment"]!!.jsonPrimitive.content)
+        val e0RespContent = entries[0].jsonObject["response"]!!.jsonObject["content"]!!.jsonObject
+        assertNull(e0RespContent["text"])
+        assertEquals("response body omitted: exceeded budget", e0RespContent["comment"]!!.jsonPrimitive.content)
+
+        // Entry 1: genuinely 0-byte response writes text="".
+        val e1RespContent = entries[1].jsonObject["response"]!!.jsonObject["content"]!!.jsonObject
+        assertEquals("", e1RespContent["text"]!!.jsonPrimitive.content)
+        assertNull(e1RespContent["comment"])
+    }
+
+    @Test
+    fun flattenJsonTreeDeterministicallyCapsAtLimitAndUiPrefsDistinguishesDefaultLayout() {
+        val bigArray = buildJsonArray {
+            repeat(800) { idx ->
+                add(buildJsonObject { put("i", idx) })
+            }
+        }
+        val flat = flattenJsonTree(bigArray, expanded = mapOf("$" to true), maxNodes = 600)
+        assertEquals(600, flat.rows.size)
+        assertTrue(flat.truncated)
+        assertEquals("$", flat.rows.first().path)
+
+        val collapsed = flattenJsonTree(bigArray, expanded = mapOf("$" to false), maxNodes = 600)
+        assertEquals(1, collapsed.rows.size)
+        assertFalse(collapsed.truncated)
+
+        // UiPrefs snapshot distinguishes explicit default layout from legacy backup omitting the field.
+        val defaultSnapJson = UiPrefs.encodeSnapshot(
+            batteryHintDismissed = true,
+            dnsHintDismissed = false,
+            rawHomeCardLayout = null,
+        )
+        val decodedDefault = UiPrefs.decodeSnapshot(defaultSnapJson)!!
+        assertNull(decodedDefault.homeCardLayoutEncoded)
+        assertTrue(decodedDefault.resetHomeCardLayoutToDefault)
+
+        val legacySnap = UiPrefs.decodeSnapshot("""{"batteryHintDismissed":true}""")!!
+        assertNull(legacySnap.homeCardLayoutEncoded)
+        assertFalse(legacySnap.resetHomeCardLayoutToDefault)
     }
 }

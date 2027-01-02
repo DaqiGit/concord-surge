@@ -697,13 +697,21 @@ class CoreIpcService : Service() {
             )
         }
 
-        override fun restoreBackupFromFileJson(srcPath: String?, password: String?): LargeText = LargeText(
+        override fun restoreBackupFromFileJson(srcPath: String?, password: String?): LargeText =
+            restoreBackupFromFileWithOptionsJson(srcPath, password, false)
+
+        override fun restoreBackupFromFileWithOptionsJson(
+            srcPath: String?,
+            password: String?,
+            restoreCaKey: Boolean,
+        ): LargeText = LargeText(
             runBlocking(Dispatchers.IO) {
                 codec.encodeToString(
                     runCatching {
                         CoreRuntime.restoreBackupFromFile(
                             srcPath = srcPath.orEmpty(),
                             password = password?.takeIf { it.isNotEmpty() },
+                            restoreCaKey = restoreCaKey,
                         )
                     }.getOrElse {
                         BackupRestoreResult(ok = false, message = describe(it))
@@ -711,6 +719,18 @@ class CoreIpcService : Service() {
                 )
             },
         )
+
+        override fun setMitmModuleEnabledWithConsentJson(
+            name: String?,
+            enabled: Boolean,
+            consentSha256: String?,
+        ): String = operation {
+            CoreRuntime.setMitmModuleEnabled(
+                name = name.orEmpty(),
+                enabled = enabled,
+                consentSha256 = consentSha256?.takeIf { it.isNotBlank() },
+            )
+        }
     }
 
     override fun onCreate() {

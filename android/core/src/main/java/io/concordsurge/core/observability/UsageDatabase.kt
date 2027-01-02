@@ -40,7 +40,23 @@ data class UsageRecordRow(
 /** Persistence contract shared by [UsageDatabase] (SQLite) and [InMemoryUsageStore] (JVM tests). */
 interface UsageStore {
     fun recordBatch(rows: List<UsageRecordRow>, nowDayEpoch: Long)
+
+    /**
+     * Atomically records `(coreInstanceId, batchId)` and applies [rows] inside the same
+     * transaction. Returns `true` if newly committed, or `false` if this batch was already
+     * committed (in which case [rows] are NOT re-applied).
+     */
+    fun recordBatchIfAbsent(
+        coreInstanceId: String,
+        batchId: Long,
+        rows: List<UsageRecordRow>,
+        nowDayEpoch: Long,
+    ): Boolean
+
+    fun pruneExpiredIfNeeded(nowDayEpoch: Long)
+
     fun queryReport(days: Int, nowMs: Long = System.currentTimeMillis(), topLimit: Int = DEFAULT_TOP_LIMIT): UsageStatsReport
+
     fun clearAll()
 
     companion object {
@@ -275,8 +291,8 @@ object UsageAggregator {
 }
 
 /**
- * Pure JVM in-memory [UsageStore] implementation sharing the exact same merge, retention,
- * and report semantics as [UsageDatabase], used for deterministic JUnit tests without Robolectric.
+ * Pure JVM in-memory [UsageStore] implementation sharing the exact same merge, deduplication,
+ * retention, and report semantics as [UsageDatabase], used for deterministic JUnit tests.
  */
 class InMemoryUsageStore(
     private val retentionDays: Int = UsageStore.DEFAULT_RETENTION_DAYS,
@@ -285,33 +301,55 @@ class InMemoryUsageStore(
 
     private val lock = Any()
     private val rows = LinkedHashMap<UsageKey, UsageRecordRow>()
+    private val committedBatches = LinkedHashMap<Pair<String, Long>, Long>()
+    private var lastPrunedDay: Long? = null
 
     override fun recordBatch(rows: List<UsageRecordRow>, nowDayEpoch: Long) {
         val merged = UsageAggregator.mergeRows(rows)
         val cutoff = UsageAggregator.retentionCutoffDay(nowDayEpoch, retentionDays)
         synchronized(lock) {
-            for (row in merged) {
-                if (row.dayEpoch < cutoff) continue
-                val existing = this.rows[row.key]
-                this.rows[row.key] = if (existing == null) {
-                    row
-                } else {
-                    existing.copy(
-                        upBytes = existing.upBytes + row.upBytes,
-                        downBytes = existing.downBytes + row.downBytes,
-                        connections = existing.connections + row.connections,
-                    )
-                }
+            applyMergedRowsLocked(merged, cutoff)
+            pruneLocked(nowDayEpoch, cutoff)
+        }
+    }
+
+    override fun recordBatchIfAbsent(
+        coreInstanceId: String,
+        batchId: Long,
+        rows: List<UsageRecordRow>,
+        nowDayEpoch: Long,
+    ): Boolean {
+        val merged = UsageAggregator.mergeRows(rows)
+        val cutoff = UsageAggregator.retentionCutoffDay(nowDayEpoch, retentionDays)
+        val dedupKey = coreInstanceId to batchId
+        synchronized(lock) {
+            if (dedupKey in committedBatches) {
+                return false
             }
-            val it = this.rows.entries.iterator()
-            while (it.hasNext()) {
-                if (it.next().key.dayEpoch < cutoff) it.remove()
-            }
+            committedBatches[dedupKey] = nowDayEpoch
+            applyMergedRowsLocked(merged, cutoff)
+            pruneLocked(nowDayEpoch, cutoff)
+            return true
+        }
+    }
+
+    override fun pruneExpiredIfNeeded(nowDayEpoch: Long) {
+        synchronized(lock) {
+            if (lastPrunedDay == nowDayEpoch) return
+            val cutoff = UsageAggregator.retentionCutoffDay(nowDayEpoch, retentionDays)
+            pruneLocked(nowDayEpoch, cutoff)
         }
     }
 
     override fun queryReport(days: Int, nowMs: Long, topLimit: Int): UsageStatsReport {
-        val snapshot = synchronized(lock) { rows.values.toList() }
+        val endDay = UsageAggregator.dayEpochOf(nowMs, zoneId)
+        val snapshot = synchronized(lock) {
+            if (lastPrunedDay != endDay) {
+                val cutoff = UsageAggregator.retentionCutoffDay(endDay, retentionDays)
+                pruneLocked(endDay, cutoff)
+            }
+            rows.values.toList()
+        }
         return UsageAggregator.buildReport(
             rows = snapshot,
             days = days,
@@ -322,27 +360,85 @@ class InMemoryUsageStore(
     }
 
     override fun clearAll() {
-        synchronized(lock) { rows.clear() }
+        synchronized(lock) {
+            rows.clear()
+            committedBatches.clear()
+            lastPrunedDay = null
+        }
     }
 
     fun snapshotRows(): List<UsageRecordRow> = synchronized(lock) { rows.values.toList() }
+
+    fun committedBatchCount(): Int = synchronized(lock) { committedBatches.size }
+
+    private fun applyMergedRowsLocked(merged: List<UsageRecordRow>, cutoff: Long) {
+        for (row in merged) {
+            if (row.dayEpoch < cutoff) continue
+            val existing = this.rows[row.key]
+            this.rows[row.key] = if (existing == null) {
+                row
+            } else {
+                existing.copy(
+                    upBytes = existing.upBytes + row.upBytes,
+                    downBytes = existing.downBytes + row.downBytes,
+                    connections = existing.connections + row.connections,
+                )
+            }
+        }
+    }
+
+    private fun pruneLocked(nowDayEpoch: Long, cutoff: Long) {
+        val it = this.rows.entries.iterator()
+        while (it.hasNext()) {
+            if (it.next().key.dayEpoch < cutoff) it.remove()
+        }
+        val batchIt = this.committedBatches.entries.iterator()
+        while (batchIt.hasNext()) {
+            if (batchIt.next().value < cutoff) batchIt.remove()
+        }
+        lastPrunedDay = nowDayEpoch
+    }
 }
 
 /**
  * Zero-dependency SQLite-backed daily traffic ledger persisted in `:core`.
  * Aggregates incoming batches by local calendar day (`day_epoch`) × `app` × `domain` × `node` × `direct`
- * inside a single atomic transaction and prunes records older than [retentionDays] (default 90 days).
+ * together with a `(core_instance_id, batch_id)` deduplication table inside a single atomic
+ * transaction, and prunes records older than [retentionDays] (default 90 days) on write, DB open,
+ * and first query of each day.
  */
 class UsageDatabase(
     context: Context,
     dbName: String = DB_NAME,
     private val retentionDays: Int = UsageStore.DEFAULT_RETENTION_DAYS,
     private val zoneId: ZoneId = ZoneId.systemDefault(),
+    private val nowMs: () -> Long = System::currentTimeMillis,
 ) : SQLiteOpenHelper(context.applicationContext, dbName, null, DB_VERSION), UsageStore {
 
     private val dbLock = Any()
 
+    @Volatile
+    private var lastPrunedDayCache: Long = Long.MIN_VALUE
+
     override fun onCreate(db: SQLiteDatabase) {
+        createSchema(db)
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            createDeduplicationAndMetaTables(db)
+        }
+    }
+
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        if (!db.isReadOnly) {
+            val today = UsageAggregator.dayEpochOf(nowMs(), zoneId)
+            runCatching { pruneExpiredIfNeededOnDb(db, today) }
+        }
+    }
+
+    private fun createSchema(db: SQLiteDatabase) {
         db.execSQL(
             """
             CREATE TABLE IF NOT EXISTS $TABLE_USAGE (
@@ -359,10 +455,29 @@ class UsageDatabase(
             """.trimIndent(),
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_usage_daily_day ON $TABLE_USAGE($COL_DAY)")
+        createDeduplicationAndMetaTables(db)
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Version 1 initial schema.
+    private fun createDeduplicationAndMetaTables(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_COMMITTED_BATCHES (
+                $COL_INSTANCE_ID TEXT NOT NULL,
+                $COL_BATCH_ID INTEGER NOT NULL,
+                $COL_DAY INTEGER NOT NULL,
+                PRIMARY KEY ($COL_INSTANCE_ID, $COL_BATCH_ID)
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_usage_batches_day ON $TABLE_COMMITTED_BATCHES($COL_DAY)")
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_META (
+                $COL_META_KEY TEXT PRIMARY KEY,
+                $COL_META_VALUE TEXT NOT NULL
+            )
+            """.trimIndent(),
+        )
     }
 
     override fun recordBatch(rows: List<UsageRecordRow>, nowDayEpoch: Long) {
@@ -372,48 +487,59 @@ class UsageDatabase(
             val db = writableDatabase
             db.beginTransaction()
             try {
-                if (merged.isNotEmpty()) {
-                    val updateStmt = db.compileStatement(
-                        "UPDATE $TABLE_USAGE SET $COL_UP = $COL_UP + ?, $COL_DOWN = $COL_DOWN + ?, $COL_CONNS = $COL_CONNS + ? " +
-                            "WHERE $COL_DAY = ? AND $COL_APP = ? AND $COL_DOMAIN = ? AND $COL_NODE = ? AND $COL_DIRECT = ?",
-                    )
-                    try {
-                        for (row in merged) {
-                            if (row.dayEpoch < cutoff) continue
-                            val directInt = if (row.direct) 1L else 0L
-                            updateStmt.clearBindings()
-                            updateStmt.bindLong(1, row.upBytes)
-                            updateStmt.bindLong(2, row.downBytes)
-                            updateStmt.bindLong(3, row.connections)
-                            updateStmt.bindLong(4, row.dayEpoch)
-                            updateStmt.bindString(5, row.app)
-                            updateStmt.bindString(6, row.domain)
-                            updateStmt.bindString(7, row.node)
-                            updateStmt.bindLong(8, directInt)
-                            val updated = updateStmt.executeUpdateDelete()
-                            if (updated == 0) {
-                                val values = ContentValues(8).apply {
-                                    put(COL_DAY, row.dayEpoch)
-                                    put(COL_APP, row.app)
-                                    put(COL_DOMAIN, row.domain)
-                                    put(COL_NODE, row.node)
-                                    put(COL_DIRECT, directInt)
-                                    put(COL_UP, row.upBytes)
-                                    put(COL_DOWN, row.downBytes)
-                                    put(COL_CONNS, row.connections)
-                                }
-                                db.insertOrThrow(TABLE_USAGE, null, values)
-                            }
-                        }
-                    } finally {
-                        updateStmt.close()
-                    }
-                }
-                db.delete(TABLE_USAGE, "$COL_DAY < ?", arrayOf(cutoff.toString()))
+                upsertMergedRows(db, merged, cutoff)
+                pruneTablesInTransaction(db, nowDayEpoch, cutoff)
                 db.setTransactionSuccessful()
+                lastPrunedDayCache = nowDayEpoch
             } finally {
                 db.endTransaction()
             }
+        }
+    }
+
+    override fun recordBatchIfAbsent(
+        coreInstanceId: String,
+        batchId: Long,
+        rows: List<UsageRecordRow>,
+        nowDayEpoch: Long,
+    ): Boolean {
+        val merged = UsageAggregator.mergeRows(rows)
+        val cutoff = UsageAggregator.retentionCutoffDay(nowDayEpoch, retentionDays)
+        synchronized(dbLock) {
+            val db = writableDatabase
+            db.beginTransaction()
+            try {
+                val batchValues = ContentValues(3).apply {
+                    put(COL_INSTANCE_ID, coreInstanceId)
+                    put(COL_BATCH_ID, batchId)
+                    put(COL_DAY, nowDayEpoch)
+                }
+                val insertedRowId = db.insertWithOnConflict(
+                    TABLE_COMMITTED_BATCHES,
+                    null,
+                    batchValues,
+                    SQLiteDatabase.CONFLICT_IGNORE,
+                )
+                if (insertedRowId == -1L) {
+                    db.setTransactionSuccessful()
+                    return false
+                }
+                upsertMergedRows(db, merged, cutoff)
+                pruneTablesInTransaction(db, nowDayEpoch, cutoff)
+                db.setTransactionSuccessful()
+                lastPrunedDayCache = nowDayEpoch
+                return true
+            } finally {
+                db.endTransaction()
+            }
+        }
+    }
+
+    override fun pruneExpiredIfNeeded(nowDayEpoch: Long) {
+        if (lastPrunedDayCache == nowDayEpoch) return
+        synchronized(dbLock) {
+            if (lastPrunedDayCache == nowDayEpoch) return
+            pruneExpiredIfNeededOnDb(writableDatabase, nowDayEpoch)
         }
     }
 
@@ -423,6 +549,9 @@ class UsageDatabase(
         val startDay = UsageAggregator.queryStartDay(endDay, safeDays)
         val loaded = ArrayList<UsageRecordRow>(128)
         synchronized(dbLock) {
+            if (lastPrunedDayCache != endDay) {
+                runCatching { pruneExpiredIfNeededOnDb(writableDatabase, endDay) }
+            }
             val db = readableDatabase
             db.query(
                 TABLE_USAGE,
@@ -464,18 +593,100 @@ class UsageDatabase(
             db.beginTransaction()
             try {
                 db.delete(TABLE_USAGE, null, null)
+                db.delete(TABLE_COMMITTED_BATCHES, null, null)
+                db.delete(TABLE_META, "$COL_META_KEY = ?", arrayOf(META_LAST_PRUNED_DAY))
                 db.setTransactionSuccessful()
+                lastPrunedDayCache = Long.MIN_VALUE
             } finally {
                 db.endTransaction()
             }
         }
     }
 
+    private fun upsertMergedRows(db: SQLiteDatabase, merged: List<UsageRecordRow>, cutoff: Long) {
+        if (merged.isEmpty()) return
+        val updateStmt = db.compileStatement(
+            "UPDATE $TABLE_USAGE SET $COL_UP = $COL_UP + ?, $COL_DOWN = $COL_DOWN + ?, $COL_CONNS = $COL_CONNS + ? " +
+                "WHERE $COL_DAY = ? AND $COL_APP = ? AND $COL_DOMAIN = ? AND $COL_NODE = ? AND $COL_DIRECT = ?",
+        )
+        try {
+            for (row in merged) {
+                if (row.dayEpoch < cutoff) continue
+                val directInt = if (row.direct) 1L else 0L
+                updateStmt.clearBindings()
+                updateStmt.bindLong(1, row.upBytes)
+                updateStmt.bindLong(2, row.downBytes)
+                updateStmt.bindLong(3, row.connections)
+                updateStmt.bindLong(4, row.dayEpoch)
+                updateStmt.bindString(5, row.app)
+                updateStmt.bindString(6, row.domain)
+                updateStmt.bindString(7, row.node)
+                updateStmt.bindLong(8, directInt)
+                val updated = updateStmt.executeUpdateDelete()
+                if (updated == 0) {
+                    val values = ContentValues(8).apply {
+                        put(COL_DAY, row.dayEpoch)
+                        put(COL_APP, row.app)
+                        put(COL_DOMAIN, row.domain)
+                        put(COL_NODE, row.node)
+                        put(COL_DIRECT, directInt)
+                        put(COL_UP, row.upBytes)
+                        put(COL_DOWN, row.downBytes)
+                        put(COL_CONNS, row.connections)
+                    }
+                    db.insertOrThrow(TABLE_USAGE, null, values)
+                }
+            }
+        } finally {
+            updateStmt.close()
+        }
+    }
+
+    private fun pruneExpiredIfNeededOnDb(db: SQLiteDatabase, nowDayEpoch: Long) {
+        val persistedLast = db.query(
+            TABLE_META,
+            arrayOf(COL_META_VALUE),
+            "$COL_META_KEY = ?",
+            arrayOf(META_LAST_PRUNED_DAY),
+            null,
+            null,
+            null,
+        ).use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0)?.toLongOrNull() else null
+        }
+        if (persistedLast != null && persistedLast >= nowDayEpoch) {
+            lastPrunedDayCache = persistedLast
+            return
+        }
+        val cutoff = UsageAggregator.retentionCutoffDay(nowDayEpoch, retentionDays)
+        db.beginTransaction()
+        try {
+            pruneTablesInTransaction(db, nowDayEpoch, cutoff)
+            db.setTransactionSuccessful()
+            lastPrunedDayCache = nowDayEpoch
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private fun pruneTablesInTransaction(db: SQLiteDatabase, nowDayEpoch: Long, cutoff: Long) {
+        db.delete(TABLE_USAGE, "$COL_DAY < ?", arrayOf(cutoff.toString()))
+        db.delete(TABLE_COMMITTED_BATCHES, "$COL_DAY < ?", arrayOf(cutoff.toString()))
+        val metaValues = ContentValues(2).apply {
+            put(COL_META_KEY, META_LAST_PRUNED_DAY)
+            put(COL_META_VALUE, nowDayEpoch.toString())
+        }
+        db.insertWithOnConflict(TABLE_META, null, metaValues, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
     companion object {
         private const val DB_NAME = "concord_usage_stats.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
 
         private const val TABLE_USAGE = "usage_daily"
+        private const val TABLE_COMMITTED_BATCHES = "usage_committed_batches"
+        private const val TABLE_META = "usage_meta"
+
         private const val COL_DAY = "day_epoch"
         private const val COL_APP = "app"
         private const val COL_DOMAIN = "domain"
@@ -484,5 +695,11 @@ class UsageDatabase(
         private const val COL_UP = "up_bytes"
         private const val COL_DOWN = "down_bytes"
         private const val COL_CONNS = "connections"
+
+        private const val COL_INSTANCE_ID = "core_instance_id"
+        private const val COL_BATCH_ID = "batch_id"
+        private const val COL_META_KEY = "meta_key"
+        private const val COL_META_VALUE = "meta_value"
+        private const val META_LAST_PRUNED_DAY = "last_pruned_day"
     }
 }

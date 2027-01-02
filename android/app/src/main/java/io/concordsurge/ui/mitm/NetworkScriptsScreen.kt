@@ -338,7 +338,7 @@ fun NetworkScriptsScreen(
                         text = if (out.ok) "执行成功" else "执行失败",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
-                        color = if (out.ok) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error,
+                        color = if (out.ok) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.error,
                     )
                     Text(
                         text = "${out.elapsedMs} ms",

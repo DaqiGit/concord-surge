@@ -29,6 +29,17 @@ class CoreEventsCoordinatorTest {
         assertNull(CoreEventsCoordinator.sanitizeOpenUrl("data:text/html,<script>alert(1)</script>"))
         assertNull(CoreEventsCoordinator.sanitizeOpenUrl("https://example.com/bad\r\nheader"))
         assertNull(CoreEventsCoordinator.sanitizeOpenUrl("https:///no-host"))
+        // Ambiguous authorities (userinfo, malformed/out-of-range ports, trailing colon) must be rejected.
+        assertNull(CoreEventsCoordinator.sanitizeOpenUrl("https://evil.com@good.com/path"))
+        assertNull(CoreEventsCoordinator.sanitizeOpenUrl("http://user:pass@example.com/"))
+        assertNull(CoreEventsCoordinator.sanitizeOpenUrl("http://example.com:99999/"))
+        assertNull(CoreEventsCoordinator.sanitizeOpenUrl("http://example.com:abc/"))
+        assertNull(CoreEventsCoordinator.sanitizeOpenUrl("http://example.com:/path"))
+        assertNull(CoreEventsCoordinator.sanitizeOpenUrl("https://exa mple.com/"))
+        // Canonical normalization of host case, IPv6, and IDN.
+        assertEquals("https://sub.domain.org/x", CoreEventsCoordinator.sanitizeOpenUrl("HTTPS://SUB.DOMAIN.ORG/x"))
+        assertEquals("http://[::1]:8080/status", CoreEventsCoordinator.sanitizeOpenUrl("http://[::1]:8080/status"))
+        assertEquals("https://xn--r8jz45g.jp/path", CoreEventsCoordinator.sanitizeOpenUrl("https://例え.jp/path"))
         assertFalse(CoreEventsCoordinator.isSafeOpenUrl(""))
         assertFalse(CoreEventsCoordinator.isSafeOpenUrl(null))
     }

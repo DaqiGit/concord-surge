@@ -1,13 +1,22 @@
 package io.concordsurge.core.runtime
 
+import androidx.work.ListenableWorker
+import io.concordsurge.shared.ipc.ICoreService
+import io.concordsurge.shared.model.CoreSettings
+import io.concordsurge.shared.model.OperationResult
 import io.concordsurge.shared.model.ProfileItem
+import io.concordsurge.shared.model.SettingsState
+import io.concordsurge.shared.model.SharedJson
 import io.concordsurge.shared.model.SubscriptionAutoUpdateConfig
 import io.concordsurge.shared.model.SubscriptionAutoUpdateMode
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.encodeToString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.lang.reflect.Proxy
 import java.util.concurrent.TimeUnit
 
 class SubscriptionScheduleManagerTest {
@@ -148,4 +157,117 @@ class SubscriptionScheduleManagerTest {
         val neverUpdated = remoteProfile("p3", intervalHours = 12, updatedAtMs = 0L)
         assertTrue(SubscriptionScheduleManager.isProfileDueForUpdate(neverUpdated, cfg, now))
     }
+
+    @Test
+    fun workerCancelsScheduleWithoutCallingUpdateWhenDisabledOverIpc() = runTest {
+        var runCalled = false
+        var cancelCalled = false
+        val fakeService = fakeCoreService(
+            settingsJson = SharedJson.codec.encodeToString(
+                SettingsState(
+                    settings = CoreSettings(
+                        subscriptionAutoUpdate = SubscriptionAutoUpdateConfig(
+                            enabled = false,
+                            mode = SubscriptionAutoUpdateMode.OFF,
+                        ),
+                    ),
+                ),
+            ),
+            onRunAutoUpdates = {
+                runCalled = true
+                SharedJson.codec.encodeToString(OperationResult(ok = true, message = "ok"))
+            },
+        )
+
+        val result = SubscriptionAutoUpdateWorker.executeAutoUpdateWork(
+            runAttemptCount = 0,
+            withCoreService = { block -> block(fakeService) },
+            cancelSchedule = { cancelCalled = true },
+        )
+
+        assertEquals(ListenableWorker.Result.success(), result)
+        assertTrue("Disabled config must cancel WorkManager schedule", cancelCalled)
+        assertFalse("Disabled config must not invoke runAutoSubscriptionUpdatesJson", runCalled)
+    }
+
+    @Test
+    fun workerDelegatesToCoreServiceOverIpcAndRetriesRetryableFailure() = runTest {
+        var lastForceAllDue: Boolean? = null
+        val enabledSettings = SharedJson.codec.encodeToString(
+            SettingsState(
+                settings = CoreSettings(
+                    subscriptionAutoUpdate = SubscriptionAutoUpdateConfig(
+                        enabled = true,
+                        mode = SubscriptionAutoUpdateMode.EVERY_6H,
+                    ),
+                ),
+            ),
+        )
+
+        val okService = fakeCoreService(
+            settingsJson = enabledSettings,
+            onRunAutoUpdates = { force ->
+                lastForceAllDue = force
+                SharedJson.codec.encodeToString(OperationResult(ok = true, message = "updated"))
+            },
+        )
+        val okResult = SubscriptionAutoUpdateWorker.executeAutoUpdateWork(
+            runAttemptCount = 0,
+            withCoreService = { block -> block(okService) },
+            cancelSchedule = { error("should not cancel") },
+        )
+        assertEquals(ListenableWorker.Result.success(), okResult)
+        assertEquals(false, lastForceAllDue)
+
+        val failingService = fakeCoreService(
+            settingsJson = enabledSettings,
+            onRunAutoUpdates = {
+                SharedJson.codec.encodeToString(
+                    OperationResult(
+                        ok = false,
+                        message = "network error",
+                        data = SubscriptionAutoUpdateWorker.RETRYABLE_FAILURE,
+                    ),
+                )
+            },
+        )
+        val retryResult = SubscriptionAutoUpdateWorker.executeAutoUpdateWork(
+            runAttemptCount = 0,
+            withCoreService = { block -> block(failingService) },
+            cancelSchedule = { error("should not cancel") },
+        )
+        assertEquals(ListenableWorker.Result.retry(), retryResult)
+
+        // When bind fails, retry up to MAX_RETRY_ATTEMPTS, then finish cleanly.
+        assertEquals(
+            ListenableWorker.Result.retry(),
+            SubscriptionAutoUpdateWorker.executeAutoUpdateWork(
+                runAttemptCount = 0,
+                withCoreService = { null },
+                cancelSchedule = {},
+            ),
+        )
+        assertEquals(
+            ListenableWorker.Result.success(),
+            SubscriptionAutoUpdateWorker.executeAutoUpdateWork(
+                runAttemptCount = SubscriptionAutoUpdateWorker.MAX_RETRY_ATTEMPTS,
+                withCoreService = { null },
+                cancelSchedule = {},
+            ),
+        )
+    }
+
+    private fun fakeCoreService(
+        settingsJson: String,
+        onRunAutoUpdates: (Boolean) -> String,
+    ): ICoreService = Proxy.newProxyInstance(
+        ICoreService::class.java.classLoader,
+        arrayOf(ICoreService::class.java),
+    ) { _, method, args ->
+        when (method.name) {
+            "getSettingsJson" -> settingsJson
+            "runAutoSubscriptionUpdatesJson" -> onRunAutoUpdates((args?.firstOrNull() as? Boolean) == true)
+            else -> throw UnsupportedOperationException("Unexpected ICoreService method: ${method.name}")
+        }
+    } as ICoreService
 }

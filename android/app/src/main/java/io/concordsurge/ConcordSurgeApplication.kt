@@ -2,8 +2,11 @@ package io.concordsurge
 
 import android.app.Application
 import android.os.Build
+import io.concordsurge.core.runtime.SubscriptionScheduleManager
 import io.concordsurge.data.AppConcordScriptingHost
 import io.concordsurge.scripting.host.ScriptingHostRegistry
+import io.concordsurge.shared.model.ProfileItem
+import io.concordsurge.shared.model.SubscriptionAutoUpdateConfig
 import java.io.File
 
 internal fun isCoreProcessName(processName: String?): Boolean =
@@ -41,6 +44,17 @@ class ConcordSurgeApplication : Application() {
         val host = AppConcordScriptingHost(this)
         scriptingHost = host
         ScriptingHostRegistry.register(host)
+    }
+
+    /** Schedules/cancels background subscription auto-updates strictly in the main app process. */
+    fun syncSubscriptionSchedule(
+        config: SubscriptionAutoUpdateConfig,
+        profiles: List<ProfileItem>,
+    ): Result<Int?> {
+        check(!isCoreProcessName(resolveCurrentProcessName())) {
+            "WorkManager subscription scheduling must run in the main process, never :core"
+        }
+        return SubscriptionScheduleManager.syncSchedule(this, config, profiles)
     }
 
     private fun resolveCurrentProcessName(): String? {

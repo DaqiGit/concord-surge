@@ -29,6 +29,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import java.net.IDN
 import java.net.URI
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -374,21 +375,91 @@ internal class CoreEventsCoordinator(
         const val DEFAULT_RECOVERY_BACKOFF_MAX_MS = 30_000L
 
         /**
-         * Validates that [rawUrl] is strictly an `http://` or `https://` URI with a non-empty host
-         * and no control characters, preventing scheme injection (`javascript:`, `intent:`, `file:`,
-         * `content:`, `tel:`, etc.). Returns the trimmed URL when safe, or null otherwise.
+         * Validates that [rawUrl] is strictly an `http://` or `https://` URI with a valid,
+         * non-ambiguous host (`URI.host`), valid optional port, no userinfo, and no control or
+         * whitespace characters, preventing scheme/authority injection (`javascript:`, `intent:`,
+         * `file:`, `content:`, `tel:`, `user@host`, malformed ports, etc.).
+         * Returns the canonicalized ASCII URI string when safe, or null otherwise.
          */
         fun sanitizeOpenUrl(rawUrl: String?): String? {
             val trimmed = rawUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-            if (trimmed.any { it.code < 0x20 || it.code == 0x7F }) return null
-            val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
-            val scheme = uri.scheme?.lowercase() ?: return null
+            if (trimmed.any { it.code < 0x20 || it.code == 0x7F || it.isWhitespace() }) return null
+            val initialUri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+            val scheme = initialUri.scheme?.lowercase() ?: return null
             if (scheme != "http" && scheme != "https") return null
-            val host = uri.host?.trim()?.takeIf { it.isNotEmpty() }
-                ?: uri.rawAuthority?.substringBefore(':')?.substringAfterLast('@')?.trim()?.takeIf { it.isNotEmpty() }
-                ?: return null
-            if (host.any { it.isWhitespace() }) return null
-            return trimmed
+            // Reject ambiguous authorities containing userinfo (`user:pass@host`) or trailing colon (`host:`).
+            if (initialUri.rawUserInfo != null) return null
+            val rawAuth = initialUri.rawAuthority?.takeIf { it.isNotEmpty() } ?: return null
+            if ('@' in rawAuth || rawAuth.endsWith(':')) return null
+
+            val resolvedUri = if (initialUri.host != null) {
+                initialUri
+            } else {
+                // Java URI (RFC 2396) leaves host null for non-ASCII IDN hosts. Only accept and
+                // punycode-normalize when the host contains non-ASCII Unicode labels and any port
+                // suffix is strictly valid; reject all malformed ASCII authorities.
+                val colonIdx = rawAuth.lastIndexOf(':')
+                val hostPart: String
+                val portPart: Int?
+                if (colonIdx >= 0) {
+                    hostPart = rawAuth.substring(0, colonIdx)
+                    val portStr = rawAuth.substring(colonIdx + 1)
+                    if (portStr.isEmpty() || !portStr.all { it.isDigit() }) return null
+                    val parsedPort = portStr.toIntOrNull() ?: return null
+                    if (parsedPort !in 1..65535) return null
+                    portPart = parsedPort
+                } else {
+                    hostPart = rawAuth
+                    portPart = null
+                }
+                if (hostPart.isEmpty() || !hostPart.any { it.code > 0x7F }) return null
+                val punycodeHost = normalizeHost(hostPart) ?: return null
+                val rebuiltRaw = buildString(trimmed.length + 16) {
+                    append(scheme).append("://").append(punycodeHost)
+                    if (portPart != null) append(':').append(portPart)
+                    val rawPath = initialUri.rawPath
+                    if (!rawPath.isNullOrEmpty()) {
+                        if (!rawPath.startsWith('/')) append('/')
+                        append(rawPath)
+                    }
+                    initialUri.rawQuery?.let { append('?').append(it) }
+                    initialUri.rawFragment?.let { append('#').append(it) }
+                }
+                runCatching { URI(rebuiltRaw) }.getOrNull() ?: return null
+            }
+
+            if (resolvedUri.rawUserInfo != null) return null
+            val rawHost = resolvedUri.host?.takeIf { it.isNotEmpty() } ?: return null
+            val port = resolvedUri.port
+            if (port != -1 && port !in 1..65535) return null
+            val canonicalHost = normalizeHost(rawHost) ?: return null
+            return runCatching {
+                val sb = StringBuilder(trimmed.length + 16)
+                sb.append(scheme).append("://").append(canonicalHost)
+                if (port != -1) sb.append(':').append(port)
+                val rawPath = resolvedUri.rawPath
+                if (!rawPath.isNullOrEmpty()) {
+                    if (!rawPath.startsWith('/')) sb.append('/')
+                    sb.append(rawPath)
+                }
+                resolvedUri.rawQuery?.let { sb.append('?').append(it) }
+                resolvedUri.rawFragment?.let { sb.append('#').append(it) }
+                val rebuilt = URI(sb.toString())
+                if (rebuilt.host.isNullOrBlank()) return null
+                rebuilt.toASCIIString()
+            }.getOrNull()
+        }
+
+        private fun normalizeHost(rawHost: String): String? {
+            if (rawHost.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }) return null
+            if (rawHost.startsWith('[') && rawHost.endsWith(']')) {
+                val inner = rawHost.substring(1, rawHost.length - 1)
+                if (inner.isEmpty() || !inner.all { it in "0123456789abcdefABCDEF:." }) return null
+                return rawHost.lowercase()
+            }
+            val ascii = runCatching { IDN.toASCII(rawHost, IDN.USE_STD3_ASCII_RULES) }.getOrNull() ?: return null
+            if (ascii.isEmpty() || ascii.startsWith('.') || ascii.endsWith('.') || ".." in ascii) return null
+            return ascii.lowercase()
         }
 
         fun isSafeOpenUrl(rawUrl: String?): Boolean = sanitizeOpenUrl(rawUrl) != null

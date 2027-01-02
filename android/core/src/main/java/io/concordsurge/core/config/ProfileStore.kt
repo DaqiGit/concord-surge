@@ -69,13 +69,21 @@ class ProfileStore(
         ensureInitialized()
     }
 
-    private fun profileFile(id: String): File = File(profilesDir, "$id.yaml")
+    private fun profileFile(id: String): File {
+        val clean = ProfileIdValidator.requireValidId(id, "配置 ID")
+        val target = File(profilesDir, "$clean.yaml")
+        ProfileIdValidator.assertDirectChildOf(target, profilesDir, "配置文件")
+        return target
+    }
 
     fun ensureInitialized() = synchronized(lock) {
         profilesDir.mkdirs()
         if (indexFile.exists()) {
             val current = readIndexLocked()
-            if (current.profiles.isNotEmpty() && profileFile(current.activeId).exists()) {
+            if (current.profiles.isNotEmpty() &&
+                ProfileIdValidator.isValidId(current.activeId) &&
+                profileFile(current.activeId).exists()
+            ) {
                 return
             }
         }
@@ -290,20 +298,23 @@ class ProfileStore(
     }
 
     fun delete(profileId: String): String = synchronized(lock) {
+        val cleanId = ProfileIdValidator.requireValidId(profileId, "配置 ID")
         val idx = readIndexLocked()
         require(idx.profiles.size > 1) { "至少需保留一份配置，无法删除最后一份" }
-        val remaining = idx.profiles.filterNot { it.id == profileId }
-        require(remaining.size < idx.profiles.size) { "配置不存在: $profileId" }
-        profileFile(profileId).delete()
-        val nextActive = if (idx.activeId == profileId) remaining.first().id else idx.activeId
+        val remaining = idx.profiles.filterNot { it.id == cleanId }
+        require(remaining.size < idx.profiles.size) { "配置不存在: $cleanId" }
+        val targetFile = profileFile(cleanId)
+        ProfileIdValidator.assertDirectChildOf(targetFile, profilesDir, "配置文件")
+        targetFile.delete()
+        val nextActive = if (idx.activeId == cleanId) remaining.first().id else idx.activeId
         writeIndexLocked(ProfileStoreIndex(activeId = nextActive, profiles = remaining))
         // Clean persisted selections, version history, and remote subscription baseline.
         val sel = readSelectionsLocked()
-        if (profileId in sel.byProfile) {
-            writeSelectionsLocked(SelectionsFile(sel.byProfile - profileId))
+        if (cleanId in sel.byProfile) {
+            writeSelectionsLocked(SelectionsFile(sel.byProfile - cleanId))
         }
-        historyStore?.deleteProfileHistory(profileId)
-        subscriptionBaseStore?.deleteBase(profileId)
+        historyStore?.deleteProfileHistory(cleanId)
+        subscriptionBaseStore?.deleteBase(cleanId)
         nextActive
     }
 
@@ -368,10 +379,13 @@ class ProfileStore(
         if (!indexFile.exists()) return ProfileStoreIndex()
         val parsed = runCatching { json.decodeFromString<ProfileStoreIndex>(indexFile.readText()) }
             .getOrDefault(ProfileStoreIndex())
-        if (parsed.profiles.isNotEmpty()) {
-            cachedIndex = parsed
+        val sanitizedProfiles = parsed.profiles.filter { ProfileIdValidator.isValidId(it.id) }
+        val sanitizedActive = parsed.activeId.takeIf { ProfileIdValidator.isValidId(it) }.orEmpty()
+        val sanitized = parsed.copy(activeId = sanitizedActive, profiles = sanitizedProfiles)
+        if (sanitized.profiles.isNotEmpty()) {
+            cachedIndex = sanitized
         }
-        return parsed
+        return sanitized
     }
 
     private fun writeIndexLocked(index: ProfileStoreIndex) {

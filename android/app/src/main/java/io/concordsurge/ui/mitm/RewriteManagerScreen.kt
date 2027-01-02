@@ -117,6 +117,8 @@ data class RewriteDraftSeed(
 @Composable
 fun RewriteManagerScreen(
     config: MitmRewriteConfig,
+    loaded: Boolean,
+    configVersion: Long,
     saving: Boolean,
     validating: Boolean,
     validationOutput: MitmValidateOutput?,
@@ -141,17 +143,45 @@ fun RewriteManagerScreen(
     val haptics = LocalHapticFeedback.current
     var activeSection by rememberSaveable { mutableStateOf(initialSeed?.section ?: RewriteSection.URL_REWRITE) }
 
-    val urlDrafts = remember { mutableStateListOf<String>().apply { addAll(config.urlRewrite) } }
-    val headerDrafts = remember { mutableStateListOf<String>().apply { addAll(config.headerRewrite) } }
-    val bodyDrafts = remember { mutableStateListOf<String>().apply { addAll(config.bodyRewrite) } }
-    val mapLocalDrafts = remember { mutableStateListOf<String>().apply { addAll(config.mapLocal) } }
+    val urlDrafts = remember { mutableStateListOf<String>() }
+    val headerDrafts = remember { mutableStateListOf<String>() }
+    val bodyDrafts = remember { mutableStateListOf<String>() }
+    val mapLocalDrafts = remember { mutableStateListOf<String>() }
 
-    LaunchedEffect(config) {
-        if (config.yamlParseError != null) return@LaunchedEffect
-        urlDrafts.clear(); urlDrafts.addAll(config.urlRewrite)
-        headerDrafts.clear(); headerDrafts.addAll(config.headerRewrite)
-        bodyDrafts.clear(); bodyDrafts.addAll(config.bodyRewrite)
-        mapLocalDrafts.clear(); mapLocalDrafts.addAll(config.mapLocal)
+    var baseConfig by remember { mutableStateOf<MitmRewriteConfig?>(null) }
+    var initializedVersion by remember { mutableStateOf<Long?>(null) }
+    var externalChangeConflict by remember { mutableStateOf(false) }
+
+    val parseError = config.yamlParseError
+    val editable = loaded && parseError == null && !saving
+
+    val dirty by remember(baseConfig, loaded, parseError) {
+        derivedStateOf {
+            val base = baseConfig
+            loaded && parseError == null && base != null && (
+                urlDrafts.toList() != base.urlRewrite ||
+                    headerDrafts.toList() != base.headerRewrite ||
+                    bodyDrafts.toList() != base.bodyRewrite ||
+                    mapLocalDrafts.toList() != base.mapLocal
+                )
+        }
+    }
+
+    LaunchedEffect(loaded, configVersion, config) {
+        if (!loaded || config.yamlParseError != null) return@LaunchedEffect
+        val prevVersion = initializedVersion
+        if (prevVersion == null || !dirty) {
+            urlDrafts.clear(); urlDrafts.addAll(config.urlRewrite)
+            headerDrafts.clear(); headerDrafts.addAll(config.headerRewrite)
+            bodyDrafts.clear(); bodyDrafts.addAll(config.bodyRewrite)
+            mapLocalDrafts.clear(); mapLocalDrafts.addAll(config.mapLocal)
+            baseConfig = config
+            initializedVersion = configVersion
+            externalChangeConflict = false
+        } else if (prevVersion != configVersion) {
+            // Preserve user's unsaved edits and notify about the external config update.
+            externalChangeConflict = true
+        }
     }
 
     var editingIndex by remember { mutableStateOf<Int?>(null) }
@@ -159,27 +189,13 @@ fun RewriteManagerScreen(
     var dialogText by remember { mutableStateOf("") }
     var confirmLeave by remember { mutableStateOf(false) }
 
-    LaunchedEffect(initialSeed) {
-        if (initialSeed != null) {
+    LaunchedEffect(initialSeed, loaded, parseError) {
+        if (initialSeed != null && loaded && parseError == null) {
             activeSection = initialSeed.section
             editingIndex = null
             dialogText = initialSeed.line
             dialogOpen = true
             onConsumeSeed()
-        }
-    }
-
-    val parseError = config.yamlParseError
-    val editable = parseError == null && !saving
-
-    val dirty by remember(config) {
-        derivedStateOf {
-            parseError == null && (
-                urlDrafts.toList() != config.urlRewrite ||
-                    headerDrafts.toList() != config.headerRewrite ||
-                    bodyDrafts.toList() != config.bodyRewrite ||
-                    mapLocalDrafts.toList() != config.mapLocal
-                )
         }
     }
 
@@ -252,7 +268,7 @@ fun RewriteManagerScreen(
                     SurgePillButton(
                         text = if (saving) "保存中…" else "保存生效",
                         filled = true,
-                        enabled = !saving,
+                        enabled = editable && !validating,
                         onClick = ::runSave,
                     )
                 }
@@ -264,7 +280,53 @@ fun RewriteManagerScreen(
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
-            if (saving || validating) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            if (!loaded || saving || validating) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+
+            if (!loaded) {
+                EmptyState(
+                    title = "正在加载重写配置…",
+                    summary = "配置加载完成前暂不可编辑，防止覆盖已有规则",
+                    loading = true,
+                )
+                return@Column
+            }
+
+            if (externalChangeConflict) {
+                ConcordCard(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.WarningAmber,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.tertiary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "配置已在外部更新，当前保留你的草稿",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            onClick = {
+                                urlDrafts.clear(); urlDrafts.addAll(config.urlRewrite)
+                                headerDrafts.clear(); headerDrafts.addAll(config.headerRewrite)
+                                bodyDrafts.clear(); bodyDrafts.addAll(config.bodyRewrite)
+                                mapLocalDrafts.clear(); mapLocalDrafts.addAll(config.mapLocal)
+                                baseConfig = config
+                                initializedVersion = configVersion
+                                externalChangeConflict = false
+                                onClearValidation()
+                            },
+                        ) { Text("重载") }
+                    }
+                }
+            }
 
             ChipRow(Modifier.padding(top = 4.dp, bottom = 6.dp)) {
                 RewriteSection.entries.forEach { sec ->
@@ -499,7 +561,7 @@ private fun ValidationSummaryBanner(
                 Icon(
                     imageVector = if (ok) Icons.Outlined.CheckCircle else Icons.Outlined.WarningAmber,
                     contentDescription = null,
-                    tint = if (ok) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error,
+                    tint = if (ok) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.error,
                     modifier = Modifier.size(18.dp),
                 )
                 Spacer(Modifier.width(8.dp))

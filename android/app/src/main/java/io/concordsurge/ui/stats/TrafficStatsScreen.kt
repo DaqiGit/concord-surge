@@ -135,7 +135,7 @@ fun TrafficStatsScreen(
             SurgeCircleButton(
                 icon = Icons.Outlined.DeleteSweep,
                 contentDescription = "清空流量统计",
-                enabled = report.totalBytes > 0L || report.totalConnections > 0L,
+                enabled = report.totalBytes > 0L,
                 onClick = { confirmClear = true },
             )
         },
@@ -316,29 +316,17 @@ private fun TrafficSummaryCard(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    LegendDot(
-                        color = proxyColor,
-                        label = "代理 ${Formatters.formatBytes(report.proxyBytes)}",
-                    )
-                    LegendDot(
-                        color = directColor,
-                        label = "直连 ${Formatters.formatBytes(report.directBytes)}",
-                    )
-                }
-                if (report.totalConnections > 0L) {
-                    Text(
-                        text = "${formatCompactCount(report.totalConnections)} 次连接",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+                LegendDot(
+                    color = proxyColor,
+                    label = "代理 ${Formatters.formatBytes(report.proxyBytes)}",
+                )
+                LegendDot(
+                    color = directColor,
+                    label = "直连 ${Formatters.formatBytes(report.directBytes)}",
+                )
             }
         }
     }
@@ -659,24 +647,11 @@ private fun UsageRankRow(
                     }
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "↑ ${Formatters.formatBytes(item.upBytes)} · ↓ ${Formatters.formatBytes(item.downBytes)}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    if (item.connections > 0L) {
-                        Text(
-                            text = "${formatCompactCount(item.connections)} 次连接",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
+                Text(
+                    text = "↑ ${Formatters.formatBytes(item.upBytes)} · ↓ ${Formatters.formatBytes(item.downBytes)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
         if (!last) {
