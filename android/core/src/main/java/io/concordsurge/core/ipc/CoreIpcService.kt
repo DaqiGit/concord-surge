@@ -51,6 +51,8 @@ import io.concordsurge.shared.model.TailscaleOverview
 import io.concordsurge.shared.model.TailscalePingResult
 import io.concordsurge.shared.model.ThemeMode
 import io.concordsurge.shared.model.ThemePalette
+// --- Package B ---
+import io.concordsurge.shared.model.UsageStatsReport
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -590,6 +592,17 @@ class CoreIpcService : Service() {
             TailscalePingResult(ok = false, addr = addr.orEmpty(), error = "Ping 失败"),
         ) {
             CoreRuntime.tailscalePing(addr.orEmpty(), timeoutMs)
+        }
+
+        // --- Package B ---
+        override fun queryUsageStatsJson(days: Int) = LargeText(
+            query(UsageStatsReport(days = days, error = "流量统计读取失败")) {
+                CoreRuntime.queryUsageStats(days)
+            },
+        )
+
+        override fun clearUsageStatsJson(): String = operation {
+            CoreRuntime.clearUsageStats()
         }
     }
 

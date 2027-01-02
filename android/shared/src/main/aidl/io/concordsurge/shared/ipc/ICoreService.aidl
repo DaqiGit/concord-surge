@@ -145,4 +145,8 @@ interface ICoreService {
     String setSmartUrlTest(boolean enabled);
     String setRejectDropMode(String mode);
     String setQuicBlockMode(String mode);
+
+    // --- Package B ---
+    LargeText queryUsageStatsJson(int days);
+    String clearUsageStatsJson();
 }

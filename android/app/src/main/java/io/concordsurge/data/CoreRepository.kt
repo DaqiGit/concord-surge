@@ -70,6 +70,12 @@ import io.concordsurge.shared.model.TailscalePingResult
 import io.concordsurge.shared.model.ThemeMode
 import io.concordsurge.shared.model.ThemePalette
 import io.concordsurge.shared.model.TrafficSnapshot
+// --- Package B ---
+import io.concordsurge.shared.model.UsageStatsReport
+import io.concordsurge.ui.diagnostics.DnsTraceResultModel
+import io.concordsurge.ui.diagnostics.RouteMatchRequest
+import io.concordsurge.ui.diagnostics.RouteMatchResultModel
+import io.concordsurge.ui.diagnostics.RouteTesterParser
 import io.concordsurge.shared.model.VpnRunState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -1313,6 +1319,57 @@ class CoreRepository(private val appContext: Context) {
             ?: return@withContext TailscalePingResult(ok = false, addr = addr, error = NOT_CONNECTED)
         runCatching { codec.decodeFromString<TailscalePingResult>(raw) }
             .getOrElse { TailscalePingResult(ok = false, addr = addr, error = it.message ?: "解码失败") }
+    }
+
+    // --- Package B ---
+    suspend fun matchRoute(request: RouteMatchRequest): Result<RouteMatchResultModel> = withContext(Dispatchers.IO) {
+        val resolvedUid = request.uid ?: request.process
+            ?.trim()
+            ?.takeIf { '.' in it }
+            ?.let { pkg ->
+                runCatching { appContext.packageManager.getPackageUid(pkg, 0).toLong() }.getOrNull()
+            }
+        val params = RouteTesterParser.buildRuleMatchParams(request.copy(uid = resolvedUid)).toString()
+        val res = invokeRpc("rule.match", params)
+        if (!res.ok || res.resultJson.isNullOrBlank()) {
+            return@withContext Result.failure(IllegalStateException(res.errorMessage ?: "路由匹配测试失败"))
+        }
+        runCatching { RouteTesterParser.parseRuleMatchResult(res.resultJson!!) }
+    }
+
+    suspend fun traceDnsLookup(name: String, qtype: String = "ALL"): Result<DnsTraceResultModel> = withContext(Dispatchers.IO) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return@withContext Result.failure(IllegalArgumentException("域名为空"))
+        val params = RouteTesterParser.buildDnsLookupParams(clean, qtype).toString()
+        val res = invokeRpc("dns.lookup", params)
+        if (!res.ok || res.resultJson.isNullOrBlank()) {
+            return@withContext Result.failure(IllegalStateException(res.errorMessage ?: "DNS 解析溯源失败"))
+        }
+        runCatching { RouteTesterParser.parseDnsLookupResult(res.resultJson!!) }
+    }
+
+    suspend fun probeServicesThroughProxy(
+        proxyName: String,
+        names: List<String> = ServiceUnlockCatalog.DEFAULT_SERVICE_IDS,
+        timeoutMs: Int = ServiceUnlockParser.DEFAULT_TIMEOUT_MS,
+    ): Result<List<ServiceUnlockItem>> = withContext(Dispatchers.IO) {
+        val params = ServiceUnlockParser.buildProbeServicesParams(proxyName, names, timeoutMs).toString()
+        val res = invokeRpc("probe.services", params)
+        if (!res.ok || res.resultJson.isNullOrBlank()) {
+            return@withContext Result.failure(IllegalStateException(res.errorMessage ?: "服务解锁检测失败"))
+        }
+        runCatching { ServiceUnlockParser.parseProbeServicesResult(res.resultJson!!) }
+    }
+
+    suspend fun fetchUsageStats(days: Int): UsageStatsReport = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.queryUsageStatsJson(days)?.value }.getOrNull()
+            ?: return@withContext UsageStatsReport(days = days, error = NOT_CONNECTED)
+        runCatching { codec.decodeFromString<UsageStatsReport>(raw) }
+            .getOrElse { UsageStatsReport(days = days, error = it.message ?: "解码失败") }
+    }
+
+    suspend fun clearUsageStats(): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.clearUsageStatsJson() }.getOrNull())
     }
 
     private companion object {

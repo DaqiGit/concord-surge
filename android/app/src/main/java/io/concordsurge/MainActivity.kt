@@ -82,6 +82,9 @@ import io.concordsurge.ui.SurgeTab
 import io.concordsurge.ui.overlayDepth
 import io.concordsurge.ui.dns.DnsProbeDialog
 import io.concordsurge.ui.dns.DnsScreen
+// --- Package B ---
+import io.concordsurge.ui.diagnostics.RouteTesterScreen
+import io.concordsurge.ui.stats.TrafficStatsScreen
 import io.concordsurge.ui.editor.YamlEditorScreen
 import io.concordsurge.ui.logs.LogsScreen
 import io.concordsurge.ui.mitm.HttpExchangeDetailScreen
@@ -442,6 +445,8 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                         onLookupDns = viewModel::lookupDnsForDiagnostics,
                         onProbeOutboundIp = viewModel::probeOutboundIpForDiagnostics,
                         onProbeHttp = viewModel::probeHttpForDiagnostics,
+                        // --- Package B ---
+                        onProbeServices = viewModel::probeServicesForDiagnostics,
                         onOpenProviders = viewModel::openProviders,
                         onOpenEditor = viewModel::openYamlEditor,
                         onToast = viewModel::showToast,
@@ -519,6 +524,8 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                         onBack = viewModel::navigateBack,
                         onSaveRules = viewModel::saveRulesList,
                         onOpenEditor = viewModel::openYamlEditor,
+                        // --- Package B ---
+                        onOpenRouteTester = viewModel::openRouteTester,
                     )
                 }
 
@@ -707,6 +714,36 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                     )
                 }
 
+                // --- Package B ---
+                is OverlayScreen.RouteTester -> {
+                    RouteTesterScreen(
+                        installedApps = state.installedApps,
+                        appInfoCache = viewModel.appInfoCache,
+                        availableTargets = state.rulesOverview.availableTargets,
+                        mitmEnabled = state.mitmConfig.enable || state.status.mitmCapture,
+                        onBack = viewModel::navigateBack,
+                        onMatchRoute = viewModel::matchRouteForTester,
+                        onTraceDns = viewModel::traceDnsForTester,
+                        onProbeHttp = viewModel::probeHttpForDiagnostics,
+                        onAddPermanentRule = viewModel::addQuickRule,
+                        onAddTemporaryRule = viewModel::addTemporaryRule,
+                        onBypassApp = viewModel::bypassApp,
+                    )
+                }
+
+                is OverlayScreen.TrafficStats -> {
+                    TrafficStatsScreen(
+                        report = state.usageReport,
+                        selectedRange = state.usageRange,
+                        loading = state.usageLoading,
+                        appInfoCache = viewModel.appInfoCache,
+                        onBack = viewModel::navigateBack,
+                        onSelectRange = viewModel::selectUsageRange,
+                        onRefresh = { viewModel.refreshUsageStats() },
+                        onClearStats = viewModel::clearUsageStats,
+                    )
+                }
+
                 OverlayScreen.None -> Box(Modifier.fillMaxSize()) {
                     val systemBar = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
                     CompositionLocalProvider(LocalListBottomPadding provides SurgeBottomBarPadding + systemBar) {
@@ -729,6 +766,8 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                                         onToggleVpn = ::toggleVpn,
                                         onOpenProfilesManager = viewModel::openProfilesManager,
                                         onOpenPolicyStats = viewModel::openPolicyStats,
+                                        // --- Package B ---
+                                        onOpenTrafficStats = viewModel::openTrafficStats,
                                         onOpenTailscale = viewModel::openTailscale,
                                         onSelectMode = viewModel::setMode,
                                         onReleaseMemory = viewModel::releaseMemory,
@@ -769,6 +808,8 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                                         onLookupDns = viewModel::lookupDnsForDiagnostics,
                                         onProbeOutboundIp = viewModel::probeOutboundIpForDiagnostics,
                                         onProbeHttp = viewModel::probeHttpForDiagnostics,
+                                        // --- Package B ---
+                                        onProbeServices = viewModel::probeServicesForDiagnostics,
                                         onOpenLinkImport = viewModel::openLinkImportDialog,
                                         onToast = viewModel::showToast,
                                     )
@@ -800,7 +841,8 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
 
                                     AppTab.MORE -> MoreScreen(
                                         state = state,
-                                        onOpenDnsProbe = { viewModel.openDnsProbeDialog("") },
+                                        // --- Package B ---
+                                        onOpenRouteTester = viewModel::openRouteTester,
                                         onOpenLogs = viewModel::openLogs,
                                         onSelectIpv6Mode = viewModel::setIpv6Mode,
                                         onSelectRejectDropMode = viewModel::setRejectDropMode,

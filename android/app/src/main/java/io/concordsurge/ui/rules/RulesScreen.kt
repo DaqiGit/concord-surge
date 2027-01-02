@@ -30,6 +30,8 @@ import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.SearchOff
+// --- Package B ---
+import androidx.compose.material.icons.outlined.TravelExplore
 import androidx.compose.material.icons.outlined.VerticalAlignTop
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material3.DropdownMenuItem
@@ -204,6 +206,8 @@ fun RulesScreen(
     onBack: () -> Unit,
     onSaveRules: (rules: List<String>, baseDigest: String) -> Unit,
     onOpenEditor: () -> Unit,
+    // --- Package B ---
+    onOpenRouteTester: () -> Unit = {},
 ) {
     var page by rememberSaveable { mutableStateOf(RulesPage.EDIT) }
     var query by rememberSaveable { mutableStateOf("") }
@@ -244,6 +248,13 @@ fun RulesScreen(
                     subtitle = "共 ${draftRules.size} 条配置规则 · ${overview.activeRules.size} 条已生效",
                     onBack = { if (dirty) confirmLeave = true else onBack() },
                     actions = {
+                        // --- Package B ---
+                        SurgeCircleButton(
+                            icon = Icons.Outlined.TravelExplore,
+                            contentDescription = "路由测试",
+                            onClick = onOpenRouteTester,
+                        )
+                        Spacer(Modifier.width(4.dp))
                         SurgeCircleButton(
                             icon = Icons.Rounded.Add,
                             contentDescription = "添加规则",

@@ -86,6 +86,10 @@ import io.concordsurge.shared.model.TailscalePingResult
 import io.concordsurge.shared.model.ThemeMode
 import io.concordsurge.shared.model.ThemePalette
 import io.concordsurge.shared.model.TrafficSnapshot
+// --- Package B ---
+import io.concordsurge.shared.model.UsageRange
+import io.concordsurge.shared.model.UsageStatsReport
+import io.concordsurge.ui.diagnostics.RouteMatchRequest
 import io.concordsurge.shared.model.VpnConsentDenial
 import io.concordsurge.shared.model.VpnRunState
 import io.concordsurge.ui.stats.StormRuleMatcher
@@ -180,6 +184,9 @@ sealed class OverlayScreen {
     data class Tailscale(val returnTo: OverlayScreen = None) : OverlayScreen()
     data class AppUpdate(val returnTo: OverlayScreen = None) : OverlayScreen()
     data class YamlEditor(val returnTo: OverlayScreen) : OverlayScreen()
+    // --- Package B ---
+    data class RouteTester(val returnTo: OverlayScreen = None) : OverlayScreen()
+    data class TrafficStats(val returnTo: OverlayScreen = None) : OverlayScreen()
 }
 
 internal fun overlayDepth(overlay: OverlayScreen): Int = when (overlay) {
@@ -197,6 +204,9 @@ internal fun overlayDepth(overlay: OverlayScreen): Int = when (overlay) {
     is OverlayScreen.ProfileHistoryDiff -> 1 + overlayDepth(overlay.returnTo)
     is OverlayScreen.SubscriptionUpdateConfirm -> 1 + overlayDepth(overlay.returnTo)
     is OverlayScreen.ModuleArguments -> 1 + overlayDepth(overlay.returnTo)
+    // --- Package B ---
+    is OverlayScreen.RouteTester -> 1 + overlayDepth(overlay.returnTo)
+    is OverlayScreen.TrafficStats -> 1 + overlayDepth(overlay.returnTo)
     else -> 1
 }
 
@@ -367,6 +377,10 @@ data class MainUiState(
     val editor: EditorSource? = null,
     val editorSaving: Boolean = false,
     val editorError: String? = null,
+    // --- Package B ---
+    val usageRange: UsageRange = UsageRange.TODAY,
+    val usageReport: UsageStatsReport = UsageStatsReport(),
+    val usageLoading: Boolean = false,
     val snackbarMessage: String? = null,
 )
 
@@ -763,7 +777,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val ov = cur.overlay
             cur.copy(
                 allWarnings = null,
-                installedApps = if (ov == OverlayScreen.PerAppProxy) cur.installedApps else null,
+                // --- Package B ---
+                installedApps = if (ov == OverlayScreen.PerAppProxy || ov is OverlayScreen.RouteTester) cur.installedApps else null,
                 requestsPage = if (ov == OverlayScreen.Requests || cur.requestsPaused) cur.requestsPage else RequestPage(),
                 dnsPage = if (ov == OverlayScreen.DnsManager) cur.dnsPage else DnsPage(),
                 logs = if (ov == OverlayScreen.Logs) cur.logs else emptyList(),
@@ -859,6 +874,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             is OverlayScreen.PolicyStats -> _uiState.update {
+                it.copy(overlay = current.returnTo)
+            }
+
+            // --- Package B ---
+            is OverlayScreen.RouteTester -> _uiState.update {
+                it.copy(overlay = current.returnTo)
+            }
+
+            is OverlayScreen.TrafficStats -> _uiState.update {
                 it.copy(overlay = current.returnTo)
             }
 
@@ -2139,6 +2163,66 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     suspend fun probeHttpForDiagnostics(proxyName: String, url: String) =
         repository.probeHttpThroughProxy(proxyName, url)
+
+    // --- Package B ---
+    suspend fun probeServicesForDiagnostics(proxyName: String) =
+        repository.probeServicesThroughProxy(proxyName)
+
+    fun openRouteTester() {
+        val returnTo = _uiState.value.overlay
+        _uiState.update { it.copy(overlay = OverlayScreen.RouteTester(returnTo = returnTo)) }
+        viewModelScope.launch {
+            if (_uiState.value.rulesOverview.availableTargets.isEmpty()) refreshRules()
+            if (_uiState.value.installedApps == null) {
+                val apps = appInfoCache.listInstalled()
+                _uiState.update { it.copy(installedApps = apps) }
+            }
+        }
+    }
+
+    suspend fun matchRouteForTester(request: RouteMatchRequest) = repository.matchRoute(request)
+
+    suspend fun traceDnsForTester(name: String, qtype: String = "ALL") = repository.traceDnsLookup(name, qtype)
+
+    fun openTrafficStats() {
+        val returnTo = _uiState.value.overlay
+        _uiState.update { it.copy(overlay = OverlayScreen.TrafficStats(returnTo = returnTo)) }
+        refreshUsageStats()
+    }
+
+    fun selectUsageRange(range: UsageRange) {
+        _uiState.update { it.copy(usageRange = range) }
+        refreshUsageStats(range)
+    }
+
+    fun refreshUsageStats(range: UsageRange = _uiState.value.usageRange) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(usageLoading = true) }
+            val report = repository.fetchUsageStats(range.days)
+            _uiState.update { cur ->
+                if (cur.usageRange == range) {
+                    cur.copy(usageReport = report, usageLoading = false)
+                } else {
+                    cur.copy(usageLoading = false)
+                }
+            }
+        }
+    }
+
+    fun clearUsageStats() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(usageLoading = true) }
+            val res = repository.clearUsageStats()
+            val report = repository.fetchUsageStats(_uiState.value.usageRange.days)
+            _uiState.update {
+                it.copy(
+                    usageReport = report,
+                    usageLoading = false,
+                    snackbarMessage = res.message,
+                )
+            }
+        }
+    }
 
     fun openLinkImportDialog() {
         _uiState.update {

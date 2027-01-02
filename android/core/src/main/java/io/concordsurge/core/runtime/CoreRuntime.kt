@@ -38,6 +38,10 @@ import io.concordsurge.core.mitm.MitmModulePathResolver
 import io.concordsurge.core.mitm.MitmTrustChecker
 import io.concordsurge.core.mitm.MitmTrustStateTracker
 import io.concordsurge.core.observability.ObservabilityStore
+// --- Package B ---
+import io.concordsurge.core.observability.UsageBatchParser
+import io.concordsurge.core.observability.UsageCollector
+import io.concordsurge.core.observability.UsageDatabase
 import io.concordsurge.core.rpc.JsonRpcClient
 import io.concordsurge.core.rpc.RpcException
 import io.concordsurge.core.rpc.StreamHandle
@@ -95,6 +99,8 @@ import io.concordsurge.shared.model.TailscaleStatus
 import io.concordsurge.shared.model.ThemeMode
 import io.concordsurge.shared.model.ThemePalette
 import io.concordsurge.shared.model.TrafficSnapshot
+// --- Package B ---
+import io.concordsurge.shared.model.UsageStatsReport
 import io.concordsurge.shared.model.VpnRunState
 import io.concordsurge.shared.model.WarningLevel
 import kotlinx.coroutines.CoroutineScope
@@ -271,6 +277,13 @@ object CoreRuntime {
 
     val observability = ObservabilityStore()
     val logs = LogBuffer()
+
+    // --- Package B ---
+    @Volatile
+    private var usageDatabase: UsageDatabase? = null
+
+    @Volatile
+    private var usageCollector: UsageCollector? = null
 
     private val _status = MutableStateFlow(CoreStatus())
     val status: StateFlow<CoreStatus> = _status.asStateFlow()
@@ -1778,6 +1791,8 @@ object CoreRuntime {
     /** `engine.stop` would leave the VPN's TUN open with nothing behind it. */
     private suspend fun stopEngineLocked(client: JsonRpcClient) {
         if (vpnHoldsEngine) return
+        // --- Package B ---
+        flushUsageBeforeStop()
         client.call("engine.stop")
         refreshEngineLocked(client)
     }
@@ -1834,6 +1849,8 @@ object CoreRuntime {
             }
             runCatching { refreshEngineLocked(client) }
             ensureTrafficWatchLocked(client)
+            // --- Package B ---
+            syncUsageCollectorState()
         } catch (t: Throwable) {
             ConcordNative.setPlatformHost(null)
             // The service cleans up and then reports the failure, once.
@@ -1865,6 +1882,8 @@ object CoreRuntime {
         val client = rpc?.takeIf { it.isOpen() && initialized }
         try {
             if (client != null) {
+                // --- Package B ---
+                flushUsageBeforeStop()
                 // Stops the engine and its listeners too, so no port stays open after the VPN.
                 runCatching { client.call("tun.stop") }
                     .onFailure { Log.w(TAG, "tun.stop warning: ${it.message}") }
@@ -2461,6 +2480,8 @@ object CoreRuntime {
         ensureTrafficWatchLocked(client)
         ensureLogWatchLocked(client)
         ensureMeshWatchLocked(client)
+        // --- Package B ---
+        syncUsageCollectorState()
         if (engineStream == null && configRunning) refreshEngineLocked(client)
     }
 
@@ -2855,6 +2876,8 @@ object CoreRuntime {
         engineStream = null
         meshStream = null
         mitmTrustTracker.resetSession()
+        // --- Package B ---
+        usageCollector?.onCoreSessionReset()
         rpcReconnectCoordinator.onUnexpectedDisconnect()
     }
 
@@ -3146,6 +3169,67 @@ object CoreRuntime {
     private fun sha256Hex(bytes: ByteArray): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
         return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    // --- Package B ---
+    private fun requireUsageDatabase(): UsageDatabase {
+        usageDatabase?.let { return it }
+        return synchronized(this) {
+            usageDatabase ?: UsageDatabase(requireContext()).also { usageDatabase = it }
+        }
+    }
+
+    private fun requireUsageCollector(): UsageCollector {
+        usageCollector?.let { return it }
+        return synchronized(this) {
+            usageCollector ?: UsageCollector(
+                takeBatch = {
+                    val client = runningRpcOrNull() ?: return@UsageCollector null
+                    UsageBatchParser.parse(client.call("usage.take"))
+                },
+                ackBatch = { id ->
+                    val client = runningRpcOrNull()
+                        ?: throw IllegalStateException("Core RPC not running during usage.ack")
+                    client.call("usage.ack", buildJsonObject { put("id", id) })
+                },
+                store = requireUsageDatabase(),
+                onWarning = { msg -> Log.w(TAG, msg) },
+            ).also { usageCollector = it }
+        }
+    }
+
+    private fun syncUsageCollectorState() {
+        if (appContext == null) return
+        val active = _status.value.state == VpnRunState.RUNNING ||
+            _status.value.localProxy == VpnRunState.RUNNING
+        val collector = requireUsageCollector()
+        if (active) {
+            collector.startPeriodic(scope)
+        } else {
+            collector.stopPeriodic()
+        }
+    }
+
+    private suspend fun flushUsageBeforeStop() {
+        if (appContext == null) return
+        runCatching { requireUsageCollector().flushBeforeStop() }
+            .onFailure { Log.w(TAG, "flushUsageBeforeStop failed: ${it.message}") }
+    }
+
+    suspend fun queryUsageStats(days: Int): UsageStatsReport {
+        val db = requireUsageDatabase()
+        if (runningRpcOrNull() != null &&
+            (_status.value.state == VpnRunState.RUNNING || _status.value.localProxy == VpnRunState.RUNNING)
+        ) {
+            runCatching { requireUsageCollector().collectOnce() }
+                .onFailure { Log.w(TAG, "On-demand usage.take failed: ${it.message}") }
+        }
+        return db.queryReport(days = days.coerceIn(1, 90))
+    }
+
+    suspend fun clearUsageStats(): OperationResult {
+        requireUsageDatabase().clearAll()
+        return OperationResult(ok = true, message = "流量统计已清空")
     }
 }
 
