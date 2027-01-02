@@ -37,24 +37,25 @@ class WatchSubscriptionCoordinatorTest {
         @Volatile
         private var receiver: ConcordFrameReceiver? = null
 
-        override fun start(homeDir: String, host: ConcordPlatformHost): Int = 0
-        override fun stop(): Int = 0
-        override fun isRunning(): Boolean = true
+        override fun start(): Int = 0
+        override fun setPlatformHost(host: ConcordPlatformHost?): Int = 0
         override fun openCallback(receiver: ConcordFrameReceiver): Long {
             this.receiver = receiver
             return 1L
         }
 
-        override fun send(sessionId: Long, frame: ByteArray): Int {
-            val obj = parser.parseToJsonElement(frame.toString(Charsets.UTF_8)).jsonObject
+        override fun send(session: Long, data: ByteArray): Int {
+            val obj = parser.parseToJsonElement(data.toString(Charsets.UTF_8)).jsonObject
             sentFrames.add(obj)
             onSend(this, obj)
             return 1
         }
 
-        override fun close(sessionId: Long) {
+        override fun close(session: Long) {
             receiver = null
         }
+
+        override fun adoptFd(fd: Int): Long = 0L
 
         fun emit(jsonText: String) {
             receiver?.onFrame(jsonText.toByteArray(Charsets.UTF_8))
