@@ -67,7 +67,8 @@ private enum class MoreSheet {
 @Composable
 fun MoreScreen(
     state: MainUiState,
-    onOpenDnsProbe: () -> Unit,
+    // --- Package B ---
+    onOpenRouteTester: () -> Unit,
     onOpenLogs: () -> Unit,
     onSelectIpv6Mode: (Ipv6Mode) -> Unit,
     onSelectRejectDropMode: (RejectDropMode) -> Unit,
@@ -104,10 +105,11 @@ fun MoreScreen(
                 item(key = "diagnostics") {
                     SurgeLargeHeader(AppTab.MORE.label)
                     SurgeInsetGroup(title = "诊断", modifier = group) {
+                        // --- Package B ---
                         SurgeGroupedRow(
-                            title = "DNS 实时探测",
+                            title = "路由测试",
                             icon = Icons.Outlined.TravelExplore,
-                            onClick = onOpenDnsProbe,
+                            onClick = onOpenRouteTester,
                         )
                         SurgeGroupedRow(
                             title = "核心日志",

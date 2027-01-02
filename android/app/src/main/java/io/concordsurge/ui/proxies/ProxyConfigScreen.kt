@@ -55,6 +55,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.concordsurge.data.ProxyDnsLookupResult
 import io.concordsurge.data.ProxyHttpProbeResult
 import io.concordsurge.data.ProxyOutboundIpResult
+// --- Package B ---
+import io.concordsurge.data.ServiceUnlockItem
 import io.concordsurge.shared.model.NodeReferences
 import io.concordsurge.shared.model.PolicyStatsSnapshot
 import io.concordsurge.shared.model.ProxyGroupItem
@@ -103,6 +105,8 @@ fun ProxyConfigScreen(
     onLookupDns: suspend (String) -> Result<ProxyDnsLookupResult>,
     onProbeOutboundIp: suspend (String) -> Result<ProxyOutboundIpResult>,
     onProbeHttp: suspend (String, String) -> Result<ProxyHttpProbeResult>,
+    // --- Package B ---
+    onProbeServices: (suspend (String) -> Result<List<ServiceUnlockItem>>)? = null,
     onOpenProviders: () -> Unit,
     onOpenEditor: () -> Unit,
     onToast: (String) -> Unit,
@@ -337,6 +341,8 @@ fun ProxyConfigScreen(
             onLookupDns = onLookupDns,
             onProbeOutboundIp = onProbeOutboundIp,
             onProbeHttp = onProbeHttp,
+            // --- Package B ---
+            onProbeServices = onProbeServices,
             onCopyReport = { report ->
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                 cm?.setPrimaryClip(ClipData.newPlainText("Proxy Diagnostics", report))

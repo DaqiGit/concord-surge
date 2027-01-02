@@ -101,6 +101,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.concordsurge.data.ProxyDnsLookupResult
 import io.concordsurge.data.ProxyHttpProbeResult
 import io.concordsurge.data.ProxyOutboundIpResult
+// --- Package B ---
+import io.concordsurge.data.ServiceUnlockItem
 import io.concordsurge.shared.model.DecodeLinksResult
 import io.concordsurge.shared.model.NodeReferences
 import io.concordsurge.shared.model.PolicyStatsSnapshot
@@ -170,6 +172,8 @@ fun ProxiesScreen(
     onLookupDns: suspend (host: String) -> Result<ProxyDnsLookupResult>,
     onProbeOutboundIp: suspend (proxyName: String) -> Result<ProxyOutboundIpResult>,
     onProbeHttp: suspend (proxyName: String, url: String) -> Result<ProxyHttpProbeResult>,
+    // --- Package B ---
+    onProbeServices: (suspend (proxyName: String) -> Result<List<ServiceUnlockItem>>)? = null,
     onOpenLinkImport: () -> Unit,
     onToast: (String) -> Unit,
 ) {
@@ -418,6 +422,8 @@ fun ProxiesScreen(
             onLookupDns = onLookupDns,
             onProbeOutboundIp = onProbeOutboundIp,
             onProbeHttp = onProbeHttp,
+            // --- Package B ---
+            onProbeServices = onProbeServices,
             onCopyReport = { report ->
                 copyText(context, "Proxy Diagnostics", report)
                 onToast("已复制诊断报告")
