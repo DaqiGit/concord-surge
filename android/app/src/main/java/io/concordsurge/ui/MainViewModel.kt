@@ -551,7 +551,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     ObservabilityRefreshAction.IncrementPausedRequests -> {
                         val prevRev = pausedLastRevision
                         pausedLastRevision = rev
-                        val currentRecent = counts.value.recentRequests
+                        val currentRecent = counts.value.requests
                         _uiState.update { state ->
                             state.copy(
                                 pausedNewRequests = ObservabilityRefreshPolicy.computePausedNewRequests(
@@ -2362,7 +2362,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!currentlyPaused) {
             requestSearchJob?.cancel()
             pausedLastRevision = repository.requestsRevision.value
-            pausedBaseRecentCount = counts.value.recentRequests
+            pausedBaseRecentCount = counts.value.requests
             _uiState.update {
                 it.copy(
                     requestsPaused = true,
