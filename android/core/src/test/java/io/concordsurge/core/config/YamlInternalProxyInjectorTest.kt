@@ -82,12 +82,23 @@ class YamlInternalProxyInjectorTest {
             assertEquals(45678, (entry["port"] as Number).toInt())
         }
 
-        // Fallback edge cases: quoted listeners key, document-end marker, flow root, and top-level sequence
+        // Fallback edge cases: quoted listeners key (double & single), non-mapping scalars with colons, and sequences
         val quoted = "mode: rule\n\"listeners\":\n  - {name: u, type: socks, listen: 127.0.0.1, port: 1080}\n"
         val quotedOut = YamlInternalProxyInjector.applyOverlay(quoted, 45679)
         assertEquals(2, (LosslessYamlNodeEditor.parseRootMapStrict(quotedOut)["listeners"] as List<*>).size)
 
-        val seqYaml = "- a\n- b\n"
-        assertEquals(seqYaml, YamlInternalProxyInjector.applyOverlay(seqYaml, 45679))
+        val singleQuoted = "mode: rule\n'listeners':\n  - {name: u, type: socks, listen: 127.0.0.1, port: 1080}\n"
+        val singleQuotedOut = YamlInternalProxyInjector.applyOverlay(singleQuoted, 45680)
+        assertEquals(2, (LosslessYamlNodeEditor.parseRootMapStrict(singleQuotedOut)["listeners"] as List<*>).size)
+
+        val nonMappingInputs = listOf(
+            "- a\n- b\n",
+            "http://example.com\n",
+            "\"a: b\"\n",
+            "'a: b'\n",
+        )
+        for (nonMapping in nonMappingInputs) {
+            assertEquals("Non-mapping input must remain unchanged: $nonMapping", nonMapping, YamlInternalProxyInjector.applyOverlay(nonMapping, 45679))
+        }
     }
 }

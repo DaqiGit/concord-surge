@@ -111,7 +111,7 @@ object YamlTailscaleInjector {
         }
         meshMap["tailscale"] = buildTailscaleMap(config, dialerProxy = resolvedDialer)
         val blockLines = LosslessYamlNodeEditor.dumpSection("mesh", meshMap).split("\n")
-        return YamlBlocks.replaceTopLevel(yaml, "mesh", blockLines)
+        return replaceTopLevelSectionSafe(yaml, "mesh", blockLines, parsedRoot)
     }
 
     private fun buildTailscaleMap(config: TailscaleConfig, dialerProxy: String?): LinkedHashMap<String, Any?> {

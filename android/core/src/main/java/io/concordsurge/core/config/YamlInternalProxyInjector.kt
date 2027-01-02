@@ -67,7 +67,7 @@ object YamlInternalProxyInjector {
         )
 
         val blockLines = LosslessYamlNodeEditor.dumpSection("listeners", merged).split("\n")
-        return YamlBlocks.replaceTopLevel(yaml, "listeners", blockLines)
+        return replaceTopLevelSectionSafe(yaml, "listeners", blockLines, parsedRoot)
     }
 
     private fun internalListenerBlock(port: Int): String =

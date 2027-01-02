@@ -160,10 +160,17 @@ internal fun canAppendTopLevelSectionWithoutParsing(yaml: String, key: String): 
             if (!sawContent) {
                 sawContent = true
                 val first = yaml[firstNonWs]
-                if (firstNonWs > lineStart || first == '{' || first == '[' || first == '-') {
+                if (
+                    firstNonWs > lineStart ||
+                    first == '{' || first == '[' || first == '-' ||
+                    first == '"' || first == '\'' ||
+                    first == '|' || first == '>' ||
+                    first == '&' || first == '*' || first == '!' ||
+                    first == '?' || first == '@' || first == '`'
+                ) {
                     return false
                 }
-                if (!lineContainsChar(yaml, lineStart, lineEnd, ':')) {
+                if (!hasUnquotedMappingColon(yaml, lineStart, lineEnd)) {
                     return false
                 }
             }
@@ -203,9 +210,52 @@ internal fun appendTopLevelBlock(yaml: String, block: String): String {
     }
 }
 
-private fun lineContainsChar(yaml: String, start: Int, end: Int, target: Char): Boolean {
-    for (i in start until end) {
-        if (yaml[i] == target) return true
+/**
+ * Replaces a top-level [key] block (matching both plain `key:` and quoted `"key":` / `'key':`
+ * headers), or appends it when [key] is absent from [parsedRoot]. If [key] is present in
+ * [parsedRoot] without a replaceable block header (for example, inside a flow-style root mapping
+ * or top-level merge), returns [yaml] unchanged so duplicate keys are never emitted.
+ */
+internal fun replaceTopLevelSectionSafe(
+    yaml: String,
+    key: String,
+    block: List<String>,
+    parsedRoot: Map<String, Any?>,
+): String {
+    val lines = YamlBlocks.normalizeLines(yaml)
+    var header = YamlBlocks.findTopLevelKey(lines, key)
+    if (header == -1) {
+        header = lines.indexOfFirst { line ->
+            line.isNotEmpty() &&
+                (
+                    matchesTopLevelKey(line, 0, line.length, key) ||
+                        ((line[0] == '"' || line[0] == '\'') && matchesQuotedTopLevelKey(line, 0, line.length, key, line[0]))
+                    )
+        }
+    }
+    if (header == -1) {
+        if (key in parsedRoot) return yaml
+        if (lines.isNotEmpty() && lines.last().isNotBlank()) lines.add("")
+        lines.addAll(block)
+    } else {
+        lines.subList(header, YamlBlocks.findBlockEnd(lines, header)).clear()
+        lines.addAll(header, block)
+    }
+    return YamlBlocks.join(lines)
+}
+
+/** True when `[start, end)` begins with an unquoted mapping key followed by `:` at EOL or before whitespace. */
+private fun hasUnquotedMappingColon(yaml: String, start: Int, end: Int): Boolean {
+    var i = start
+    while (i < end) {
+        val c = yaml[i]
+        if (c == '#') return false
+        if (c == ':') {
+            if (i == start) return false
+            val next = i + 1
+            if (next == end || yaml[next] == ' ' || yaml[next] == '\t') return true
+        }
+        i++
     }
     return false
 }
