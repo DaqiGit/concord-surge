@@ -1236,12 +1236,14 @@ class CoreRepository(private val appContext: Context) {
         bindAddress: String? = null,
         port: Int? = null,
         keepAliveInBackground: Boolean? = null,
+        requestExportEnabled: Boolean? = null,
     ): Result<ControllerState> = withContext(Dispatchers.IO) {
         val patch = buildJsonObject {
             enabled?.let { put("enabled", it) }
             bindAddress?.let { put("bindAddress", it) }
             port?.let { put("port", it) }
             keepAliveInBackground?.let { put("keepAliveInBackground", it) }
+            requestExportEnabled?.let { put("requestExportEnabled", it) }
         }
         val raw = runCatching { service?.updateControllerConfigJson(patch.toString()) }.getOrNull()
             ?: return@withContext Result.failure(IllegalStateException(NOT_CONNECTED))

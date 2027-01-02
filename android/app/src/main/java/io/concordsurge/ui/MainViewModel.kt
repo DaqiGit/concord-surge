@@ -1397,10 +1397,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         bindAddress: String? = null,
         port: Int? = null,
         keepAliveInBackground: Boolean? = null,
+        requestExportEnabled: Boolean? = null,
     ) {
         viewModelScope.launch {
             _uiState.update { it.copy(controllerBusy = true) }
-            val res = repository.updateControllerConfig(enabled, bindAddress, port, keepAliveInBackground)
+            val res = repository.updateControllerConfig(
+                enabled = enabled,
+                bindAddress = bindAddress,
+                port = port,
+                keepAliveInBackground = keepAliveInBackground,
+                requestExportEnabled = requestExportEnabled,
+            )
             res.onSuccess { st ->
                 _uiState.update { it.copy(controllerState = st) }
             }.onFailure { err ->
@@ -1411,6 +1418,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             refreshControllerState()
             _uiState.update { it.copy(controllerBusy = false) }
         }
+    }
+
+    fun setControllerRequestExportEnabled(enabled: Boolean) {
+        updateControllerConfig(requestExportEnabled = enabled)
     }
 
     fun regenerateControllerToken() {

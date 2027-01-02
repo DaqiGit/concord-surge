@@ -388,34 +388,36 @@ private fun TimingWaterfallBody(
 
     // Slow-stage diagnostic callout when bottleneck >= 150ms
     val bottleneckSeg = waterfall.segments.getOrNull(bottleneck)
-    val hint = bottleneckSeg?.let { slowPhaseDiagnosticHint(it.phase, it.durationUs) }
-    if (hint != null && bottleneckSeg != null) {
-        val hintColor = severityTint(
-            waterfallSeverity(bottleneckSeg.durationUs),
-            MaterialTheme.telemetryColors.caution,
-        )
-        Spacer(Modifier.height(10.dp))
-        Surface(
-            shape = SurgeInsetShape,
-            color = hintColor.copy(alpha = SurgeAlpha.Tint),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+    if (bottleneckSeg != null) {
+        val hint = slowPhaseDiagnosticHint(bottleneckSeg.phase, bottleneckSeg.durationUs)
+        if (hint != null) {
+            val hintColor = severityTint(
+                waterfallSeverity(bottleneckSeg.durationUs),
+                MaterialTheme.telemetryColors.caution,
+            )
+            Spacer(Modifier.height(10.dp))
+            Surface(
+                shape = SurgeInsetShape,
+                color = hintColor.copy(alpha = SurgeAlpha.Tint),
+                modifier = Modifier.fillMaxWidth(),
             ) {
-                Icon(
-                    imageVector = Icons.Outlined.Info,
-                    contentDescription = null,
-                    tint = hintColor,
-                    modifier = Modifier.size(16.dp),
-                )
-                Text(
-                    text = hint,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = hintColor,
-                )
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Info,
+                        contentDescription = null,
+                        tint = hintColor,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = hint,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = hintColor,
+                    )
+                }
             }
         }
     }
