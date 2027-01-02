@@ -1,0 +1,3252 @@
+diff --git a/crates/proxy/src/snell/mod.rs b/crates/proxy/src/snell/mod.rs
+index 1edf3600..2a2ee714 100644
+--- a/crates/proxy/src/snell/mod.rs
++++ b/crates/proxy/src/snell/mod.rs
+@@ -1,31 +1,38 @@
+ mod codec;
+ mod frame;
++mod pool;
+ mod stream;
+ mod udp;
+ mod v6;
+ mod v6_frame;
+ mod v6_profile;
+ 
++#[cfg(test)]
++mod reuse_tests;
+ #[cfg(test)]
+ mod tests;
+ #[cfg(test)]
+ mod v6_tests;
+ 
+ use std::io;
++use std::net::SocketAddr;
+ use std::sync::Arc;
++use std::time::SystemTime;
+ 
+ use async_trait::async_trait;
+-use concord_common::{Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketSession};
++use concord_common::{Address, BoxStream, DialCx, DialEnv, Initiator, Outbound, OutboundInfo, PacketSession};
+ use concord_config::proxy::{ProxyDef, SnellOpts};
+ use concord_transport::{Layer, ObfsMode, ObfsOptions, TransportStack};
+ use tokio::io::AsyncWriteExt;
++use tokio::time::Instant;
+ 
+ #[cfg(feature = "server")]
+ pub(crate) use self::codec::{Decode, Encode};
+ #[cfg(feature = "server")]
+ pub(crate) use self::frame::{Chunk, MAX_CHUNK, Opener};
+ pub(crate) use self::frame::{Scheme, Sealer};
+-use self::stream::SnellStream;
++use self::pool::SnellPool;
++use self::stream::{Fallback, RebuildFn, Rebuilt, ReuseLease, ReusedSnellStream, SnellStream};
+ #[cfg(feature = "server")]
+ pub(crate) use self::stream::{READ_CHUNK, REPLY_ERROR, REPLY_TUNNEL};
+ pub(crate) use self::udp::SnellPackets;
+@@ -46,15 +53,40 @@ pub(crate) const CONNECT: u8 = 1;
+ pub(crate) const CONNECT_V2: u8 = 5;
+ pub(crate) const UDP: u8 = 6;
+ 
+-struct Snell {
+-    info: OutboundInfo,
++pub(super) struct OwnedDial {
++    env: DialEnv,
++    initiator: Initiator,
++    deadline: Option<Instant>,
++    source: Option<SocketAddr>,
++}
++
++impl OwnedDial {
++    pub(super) fn from_cx(cx: &DialCx<'_>) -> Self {
++        Self {
++            env: cx.env.clone(),
++            initiator: cx.initiator,
++            deadline: cx.deadline,
++            source: cx.source(),
++        }
++    }
++
++    pub(super) fn cx(&self) -> DialCx<'_> {
++        let cx = DialCx::new(&self.env, self.initiator, self.deadline);
++        match self.source {
++            Some(source) => cx.with_source(source),
++            None => cx,
++        }
++    }
++}
++
++struct SnellInner {
+     link: Link,
+     psk: Vec<u8>,
+     version: u32,
+     reuse: bool,
+ }
+ 
+-impl Snell {
++impl SnellInner {
+     fn scheme(&self) -> Scheme {
+         match self.version {
+             1 => Scheme::Chacha,
+@@ -62,6 +94,76 @@ impl Snell {
+             _ => Scheme::V4,
+         }
+     }
++
++    async fn open_fresh_reuse(
++        &self,
++        cx: &DialCx<'_>,
++        dst: &Address,
++        pool: &Arc<SnellPool<Sealer, frame::Opener>>,
++        replay_buf: &[u8],
++        replay_shutdown: bool,
++    ) -> io::Result<Rebuilt<Sealer, frame::Opener>> {
++        let ticket = pool.ticket();
++        let raw = ticket.dial(self.link.open(cx)).await?;
++        let scheme = self.scheme();
++        let mut stream = SnellStream::with_codecs_reuse(
++            raw,
++            Sealer::new(scheme, &self.psk),
++            frame::Opener::new(scheme, &self.psk),
++        );
++        stream.queue(&request(dst, CONNECT_V2)?)?;
++        if !replay_buf.is_empty() {
++            stream.queue(replay_buf)?;
++        }
++        if replay_shutdown {
++            ticket.dial(stream.shutdown()).await?;
++        } else {
++            ticket.dial(stream.flush()).await?;
++        }
++        let lease = ReuseLease::new(pool.clone(), ticket, Instant::now(), SystemTime::now(), 1);
++        Ok(Rebuilt { stream, lease })
++    }
++}
++
++struct Snell {
++    info: OutboundInfo,
++    inner: Arc<SnellInner>,
++    pool: Option<Arc<SnellPool<Sealer, frame::Opener>>>,
++}
++
++impl Snell {
++    async fn connect_plain(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
++        let raw = self.inner.link.open(cx).await?;
++        let mut stream = SnellStream::new(raw, self.inner.scheme(), &self.inner.psk);
++        let command = if self.inner.version == 2 || self.inner.reuse {
++            CONNECT_V2
++        } else {
++            stream.without_end_chunk();
++            CONNECT
++        };
++        stream.queue(&request(dst, command)?)?;
++        stream.flush().await?;
++        Ok(Box::new(stream))
++    }
++
++    fn make_rebuild(
++        &self,
++        pool: &Arc<SnellPool<Sealer, frame::Opener>>,
++        cx: &DialCx<'_>,
++        dst: Address,
++    ) -> RebuildFn<Sealer, frame::Opener> {
++        let inner = self.inner.clone();
++        let pool = pool.clone();
++        let dial = OwnedDial::from_cx(cx);
++        Box::new(move |replay_buf, replay_shutdown| {
++            Box::pin(async move {
++                let cx = dial.cx();
++                inner
++                    .open_fresh_reuse(&cx, &dst, &pool, &replay_buf, replay_shutdown)
++                    .await
++            })
++        })
++    }
+ }
+ 
+ fn request(dst: &Address, command: u8) -> io::Result<Vec<u8>> {
+@@ -83,21 +185,63 @@ impl Outbound for Snell {
+     }
+ 
+     fn underlay(&self) -> concord_common::Underlay<'_> {
+-        self.link.egress.underlay()
++        self.inner.link.egress.underlay()
+     }
+ 
+     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
+-        let raw = self.link.open(cx).await?;
+-        let mut stream = SnellStream::new(raw, self.scheme(), &self.psk);
+-        let command = if self.version == 2 || self.reuse {
+-            CONNECT_V2
+-        } else {
+-            stream.without_end_chunk();
+-            CONNECT
++        let Some(pool) = self.pool.as_ref().filter(|_| cx.barred().is_none()) else {
++            return self.connect_plain(cx, dst).await;
+         };
+-        stream.queue(&request(dst, command)?)?;
+-        stream.flush().await?;
+-        Ok(Box::new(stream))
++        if pool.should_bypass() {
++            let ticket = pool.ticket();
++            return ticket.dial(self.connect_plain(cx, dst)).await;
++        }
++        let head = request(dst, CONNECT_V2)?;
++        while let Some((entry, idle_elapsed)) = pool.take_idle() {
++            let mut stream = SnellStream::with_codecs_reuse(entry.io, entry.sealer, entry.opener);
++            stream.queue(&head)?;
++            match entry.ticket.dial(stream.flush()).await {
++                Ok(()) => {
++                    let lease = ReuseLease::new(
++                        pool.clone(),
++                        entry.ticket,
++                        entry.created_at,
++                        entry.created_wall,
++                        entry.uses.saturating_add(1),
++                    );
++                    let fallback = Fallback::new(
++                        idle_elapsed,
++                        self.make_rebuild(pool, cx, dst.clone()),
++                    );
++                    return Ok(Box::new(ReusedSnellStream::new(
++                        stream,
++                        lease,
++                        Some(fallback),
++                    )));
++                }
++                Err(err) => {
++                    let current = entry.ticket.current();
++                    drop(stream);
++                    if !current {
++                        return Err(err);
++                    }
++                    pool.note_reused_stale(idle_elapsed);
++                    if pool.should_bypass() {
++                        let ticket = pool.ticket();
++                        return ticket.dial(self.connect_plain(cx, dst)).await;
++                    }
++                }
++            }
++        }
++        let rebuilt = self
++            .inner
++            .open_fresh_reuse(cx, dst, pool, &[], false)
++            .await?;
++        Ok(Box::new(ReusedSnellStream::new(
++            rebuilt.stream,
++            rebuilt.lease,
++            None,
++        )))
+     }
+ 
+     async fn associate(
+@@ -105,22 +249,35 @@ impl Outbound for Snell {
+         cx: &DialCx<'_>,
+         _hint: &Address,
+     ) -> io::Result<Arc<dyn PacketSession>> {
+-        if self.version < 3 {
++        if self.inner.version < 3 {
+             return Err(io::Error::other("unsupport UDP version"));
+         }
+-        let mut raw = self.link.open(cx).await?;
+-        let scheme = self.scheme();
+-        let mut sealer = Sealer::new(scheme, &self.psk);
++        let mut raw = self.inner.link.open(cx).await?;
++        let scheme = self.inner.scheme();
++        let mut sealer = Sealer::new(scheme, &self.inner.psk);
+         let mut head = Vec::new();
+         sealer.seal_chunk(&mut head, &[PROTOCOL, UDP, 0])?;
+         raw.write_all(&head).await?;
+         raw.flush().await?;
+-        let session = SnellPackets::new(raw, scheme, &self.psk, sealer, self.link.tasks());
++        let session = SnellPackets::new(
++            raw,
++            scheme,
++            &self.inner.psk,
++            sealer,
++            self.inner.link.tasks(),
++        );
+         if scheme == Scheme::V4 {
+             session.read_reply().await?;
+         }
+         Ok(Arc::new(session))
+     }
++
++    fn reset_sessions(&self) {
++        if let Some(pool) = &self.pool {
++            pool.close_all();
++        }
++        self.inner.link.stack.reset_sessions();
++    }
+ }
+ 
+ enum Version {
+@@ -239,20 +396,28 @@ pub(crate) fn build(
+     );
+     let psk = opts.psk.as_bytes().to_vec();
+     Ok(match version {
+-        Version::V6(mode) => Arc::new(v6::SnellV6 {
++        Version::V6(mode) => Arc::new(v6::SnellV6::new(
+             info,
+             link,
+             psk,
+-            userkey: opts.userkey.as_bytes().to_vec(),
++            opts.userkey.as_bytes().to_vec(),
+             mode,
+-            reuse: opts.reuse,
+-        }),
+-        Version::Legacy(version) => Arc::new(Snell {
+-            info,
+-            link,
+-            psk,
+-            version,
+-            reuse: version == 2 || (version == 4 && opts.reuse),
+-        }),
++            opts.reuse,
++            &ctx.tasks,
++        )),
++        Version::Legacy(version) => {
++            let pool = (opts.reuse && matches!(version, 2 | 4))
++                .then(|| SnellPool::new(ctx.tasks.clone()));
++            Arc::new(Snell {
++                info,
++                inner: Arc::new(SnellInner {
++                    link,
++                    psk,
++                    version,
++                    reuse: version == 2 || (version == 4 && opts.reuse),
++                }),
++                pool,
++            })
++        }
+     })
+ }
+diff --git a/crates/proxy/src/snell/pool.rs b/crates/proxy/src/snell/pool.rs
+new file mode 100644
+index 00000000..1a83df42
+--- /dev/null
++++ b/crates/proxy/src/snell/pool.rs
+@@ -0,0 +1,458 @@
++use std::pin::Pin;
++use std::sync::{Arc, Mutex, Weak};
++use std::task::{Context, Poll, Waker};
++use std::time::{Duration, SystemTime};
++
++use concord_common::resets::{Resets, Ticket};
++use concord_common::{BoxStream, Tasks};
++use tokio::io::{AsyncRead, ReadBuf};
++use tokio::sync::Notify;
++use tokio::task::JoinHandle;
++use tokio::time::Instant;
++
++use super::codec::{Decode, Encode};
++use crate::util::lock;
++
++pub(super) const MAX_IDLE: usize = 16;
++pub(super) const IDLE_TIMEOUT: Duration = Duration::from_secs(25);
++pub(super) const MAX_CONN_LIFETIME: Duration = Duration::from_secs(300);
++pub(super) const MAX_CONN_USES: u32 = 128;
++pub(super) const EARLY_CLOSE_WINDOW: Duration = Duration::from_secs(5);
++pub(super) const EARLY_CLOSE_THRESHOLD: u32 = 3;
++pub(super) const BYPASS_COOLDOWN: Duration = Duration::from_secs(60);
++
++/// An idle Snell connection kept between serial requests.
++///
++/// Holds only the transport stream, persistent cipher codecs (`sealer` / `opener` with
++/// monotonic nonces and v6 shaping sequence), lifetime metadata, and reset ticket — never
++/// per-stream read/write buffers.
++pub(super) struct PooledConn<E, D> {
++    pub(super) io: BoxStream,
++    pub(super) sealer: E,
++    pub(super) opener: D,
++    pub(super) ticket: Ticket,
++    pub(super) created_at: Instant,
++    pub(super) created_wall: SystemTime,
++    pub(super) idle_since: Instant,
++    pub(super) idle_wall: SystemTime,
++    pub(super) uses: u32,
++}
++
++impl<E, D> PooledConn<E, D> {
++    fn is_usable(&self, now: Instant, wall: SystemTime) -> bool {
++        if !self.ticket.current() || self.uses >= MAX_CONN_USES {
++            return false;
++        }
++        if now.saturating_duration_since(self.idle_since) >= IDLE_TIMEOUT {
++            return false;
++        }
++        if wall
++            .duration_since(self.idle_wall)
++            .is_ok_and(|elapsed| elapsed >= IDLE_TIMEOUT)
++        {
++            return false;
++        }
++        if now.saturating_duration_since(self.created_at) >= MAX_CONN_LIFETIME {
++            return false;
++        }
++        if wall
++            .duration_since(self.created_wall)
++            .is_ok_and(|elapsed| elapsed >= MAX_CONN_LIFETIME)
++        {
++            return false;
++        }
++        true
++    }
++
++    fn next_expiry(&self) -> Instant {
++        (self.idle_since + IDLE_TIMEOUT).min(self.created_at + MAX_CONN_LIFETIME)
++    }
++
++    fn idle_elapsed(&self, now: Instant, wall: SystemTime) -> Duration {
++        let mono = now.saturating_duration_since(self.idle_since);
++        let wall_elapsed = wall
++            .duration_since(self.idle_wall)
++            .unwrap_or(Duration::ZERO);
++        mono.max(wall_elapsed)
++    }
++}
++
++struct PoolState<E, D> {
++    resets: Resets,
++    idle: Vec<PooledConn<E, D>>,
++    cleaner: Option<JoinHandle<()>>,
++    early_close_streak: u32,
++    bypass_until: Option<Instant>,
++}
++
++impl<E, D> Default for PoolState<E, D> {
++    fn default() -> Self {
++        Self {
++            resets: Resets::default(),
++            idle: Vec::new(),
++            cleaner: None,
++            early_close_streak: 0,
++            bypass_until: None,
++        }
++    }
++}
++
++/// Serial single-stream connection pool shared by Snell v2/v4/v5 and Snell v6.
++pub(super) struct SnellPool<E: Encode, D: Decode> {
++    state: Mutex<PoolState<E, D>>,
++    changed: Arc<Notify>,
++    tasks: Tasks,
++}
++
++impl<E: Encode, D: Decode> Drop for SnellPool<E, D> {
++    fn drop(&mut self) {
++        self.close_all();
++    }
++}
++
++impl<E: Encode, D: Decode> SnellPool<E, D> {
++    pub(super) fn new(tasks: Tasks) -> Arc<Self> {
++        Arc::new(Self {
++            state: Mutex::new(PoolState::default()),
++            changed: Arc::new(Notify::new()),
++            tasks,
++        })
++    }
++
++    pub(super) fn ticket(&self) -> Ticket {
++        lock(&self.state).resets.ticket()
++    }
++
++    pub(super) fn should_bypass(&self) -> bool {
++        let mut state = lock(&self.state);
++        Self::check_bypass_locked(&mut state, Instant::now())
++    }
++
++    fn check_bypass_locked(state: &mut PoolState<E, D>, now: Instant) -> bool {
++        match state.bypass_until {
++            Some(until) if now < until => true,
++            Some(_) => {
++                state.bypass_until = None;
++                state.early_close_streak = 0;
++                false
++            }
++            None => false,
++        }
++    }
++
++    pub(super) fn note_reused_ok(&self) {
++        let mut state = lock(&self.state);
++        state.early_close_streak = 0;
++        state.bypass_until = None;
++    }
++
++    pub(super) fn note_reused_stale(&self, idle_elapsed: Duration) {
++        if idle_elapsed >= EARLY_CLOSE_WINDOW {
++            return;
++        }
++        let dropped = {
++            let mut state = lock(&self.state);
++            state.early_close_streak = state.early_close_streak.saturating_add(1);
++            if state.early_close_streak >= EARLY_CLOSE_THRESHOLD {
++                state.bypass_until = Some(Instant::now() + BYPASS_COOLDOWN);
++                state.early_close_streak = 0;
++                std::mem::take(&mut state.idle)
++            } else {
++                Vec::new()
++            }
++        };
++        let emptied = !dropped.is_empty();
++        drop(dropped);
++        if emptied {
++            self.changed.notify_one();
++        }
++    }
++
++    /// Pops the most recently returned live connection (LIFO), probing liveness outside
++    /// the pool lock without sending any Snell wire bytes.
++    pub(super) fn take_idle(&self) -> Option<(PooledConn<E, D>, Duration)> {
++        loop {
++            let (candidate, became_empty) = {
++                let mut state = lock(&self.state);
++                if Self::check_bypass_locked(&mut state, Instant::now()) {
++                    return None;
++                }
++                let entry = state.idle.pop();
++                let empty = entry.is_some() && state.idle.is_empty();
++                (entry, empty)
++            };
++            if became_empty {
++                self.changed.notify_one();
++            }
++            let mut entry = candidate?;
++            let now = Instant::now();
++            let wall = SystemTime::now();
++            if !entry.is_usable(now, wall) {
++                drop(entry);
++                continue;
++            }
++            let idle_elapsed = entry.idle_elapsed(now, wall);
++            if !probe_alive(&mut entry.io) {
++                drop(entry);
++                self.note_reused_stale(idle_elapsed);
++                continue;
++            }
++            return Some((entry, idle_elapsed));
++        }
++    }
++
++    /// Returns a clean, reusable connection to the pool and lazily starts the reaper task.
++    pub(super) fn put(self: &Arc<Self>, mut conn: PooledConn<E, D>) {
++        let now = Instant::now();
++        let wall = SystemTime::now();
++        conn.idle_since = now;
++        conn.idle_wall = wall;
++        if !conn.is_usable(now, wall) {
++            drop(conn);
++            return;
++        }
++        let mut dropped = Vec::new();
++        let mut notify = false;
++        {
++            let mut state = lock(&self.state);
++            if Self::check_bypass_locked(&mut state, now) || !conn.ticket.current() {
++                drop(state);
++                drop(conn);
++                return;
++            }
++            if state.idle.len() >= MAX_IDLE {
++                prune_locked(&mut state.idle, now, wall, &mut dropped);
++                if state.idle.len() >= MAX_IDLE && !state.idle.is_empty() {
++                    dropped.push(state.idle.remove(0));
++                }
++            }
++            state.idle.push(conn);
++            if state.cleaner.is_none() {
++                let weak = Arc::downgrade(self);
++                let changed = self.changed.clone();
++                state.cleaner = Some(self.tasks.spawn(reap_loop(weak, changed)));
++            } else {
++                notify = true;
++            }
++        }
++        drop(dropped);
++        if notify {
++            self.changed.notify_one();
++        }
++    }
++
++    /// Drops every idle connection outside the lock, aborts the reaper, invalidates all
++    /// outstanding tickets, and clears adaptive bypass state.
++    pub(super) fn close_all(&self) {
++        let (dropped, cleaner) = {
++            let mut state = lock(&self.state);
++            state.resets.bump();
++            state.early_close_streak = 0;
++            state.bypass_until = None;
++            let dropped = std::mem::take(&mut state.idle);
++            let cleaner = state.cleaner.take();
++            (dropped, cleaner)
++        };
++        if let Some(task) = cleaner {
++            task.abort();
++        }
++        self.changed.notify_one();
++        drop(dropped);
++    }
++
++    #[cfg(test)]
++    pub(super) fn idle_count(&self) -> usize {
++        lock(&self.state).idle.len()
++    }
++
++    #[cfg(test)]
++    pub(super) fn is_bypassed(&self) -> bool {
++        let state = lock(&self.state);
++        state
++            .bypass_until
++            .is_some_and(|until| Instant::now() < until)
++    }
++
++    #[cfg(test)]
++    pub(super) fn has_cleaner(&self) -> bool {
++        lock(&self.state).cleaner.is_some()
++    }
++}
++
++fn prune_locked<E, D>(
++    idle: &mut Vec<PooledConn<E, D>>,
++    now: Instant,
++    wall: SystemTime,
++    dropped: &mut Vec<PooledConn<E, D>>,
++) {
++    let mut kept = Vec::with_capacity(idle.len());
++    for conn in idle.drain(..) {
++        if conn.is_usable(now, wall) {
++            kept.push(conn);
++        } else {
++            dropped.push(conn);
++        }
++    }
++    *idle = kept;
++}
++
++/// Non-blocking 1-byte read probe using `Waker::noop()`.
++///
++/// Only `Poll::Pending` indicates an idle, still-open connection. Any `Poll::Ready`
++/// (EOF, reset, or unexpected trailing wire bytes) disqualifies the connection.
++/// Never sends Snell `PING`, because Snell servers close the connection after `PONG`.
++fn probe_alive(io: &mut BoxStream) -> bool {
++    let mut cx = Context::from_waker(Waker::noop());
++    let mut byte = [0u8; 1];
++    let mut buf = ReadBuf::new(&mut byte);
++    matches!(Pin::new(io).poll_read(&mut cx, &mut buf), Poll::Pending)
++}
++
++async fn reap_loop<E: Encode, D: Decode>(weak: Weak<SnellPool<E, D>>, changed: Arc<Notify>) {
++    loop {
++        let next_wake = {
++            let Some(pool) = weak.upgrade() else {
++                return;
++            };
++            let now = Instant::now();
++            let wall = SystemTime::now();
++            let mut expired = Vec::new();
++            let wake = {
++                let mut state = lock(&pool.state);
++                prune_locked(&mut state.idle, now, wall, &mut expired);
++                if state.idle.is_empty() {
++                    state.cleaner = None;
++                    None
++                } else {
++                    state.idle.iter().map(PooledConn::next_expiry).min()
++                }
++            };
++            drop(expired);
++            wake
++        };
++        let Some(wake) = next_wake else {
++            return;
++        };
++        tokio::select! {
++            () = tokio::time::sleep_until(wake) => {}
++            () = changed.notified() => {}
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::snell::frame::{Opener, Scheme, Sealer};
++    use crate::testing::Tracked;
++
++    fn make_conn(
++        pool: &Arc<SnellPool<Sealer, Opener>>,
++        uses: u32,
++        created_at: Instant,
++        created_wall: SystemTime,
++    ) -> (PooledConn<Sealer, Opener>, tokio::io::DuplexStream) {
++        let (client, peer) = tokio::io::duplex(1024);
++        let now = Instant::now();
++        let wall = SystemTime::now();
++        let conn = PooledConn {
++            io: Box::new(client),
++            sealer: Sealer::new(Scheme::V4, b"psk"),
++            opener: Opener::new(Scheme::V4, b"psk"),
++            ticket: pool.ticket(),
++            created_at,
++            created_wall,
++            idle_since: now,
++            idle_wall: wall,
++            uses,
++        };
++        (conn, peer)
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn lazy_reaper_expires_idle_connections_and_exits_when_empty() {
++        let tracked = Tracked::new();
++        let pool = SnellPool::<Sealer, Opener>::new(tracked.tasks.clone());
++        assert_eq!(tracked.running(), 0);
++        assert!(!pool.has_cleaner());
++
++        let (conn, _peer) = make_conn(&pool, 1, Instant::now(), SystemTime::now());
++        pool.put(conn);
++        assert_eq!(pool.idle_count(), 1);
++        assert!(pool.has_cleaner());
++        assert_eq!(tracked.running(), 1);
++
++        tokio::time::advance(IDLE_TIMEOUT + Duration::from_secs(1)).await;
++        tokio::task::yield_now().await;
++        tokio::task::yield_now().await;
++
++        assert_eq!(pool.idle_count(), 0);
++        assert!(!pool.has_cleaner());
++        assert!(tracked.ended_within(Duration::from_secs(1)).await);
++    }
++
++    #[tokio::test]
++    async fn max_idle_evicts_oldest_connections() {
++        let pool = SnellPool::<Sealer, Opener>::new(crate::testing::test_tasks());
++        let mut peers = Vec::new();
++        for _ in 0..(MAX_IDLE + 4) {
++            let (conn, peer) = make_conn(&pool, 1, Instant::now(), SystemTime::now());
++            peers.push(peer);
++            pool.put(conn);
++        }
++        assert_eq!(pool.idle_count(), MAX_IDLE);
++
++        // The oldest 4 connections should have been dropped (their peers see EOF).
++        use tokio::io::AsyncReadExt;
++        for peer in peers.iter_mut().take(4) {
++            let mut buf = [0u8; 1];
++            assert_eq!(peer.read(&mut buf).await.unwrap(), 0);
++        }
++        pool.close_all();
++    }
++
++    #[tokio::test]
++    async fn wall_clock_doze_expiry_and_max_uses_are_enforced() {
++        let pool = SnellPool::<Sealer, Opener>::new(crate::testing::test_tasks());
++
++        // Connection at MAX_CONN_USES is rejected by put().
++        let (maxed, _peer1) = make_conn(&pool, MAX_CONN_USES, Instant::now(), SystemTime::now());
++        pool.put(maxed);
++        assert_eq!(pool.idle_count(), 0);
++
++        // Connection whose SystemTime created_wall exceeds MAX_CONN_LIFETIME is rejected even if Instant is fresh.
++        let old_wall = SystemTime::now() - MAX_CONN_LIFETIME - Duration::from_secs(5);
++        let (old_life, _peer2) = make_conn(&pool, 1, Instant::now(), old_wall);
++        pool.put(old_life);
++        assert_eq!(pool.idle_count(), 0);
++
++        // Connection sitting idle across Android Doze (Instant did not advance, SystemTime did) is rejected on take_idle().
++        let (conn, _peer3) = make_conn(&pool, 1, Instant::now(), SystemTime::now());
++        pool.put(conn);
++        assert_eq!(pool.idle_count(), 1);
++        {
++            let mut state = lock(&pool.state);
++            if let Some(entry) = state.idle.first_mut() {
++                entry.idle_wall = SystemTime::now() - IDLE_TIMEOUT - Duration::from_secs(2);
++            }
++        }
++        assert!(pool.take_idle().is_none());
++        assert_eq!(pool.idle_count(), 0);
++    }
++
++    #[tokio::test]
++    async fn close_all_invalidates_tickets_and_prevents_reinsert() {
++        let pool = SnellPool::<Sealer, Opener>::new(crate::testing::test_tasks());
++        let (stale_conn, _peer) = make_conn(&pool, 1, Instant::now(), SystemTime::now());
++        let (idle_conn, _peer2) = make_conn(&pool, 1, Instant::now(), SystemTime::now());
++        pool.put(idle_conn);
++        assert_eq!(pool.idle_count(), 1);
++
++        pool.close_all();
++        assert_eq!(pool.idle_count(), 0);
++
++        // A connection borrowed before close_all() carries a stale ticket and must not re-enter.
++        pool.put(stale_conn);
++        assert_eq!(pool.idle_count(), 0);
++    }
++}
+diff --git a/crates/proxy/src/snell/reuse_tests.rs b/crates/proxy/src/snell/reuse_tests.rs
+new file mode 100644
+index 00000000..0b57073d
+--- /dev/null
++++ b/crates/proxy/src/snell/reuse_tests.rs
+@@ -0,0 +1,1492 @@
++#![allow(
++    clippy::unwrap_used,
++    clippy::expect_used,
++    clippy::indexing_slicing,
++    reason = "tests assert fixed wire shapes and loopback behaviors"
++)]
++
++use std::collections::HashMap;
++use std::io;
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use bytes::{Buf, BytesMut};
++use concord_common::{Address, BoxStream, CoreError, DialCx, Initiator, Outbound, PacketBuf};
++use concord_config::proxy::ProxyKind;
++use concord_config::{Capabilities, ProxyParse, parse_proxy};
++use concord_tls::TrustStore;
++use concord_transport::{
++    HandshakeTarget, ObfsMode, ShadowTlsServer, ShadowTlsServerOptions, ShadowTlsUser,
++    ShadowTlsVersion, WildcardSni, wrap_simple_obfs_server,
++};
++use serde_json::{Value, json};
++use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
++use tokio::net::TcpListener;
++use tokio::sync::Notify;
++
++use super::codec::{Decode, Encode};
++use super::frame::{Chunk, Opener, Scheme, Sealer};
++use super::stream::{REPLAY_CAP, REPLY_ERROR, REPLY_TUNNEL};
++use super::v6_frame::{Mode as V6Mode, Opener as V6Opener, Sealer as V6Sealer};
++use super::{CONNECT, CONNECT_V2, PROTOCOL, UDP};
++use crate::ctx::BuildCtx;
++use crate::testing::{HeldLookup, test_env, test_tasks};
++use crate::util::lock;
++
++const TEST_PSK: &str = "snell-reuse-test-psk-0123456789";
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++struct SeenReq {
++    cmd: u8,
++    userkey: String,
++    host: String,
++    port: u16,
++    body: Vec<u8>,
++}
++
++#[derive(Clone)]
++enum ServerMode {
++    Echo,
++    ServerHalfCloseFirst,
++    NoZeroChunk,
++    ReplyErrorOnSecond,
++    CloseIdleImmediately,
++    DropReusedBeforeReply {
++        linger_rst: bool,
++        drain_bytes: usize,
++    },
++    ServerSpeaksFirstDropReused,
++    HoldIdleUntilNotify(Arc<Notify>, bool),
++}
++
++#[derive(Clone)]
++enum WireFront {
++    Plain,
++    SimpleObfs(ObfsMode),
++    ShadowTls {
++        version: ShadowTlsVersion,
++        password: String,
++    },
++}
++
++#[derive(Clone)]
++enum ServerCodec {
++    Legacy(Scheme),
++    V6(V6Mode),
++}
++
++struct MockSnellServer {
++    port: u16,
++    accepts: Arc<AtomicUsize>,
++    requests: Arc<Mutex<Vec<SeenReq>>>,
++    eof_hits: Arc<AtomicUsize>,
++    eof_notify: Arc<Notify>,
++    _task: tokio::task::JoinHandle<()>,
++}
++
++impl Drop for MockSnellServer {
++    fn drop(&mut self) {
++        self._task.abort();
++    }
++}
++
++async fn read_chunk<D: Decode>(
++    io: &mut (impl AsyncRead + Unpin),
++    opener: &mut D,
++    input: &mut BytesMut,
++    plain: &mut BytesMut,
++) -> io::Result<Option<Chunk>> {
++    loop {
++        if let Some(chunk) = opener.open(input, plain)? {
++            return Ok(Some(chunk));
++        }
++        let mut buf = [0u8; 4096];
++        let n = io.read(&mut buf).await?;
++        if n == 0 {
++            return Ok(None);
++        }
++        input.extend_from_slice(&buf[..n]);
++    }
++}
++
++async fn fill_plain<D: Decode>(
++    io: &mut (impl AsyncRead + Unpin),
++    opener: &mut D,
++    input: &mut BytesMut,
++    plain: &mut BytesMut,
++) -> io::Result<Option<bool>> {
++    while plain.is_empty() {
++        match read_chunk(io, opener, input, plain).await? {
++            Some(Chunk::Data) => {}
++            Some(Chunk::Zero) => return Ok(Some(false)),
++            None => return Ok(None),
++        }
++    }
++    Ok(Some(true))
++}
++
++async fn read_exact_plain<D: Decode>(
++    io: &mut (impl AsyncRead + Unpin),
++    opener: &mut D,
++    input: &mut BytesMut,
++    plain: &mut BytesMut,
++    dst: &mut [u8],
++) -> io::Result<bool> {
++    let mut off = 0;
++    while off < dst.len() {
++        match fill_plain(io, opener, input, plain).await? {
++            Some(true) => {
++                let take = plain.len().min(dst.len() - off);
++                dst[off..off + take].copy_from_slice(&plain[..take]);
++                plain.advance(take);
++                off += take;
++            }
++            _ => return Ok(false),
++        }
++    }
++    Ok(true)
++}
++
++async fn write_sealed<E: Encode>(
++    io: &mut (impl AsyncWrite + Unpin),
++    sealer: &mut E,
++    data: &[u8],
++) -> io::Result<()> {
++    let mut wire = Vec::new();
++    sealer.seal_stream(&mut wire, data)?;
++    io.write_all(&wire).await?;
++    io.flush().await
++}
++
++async fn write_zero<E: Encode>(
++    io: &mut (impl AsyncWrite + Unpin),
++    sealer: &mut E,
++) -> io::Result<()> {
++    let mut wire = Vec::new();
++    sealer.seal_zero(&mut wire)?;
++    io.write_all(&wire).await?;
++    io.flush().await
++}
++
++struct ConnCtx {
++    mode: ServerMode,
++    conn_idx: usize,
++    requests: Arc<Mutex<Vec<SeenReq>>>,
++    eof_hits: Arc<AtomicUsize>,
++    eof_notify: Arc<Notify>,
++}
++
++struct CloseGuard {
++    hits: Arc<AtomicUsize>,
++    notify: Arc<Notify>,
++}
++
++impl Drop for CloseGuard {
++    fn drop(&mut self) {
++        self.hits.fetch_add(1, Ordering::SeqCst);
++        self.notify.notify_waiters();
++    }
++}
++
++async fn handle_snell_conn<E: Encode, D: Decode>(
++    mut io: BoxStream,
++    mut sealer: E,
++    mut opener: D,
++    ctx: ConnCtx,
++) {
++    let ConnCtx {
++        mode,
++        conn_idx,
++        requests,
++        eof_hits,
++        eof_notify,
++    } = ctx;
++    let _close_guard = CloseGuard {
++        hits: eof_hits,
++        notify: eof_notify,
++    };
++    let mut input = BytesMut::new();
++    let mut plain = BytesMut::new();
++    let mut req_on_conn = 0usize;
++
++    loop {
++        let mut head = [0u8; 3];
++        if !read_exact_plain(&mut io, &mut opener, &mut input, &mut plain, &mut head)
++            .await
++            .unwrap_or(false)
++        {
++            return;
++        }
++        assert_eq!(head[0], PROTOCOL);
++        let cmd = head[1];
++        let id_len = usize::from(head[2]);
++        let mut id_buf = vec![0u8; id_len];
++        if id_len > 0
++            && !read_exact_plain(&mut io, &mut opener, &mut input, &mut plain, &mut id_buf)
++                .await
++                .unwrap_or(false)
++        {
++            return;
++        }
++        let userkey = String::from_utf8_lossy(&id_buf).into_owned();
++
++        if cmd == UDP {
++            // Reply REPLY_TUNNEL and echo one UDP frame back.
++            if write_sealed(&mut io, &mut sealer, &[REPLY_TUNNEL])
++                .await
++                .is_err()
++            {
++                return;
++            }
++            // Wait for client UDP packet chunk and echo it back (snell UDP packet format:
++            // [cmd=1, host_len, host.., port_be, payload..] -> server reply [ip_ver=4, ip4, port_be, payload..]).
++            let mut pkt = Vec::new();
++            match fill_plain(&mut io, &mut opener, &mut input, &mut plain).await {
++                Ok(Some(true)) => {
++                    pkt.extend_from_slice(&plain.split());
++                }
++                _ => return,
++            }
++            // Parse UDP request: cmd(1), host_len(1), host(host_len), port(2), payload(..)
++            if pkt.len() >= 4 {
++                let hlen = usize::from(pkt[1]);
++                let payload_off = 2 + hlen + 2;
++                if pkt.len() >= payload_off {
++                    let port_bytes = &pkt[2 + hlen..payload_off];
++                    let payload = &pkt[payload_off..];
++                    let mut reply = vec![4u8, 127, 0, 0, 1, port_bytes[0], port_bytes[1]];
++                    reply.extend_from_slice(payload);
++                    let mut wire = Vec::new();
++                    if sealer.seal_chunk(&mut wire, &reply).is_ok() {
++                        let _ = io.write_all(&wire).await;
++                        let _ = io.flush().await;
++                    }
++                }
++            }
++            return;
++        }
++
++        let mut hlen_buf = [0u8; 1];
++        if !read_exact_plain(&mut io, &mut opener, &mut input, &mut plain, &mut hlen_buf)
++            .await
++            .unwrap_or(false)
++        {
++            return;
++        }
++        let hlen = usize::from(hlen_buf[0]);
++        let mut host_buf = vec![0u8; hlen];
++        if !read_exact_plain(&mut io, &mut opener, &mut input, &mut plain, &mut host_buf)
++            .await
++            .unwrap_or(false)
++        {
++            return;
++        }
++        let mut port_buf = [0u8; 2];
++        if !read_exact_plain(&mut io, &mut opener, &mut input, &mut plain, &mut port_buf)
++            .await
++            .unwrap_or(false)
++        {
++            return;
++        }
++        let host = String::from_utf8_lossy(&host_buf).into_owned();
++        let port = u16::from_be_bytes(port_buf);
++        req_on_conn += 1;
++
++        match &mode {
++            ServerMode::DropReusedBeforeReply { drain_bytes, .. } if req_on_conn == 2 => {
++                // Optionally consume client's written payload so client write_all()+flush()
++                // succeeds deterministically before we close without sending REPLY_TUNNEL.
++                let mut drained = 0usize;
++                while drained < *drain_bytes {
++                    match fill_plain(&mut io, &mut opener, &mut input, &mut plain).await {
++                        Ok(Some(true)) => {
++                            drained += plain.len();
++                            plain.clear();
++                        }
++                        _ => break,
++                    }
++                }
++                return;
++            }
++            ServerMode::ServerSpeaksFirstDropReused => {
++                if req_on_conn == 2 && conn_idx == 1 {
++                    // Drop the reused connection before sending REPLY_TUNNEL.
++                    return;
++                }
++                let mut reply = vec![REPLY_TUNNEL];
++                reply.extend_from_slice(b"SSH-2.0-banner");
++                if write_sealed(&mut io, &mut sealer, &reply).await.is_err() {
++                    return;
++                }
++                if write_zero(&mut io, &mut sealer).await.is_err() {
++                    return;
++                }
++                lock(&requests).push(SeenReq {
++                    cmd,
++                    userkey,
++                    host,
++                    port,
++                    body: Vec::new(),
++                });
++                // Consume client's zero chunk if reuse.
++                let mut got_zero = false;
++                while let Ok(Some(has_data)) =
++                    fill_plain(&mut io, &mut opener, &mut input, &mut plain).await
++                {
++                    if has_data {
++                        plain.clear();
++                    } else {
++                        got_zero = true;
++                        break;
++                    }
++                }
++                if cmd != CONNECT_V2 || !got_zero {
++                    return;
++                }
++                continue;
++            }
++            ServerMode::ReplyErrorOnSecond if req_on_conn == 2 => {
++                let msg = b"Remote EOF";
++                let mut err_frame = vec![REPLY_ERROR, 0x65, msg.len() as u8];
++                err_frame.extend_from_slice(msg);
++                let _ = write_sealed(&mut io, &mut sealer, &err_frame).await;
++                return;
++            }
++            ServerMode::ServerHalfCloseFirst => {
++                let mut reply = vec![REPLY_TUNNEL];
++                reply.extend_from_slice(b"from-server");
++                if write_sealed(&mut io, &mut sealer, &reply).await.is_err() {
++                    return;
++                }
++                if write_zero(&mut io, &mut sealer).await.is_err() {
++                    return;
++                }
++                // Now read whatever the client writes AFTER server half-closed!
++                let mut body = Vec::new();
++                loop {
++                    match fill_plain(&mut io, &mut opener, &mut input, &mut plain).await {
++                        Ok(Some(true)) => body.extend_from_slice(&plain.split()),
++                        Ok(Some(false)) => break,
++                        _ => {
++                            return;
++                        }
++                    }
++                }
++                lock(&requests).push(SeenReq {
++                    cmd,
++                    userkey,
++                    host,
++                    port,
++                    body,
++                });
++                if cmd != CONNECT_V2 {
++                    return;
++                }
++                continue;
++            }
++            _ => {}
++        }
++
++        // Standard streaming echo: read body until Chunk::Zero (or EOF), echoing chunks.
++        let mut body = Vec::new();
++        let mut sent_reply_prefix = false;
++        let mut got_zero = false;
++        loop {
++            match fill_plain(&mut io, &mut opener, &mut input, &mut plain).await {
++                Ok(Some(true)) => {
++                    let data = plain.split().to_vec();
++                    body.extend_from_slice(&data);
++                    let mut out = Vec::with_capacity(data.len() + 1);
++                    if !sent_reply_prefix {
++                        out.push(REPLY_TUNNEL);
++                        sent_reply_prefix = true;
++                    }
++                    out.extend_from_slice(&data);
++                    if write_sealed(&mut io, &mut sealer, &out).await.is_err() {
++                        return;
++                    }
++                }
++                Ok(Some(false)) => {
++                    got_zero = true;
++                    break;
++                }
++                Ok(None) => {
++                    break;
++                }
++                Err(_) => return,
++            }
++        }
++        lock(&requests).push(SeenReq {
++            cmd,
++            userkey,
++            host,
++            port,
++            body,
++        });
++
++        if !sent_reply_prefix
++            && write_sealed(&mut io, &mut sealer, &[REPLY_TUNNEL])
++                .await
++                .is_err()
++        {
++            return;
++        }
++
++        match &mode {
++            ServerMode::NoZeroChunk => {
++                // Deliberately close TCP without sending Chunk::Zero.
++                let _ = io.shutdown().await;
++                return;
++            }
++            ServerMode::CloseIdleImmediately => {
++                let _ = write_zero(&mut io, &mut sealer).await;
++                let _ = io.shutdown().await;
++                return;
++            }
++            ServerMode::HoldIdleUntilNotify(notify, _) => {
++                if write_zero(&mut io, &mut sealer).await.is_err() {
++                    return;
++                }
++                if conn_idx == 1 {
++                    notify.notified().await;
++                    return;
++                }
++                if cmd != CONNECT_V2 || !got_zero {
++                    return;
++                }
++            }
++            _ => {
++                if write_zero(&mut io, &mut sealer).await.is_err() {
++                    return;
++                }
++                if cmd != CONNECT_V2 || !got_zero {
++                    return;
++                }
++            }
++        }
++    }
++}
++
++async fn spawn_snell_server(
++    codec: ServerCodec,
++    psk: &str,
++    front: WireFront,
++    mode: ServerMode,
++) -> MockSnellServer {
++    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let port = listener.local_addr().unwrap().port();
++    let accepts = Arc::new(AtomicUsize::new(0));
++    let requests = Arc::new(Mutex::new(Vec::new()));
++    let eof_hits = Arc::new(AtomicUsize::new(0));
++    let eof_notify = Arc::new(Notify::new());
++    let psk = psk.as_bytes().to_vec();
++
++    let accepts_bg = accepts.clone();
++    let requests_bg = requests.clone();
++    let eof_hits_bg = eof_hits.clone();
++    let eof_notify_bg = eof_notify.clone();
++
++    let task = tokio::spawn(async move {
++        let decoy_tls = match &front {
++            WireFront::ShadowTls { version, .. } => {
++                let versions: &[&rustls::SupportedProtocolVersion] = match version {
++                    ShadowTlsVersion::V3 => &[&rustls::version::TLS13],
++                    _ => rustls::DEFAULT_VERSIONS,
++                };
++                let (cfg, _) = concord_test_support::localhost_tls(versions);
++                Some(tokio_rustls::TlsAcceptor::from(Arc::new(cfg)))
++            }
++            _ => None,
++        };
++
++        while let Ok((tcp, _)) = listener.accept().await {
++            let conn_idx = accepts_bg.fetch_add(1, Ordering::SeqCst) + 1;
++            let linger_rst = match &mode {
++                ServerMode::DropReusedBeforeReply { linger_rst, .. } => *linger_rst,
++                ServerMode::HoldIdleUntilNotify(_, rst) => *rst,
++                _ => false,
++            };
++            if linger_rst {
++                #[allow(deprecated, reason = "test forces TCP RST on loopback close")]
++                let _ = tcp.set_linger(Some(Duration::ZERO));
++            }
++            let codec = codec.clone();
++            let psk = psk.clone();
++            let front = front.clone();
++            let mode = mode.clone();
++            let requests = requests_bg.clone();
++            let eof_hits = eof_hits_bg.clone();
++            let eof_notify = eof_notify_bg.clone();
++            let decoy_tls = decoy_tls.clone();
++
++            tokio::spawn(async move {
++                let stream: BoxStream = match front {
++                    WireFront::Plain => Box::new(tcp),
++                    WireFront::SimpleObfs(obfs) => wrap_simple_obfs_server(Box::new(tcp), obfs),
++                    WireFront::ShadowTls { version, password } => {
++                        let users = vec![ShadowTlsUser {
++                            name: "test".into(),
++                            password: password.clone(),
++                        }];
++                        let server = ShadowTlsServer::new(ShadowTlsServerOptions {
++                            version,
++                            password,
++                            users,
++                            handshake: HandshakeTarget {
++                                server: "localhost:443".into(),
++                                proxy: None,
++                            },
++                            handshake_for_server_name: HashMap::new(),
++                            strict_mode: false,
++                            wildcard_sni: WildcardSni::Off,
++                        });
++                        let acceptor = decoy_tls.unwrap();
++                        let (tx, _rx) = tokio::sync::oneshot::channel();
++                        let accepted = server
++                            .accept(
++                                tcp,
++                                &|_| {
++                                    let (client_side, server_side) = tokio::io::duplex(64 * 1024);
++                                    let acceptor = acceptor.clone();
++                                    tokio::spawn(async move {
++                                        if let Ok(mut tls) = acceptor.accept(server_side).await {
++                                            let mut buf = [0u8; 1024];
++                                            while let Ok(n @ 1..) = tls.read(&mut buf).await {
++                                                let _ = tls.write_all(&buf[..n]).await;
++                                            }
++                                        }
++                                    });
++                                    Ok(Box::new(client_side) as BoxStream)
++                                },
++                                tx,
++                            )
++                            .await;
++                        match accepted {
++                            Ok(Some(acc)) => acc.stream,
++                            _ => return,
++                        }
++                    }
++                };
++                let ctx = ConnCtx {
++                    mode,
++                    conn_idx,
++                    requests,
++                    eof_hits,
++                    eof_notify,
++                };
++                match codec {
++                    ServerCodec::Legacy(scheme) => {
++                        let sealer = Sealer::new(scheme, &psk);
++                        let opener = Opener::new(scheme, &psk);
++                        handle_snell_conn(stream, sealer, opener, ctx).await;
++                    }
++                    ServerCodec::V6(v6_mode) => {
++                        let sealer = V6Sealer::new(v6_mode.clone(), &psk).unwrap();
++                        let opener = V6Opener::new(v6_mode, &psk);
++                        handle_snell_conn(stream, sealer, opener, ctx).await;
++                    }
++                }
++            });
++        }
++    });
++
++    MockSnellServer {
++        port,
++        accepts,
++        requests,
++        eof_hits,
++        eof_notify,
++        _task: task,
++    }
++}
++
++fn build_outbound(port: u16, extra: Value) -> Arc<dyn Outbound> {
++    let mut proxy = json!({
++        "name": "snell-node",
++        "type": "snell",
++        "server": "127.0.0.1",
++        "port": port,
++        "psk": TEST_PSK,
++    });
++    if let (Some(base), Some(more)) = (proxy.as_object_mut(), extra.as_object()) {
++        base.extend(more.clone());
++    }
++    let ProxyParse::Ok(def) =
++        parse_proxy(proxy.as_object().unwrap(), &Capabilities::full()).unwrap()
++    else {
++        panic!("proxy failed to parse: {proxy}");
++    };
++    let ProxyKind::Snell(opts) = &def.kind else {
++        unreachable!()
++    };
++    super::build(
++        &def,
++        opts,
++        &BuildCtx::new(TrustStore::new(b"", Vec::new()), test_tasks()),
++    )
++    .unwrap()
++}
++
++async fn round_trip_tcp(
++    outbound: &Arc<dyn Outbound>,
++    cx: &DialCx<'_>,
++    host: &str,
++    port: u16,
++    payload: &[u8],
++) -> Vec<u8> {
++    let dst = Address::new(host, port);
++    let mut stream = outbound.connect(cx, &dst).await.unwrap();
++    stream.write_all(payload).await.unwrap();
++    stream.shutdown().await.unwrap();
++    let mut resp = Vec::new();
++    stream.read_to_end(&mut resp).await.unwrap();
++    drop(stream);
++    resp
++}
++
++// --- Category 1: v2 / v4 / v5 / v6 (default, unshaped, unsafe-raw) full reuse loop ---
++#[tokio::test]
++async fn reuse_v4_v5_and_v6_modes_share_a_single_underlying_tcp_connection() {
++    let env = test_env();
++    let cx = DialCx::new(&env, Initiator::Direct, None);
++
++    // Snell v2, v4, v5 with reuse: true -> accept == 1 across 3 requests
++    for (version, scheme) in [(2u32, Scheme::Aes), (4, Scheme::V4), (5, Scheme::V4)] {
++        let srv = spawn_snell_server(
++            ServerCodec::Legacy(scheme),
++            TEST_PSK,
++            WireFront::Plain,
++            ServerMode::Echo,
++        )
++        .await;
++        let out = build_outbound(srv.port, json!({"version": version, "reuse": true}));
++        for (i, (host, port)) in [("a.test", 80u16), ("b.test", 443), ("c.test", 8080)]
++            .into_iter()
++            .enumerate()
++        {
++            let body = format!("v{version}-msg-{i}");
++            let got = round_trip_tcp(&out, &cx, host, port, body.as_bytes()).await;
++            assert_eq!(got, body.as_bytes(), "snell v{version} req {i}");
++        }
++        assert_eq!(
++            srv.accepts.load(Ordering::SeqCst),
++            1,
++            "snell v{version} should reuse a single TCP connection"
++        );
++        let seen = lock(&srv.requests);
++        assert_eq!(seen.len(), 3);
++        assert_eq!(seen[0].host, "a.test");
++        assert_eq!(seen[1].host, "b.test");
++        assert_eq!(seen[2].host, "c.test");
++        assert!(seen.iter().all(|r| r.cmd == CONNECT_V2));
++    }
++
++    // Snell v4 with reuse: false -> accept == 2 across 2 requests (control)
++    {
++        let srv = spawn_snell_server(
++            ServerCodec::Legacy(Scheme::V4),
++            TEST_PSK,
++            WireFront::Plain,
++            ServerMode::Echo,
++        )
++        .await;
++        let out = build_outbound(srv.port, json!({"version": 4, "reuse": false}));
++        assert_eq!(round_trip_tcp(&out, &cx, "a.test", 80, b"1").await, b"1");
++        assert_eq!(round_trip_tcp(&out, &cx, "b.test", 80, b"2").await, b"2");
++        assert_eq!(srv.accepts.load(Ordering::SeqCst), 2);
++        assert!(lock(&srv.requests).iter().all(|r| r.cmd == CONNECT));
++    }
++
++    // Snell v6 across default / unshaped / unsafe-raw with userkey + reuse: true
++    for mode_name in ["default", "unshaped", "unsafe-raw"] {
++        let mode = V6Mode::new(TEST_PSK, mode_name).unwrap();
++        let srv = spawn_snell_server(
++            ServerCodec::V6(mode),
++            TEST_PSK,
++            WireFront::Plain,
++            ServerMode::Echo,
++        )
++        .await;
++        let out = build_outbound(
++            srv.port,
++            json!({"version": 6, "mode": mode_name, "userkey": "alice-v6", "reuse": true}),
++        );
++        for (i, (host, port)) in [("v6a.test", 80u16), ("v6b.test", 443), ("v6c.test", 8443)]
++            .into_iter()
++            .enumerate()
++        {
++            let body = format!("v6-{mode_name}-{i}");
++            let got = round_trip_tcp(&out, &cx, host, port, body.as_bytes()).await;
++            assert_eq!(got, body.as_bytes(), "snell v6 {mode_name} req {i}");
++        }
++        assert_eq!(
++            srv.accepts.load(Ordering::SeqCst),
++            1,
++            "snell v6 {mode_name} should reuse a single TCP connection"
++        );
++        let seen = lock(&srv.requests);
++        assert_eq!(seen.len(), 3);
++        assert!(seen.iter().all(|r| r.userkey == "alice-v6" && r.cmd == CONNECT_V2));
++        assert_eq!(seen[2].port, 8443);
++    }
++}
++
++// --- Category 2: Bidirectional half-close ordering ---
++#[tokio::test]
++async fn reuse_supports_both_client_first_and_server_first_half_close() {
++    let env = test_env();
++    let cx = DialCx::new(&env, Initiator::Direct, None);
++
++    // (a) Client shuts down first, then reads full server reply; connection recycles.
++    let srv_a = spawn_snell_server(
++        ServerCodec::Legacy(Scheme::V4),
++        TEST_PSK,
++        WireFront::Plain,
++        ServerMode::Echo,
++    )
++    .await;
++    let out_a = build_outbound(srv_a.port, json!({"version": 4, "reuse": true}));
++    assert_eq!(
++        round_trip_tcp(&out_a, &cx, "c-first.test", 80, b"hello").await,
++        b"hello"
++    );
++    assert_eq!(
++        round_trip_tcp(&out_a, &cx, "c-second.test", 80, b"world").await,
++        b"world"
++    );
++    assert_eq!(srv_a.accepts.load(Ordering::SeqCst), 1);
++
++    // (b) Server sends data + Chunk::Zero BEFORE client finishes writing; client reads to EOF,
++    // then writes its payload and shuts down; connection still recycles!
++    let srv_b = spawn_snell_server(
++        ServerCodec::Legacy(Scheme::V4),
++        TEST_PSK,
++        WireFront::Plain,
++        ServerMode::ServerHalfCloseFirst,
++    )
++    .await;
++    let out_b = build_outbound(srv_b.port, json!({"version": 4, "reuse": true}));
++    for round in ["first-upload", "second-upload"] {
++        let mut s = out_b
++            .connect(&cx, &Address::new("s-first.test", 443))
++            .await
++            .unwrap();
++        let mut down = Vec::new();
++        s.read_to_end(&mut down).await.unwrap();
++        assert_eq!(down, b"from-server");
++        s.write_all(round.as_bytes()).await.unwrap();
++        s.shutdown().await.unwrap();
++        drop(s);
++    }
++    assert_eq!(srv_b.accepts.load(Ordering::SeqCst), 1);
++    assert!(
++        concord_test_support::eventually(|| lock(&srv_b.requests).len() == 2).await,
++        "server should finish reading second upload after half-close"
++    );
++    let seen = lock(&srv_b.requests);
++    assert_eq!(seen.len(), 2);
++    assert_eq!(seen[0].body, b"first-upload");
++    assert_eq!(seen[1].body, b"second-upload");
++}
++
++// --- Category 3: into_split() recycles after both halves drop ---
++#[tokio::test]
++async fn reuse_into_split_recycles_connection_after_both_halves_drop() {
++    let env = test_env();
++    let cx = DialCx::new(&env, Initiator::Direct, None);
++
++    for (version, codec, extra) in [
++        (
++            4u32,
++            ServerCodec::Legacy(Scheme::V4),
++            json!({"version": 4, "reuse": true}),
++        ),
++        (
++            6,
++            ServerCodec::V6(V6Mode::new(TEST_PSK, "default").unwrap()),
++            json!({"version": 6, "mode": "default", "reuse": true}),
++        ),
++    ] {
++        let srv = spawn_snell_server(codec, TEST_PSK, WireFront::Plain, ServerMode::Echo).await;
++        let out = build_outbound(srv.port, extra);
++
++        for msg in [&b"split-one"[..], &b"split-two"[..]] {
++            let stream = out
++                .connect(&cx, &Address::new("split.test", 443))
++                .await
++                .unwrap();
++            let (mut rd, mut wr) = stream.into_split();
++            let writer = tokio::spawn(async move {
++                wr.write_all(msg).await.unwrap();
++                wr.shutdown().await.unwrap();
++                drop(wr);
++            });
++            let reader = tokio::spawn(async move {
++                let mut got = Vec::new();
++                rd.read_to_end(&mut got).await.unwrap();
++                drop(rd);
++                got
++            });
++            writer.await.unwrap();
++            assert_eq!(reader.await.unwrap(), msg, "v{version}");
++        }
++        assert_eq!(
++            srv.accepts.load(Ordering::SeqCst),
++            1,
++            "v{version} into_split should recycle once both halves drop"
++        );
++    }
++}
++
++// --- Category 4: Incomplete/aborted drops close TCP immediately & never leak into pool ---
++#[tokio::test]
++async fn reuse_incomplete_drop_closes_tcp_immediately_without_recycling() {
++    let env = test_env();
++    let cx = DialCx::new(&env, Initiator::Direct, None);
++
++    let srv = spawn_snell_server(
++        ServerCodec::Legacy(Scheme::V4),
++        TEST_PSK,
++        WireFront::Plain,
++        ServerMode::Echo,
++    )
++    .await;
++    let out = build_outbound(srv.port, json!({"version": 4, "reuse": true}));
++
++    // (a) Drop without calling shutdown() or reading Chunk::Zero
++    let eof_before = srv.eof_hits.load(Ordering::SeqCst);
++    let mut s = out
++        .connect(&cx, &Address::new("abort1.test", 80))
++        .await
++        .unwrap();
++    s.write_all(b"partial").await.unwrap();
++    s.flush().await.unwrap();
++    let mut buf = [0u8; 7];
++    s.read_exact(&mut buf).await.unwrap();
++    assert_eq!(&buf, b"partial");
++    drop(s);
++
++    tokio::time::timeout(Duration::from_secs(3), async {
++        while srv.eof_hits.load(Ordering::SeqCst) <= eof_before {
++            srv.eof_notify.notified().await;
++        }
++    })
++    .await
++    .expect("dropping un-shutdown stream must close TCP immediately");
++
++    // (b) Call shutdown() but drop BEFORE reading server's Chunk::Zero
++    let eof_before2 = srv.eof_hits.load(Ordering::SeqCst);
++    let mut s2 = out
++        .connect(&cx, &Address::new("abort2.test", 80))
++        .await
++        .unwrap();
++    s2.write_all(b"no-read-zero").await.unwrap();
++    s2.shutdown().await.unwrap();
++    drop(s2);
++
++    tokio::time::timeout(Duration::from_secs(3), async {
++        while srv.eof_hits.load(Ordering::SeqCst) <= eof_before2 {
++            srv.eof_notify.notified().await;
++        }
++    })
++    .await
++    .expect("dropping stream without reading server Chunk::Zero must close TCP");
++
++    // Next request must dial a brand new connection (accepts == 3)
++    assert_eq!(
++        round_trip_tcp(&out, &cx, "fresh.test", 80, b"ok").await,
++        b"ok"
++    );
++    assert_eq!(srv.accepts.load(Ordering::SeqCst), 3);
++}
++
++// --- Category 5: TransportEof (server closes without Chunk::Zero) never recycles ---
++#[tokio::test]
++async fn reuse_transport_eof_without_zero_chunk_is_not_recycled() {
++    let env = test_env();
++    let cx = DialCx::new(&env, Initiator::Direct, None);
++
++    let srv = spawn_snell_server(
++        ServerCodec::Legacy(Scheme::V4),
++        TEST_PSK,
++        WireFront::Plain,
++        ServerMode::NoZeroChunk,
++    )
++    .await;
++    let out = build_outbound(srv.port, json!({"version": 4, "reuse": true}));
++
++    assert_eq!(
++        round_trip_tcp(&out, &cx, "eof1.test", 80, b"first").await,
++        b"first"
++    );
++    assert_eq!(
++        round_trip_tcp(&out, &cx, "eof2.test", 80, b"second").await,
++        b"second"
++    );
++    assert_eq!(
++        srv.accepts.load(Ordering::SeqCst),
++        2,
++        "TransportEof must not be recycled into pool"
++    );
++}
++
++// --- Category 6: REPLY_ERROR (0x65 Remote EOF) returns TargetRefused, no rebuild, no recycle ---
++#[tokio::test]
++async fn reuse_reply_error_does_not_rebuild_and_does_not_recycle() {
++    let env = test_env();
++    let cx = DialCx::new(&env, Initiator::Direct, None);
++
++    let srv = spawn_snell_server(
++        ServerCodec::Legacy(Scheme::V4),
++        TEST_PSK,
++        WireFront::Plain,
++        ServerMode::ReplyErrorOnSecond,
++    )
++    .await;
++    let out = build_outbound(srv.port, json!({"version": 4, "reuse": true}));
++
++    // Request #1 populates the pool.
++    assert_eq!(
++        round_trip_tcp(&out, &cx, "ok.test", 80, b"warm").await,
++        b"warm"
++    );
++    assert_eq!(srv.accepts.load(Ordering::SeqCst), 1);
++
++    // Request #2 borrows from pool (Fallback armed), gets REPLY_ERROR 0x65 Remote EOF.
++    let mut s = out
++        .connect(&cx, &Address::new("refused.test", 80))
++        .await
++        .unwrap();
++    s.write_all(b"req").await.unwrap();
++    s.shutdown().await.unwrap();
++    let mut buf = Vec::new();
++    let err = s.read_to_end(&mut buf).await.unwrap_err();
++    assert!(
++        matches!(CoreError::of(&err), Some(CoreError::TargetRefused(_))),
++        "expected TargetRefused, got {err:?}"
++    );
++    assert!(err.to_string().contains("Remote EOF"), "{err}");
++    drop(s);
++
++    // Must NOT have transparently rebuilt (still accept == 1).
++    assert_eq!(srv.accepts.load(Ordering::SeqCst), 1);
++
++    // Request #3 must dial a fresh connection (conn #1 was NOT recycled).
++    assert_eq!(
++        round_trip_tcp(&out, &cx, "after.test", 80, b"fresh").await,
++        b"fresh"
++    );
++    assert_eq!(srv.accepts.load(Ordering::SeqCst), 2);
++}
++
++// --- Category 7: Idle liveness probe discards FIN/RST dead connections on take_idle() ---
++#[tokio::test]
++async fn reuse_take_idle_probe_discards_server_closed_fin_and_rst_connections() {
++    let env = test_env();
++    let cx = DialCx::new(&env, Initiator::Direct, None);
++
++    for linger_rst in [false, true] {
++        let close_now = Arc::new(Notify::new());
++        let srv = spawn_snell_server(
++            ServerCodec::Legacy(Scheme::V4),
++            TEST_PSK,
++            WireFront::Plain,
++            ServerMode::HoldIdleUntilNotify(close_now.clone(), linger_rst),
++        )
++        .await;
++        let out = build_outbound(srv.port, json!({"version": 4, "reuse": true}));
++
++        assert_eq!(
++            round_trip_tcp(&out, &cx, "live.test", 80, b"one").await,
++            b"one"
++        );
++        assert_eq!(srv.accepts.load(Ordering::SeqCst), 1);
++
++        // Server closes the idle TCP connection (FIN or RST) while it sits in the pool.
++        close_now.notify_waiters();
++        tokio::time::sleep(Duration::from_millis(50)).await;
++
++        // Next connect() probes the idle conn, discards it, and dials fresh cleanly.
++        assert_eq!(
++            round_trip_tcp(&out, &cx, "reprobe.test", 80, b"two").await,
++            b"two"
++        );
++        assert_eq!(
++            srv.accepts.load(Ordering::SeqCst),
++            2,
++            "linger_rst={linger_rst}"
++        );
++    }
++}
++
++// --- Category 8: Transparent rebuild on stale pooled conn (<=16KiB + shutdown, >16KiB, server-speaks-first) ---
++#[tokio::test]
++async fn reuse_transparent_rebuild_replays_up_to_16kib_and_shutdown_and_stops_above_cap() {
++    let env = test_env();
++    let cx = DialCx::new(&env, Initiator::Direct, None);
++
++    // (a1) <= 16 KiB (exact REPLAY_CAP) with shutdown, server drains payload then drops conn #1 before REPLY_TUNNEL
++    for (codec, extra, label) in [
++        (
++            ServerCodec::Legacy(Scheme::V4),
++            json!({"version": 4, "reuse": true}),
++            "v4",
++        ),
++        (
++            ServerCodec::V6(V6Mode::new(TEST_PSK, "default").unwrap()),
++            json!({"version": 6, "mode": "default", "reuse": true}),
++            "v6",
++        ),
++    ] {
++        let srv = spawn_snell_server(
++            codec,
++            TEST_PSK,
++            WireFront::Plain,
++            ServerMode::DropReusedBeforeReply {
++                linger_rst: false,
++                drain_bytes: REPLAY_CAP,
++            },
++        )
++        .await;
++        let out = build_outbound(srv.port, extra);
++        assert_eq!(
++            round_trip_tcp(&out, &cx, "warm.test", 80, b"warm").await,
++            b"warm"
++        );
++        assert_eq!(srv.accepts.load(Ordering::SeqCst), 1);
++
++        // Borrow reused conn, write exact REPLAY_CAP (16 KiB) + shutdown, then read.
++        let payload: Vec<u8> = (0..REPLAY_CAP).map(|i| (i % 251) as u8).collect();
++        let got = round_trip_tcp(&out, &cx, "replay16k.test", 443, &payload).await;
++        assert_eq!(got, payload, "{label} 16KiB replay failed");
++        assert_eq!(
++            srv.accepts.load(Ordering::SeqCst),
++            2,
++            "{label} should have transparently rebuilt once"
++        );
++    }
++
++    // (a2) <= 16 KiB WITHOUT shutdown yet: rebuild replays head, then caller continues writing tail + shutdown
++    {
++        let srv = spawn_snell_server(
++            ServerCodec::Legacy(Scheme::V4),
++            TEST_PSK,
++            WireFront::Plain,
++            ServerMode::DropReusedBeforeReply {
++                linger_rst: false,
++                drain_bytes: 5,
++            },
++        )
++        .await;
++        let out = build_outbound(srv.port, json!({"version": 4, "reuse": true}));
++        assert_eq!(
++            round_trip_tcp(&out, &cx, "warm.test", 80, b"warm").await,
++            b"warm"
++        );
++        assert_eq!(srv.accepts.load(Ordering::SeqCst), 1);
++
++        let mut s = out
++            .connect(&cx, &Address::new("midwrite.test", 443))
++            .await
++            .unwrap();
++        s.write_all(b"head-").await.unwrap();
++        s.flush().await.unwrap();
++        let mut head_echo = [0u8; 5];
++        s.read_exact(&mut head_echo).await.unwrap();
++        assert_eq!(&head_echo, b"head-");
++        assert_eq!(srv.accepts.load(Ordering::SeqCst), 2);
++        s.write_all(b"tail").await.unwrap();
++        s.shutdown().await.unwrap();
++        let mut tail_echo = Vec::new();
++        s.read_to_end(&mut tail_echo).await.unwrap();
++        assert_eq!(tail_echo, b"tail");
++        drop(s);
++    }
++
++    // (b) Payload > 16 KiB releases Fallback -> connection drop returns error without rebuilding
++    {
++        let srv = spawn_snell_server(
++            ServerCodec::Legacy(Scheme::V4),
++            TEST_PSK,
++            WireFront::Plain,
++            ServerMode::DropReusedBeforeReply {
++                linger_rst: false,
++                drain_bytes: REPLAY_CAP + 1,
++            },
++        )
++        .await;
++        let out = build_outbound(srv.port, json!({"version": 4, "reuse": true}));
++        assert_eq!(
++            round_trip_tcp(&out, &cx, "warm.test", 80, b"warm").await,
++            b"warm"
++        );
++        assert_eq!(srv.accepts.load(Ordering::SeqCst), 1);
++
++        let mut s = out
++            .connect(&cx, &Address::new("overcap.test", 443))
++            .await
++            .unwrap();
++        let big = vec![0x5Au8; REPLAY_CAP + 1];
++        s.write_all(&big).await.unwrap();
++        s.flush().await.unwrap();
++        let mut resp = Vec::new();
++        let err = s.read_to_end(&mut resp).await.unwrap_err();
++        assert!(
++            matches!(
++                err.kind(),
++                io::ErrorKind::UnexpectedEof
++                    | io::ErrorKind::ConnectionReset
++                    | io::ErrorKind::BrokenPipe
++            ),
++            "unexpected err: {err:?}"
++        );
++        // Must NOT have dialed a second connection!
++        assert_eq!(srv.accepts.load(Ordering::SeqCst), 1);
++    }
++
++    // (c) Server-speaks-first: client calls read() immediately without writing anything
++    {
++        let srv = spawn_snell_server(
++            ServerCodec::Legacy(Scheme::V4),
++            TEST_PSK,
++            WireFront::Plain,
++            ServerMode::ServerSpeaksFirstDropReused,
++        )
++        .await;
++        let out = build_outbound(srv.port, json!({"version": 4, "reuse": true}));
++
++        // Warm up conn #1
++        let mut s1 = out
++            .connect(&cx, &Address::new("ssh1.test", 22))
++            .await
++            .unwrap();
++        let mut banner1 = Vec::new();
++        s1.read_to_end(&mut banner1).await.unwrap();
++        assert_eq!(banner1, b"SSH-2.0-banner");
++        s1.shutdown().await.unwrap();
++        drop(s1);
++        assert_eq!(srv.accepts.load(Ordering::SeqCst), 1);
++
++        // Reused conn #1 drops before REPLY_TUNNEL; client reads directly without writing -> rebuilds!
++        let mut s2 = out
++            .connect(&cx, &Address::new("ssh2.test", 22))
++            .await
++            .unwrap();
++        let mut banner2 = Vec::new();
++        s2.read_to_end(&mut banner2).await.unwrap();
++        assert_eq!(banner2, b"SSH-2.0-banner");
++        s2.shutdown().await.unwrap();
++        drop(s2);
++        assert_eq!(srv.accepts.load(Ordering::SeqCst), 2);
++    }
++}
++
++// --- Category 9: Adaptive bypass after consecutive early closes ---
++#[tokio::test]
++async fn reuse_adaptive_bypass_engages_after_repeated_early_closes() {
++    let env = test_env();
++    let cx = DialCx::new(&env, Initiator::Direct, None);
++
++    let srv = spawn_snell_server(
++        ServerCodec::Legacy(Scheme::V4),
++        TEST_PSK,
++        WireFront::Plain,
++        ServerMode::CloseIdleImmediately,
++    )
++    .await;
++
++    let proxy = json!({
++        "name": "snell-adaptive",
++        "type": "snell",
++        "server": "127.0.0.1",
++        "port": srv.port,
++        "psk": TEST_PSK,
++        "version": 4,
++        "reuse": true
++    });
++    let ProxyParse::Ok(def) =
++        parse_proxy(proxy.as_object().unwrap(), &Capabilities::full()).unwrap()
++    else {
++        unreachable!()
++    };
++    let ProxyKind::Snell(opts) = &def.kind else {
++        unreachable!()
++    };
++    let pool = super::pool::SnellPool::new(test_tasks());
++    let link = crate::node::Link::plain(&def, &opts.server, opts.port, &test_tasks());
++    let info = link.egress.info(def.kind.outbound_kind(), &opts.server, opts.port, false);
++    let snell = Arc::new(super::Snell {
++        info,
++        inner: Arc::new(super::SnellInner {
++            link,
++            psk: TEST_PSK.as_bytes().to_vec(),
++            version: 4,
++            reuse: true,
++        }),
++        pool: Some(pool.clone()),
++    });
++    let out: Arc<dyn Outbound> = snell;
++
++    // 4 requests trigger 3 early-close detections (req 2, 3, 4 each see previous conn closed <5s).
++    for i in 0..4 {
++        let msg = format!("early-{i}");
++        assert_eq!(
++            round_trip_tcp(&out, &cx, "early.test", 80, msg.as_bytes()).await,
++            msg.as_bytes()
++        );
++        // Allow server FIN to reach loopback socket before next request.
++        tokio::time::sleep(Duration::from_millis(25)).await;
++    }
++
++    assert!(
++        pool.is_bypassed(),
++        "pool should enter BYPASS_COOLDOWN after EARLY_CLOSE_THRESHOLD early closes"
++    );
++    assert_eq!(pool.idle_count(), 0);
++
++    // Subsequent requests bypass the pool cleanly and do not cache connections while bypassed.
++    let before = srv.accepts.load(Ordering::SeqCst);
++    assert_eq!(
++        round_trip_tcp(&out, &cx, "bypass.test", 80, b"direct").await,
++        b"direct"
++    );
++    assert_eq!(srv.accepts.load(Ordering::SeqCst), before + 1);
++    assert_eq!(pool.idle_count(), 0);
++}
++
++// --- Category 10 (integration): reset_sessions() & cx.barred() bypass ---
++#[tokio::test]
++async fn reuse_reset_sessions_clears_pool_cancels_inflight_dial_and_rejects_old_lease() {
++    let env = test_env();
++    let cx = DialCx::new(&env, Initiator::Direct, None);
++
++    let srv = spawn_snell_server(
++        ServerCodec::Legacy(Scheme::V4),
++        TEST_PSK,
++        WireFront::Plain,
++        ServerMode::Echo,
++    )
++    .await;
++    let out = build_outbound(srv.port, json!({"version": 4, "reuse": true}));
++
++    // 1. Populate idle pool, then reset_sessions() clears it so next connect dials fresh.
++    assert_eq!(
++        round_trip_tcp(&out, &cx, "pre-reset.test", 80, b"a").await,
++        b"a"
++    );
++    assert_eq!(srv.accepts.load(Ordering::SeqCst), 1);
++    out.reset_sessions();
++    assert_eq!(
++        round_trip_tcp(&out, &cx, "post-reset.test", 80, b"b").await,
++        b"b"
++    );
++    assert_eq!(srv.accepts.load(Ordering::SeqCst), 2);
++
++    // 2. A stream borrowed BEFORE reset_sessions() finishes cleanly but must NOT re-enter pool.
++    let mut borrowed = out
++        .connect(&cx, &Address::new("in-use.test", 80))
++        .await
++        .unwrap();
++    assert_eq!(srv.accepts.load(Ordering::SeqCst), 2); // reused conn #2
++    out.reset_sessions();
++    borrowed.write_all(b"still-finishes").await.unwrap();
++    borrowed.shutdown().await.unwrap();
++    let mut got = Vec::new();
++    borrowed.read_to_end(&mut got).await.unwrap();
++    assert_eq!(got, b"still-finishes");
++    drop(borrowed);
++    // Must dial conn #3 because borrowed carried a pre-reset ticket!
++    assert_eq!(
++        round_trip_tcp(&out, &cx, "after-stale-drop.test", 80, b"c").await,
++        b"c"
++    );
++    assert_eq!(srv.accepts.load(Ordering::SeqCst), 3);
++
++    // 3. cx.barred().is_some() bypasses the pool completely.
++    let barred_cx = DialCx::new(&env, Initiator::Direct, None).barring("other-node");
++    assert_eq!(
++        round_trip_tcp(&out, &barred_cx, "barred.test", 80, b"d").await,
++        b"d"
++    );
++    assert_eq!(srv.accepts.load(Ordering::SeqCst), 4);
++
++    // 4. reset_sessions() interrupts an in-flight dial with ConnectionAborted (overtaken).
++    let held = HeldLookup::new();
++    let held_env = held.env();
++    let out_domain = build_outbound(
++        srv.port,
++        json!({"server": "localhost", "version": 4, "reuse": true}),
++    );
++    let dial_task = tokio::spawn({
++        let out_domain = out_domain.clone();
++        async move {
++            let cx = DialCx::new(&held_env, Initiator::Direct, None);
++            out_domain.connect(&cx, &Address::new("slow.test", 80)).await
++        }
++    });
++    held.entered().await;
++    out_domain.reset_sessions();
++    let err = dial_task.await.unwrap().err().expect("dial must be aborted");
++    assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
++    held.release();
++}
++
++// --- Category 11: UDP associate() strictly bypasses the TCP reuse pool ---
++#[tokio::test]
++async fn reuse_udp_associate_bypasses_tcp_pool_for_v4_and_v6() {
++    let env = test_env();
++    let cx = DialCx::new(&env, Initiator::Direct, None);
++
++    for (codec, extra, label) in [
++        (
++            ServerCodec::Legacy(Scheme::V4),
++            json!({"version": 4, "udp": true, "reuse": true}),
++            "v4",
++        ),
++        (
++            ServerCodec::V6(V6Mode::new(TEST_PSK, "default").unwrap()),
++            json!({"version": 6, "mode": "default", "udp": true, "reuse": true}),
++            "v6",
++        ),
++    ] {
++        let srv = spawn_snell_server(codec, TEST_PSK, WireFront::Plain, ServerMode::Echo).await;
++        let out = build_outbound(srv.port, extra);
++
++        // 1. Populate TCP pool (accept == 1).
++        assert_eq!(
++            round_trip_tcp(&out, &cx, "tcp1.test", 80, b"tcp1").await,
++            b"tcp1",
++            "{label}"
++        );
++        assert_eq!(srv.accepts.load(Ordering::SeqCst), 1, "{label}");
++
++        // 2. UDP associate() MUST open a dedicated connection (accept == 2) without consuming pool.
++        let udp_dst = Address::new("dns.test", 53);
++        let session = out.associate(&cx, &udp_dst).await.unwrap();
++        assert_eq!(srv.accepts.load(Ordering::SeqCst), 2, "{label}");
++
++        let mut pkt = PacketBuf::take();
++        pkt.extend_from_slice(b"udp-ping");
++        std::future::poll_fn(|pcx| session.poll_send_with(pcx, None, &mut pkt, &udp_dst))
++            .await
++            .unwrap();
++        let mut recv = PacketBuf::take();
++        let from = std::future::poll_fn(|pcx| session.poll_recv(pcx, &mut recv))
++            .await
++            .unwrap();
++        assert_eq!(recv.as_slice(), b"udp-ping", "{label}");
++        assert_eq!(from.port(), 53, "{label}");
++        session.close();
++        drop(session);
++
++        // 3. Subsequent TCP request still reuses original idle TCP connection (accept stays 2)!
++        assert_eq!(
++            round_trip_tcp(&out, &cx, "tcp2.test", 80, b"tcp2").await,
++            b"tcp2",
++            "{label}"
++        );
++        assert_eq!(
++            srv.accepts.load(Ordering::SeqCst),
++            2,
++            "{label} TCP pool must remain untouched by UDP associate()"
++        );
++    }
++}
++
++// --- Category 12: Combined transports (obfs http/tls + shadow-tls v2/v3 on v4 & v6) ---
++#[tokio::test]
++async fn reuse_works_over_simple_obfs_and_shadow_tls_transports() {
++    let env = test_env();
++    let cx = DialCx::new(&env, Initiator::Direct, None);
++
++    // 1. Snell v4 + obfs-opts: http & tls
++    for (mode_str, obfs) in [("http", ObfsMode::Http), ("tls", ObfsMode::Tls)] {
++        let srv = spawn_snell_server(
++            ServerCodec::Legacy(Scheme::V4),
++            TEST_PSK,
++            WireFront::SimpleObfs(obfs),
++            ServerMode::Echo,
++        )
++        .await;
++        let out = build_outbound(
++            srv.port,
++            json!({
++                "version": 4,
++                "reuse": true,
++                "obfs-opts": {"mode": mode_str, "host": "example.com"}
++            }),
++        );
++        assert_eq!(
++            round_trip_tcp(&out, &cx, "obfs1.test", 80, b"first-obfs").await,
++            b"first-obfs",
++            "obfs {mode_str}"
++        );
++        assert_eq!(
++            round_trip_tcp(&out, &cx, "obfs2.test", 443, b"second-obfs").await,
++            b"second-obfs",
++            "obfs {mode_str}"
++        );
++        assert_eq!(
++            srv.accepts.load(Ordering::SeqCst),
++            1,
++            "obfs {mode_str} should reuse 1 TCP connection"
++        );
++    }
++
++    // 2. Snell v4 + shadow-tls v3 & Snell v6 + shadow-tls v2
++    for (codec, st_ver, st_num, extra, label) in [
++        (
++            ServerCodec::Legacy(Scheme::V4),
++            ShadowTlsVersion::V3,
++            3u8,
++            json!({"version": 4, "reuse": true}),
++            "v4+shadow-tls-v3",
++        ),
++        (
++            ServerCodec::V6(V6Mode::new(TEST_PSK, "default").unwrap()),
++            ShadowTlsVersion::V2,
++            2u8,
++            json!({"version": 6, "mode": "default", "reuse": true}),
++            "v6+shadow-tls-v2",
++        ),
++    ] {
++        let srv = spawn_snell_server(
++            codec,
++            TEST_PSK,
++            WireFront::ShadowTls {
++                version: st_ver,
++                password: "st-password".into(),
++            },
++            ServerMode::Echo,
++        )
++        .await;
++        let mut cfg = extra;
++        cfg.as_object_mut().unwrap().insert(
++            "obfs-opts".into(),
++            json!({
++                "mode": "shadow-tls",
++                "host": "localhost",
++                "password": "st-password",
++                "version": st_num,
++                "skip-cert-verify": true
++            }),
++        );
++        let out = build_outbound(srv.port, cfg);
++        assert_eq!(
++            round_trip_tcp(&out, &cx, "st1.test", 443, b"hello-st-1").await,
++            b"hello-st-1",
++            "{label}"
++        );
++        assert_eq!(
++            round_trip_tcp(&out, &cx, "st2.test", 443, b"hello-st-2").await,
++            b"hello-st-2",
++            "{label}"
++        );
++        assert_eq!(
++            srv.accepts.load(Ordering::SeqCst),
++            1,
++            "{label} should reuse 1 TCP connection"
++        );
++    }
++}
+diff --git a/crates/proxy/src/snell/stream.rs b/crates/proxy/src/snell/stream.rs
+index fa578f23..fa68a609 100644
+--- a/crates/proxy/src/snell/stream.rs
++++ b/crates/proxy/src/snell/stream.rs
+@@ -1,18 +1,26 @@
+ use std::io;
++use std::net::SocketAddr;
+ use std::pin::Pin;
+-use std::task::{Context, Poll, ready};
++use std::sync::Arc;
++use std::task::{Context, Poll, Waker, ready};
++use std::time::{Duration, SystemTime};
+ 
+ use bytes::{Buf, BytesMut};
++use concord_common::resets::Ticket;
+ use concord_common::stream_buffer::BufferRequirements;
+-use concord_common::{BoxRead, BoxWrite, CoreError, Stream};
++use concord_common::{BoxRead, BoxStream, BoxWrite, CoreError, Stream};
++use futures_util::future::BoxFuture;
+ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
++use tokio::time::Instant;
+ 
+ use super::codec::{Decode, Encode};
+ use super::frame::{Chunk, MAX_CHUNK, Opener, Scheme, Sealer};
++use super::pool::{MAX_CONN_LIFETIME, MAX_CONN_USES, PooledConn, SnellPool};
+ 
+ pub(crate) const READ_CHUNK: usize = 17 * 1024;
+ pub(crate) const REPLY_TUNNEL: u8 = 0;
+ pub(crate) const REPLY_ERROR: u8 = 2;
++pub(super) const REPLAY_CAP: usize = 16 * 1024;
+ 
+ #[derive(Default)]
+ pub(super) enum Reply {
+@@ -53,20 +61,32 @@ impl Reply {
+     }
+ }
+ 
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum PeerEnd {
++    Open,
++    ZeroChunk,
++    TransportEof,
++}
++
+ struct Incoming<D> {
+     opener: D,
+     input: BytesMut,
+     plain: BytesMut,
+     reply: Reply,
+     awaiting_reply: bool,
+-    peer_zero: bool,
++    peer_end: PeerEnd,
++    errored: bool,
+ }
+ 
+ struct Outgoing<E> {
+     sealer: E,
+     out: Vec<u8>,
+     sent: usize,
+-    sent_zero: bool,
++    emit_zero_on_shutdown: bool,
++    reuse_mode: bool,
++    shutdown_started: bool,
++    local_zero_flushed: bool,
++    errored: bool,
+ }
+ 
+ pub(super) struct SnellStream<S, E = Sealer, D = Opener> {
+@@ -83,6 +103,14 @@ impl<S> SnellStream<S> {
+ 
+ impl<S, E: Encode, D: Decode> SnellStream<S, E, D> {
+     pub(super) fn with_codecs(inner: S, sealer: E, opener: D) -> Self {
++        Self::build(inner, sealer, opener, false)
++    }
++
++    pub(super) fn with_codecs_reuse(inner: S, sealer: E, opener: D) -> Self {
++        Self::build(inner, sealer, opener, true)
++    }
++
++    fn build(inner: S, sealer: E, opener: D, reuse_mode: bool) -> Self {
+         SnellStream {
+             inner,
+             incoming: Incoming {
+@@ -91,13 +119,18 @@ impl<S, E: Encode, D: Decode> SnellStream<S, E, D> {
+                 plain: BytesMut::new(),
+                 reply: Reply::Start,
+                 awaiting_reply: true,
+-                peer_zero: false,
++                peer_end: PeerEnd::Open,
++                errored: false,
+             },
+             outgoing: Outgoing {
+                 sealer,
+                 out: Vec::new(),
+                 sent: 0,
+-                sent_zero: false,
++                emit_zero_on_shutdown: true,
++                reuse_mode,
++                shutdown_started: false,
++                local_zero_flushed: false,
++                errored: false,
+             },
+         }
+     }
+@@ -109,13 +142,43 @@ impl<S, E: Encode, D: Decode> SnellStream<S, E, D> {
+     /// mihomo ends a stream with the zero chunk only for a CONNECT_V2 request; a plain
+     /// CONNECT half-closes the TCP connection and nothing more.
+     pub(super) fn without_end_chunk(&mut self) {
+-        self.outgoing.sent_zero = true;
++        self.outgoing.emit_zero_on_shutdown = false;
++    }
++
++    pub(super) fn is_awaiting_reply(&self) -> bool {
++        self.incoming.awaiting_reply
++    }
++
++    /// Verifies protocol-level recycle invariants 1–5 (invariant 6 lives on [`ReuseLease`]):
++    /// 1. `REPLY_TUNNEL` received (`!awaiting_reply`)
++    /// 2. Explicit protocol zero chunk observed (`PeerEnd::ZeroChunk`, never `TransportEof`)
++    /// 3. Local `Chunk::Zero` written and flushed (`local_zero_flushed`)
++    /// 4. Error-free in both directions
++    /// 5. All codec/wire buffers empty and decoder at a chunk boundary
++    pub(super) fn can_recycle(&self) -> bool {
++        !self.incoming.awaiting_reply
++            && self.incoming.peer_end == PeerEnd::ZeroChunk
++            && self.outgoing.local_zero_flushed
++            && !self.incoming.errored
++            && !self.outgoing.errored
++            && self.incoming.input.is_empty()
++            && self.incoming.plain.is_empty()
++            && self.outgoing.out.is_empty()
++            && self.incoming.opener.at_chunk_boundary()
++    }
++
++    pub(super) fn into_parts(self) -> (S, E, D) {
++        (self.inner, self.outgoing.sealer, self.incoming.opener)
+     }
+ }
+ 
+ impl<E: Encode> Outgoing<E> {
+     fn queue(&mut self, data: &[u8]) -> io::Result<()> {
+-        self.sealer.seal_stream(&mut self.out, data)
++        let res = self.sealer.seal_stream(&mut self.out, data);
++        if res.is_err() {
++            self.errored = true;
++        }
++        res
+     }
+ 
+     fn drain<W: AsyncWrite + Unpin>(
+@@ -124,8 +187,15 @@ impl<E: Encode> Outgoing<E> {
+         io: &mut W,
+     ) -> Poll<io::Result<()>> {
+         while let Some(rest) = self.out.get(self.sent..).filter(|rest| !rest.is_empty()) {
+-            let n = ready!(Pin::new(&mut *io).poll_write(cx, rest))?;
++            let n = match ready!(Pin::new(&mut *io).poll_write(cx, rest)) {
++                Ok(n) => n,
++                Err(err) => {
++                    self.errored = true;
++                    return Poll::Ready(Err(err));
++                }
++            };
+             if n == 0 {
++                self.errored = true;
+                 return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+             }
+             self.sent += n;
+@@ -141,7 +211,14 @@ impl<E: Encode> Outgoing<E> {
+         io: &mut W,
+         data: &[u8],
+     ) -> Poll<io::Result<usize>> {
++        if self.shutdown_started {
++            self.errored = true;
++            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
++        }
+         ready!(self.drain(cx, io))?;
++        if data.is_empty() {
++            return Poll::Ready(Ok(0));
++        }
+         let take = data.len().min(4 * MAX_CHUNK);
+         self.queue(data.get(..take).unwrap_or_default())?;
+         if let Poll::Ready(Err(err)) = self.drain(cx, io) {
+@@ -156,7 +233,11 @@ impl<E: Encode> Outgoing<E> {
+         io: &mut W,
+     ) -> Poll<io::Result<()>> {
+         ready!(self.drain(cx, io))?;
+-        Pin::new(io).poll_flush(cx)
++        let res = ready!(Pin::new(io).poll_flush(cx));
++        if res.is_err() {
++            self.errored = true;
++        }
++        Poll::Ready(res)
+     }
+ 
+     fn poll_shutdown<W: AsyncWrite + Unpin>(
+@@ -164,12 +245,30 @@ impl<E: Encode> Outgoing<E> {
+         cx: &mut Context<'_>,
+         io: &mut W,
+     ) -> Poll<io::Result<()>> {
+-        if !self.sent_zero {
+-            self.sealer.seal_zero(&mut self.out)?;
+-            self.sent_zero = true;
++        if !self.shutdown_started {
++            self.shutdown_started = true;
++            if self.emit_zero_on_shutdown
++                && let Err(err) = self.sealer.seal_zero(&mut self.out)
++            {
++                self.errored = true;
++                return Poll::Ready(Err(err));
++            }
+         }
+         ready!(self.drain(cx, io))?;
+-        Pin::new(io).poll_shutdown(cx)
++        if self.reuse_mode {
++            let res = ready!(Pin::new(io).poll_flush(cx));
++            if res.is_err() {
++                self.errored = true;
++                return Poll::Ready(res);
++            }
++            self.local_zero_flushed = true;
++            return Poll::Ready(Ok(()));
++        }
++        let res = ready!(Pin::new(io).poll_shutdown(cx));
++        if res.is_err() {
++            self.errored = true;
++        }
++        Poll::Ready(res)
+     }
+ }
+ 
+@@ -183,23 +282,34 @@ impl<D: Decode> Incoming<D> {
+             if !self.plain.is_empty() {
+                 return Poll::Ready(Ok(true));
+             }
+-            match self.opener.open(&mut self.input, &mut self.plain)? {
+-                Some(Chunk::Data) => continue,
+-                Some(Chunk::Zero) => {
+-                    self.peer_zero = true;
++            match self.opener.open(&mut self.input, &mut self.plain) {
++                Ok(Some(Chunk::Data)) => continue,
++                Ok(Some(Chunk::Zero)) => {
++                    self.peer_end = PeerEnd::ZeroChunk;
+                     return Poll::Ready(Ok(false));
+                 }
+-                None => {}
++                Ok(None) => {}
++                Err(err) => {
++                    self.errored = true;
++                    return Poll::Ready(Err(err));
++                }
+             }
+             let mut chunk = [0u8; READ_CHUNK];
+             let mut read = ReadBuf::new(&mut chunk);
+-            ready!(Pin::new(&mut *io).poll_read(cx, &mut read))?;
++            match ready!(Pin::new(&mut *io).poll_read(cx, &mut read)) {
++                Ok(()) => {}
++                Err(err) => {
++                    self.errored = true;
++                    return Poll::Ready(Err(err));
++                }
++            }
+             if read.filled().is_empty() {
+                 // mihomo's server closes without a zero chunk when the target does.
+                 if self.input.is_empty() && self.opener.at_chunk_boundary() {
+-                    self.peer_zero = true;
++                    self.peer_end = PeerEnd::TransportEof;
+                     return Poll::Ready(Ok(false));
+                 }
++                self.errored = true;
+                 return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+             }
+             self.input.extend_from_slice(read.filled());
+@@ -212,10 +322,16 @@ impl<D: Decode> Incoming<D> {
+         io: &mut R,
+     ) -> Poll<io::Result<()>> {
+         loop {
+-            if self.reply.feed(&mut self.plain)? {
+-                return Poll::Ready(Ok(()));
++            match self.reply.feed(&mut self.plain) {
++                Ok(true) => return Poll::Ready(Ok(())),
++                Ok(false) => {}
++                Err(err) => {
++                    self.errored = true;
++                    return Poll::Ready(Err(err));
++                }
+             }
+             if !ready!(self.poll_fill(cx, io))? {
++                self.errored = true;
+                 return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+             }
+         }
+@@ -231,7 +347,7 @@ impl<D: Decode> Incoming<D> {
+             ready!(self.poll_reply(cx, io))?;
+             self.awaiting_reply = false;
+         }
+-        if self.peer_zero {
++        if self.peer_end != PeerEnd::Open {
+             return Poll::Ready(Ok(()));
+         }
+         if !ready!(self.poll_fill(cx, io))? {
+@@ -359,3 +475,420 @@ impl<S: Stream, E: Encode, D: Decode> Stream for SnellStream<S, E, D> {
+         )
+     }
+ }
++
++/// Lifetime & pool-return lease attached to a reusable Snell stream.
++pub(super) struct ReuseLease<E: Encode, D: Decode> {
++    pool: Arc<SnellPool<E, D>>,
++    ticket: Ticket,
++    created_at: Instant,
++    created_wall: SystemTime,
++    uses: u32,
++}
++
++impl<E: Encode, D: Decode> ReuseLease<E, D> {
++    pub(super) fn new(
++        pool: Arc<SnellPool<E, D>>,
++        ticket: Ticket,
++        created_at: Instant,
++        created_wall: SystemTime,
++        uses: u32,
++    ) -> Self {
++        Self {
++            pool,
++            ticket,
++            created_at,
++            created_wall,
++            uses,
++        }
++    }
++
++    /// Invariant 6: reset ticket is still current and connection has not exceeded lifetime or use limits.
++    fn can_recycle(&self) -> bool {
++        if !self.ticket.current() || self.uses >= MAX_CONN_USES {
++            return false;
++        }
++        let now = Instant::now();
++        if now.saturating_duration_since(self.created_at) >= MAX_CONN_LIFETIME {
++            return false;
++        }
++        if SystemTime::now()
++            .duration_since(self.created_wall)
++            .is_ok_and(|elapsed| elapsed >= MAX_CONN_LIFETIME)
++        {
++            return false;
++        }
++        true
++    }
++
++    fn recycle(self, io: BoxStream, sealer: E, opener: D) {
++        let now = Instant::now();
++        let wall = SystemTime::now();
++        let conn = PooledConn {
++            io,
++            sealer,
++            opener,
++            ticket: self.ticket,
++            created_at: self.created_at,
++            created_wall: self.created_wall,
++            idle_since: now,
++            idle_wall: wall,
++            uses: self.uses,
++        };
++        self.pool.put(conn);
++    }
++}
++
++pub(super) struct Rebuilt<E: Encode, D: Decode> {
++    pub(super) stream: SnellStream<BoxStream, E, D>,
++    pub(super) lease: ReuseLease<E, D>,
++}
++
++pub(super) type RebuildFn<E, D> =
++    Box<dyn FnOnce(Vec<u8>, bool) -> BoxFuture<'static, io::Result<Rebuilt<E, D>>> + Send>;
++
++/// Transparent single-shot rebuild context kept ONLY for streams borrowed from [`SnellPool`]
++/// until `REPLY_TUNNEL` arrives or the written payload exceeds [`REPLAY_CAP`].
++pub(super) struct Fallback<E: Encode, D: Decode> {
++    idle_elapsed: Duration,
++    replay_buf: Vec<u8>,
++    replay_shutdown: bool,
++    rebuild: RebuildFn<E, D>,
++}
++
++impl<E: Encode, D: Decode> Fallback<E, D> {
++    pub(super) fn new(idle_elapsed: Duration, rebuild: RebuildFn<E, D>) -> Self {
++        Self {
++            idle_elapsed,
++            replay_buf: Vec::new(),
++            replay_shutdown: false,
++            rebuild,
++        }
++    }
++
++    fn record_written(&mut self, data: &[u8]) -> bool {
++        if self.replay_buf.len().saturating_add(data.len()) > REPLAY_CAP {
++            return false;
++        }
++        self.replay_buf.extend_from_slice(data);
++        true
++    }
++}
++
++fn is_retryable_stale_error(err: &io::Error) -> bool {
++    if CoreError::of(err).is_some() || CoreError::find(err).is_some() {
++        return false;
++    }
++    matches!(
++        err.kind(),
++        io::ErrorKind::UnexpectedEof
++            | io::ErrorKind::ConnectionReset
++            | io::ErrorKind::BrokenPipe
++            | io::ErrorKind::ConnectionAborted
++    )
++}
++
++struct ActiveStream<E: Encode, D: Decode> {
++    stream: SnellStream<BoxStream, E, D>,
++    lease: ReuseLease<E, D>,
++    fallback: Option<Fallback<E, D>>,
++}
++
++enum StreamState<E: Encode, D: Decode> {
++    Active(Box<ActiveStream<E, D>>),
++    Rebuilding {
++        fut: BoxFuture<'static, io::Result<Rebuilt<E, D>>>,
++        read_waker: Option<Waker>,
++        write_waker: Option<Waker>,
++    },
++    Closed,
++}
++
++/// Reusable Snell stream with strict 6-invariant Drop recycling, transparent stale-connection
++/// rebuild before `REPLY_TUNNEL`, and lock-split compatibility via [`concord_common::split_with_lock`].
++pub(super) struct ReusedSnellStream<E: Encode, D: Decode> {
++    state: StreamState<E, D>,
++}
++
++impl<E: Encode, D: Decode> ReusedSnellStream<E, D> {
++    pub(super) fn new(
++        stream: SnellStream<BoxStream, E, D>,
++        lease: ReuseLease<E, D>,
++        fallback: Option<Fallback<E, D>>,
++    ) -> Self {
++        Self {
++            state: StreamState::Active(Box::new(ActiveStream {
++                stream,
++                lease,
++                fallback,
++            })),
++        }
++    }
++
++    fn try_start_rebuild(&mut self, err: io::Error) -> Result<(), io::Error> {
++        let can_rebuild = matches!(
++            &self.state,
++            StreamState::Active(active)
++                if active.fallback.is_some()
++                    && active.stream.is_awaiting_reply()
++                    && is_retryable_stale_error(&err)
++        );
++        if !can_rebuild {
++            return Err(err);
++        }
++        let prev = std::mem::replace(&mut self.state, StreamState::Closed);
++        let StreamState::Active(active) = prev else {
++            return Err(err);
++        };
++        let ActiveStream {
++            stream,
++            lease,
++            fallback: Some(fb),
++        } = *active
++        else {
++            return Err(err);
++        };
++        lease.pool.note_reused_stale(fb.idle_elapsed);
++        drop(stream);
++        drop(lease);
++        let fut = (fb.rebuild)(fb.replay_buf, fb.replay_shutdown);
++        self.state = StreamState::Rebuilding {
++            fut,
++            read_waker: None,
++            write_waker: None,
++        };
++        Ok(())
++    }
++
++    fn poll_rebuilding(&mut self, cx: &mut Context<'_>, is_read: bool) -> Poll<io::Result<()>> {
++        let StreamState::Rebuilding {
++            fut,
++            read_waker,
++            write_waker,
++        } = &mut self.state
++        else {
++            return Poll::Ready(Ok(()));
++        };
++        match fut.as_mut().poll(cx) {
++            Poll::Pending => {
++                let slot = if is_read { read_waker } else { write_waker };
++                match slot {
++                    Some(existing) => existing.clone_from(cx.waker()),
++                    None => *slot = Some(cx.waker().clone()),
++                }
++                Poll::Pending
++            }
++            Poll::Ready(result) => {
++                let other = if is_read {
++                    write_waker.take()
++                } else {
++                    read_waker.take()
++                };
++                match result {
++                    Ok(rebuilt) => {
++                        self.state = StreamState::Active(Box::new(ActiveStream {
++                            stream: rebuilt.stream,
++                            lease: rebuilt.lease,
++                            fallback: None,
++                        }));
++                        if let Some(waker) = other {
++                            waker.wake();
++                        }
++                        Poll::Ready(Ok(()))
++                    }
++                    Err(err) => {
++                        self.state = StreamState::Closed;
++                        if let Some(waker) = other {
++                            waker.wake();
++                        }
++                        Poll::Ready(Err(err))
++                    }
++                }
++            }
++        }
++    }
++}
++
++fn settle_reply_if_open<E: Encode, D: Decode>(active: &mut ActiveStream<E, D>) {
++    if !active.stream.is_awaiting_reply() && active.fallback.take().is_some() {
++        active.lease.pool.note_reused_ok();
++    }
++}
++
++impl<E: Encode, D: Decode> Drop for ReusedSnellStream<E, D> {
++    fn drop(&mut self) {
++        let prev = std::mem::replace(&mut self.state, StreamState::Closed);
++        if let StreamState::Active(active) = prev
++            && active.stream.can_recycle()
++            && active.lease.can_recycle()
++        {
++            let ActiveStream { stream, lease, .. } = *active;
++            let (io, sealer, opener) = stream.into_parts();
++            lease.recycle(io, sealer, opener);
++        }
++    }
++}
++
++impl<E: Encode, D: Decode> AsyncRead for ReusedSnellStream<E, D> {
++    fn poll_read(
++        self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: &mut ReadBuf<'_>,
++    ) -> Poll<io::Result<()>> {
++        let this = self.get_mut();
++        loop {
++            match &mut this.state {
++                StreamState::Active(active) => {
++                    let res = active
++                        .stream
++                        .incoming
++                        .poll_read(cx, &mut active.stream.inner, buf);
++                    settle_reply_if_open(active);
++                    match res {
++                        Poll::Pending => return Poll::Pending,
++                        Poll::Ready(Ok(())) => return Poll::Ready(Ok(())),
++                        Poll::Ready(Err(err)) => match this.try_start_rebuild(err) {
++                            Ok(()) => continue,
++                            Err(err) => return Poll::Ready(Err(err)),
++                        },
++                    }
++                }
++                StreamState::Rebuilding { .. } => {
++                    ready!(this.poll_rebuilding(cx, true))?;
++                }
++                StreamState::Closed => {
++                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
++                }
++            }
++        }
++    }
++}
++
++impl<E: Encode, D: Decode> AsyncWrite for ReusedSnellStream<E, D> {
++    fn poll_write(
++        self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        data: &[u8],
++    ) -> Poll<io::Result<usize>> {
++        let this = self.get_mut();
++        loop {
++            match &mut this.state {
++                StreamState::Active(active) => {
++                    settle_reply_if_open(active);
++                    match active
++                        .stream
++                        .outgoing
++                        .poll_write(cx, &mut active.stream.inner, data)
++                    {
++                        Poll::Pending => return Poll::Pending,
++                        Poll::Ready(Ok(n)) => {
++                            if let Some(fb) = active.fallback.as_mut()
++                                && !fb.record_written(data.get(..n).unwrap_or_default())
++                            {
++                                active.fallback = None;
++                            }
++                            return Poll::Ready(Ok(n));
++                        }
++                        Poll::Ready(Err(err)) => match this.try_start_rebuild(err) {
++                            Ok(()) => continue,
++                            Err(err) => return Poll::Ready(Err(err)),
++                        },
++                    }
++                }
++                StreamState::Rebuilding { .. } => {
++                    ready!(this.poll_rebuilding(cx, false))?;
++                }
++                StreamState::Closed => {
++                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
++                }
++            }
++        }
++    }
++
++    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        let this = self.get_mut();
++        loop {
++            match &mut this.state {
++                StreamState::Active(active) => {
++                    settle_reply_if_open(active);
++                    match active
++                        .stream
++                        .outgoing
++                        .poll_flush(cx, &mut active.stream.inner)
++                    {
++                        Poll::Pending => return Poll::Pending,
++                        Poll::Ready(Ok(())) => return Poll::Ready(Ok(())),
++                        Poll::Ready(Err(err)) => match this.try_start_rebuild(err) {
++                            Ok(()) => continue,
++                            Err(err) => return Poll::Ready(Err(err)),
++                        },
++                    }
++                }
++                StreamState::Rebuilding { .. } => {
++                    ready!(this.poll_rebuilding(cx, false))?;
++                }
++                StreamState::Closed => {
++                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
++                }
++            }
++        }
++    }
++
++    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        let this = self.get_mut();
++        loop {
++            match &mut this.state {
++                StreamState::Active(active) => {
++                    settle_reply_if_open(active);
++                    match active
++                        .stream
++                        .outgoing
++                        .poll_shutdown(cx, &mut active.stream.inner)
++                    {
++                        Poll::Pending => return Poll::Pending,
++                        Poll::Ready(Ok(())) => {
++                            if let Some(fb) = active.fallback.as_mut() {
++                                fb.replay_shutdown = true;
++                            }
++                            return Poll::Ready(Ok(()));
++                        }
++                        Poll::Ready(Err(err)) => match this.try_start_rebuild(err) {
++                            Ok(()) => continue,
++                            Err(err) => return Poll::Ready(Err(err)),
++                        },
++                    }
++                }
++                StreamState::Rebuilding { .. } => {
++                    ready!(this.poll_rebuilding(cx, false))?;
++                }
++                StreamState::Closed => {
++                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
++                }
++            }
++        }
++    }
++}
++
++impl<E: Encode, D: Decode> Stream for ReusedSnellStream<E, D> {
++    concord_common::stream_policy!(
++        own: peer_addr, write_requirements, into_split;
++        default: read_requirements, poll_read_buffer, poll_write_buffer, tcp,
++            needs_handshake, direct, into_tcp);
++
++    fn peer_addr(&self) -> Option<SocketAddr> {
++        match &self.state {
++            StreamState::Active(active) => active.stream.peer_addr(),
++            StreamState::Rebuilding { .. } | StreamState::Closed => None,
++        }
++    }
++
++    fn write_requirements(&self) -> BufferRequirements {
++        match &self.state {
++            StreamState::Active(active) => active.stream.write_requirements(),
++            StreamState::Rebuilding { .. } | StreamState::Closed => BufferRequirements::default(),
++        }
++    }
++
++    fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
++        concord_common::split_with_lock(*self)
++    }
++}
+diff --git a/crates/proxy/src/snell/v6.rs b/crates/proxy/src/snell/v6.rs
+index 127458cb..bc83d389 100644
+--- a/crates/proxy/src/snell/v6.rs
++++ b/crates/proxy/src/snell/v6.rs
+@@ -1,24 +1,125 @@
+ use std::io;
+ use std::sync::Arc;
++use std::time::SystemTime;
+ 
+ use async_trait::async_trait;
+-use concord_common::{Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketSession};
++use concord_common::{Address, BoxStream, DialCx, Outbound, OutboundInfo, PacketSession, Tasks};
+ use tokio::io::AsyncWriteExt;
++use tokio::time::Instant;
+ 
++use super::OwnedDial;
+ use super::codec::Encode;
+-use super::stream::SnellStream;
++use super::pool::SnellPool;
++use super::stream::{Fallback, RebuildFn, Rebuilt, ReuseLease, ReusedSnellStream, SnellStream};
+ use super::udp::SnellPackets;
+ use super::v6_frame::{Mode, Opener, Sealer};
+ use crate::node::Link;
+ use crate::util::invalid_data;
+ 
++struct SnellV6Inner {
++    link: Link,
++    psk: Vec<u8>,
++    userkey: Vec<u8>,
++    mode: Mode,
++    reuse: bool,
++}
++
++impl SnellV6Inner {
++    async fn open_fresh_reuse(
++        &self,
++        cx: &DialCx<'_>,
++        dst: &Address,
++        pool: &Arc<SnellPool<Sealer, Opener>>,
++        replay_buf: &[u8],
++        replay_shutdown: bool,
++    ) -> io::Result<Rebuilt<Sealer, Opener>> {
++        let ticket = pool.ticket();
++        let raw = ticket.dial(self.link.open(cx)).await?;
++        let mut stream = SnellStream::with_codecs_reuse(
++            raw,
++            Sealer::new(self.mode.clone(), &self.psk)?,
++            Opener::new(self.mode.clone(), &self.psk),
++        );
++        stream.queue(&header(super::CONNECT_V2, &self.userkey, Some(dst))?)?;
++        if !replay_buf.is_empty() {
++            stream.queue(replay_buf)?;
++        }
++        if replay_shutdown {
++            ticket.dial(stream.shutdown()).await?;
++        } else {
++            ticket.dial(stream.flush()).await?;
++        }
++        let lease = ReuseLease::new(pool.clone(), ticket, Instant::now(), SystemTime::now(), 1);
++        Ok(Rebuilt { stream, lease })
++    }
++}
++
+ pub(super) struct SnellV6 {
+-    pub(super) info: OutboundInfo,
+-    pub(super) link: Link,
+-    pub(super) psk: Vec<u8>,
+-    pub(super) userkey: Vec<u8>,
+-    pub(super) mode: Mode,
+-    pub(super) reuse: bool,
++    info: OutboundInfo,
++    inner: Arc<SnellV6Inner>,
++    pool: Option<Arc<SnellPool<Sealer, Opener>>>,
++}
++
++impl SnellV6 {
++    pub(super) fn new(
++        info: OutboundInfo,
++        link: Link,
++        psk: Vec<u8>,
++        userkey: Vec<u8>,
++        mode: Mode,
++        reuse: bool,
++        tasks: &Tasks,
++    ) -> Self {
++        let pool = reuse.then(|| SnellPool::new(tasks.clone()));
++        Self {
++            info,
++            inner: Arc::new(SnellV6Inner {
++                link,
++                psk,
++                userkey,
++                mode,
++                reuse,
++            }),
++            pool,
++        }
++    }
++
++    async fn connect_plain(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
++        let raw = self.inner.link.open(cx).await?;
++        let mut stream = SnellStream::with_codecs(
++            raw,
++            Sealer::new(self.inner.mode.clone(), &self.inner.psk)?,
++            Opener::new(self.inner.mode.clone(), &self.inner.psk),
++        );
++        let command = if self.inner.reuse {
++            super::CONNECT_V2
++        } else {
++            stream.without_end_chunk();
++            super::CONNECT
++        };
++        stream.queue(&header(command, &self.inner.userkey, Some(dst))?)?;
++        stream.flush().await?;
++        Ok(Box::new(stream))
++    }
++
++    fn make_rebuild(
++        &self,
++        pool: &Arc<SnellPool<Sealer, Opener>>,
++        cx: &DialCx<'_>,
++        dst: Address,
++    ) -> RebuildFn<Sealer, Opener> {
++        let inner = self.inner.clone();
++        let pool = pool.clone();
++        let dial = OwnedDial::from_cx(cx);
++        Box::new(move |replay_buf, replay_shutdown| {
++            Box::pin(async move {
++                let cx = dial.cx();
++                inner
++                    .open_fresh_reuse(&cx, &dst, &pool, &replay_buf, replay_shutdown)
++                    .await
++            })
++        })
++    }
+ }
+ 
+ pub(super) fn header(command: u8, userkey: &[u8], dst: Option<&Address>) -> io::Result<Vec<u8>> {
+@@ -39,25 +140,61 @@ impl Outbound for SnellV6 {
+     }
+ 
+     fn underlay(&self) -> concord_common::Underlay<'_> {
+-        self.link.egress.underlay()
++        self.inner.link.egress.underlay()
+     }
+ 
+     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
+-        let raw = self.link.open(cx).await?;
+-        let mut stream = SnellStream::with_codecs(
+-            raw,
+-            Sealer::new(self.mode.clone(), &self.psk)?,
+-            Opener::new(self.mode.clone(), &self.psk),
+-        );
+-        let command = if self.reuse {
+-            super::CONNECT_V2
+-        } else {
+-            stream.without_end_chunk();
+-            super::CONNECT
++        let Some(pool) = self.pool.as_ref().filter(|_| cx.barred().is_none()) else {
++            return self.connect_plain(cx, dst).await;
+         };
+-        stream.queue(&header(command, &self.userkey, Some(dst))?)?;
+-        stream.flush().await?;
+-        Ok(Box::new(stream))
++        if pool.should_bypass() {
++            let ticket = pool.ticket();
++            return ticket.dial(self.connect_plain(cx, dst)).await;
++        }
++        let head = header(super::CONNECT_V2, &self.inner.userkey, Some(dst))?;
++        while let Some((entry, idle_elapsed)) = pool.take_idle() {
++            let mut stream = SnellStream::with_codecs_reuse(entry.io, entry.sealer, entry.opener);
++            stream.queue(&head)?;
++            match entry.ticket.dial(stream.flush()).await {
++                Ok(()) => {
++                    let lease = ReuseLease::new(
++                        pool.clone(),
++                        entry.ticket,
++                        entry.created_at,
++                        entry.created_wall,
++                        entry.uses.saturating_add(1),
++                    );
++                    let fallback =
++                        Fallback::new(idle_elapsed, self.make_rebuild(pool, cx, dst.clone()));
++                    return Ok(Box::new(ReusedSnellStream::new(
++                        stream,
++                        lease,
++                        Some(fallback),
++                    )));
++                }
++                Err(err) => {
++                    let current = entry.ticket.current();
++                    drop(stream);
++                    if !current {
++                        return Err(err);
++                    }
++                    pool.note_reused_stale(idle_elapsed);
++                    if pool.should_bypass() {
++                        let ticket = pool.ticket();
++                        return ticket.dial(self.connect_plain(cx, dst)).await;
++                    }
++                }
++            }
++        }
++        let rebuilt = self
++            .inner
++            .open_fresh_reuse(cx, dst, pool, &[], false)
++            .await?;
++        Ok(Box::new(ReusedSnellStream::new(
++            rebuilt.stream,
++            rebuilt.lease,
++            None,
++        )))
+     }
+ 
+     async fn associate(
+@@ -65,19 +202,26 @@ impl Outbound for SnellV6 {
+         cx: &DialCx<'_>,
+         _hint: &Address,
+     ) -> io::Result<Arc<dyn PacketSession>> {
+-        let mut raw = self.link.open(cx).await?;
+-        let mut sealer = Sealer::new(self.mode.clone(), &self.psk)?;
++        let mut raw = self.inner.link.open(cx).await?;
++        let mut sealer = Sealer::new(self.inner.mode.clone(), &self.inner.psk)?;
+         let mut wire = Vec::new();
+-        sealer.seal_stream(&mut wire, &header(super::UDP, &self.userkey, None)?)?;
++        sealer.seal_stream(&mut wire, &header(super::UDP, &self.inner.userkey, None)?)?;
+         raw.write_all(&wire).await?;
+         raw.flush().await?;
+         let packets = SnellPackets::with_codecs(
+             raw,
+             sealer,
+-            Opener::new(self.mode.clone(), &self.psk),
+-            self.link.tasks(),
++            Opener::new(self.inner.mode.clone(), &self.inner.psk),
++            self.inner.link.tasks(),
+         );
+         packets.read_reply().await?;
+         Ok(Arc::new(packets))
+     }
++
++    fn reset_sessions(&self) {
++        if let Some(pool) = &self.pool {
++            pool.close_all();
++        }
++        self.inner.link.stack.reset_sessions();
++    }
+ }

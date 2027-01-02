@@ -75,7 +75,6 @@ internal enum class GroupTypeOption(
     URL_TEST("url-test", "自动测速", "定时测速并自动切换到延迟最低的可用节点。"),
     FALLBACK("fallback", "故障转移", "按顺序优先使用靠前节点，不可用时自动切换下一节点。"),
     LOAD_BALANCE("load-balance", "负载均衡", "将并发连接按策略分摊到多个节点上。"),
-    RELAY("relay", "链式代理", "按成员先后顺序依次中转流量（前置 → 落地）。"),
     SMART("smart", "智能", "根据测速与连接表现自动选择合适节点。"),
     ;
 
@@ -88,12 +87,14 @@ internal enum class GroupTypeOption(
             "url-test", "urltest" -> URL_TEST
             "fallback" -> FALLBACK
             "load-balance", "loadbalance" -> LOAD_BALANCE
-            "relay" -> RELAY
             "smart" -> SMART
             else -> null
         }
     }
 }
+
+internal fun isLegacyRelayGroupType(wire: String?): Boolean =
+    wire?.trim().equals("relay", ignoreCase = true)
 
 private enum class GroupEditorSubPage { MAIN, ADD_MEMBERS, PROVIDERS }
 
@@ -180,8 +181,10 @@ fun ProxyGroupEditorScreen(
     }
 
     val isUnknownType = rawUnknownType != null
+    val isLegacyRelay = isLegacyRelayGroupType(rawUnknownType)
     val needsHealthCheck = !isUnknownType && type.supportsHealthCheck
     val canSave = !loading && !saving && editData.yamlParseError == null &&
+        !isLegacyRelay &&
         name.trim().isNotEmpty() &&
         (selectedMembers.isNotEmpty() || selectedProviders.isNotEmpty() || includeAll)
 
@@ -289,6 +292,33 @@ fun ProxyGroupEditorScreen(
                             }
                         }
 
+                        if (isLegacyRelay) {
+                            item(key = "legacy_relay_notice") {
+                                Surface(
+                                    shape = ConcordShapes.tile,
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.tertiary),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Text(
+                                            text = "链式代理组 (relay) 已被内核移除",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.tertiary,
+                                        )
+                                        Text(
+                                            text = "请改用落地节点的「出口控制 → 通过另一代理连接 (dialer-proxy)」配置前置代理，或将此策略组切换为其他支持的类型 / 删除此组。",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
                         // 1. 组名称 & 组类型 (exact Surge 6 iOS card)
                         item(key = "basic") {
                             SurgeCardSurface {
@@ -299,7 +329,21 @@ fun ProxyGroupEditorScreen(
                                     onValueChange = { name = it },
                                 )
                                 SurgeIndentedDivider(start = 16.dp, end = 16.dp)
-                                if (rawUnknownType != null) {
+                                if (isLegacyRelay) {
+                                    SurgeFormPickerRow<GroupTypeOption?>(
+                                        title = "组类型",
+                                        subtitle = "当前为已移除的 relay 类型，请选择其他策略组类型以迁移保存。",
+                                        selected = null,
+                                        options = GroupTypeOption.entries,
+                                        optionLabel = { it?.label ?: "relay（已停用）" },
+                                        onSelect = { chosen ->
+                                            if (chosen != null) {
+                                                type = chosen
+                                                rawUnknownType = null
+                                            }
+                                        },
+                                    )
+                                } else if (rawUnknownType != null) {
                                     SurgeFormNavRow(
                                         title = "组类型",
                                         subtitle = "当前类型不在表单支持列表中，保存时会保留原类型与未展示字段。",
@@ -322,14 +366,7 @@ fun ProxyGroupEditorScreen(
 
                         // 2. 策略成员列表
                         item(key = "members") {
-                            SurgeInsetGroup(
-                                title = "策略",
-                                footer = if (type == GroupTypeOption.RELAY) {
-                                    "链式代理会按从上到下的顺序依次中转（前置节点 → 落地节点）。"
-                                } else {
-                                    null
-                                },
-                            ) {
+                            SurgeInsetGroup(title = "策略") {
                                 selectedMembers.forEachIndexed { idx, member ->
                                     GroupSelectedMemberRow(
                                         name = member,

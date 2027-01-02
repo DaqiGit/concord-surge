@@ -41,13 +41,14 @@ import io.concordsurge.ui.SurgeFormTextRow
 import io.concordsurge.ui.SurgeIndentedDivider
 import io.concordsurge.ui.SurgeInsetGroup
 import io.concordsurge.ui.SurgeModalFormPage
+import io.concordsurge.ui.SurgeSearchBar
 import io.concordsurge.ui.YamlErrorBanner
 import io.concordsurge.ui.theme.ConcordShapes
 import io.concordsurge.ui.theme.SurgeMotion
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 
-private enum class NodeEditorSubPage { MAIN, PROTOCOL, ADVANCED, GROUPS }
+private enum class NodeEditorSubPage { MAIN, PROTOCOL, ADVANCED, GROUPS, DIALER_PROXY }
 
 private data class IpVersionOption(val wire: String, val label: String)
 
@@ -66,12 +67,16 @@ private val COMMUNITY_PROTOCOLS = listOf(
     ProxyProtocol.SS,
     ProxyProtocol.SNELL,
     ProxyProtocol.TROJAN,
+    ProxyProtocol.ANYTLS,
     ProxyProtocol.TUIC,
     ProxyProtocol.VLESS,
     ProxyProtocol.VMESS,
     ProxyProtocol.NAIVE,
 )
 private val VPN_PROTOCOLS = listOf(ProxyProtocol.WIREGUARD)
+
+private val SHADOW_TLS_VERSIONS = listOf("2", "3", "1")
+private val XHTTP_MODES = listOf("", "auto", "packet-up", "stream-up", "stream-one")
 
 private val SS_CIPHERS = listOf(
     "2022-blake3-aes-128-gcm",
@@ -239,6 +244,7 @@ fun NodeEditorScreen(
                 boolFields = boolFields,
                 onFieldChange = ::setField,
                 onBoolChange = ::setBool,
+                onClearKey = form::clearKey,
                 onBack = { subPage = NodeEditorSubPage.MAIN },
             )
 
@@ -246,6 +252,19 @@ fun NodeEditorScreen(
                 availableGroups = editData.availableGroups,
                 selectedGroups = selectedGroups,
                 onToggle = { g -> selectedGroups[g] = !(selectedGroups[g] == true) },
+                onBack = { subPage = NodeEditorSubPage.MAIN },
+            )
+
+            NodeEditorSubPage.DIALER_PROXY -> DialerProxyPickerSubPage(
+                current = fields["dialer-proxy"].orEmpty(),
+                currentNodeName = fields["name"].orEmpty().trim().ifBlank { originalName.orEmpty() },
+                availableGroups = editData.availableGroups,
+                availableNodes = editData.availableNodes,
+                onSelect = { chosen ->
+                    setField("dialer-proxy", chosen)
+                    subPage = NodeEditorSubPage.MAIN
+                },
+                onCustomChange = { setField("dialer-proxy", it) },
                 onBack = { subPage = NodeEditorSubPage.MAIN },
             )
 
@@ -372,6 +391,9 @@ fun NodeEditorScreen(
 
                                     when (protocol) {
                                         ProxyProtocol.SNELL -> {
+                                            val snellVersion = snellVersionOf(fields["version"])
+                                            val reuseSupported = isSnellReuseSupported(fields["version"])
+                                            val udpSupported = isSnellUdpSupported(fields["version"])
                                             SurgeIndentedDivider(start = 16.dp, end = 16.dp)
                                             SurgeFormTextRow(
                                                 label = "PSK 密钥",
@@ -385,13 +407,35 @@ fun NodeEditorScreen(
                                                 selected = fields["version"].orEmpty().ifBlank { "5" },
                                                 options = listOf("1", "2", "3", "4", "5", "6"),
                                                 optionLabel = { "v$it" },
-                                                onSelect = { setField("version", it) },
+                                                onSelect = { chosen ->
+                                                    setField("version", chosen)
+                                                    if (!isSnellReuseSupported(chosen)) {
+                                                        form.clearKey("reuse")
+                                                    }
+                                                    if (!isSnellUdpSupported(chosen)) {
+                                                        form.clearKey("udp")
+                                                    }
+                                                },
                                             )
                                             SurgeIndentedDivider(start = 16.dp, end = 16.dp)
                                             SurgeFormSwitchRow(
                                                 title = "UDP 转发",
-                                                checked = boolFields["udp"] ?: false,
+                                                subtitle = if (udpSupported) null else "Snell v$snellVersion 不支持 UDP 转发",
+                                                checked = udpSupported && (boolFields["udp"] == true),
+                                                enabled = udpSupported,
                                                 onCheckedChange = { setBool("udp", it) },
+                                            )
+                                            SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                                            SurgeFormSwitchRow(
+                                                title = "连接复用 (Reuse)",
+                                                subtitle = if (reuseSupported) {
+                                                    "复用底层 TCP 连接以降低握手延迟（支持 Snell v4 / v5 / v6）"
+                                                } else {
+                                                    "Snell v$snellVersion 不支持连接复用，请切换至 v4 及以上版本"
+                                                },
+                                                checked = reuseSupported && (boolFields["reuse"] == true),
+                                                enabled = reuseSupported,
+                                                onCheckedChange = { setBool("reuse", it) },
                                             )
                                         }
 
@@ -477,6 +521,35 @@ fun NodeEditorScreen(
                                                 title = "跳过证书校验",
                                                 checked = boolFields["skip-cert-verify"] ?: false,
                                                 onCheckedChange = { setBool("skip-cert-verify", it) },
+                                            )
+                                        }
+
+                                        ProxyProtocol.ANYTLS -> {
+                                            SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                                            SurgeFormTextRow(
+                                                label = "密码",
+                                                value = fields["password"].orEmpty(),
+                                                placeholder = "必填",
+                                                onValueChange = { setField("password", it) },
+                                            )
+                                            SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                                            SurgeFormTextRow(
+                                                label = "SNI",
+                                                value = fields["sni"].orEmpty(),
+                                                placeholder = "可选",
+                                                onValueChange = { setField("sni", it) },
+                                            )
+                                            SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                                            SurgeFormSwitchRow(
+                                                title = "跳过证书校验",
+                                                checked = boolFields["skip-cert-verify"] ?: false,
+                                                onCheckedChange = { setBool("skip-cert-verify", it) },
+                                            )
+                                            SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                                            SurgeFormSwitchRow(
+                                                title = "UDP 转发",
+                                                checked = boolFields["udp"] ?: false,
+                                                onCheckedChange = { setBool("udp", it) },
                                             )
                                         }
 
@@ -668,6 +741,7 @@ fun NodeEditorScreen(
 
                             // 4. 出口控制 (matching Surge 6 iOS: IPv4 & IPv6, 跳板代理, TFO)
                             item(key = "outbound_control") {
+                                val dialerProxy = fields["dialer-proxy"].orEmpty()
                                 SurgeInsetGroup(title = "出口控制") {
                                     SurgeFormPickerRow(
                                         title = "IPv4 & IPv6",
@@ -678,20 +752,21 @@ fun NodeEditorScreen(
                                         onSelect = { setField("ip-version", it.wire) },
                                     )
                                     SurgeIndentedDivider(start = 16.dp, end = 16.dp)
-                                    SurgeFormTextRow(
-                                        label = "通过另一代理连接",
-                                        subtitle = "使用一个代理连接另一个代理（跳板代理）",
-                                        value = fields["dialer-proxy"].orEmpty(),
-                                        placeholder = "未设置",
-                                        onValueChange = { setField("dialer-proxy", it) },
+                                    SurgeFormNavRow(
+                                        title = "通过另一代理连接",
+                                        subtitle = "选择前置节点或策略组作为跳板代理（dialer-proxy）",
+                                        value = dialerProxy.ifBlank { "未设置" },
+                                        onClick = { subPage = NodeEditorSubPage.DIALER_PROXY },
                                     )
-                                    SurgeIndentedDivider(start = 16.dp, end = 16.dp)
-                                    SurgeFormSwitchRow(
-                                        title = "TCP Fast Open",
-                                        subtitle = "在支持的服务器上减少 TCP 握手延迟",
-                                        checked = boolFields["tfo"] ?: false,
-                                        onCheckedChange = { setBool("tfo", it) },
-                                    )
+                                    if (supportsTfo(protocol)) {
+                                        SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                                        SurgeFormSwitchRow(
+                                            title = "TCP Fast Open (TFO)",
+                                            subtitle = tfoSubtitle(dialerProxy),
+                                            checked = boolFields["tfo"] ?: false,
+                                            onCheckedChange = { setBool("tfo", it) },
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -794,6 +869,7 @@ private fun AdvancedOptionsSubPage(
     boolFields: Map<String, Boolean>,
     onFieldChange: (String, String) -> Unit,
     onBoolChange: (String, Boolean) -> Unit,
+    onClearKey: (String) -> Unit,
     onBack: () -> Unit,
 ) {
     SurgeModalFormPage(
@@ -810,12 +886,23 @@ private fun AdvancedOptionsSubPage(
                 SurgeInsetGroup(title = "${protocol.label} 扩展参数") {
                     when (protocol) {
                         ProxyProtocol.SNELL -> {
+                            val obfsMode = fields["obfs-opts.mode"].orEmpty()
+                            val showShadowTls = obfsMode.equals("shadow-tls", ignoreCase = true) ||
+                                !fields["obfs-opts.password"].isNullOrBlank() ||
+                                !fields["obfs-opts.version"].isNullOrBlank()
                             SurgeFormPickerRow(
                                 title = "混淆模式",
-                                selected = fields["obfs-opts.mode"].orEmpty().ifBlank { "无" },
+                                selected = obfsMode.ifBlank { "无" },
                                 options = listOf("无", "tls", "http", "shadow-tls", "jls"),
                                 optionLabel = { it },
-                                onSelect = { onFieldChange("obfs-opts.mode", if (it == "无") "" else it) },
+                                onSelect = { chosen ->
+                                    val next = if (chosen == "无") "" else chosen
+                                    onFieldChange("obfs-opts.mode", next)
+                                    if (next != "shadow-tls") {
+                                        onClearKey("obfs-opts.password")
+                                        onClearKey("obfs-opts.version")
+                                    }
+                                },
                             )
                             SurgeIndentedDivider(start = 16.dp, end = 16.dp)
                             SurgeFormTextRow(
@@ -824,18 +911,37 @@ private fun AdvancedOptionsSubPage(
                                 placeholder = "obfs-opts.host",
                                 onValueChange = { onFieldChange("obfs-opts.host", it) },
                             )
+                            if (showShadowTls) {
+                                SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                                SurgeFormTextRow(
+                                    label = "Shadow-TLS 密码",
+                                    value = fields["obfs-opts.password"].orEmpty(),
+                                    placeholder = "obfs-opts.password",
+                                    onValueChange = { onFieldChange("obfs-opts.password", it) },
+                                )
+                                SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                                SurgeFormPickerRow(
+                                    title = "Shadow-TLS 版本",
+                                    selected = fields["obfs-opts.version"].orEmpty().ifBlank { "2" },
+                                    options = SHADOW_TLS_VERSIONS,
+                                    optionLabel = { "v$it" },
+                                    onSelect = { onFieldChange("obfs-opts.version", it) },
+                                )
+                            }
                             SurgeIndentedDivider(start = 16.dp, end = 16.dp)
                             SurgeFormTextRow(
                                 label = "Mode",
+                                subtitle = "仅 Snell v6",
                                 value = fields["mode"].orEmpty(),
-                                placeholder = "可选",
+                                placeholder = "仅 Snell v6",
                                 onValueChange = { onFieldChange("mode", it) },
                             )
                             SurgeIndentedDivider(start = 16.dp, end = 16.dp)
                             SurgeFormTextRow(
                                 label = "Userkey",
+                                subtitle = "仅 Snell v6",
                                 value = fields["userkey"].orEmpty(),
-                                placeholder = "可选",
+                                placeholder = "仅 Snell v6",
                                 onValueChange = { onFieldChange("userkey", it) },
                             )
                         }
@@ -881,6 +987,28 @@ private fun AdvancedOptionsSubPage(
                                 value = fields["grpc-opts.grpc-service-name"].orEmpty(),
                                 placeholder = "可选",
                                 onValueChange = { onFieldChange("grpc-opts.grpc-service-name", it) },
+                            )
+                            SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                            SurgeFormTextRow(
+                                label = "XHTTP Host",
+                                value = fields["xhttp-opts.host"].orEmpty(),
+                                placeholder = "可选",
+                                onValueChange = { onFieldChange("xhttp-opts.host", it) },
+                            )
+                            SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                            SurgeFormTextRow(
+                                label = "XHTTP Path",
+                                value = fields["xhttp-opts.path"].orEmpty(),
+                                placeholder = "/",
+                                onValueChange = { onFieldChange("xhttp-opts.path", it) },
+                            )
+                            SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                            SurgeFormPickerRow(
+                                title = "XHTTP Mode",
+                                selected = fields["xhttp-opts.mode"].orEmpty(),
+                                options = XHTTP_MODES,
+                                optionLabel = { it.ifBlank { "默认 (auto)" } },
+                                onSelect = { onFieldChange("xhttp-opts.mode", it) },
                             )
                             SurgeIndentedDivider(start = 16.dp, end = 16.dp)
                             SurgeFormSwitchRow(
@@ -970,7 +1098,58 @@ private fun AdvancedOptionsSubPage(
                             )
                         }
 
+                        ProxyProtocol.ANYTLS -> {
+                            SurgeFormTextRow(
+                                label = "Client Fingerprint",
+                                value = fields["client-fingerprint"].orEmpty(),
+                                placeholder = "如 chrome",
+                                onValueChange = { onFieldChange("client-fingerprint", it) },
+                            )
+                            SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                            SurgeFormSwitchRow(
+                                title = "禁用会话复用",
+                                subtitle = "关闭 AnyTLS 内置连接池（disable-reuse）",
+                                checked = boolFields["disable-reuse"] ?: false,
+                                onCheckedChange = { onBoolChange("disable-reuse", it) },
+                            )
+                            SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                            SurgeFormTextRow(
+                                label = "最小空闲会话",
+                                value = fields["min-idle-session"].orEmpty(),
+                                placeholder = "0",
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                onValueChange = { onFieldChange("min-idle-session", it.filter(Char::isDigit).take(4)) },
+                            )
+                            SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                            SurgeFormTextRow(
+                                label = "空闲检测间隔 (秒)",
+                                value = fields["idle-session-check-interval"].orEmpty(),
+                                placeholder = "30",
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                onValueChange = { onFieldChange("idle-session-check-interval", it.filter(Char::isDigit).take(5)) },
+                            )
+                            SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                            SurgeFormTextRow(
+                                label = "空闲超时 (秒)",
+                                value = fields["idle-session-timeout"].orEmpty(),
+                                placeholder = "30",
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                onValueChange = { onFieldChange("idle-session-timeout", it.filter(Char::isDigit).take(5)) },
+                            )
+                            SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                            SurgeFormTextRow(
+                                label = "Client Metadata",
+                                value = fields["client-metadata"].orEmpty(),
+                                placeholder = "可选",
+                                onValueChange = { onFieldChange("client-metadata", it) },
+                            )
+                        }
+
                         ProxyProtocol.SS -> {
+                            val plugin = fields["plugin"].orEmpty()
+                            val showShadowTls = plugin.equals("shadow-tls", ignoreCase = true) ||
+                                !fields["plugin-opts.password"].isNullOrBlank() ||
+                                !fields["plugin-opts.version"].isNullOrBlank()
                             SurgeFormTextRow(
                                 label = "自定义 Cipher",
                                 value = fields["cipher"].orEmpty(),
@@ -980,9 +1159,15 @@ private fun AdvancedOptionsSubPage(
                             SurgeIndentedDivider(start = 16.dp, end = 16.dp)
                             SurgeFormTextRow(
                                 label = "Plugin",
-                                value = fields["plugin"].orEmpty(),
-                                placeholder = "obfs / v2ray-plugin",
-                                onValueChange = { onFieldChange("plugin", it) },
+                                value = plugin,
+                                placeholder = "obfs / v2ray-plugin / shadow-tls",
+                                onValueChange = { next ->
+                                    onFieldChange("plugin", next)
+                                    if (!next.trim().equals("shadow-tls", ignoreCase = true)) {
+                                        onClearKey("plugin-opts.password")
+                                        onClearKey("plugin-opts.version")
+                                    }
+                                },
                             )
                             SurgeIndentedDivider(start = 16.dp, end = 16.dp)
                             SurgeFormTextRow(
@@ -998,6 +1183,23 @@ private fun AdvancedOptionsSubPage(
                                 placeholder = "plugin-opts.host",
                                 onValueChange = { onFieldChange("plugin-opts.host", it) },
                             )
+                            if (showShadowTls) {
+                                SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                                SurgeFormTextRow(
+                                    label = "Shadow-TLS 密码",
+                                    value = fields["plugin-opts.password"].orEmpty(),
+                                    placeholder = "plugin-opts.password",
+                                    onValueChange = { onFieldChange("plugin-opts.password", it) },
+                                )
+                                SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                                SurgeFormPickerRow(
+                                    title = "Shadow-TLS 版本",
+                                    selected = fields["plugin-opts.version"].orEmpty().ifBlank { "2" },
+                                    options = SHADOW_TLS_VERSIONS,
+                                    optionLabel = { "v$it" },
+                                    onSelect = { onFieldChange("plugin-opts.version", it) },
+                                )
+                            }
                         }
 
                         ProxyProtocol.VMESS -> {
@@ -1151,12 +1353,108 @@ private fun MemberGroupsSubPage(
     }
 }
 
+@Composable
+private fun DialerProxyPickerSubPage(
+    current: String,
+    currentNodeName: String,
+    availableGroups: List<String>,
+    availableNodes: List<String>,
+    onSelect: (String) -> Unit,
+    onCustomChange: (String) -> Unit,
+    onBack: () -> Unit,
+) {
+    var search by remember { mutableStateOf("") }
+    val needle = search.trim()
+    val candidateNodes = remember(availableNodes, currentNodeName) {
+        availableNodes.filterNot { it == currentNodeName }
+    }
+    val filteredGroups = remember(availableGroups, needle) {
+        availableGroups.filter { needle.isEmpty() || it.contains(needle, ignoreCase = true) }
+    }
+    val filteredNodes = remember(candidateNodes, needle) {
+        candidateNodes.filter { needle.isEmpty() || it.contains(needle, ignoreCase = true) }
+    }
+
+    SurgeModalFormPage(
+        title = "通过另一代理连接",
+        isSubPage = true,
+        onDismiss = onBack,
+    ) { innerPadding ->
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = innerPadding,
+            verticalArrangement = Arrangement.spacedBy(20.dp),
+        ) {
+            item(key = "dialer_clear_and_custom") {
+                SurgeInsetGroup(
+                    title = "跳板代理 (dialer-proxy)",
+                    footer = "可选现有策略组或节点作为前置跳板，也可直接输入外部订阅集节点名；清空则直连目标代理服务器。",
+                ) {
+                    SurgeFormCheckRow(
+                        title = "不使用跳板代理（直连）",
+                        selected = current.isBlank(),
+                        onClick = { onSelect("") },
+                    )
+                    SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                    SurgeFormTextRow(
+                        label = "自定义名称",
+                        value = current,
+                        placeholder = "输入节点或策略组名",
+                        onValueChange = onCustomChange,
+                    )
+                }
+            }
+
+            if (availableGroups.size + candidateNodes.size > 6) {
+                item(key = "dialer_search") {
+                    SurgeSearchBar(
+                        query = search,
+                        placeholder = "搜索节点或策略组",
+                        onChange = { search = it },
+                    )
+                }
+            }
+
+            if (filteredGroups.isNotEmpty()) {
+                item(key = "dialer_groups") {
+                    SurgeInsetGroup(title = "策略组 (${filteredGroups.size})") {
+                        filteredGroups.forEachIndexed { idx, g ->
+                            SurgeFormCheckRow(
+                                title = g,
+                                selected = current == g,
+                                onClick = { onSelect(g) },
+                            )
+                            if (idx < filteredGroups.lastIndex) SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                        }
+                    }
+                }
+            }
+
+            if (filteredNodes.isNotEmpty()) {
+                item(key = "dialer_nodes") {
+                    SurgeInsetGroup(title = "代理节点 (${filteredNodes.size})") {
+                        filteredNodes.forEachIndexed { idx, n ->
+                            SurgeFormCheckRow(
+                                title = n,
+                                selected = current == n,
+                                onClick = { onSelect(n) },
+                            )
+                            if (idx < filteredNodes.lastIndex) SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 private fun advancedSummaryFor(protocol: ProxyProtocol): String = when (protocol) {
-    ProxyProtocol.SNELL -> "混淆模式、Host、Mode、Userkey"
-    ProxyProtocol.VLESS -> "Reality、Fingerprint、WS / gRPC、UDP"
+    ProxyProtocol.SNELL -> "混淆模式 / Shadow-TLS、Host、Mode / Userkey（仅 v6）"
+    ProxyProtocol.VLESS -> "Reality、Fingerprint、WS / gRPC / XHTTP、UDP"
     ProxyProtocol.HYSTERIA2 -> "Obfs、上下行带宽、端口跳跃"
     ProxyProtocol.TROJAN -> "传输协议、Fingerprint、WS / gRPC、UDP"
-    ProxyProtocol.SS -> "自定义 Cipher、Plugin 混淆参数"
+    ProxyProtocol.ANYTLS -> "Fingerprint、会话池参数、Metadata"
+    ProxyProtocol.SS -> "自定义 Cipher、Plugin / Shadow-TLS 参数"
     ProxyProtocol.VMESS -> "WS / gRPC 参数、证书校验、UDP"
     ProxyProtocol.TUIC -> "UDP 中继模式、证书校验"
     ProxyProtocol.WIREGUARD -> "IPv6、MTU、Reserved、远端 DNS"
@@ -1198,6 +1496,16 @@ private fun starterSingleNodeYaml(protocol: ProxyProtocol): String = when (proto
         port: 443
         password: your-password
         sni: example.com
+    """.trimIndent() + "\n"
+
+    ProxyProtocol.ANYTLS -> """
+        name: AnyTLS-Node
+        type: anytls
+        server: example.com
+        port: 443
+        password: your-password
+        sni: example.com
+        udp: true
     """.trimIndent() + "\n"
 
     else -> """

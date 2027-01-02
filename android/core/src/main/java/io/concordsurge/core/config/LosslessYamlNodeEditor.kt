@@ -501,8 +501,12 @@ object LosslessYamlNodeEditor {
         val groups = sectionItemsReadOnly(root, "proxy-groups")
         val allGroups = groups.mapNotNull { expandMergeIfPresent(it)["name"]?.toString()?.takeIf(String::isNotBlank) }.distinct()
         val proxies = sectionItemsReadOnly(root, "proxies")
+        val allNodes = proxies
+            .mapNotNull { expandMergeIfPresent(it)["name"]?.toString()?.takeIf(String::isNotBlank) }
+            .distinct()
+            .filterNot { it == nodeName }
         val targetRaw = proxies.firstOrNull { expandMergeIfPresent(it)["name"]?.toString() == nodeName }
-            ?: return NodeEditData(found = false, availableGroups = allGroups)
+            ?: return NodeEditData(found = false, availableGroups = allGroups, availableNodes = allNodes)
         val targetMap = deepCopyMap(targetRaw)
         val membership = buildMembershipByNode(groups)[nodeName]?.distinct().orEmpty()
         return NodeEditData(
@@ -512,6 +516,7 @@ object LosslessYamlNodeEditor {
             jsonObject = toJsonElement(targetMap).toString(),
             memberGroups = membership,
             availableGroups = allGroups,
+            availableNodes = allNodes,
         )
     }
 

@@ -30,6 +30,8 @@ import androidx.compose.material.icons.outlined.Power
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -108,6 +110,7 @@ fun ProxyConfigScreen(
     onToast: (String) -> Unit,
 ) {
     var search by rememberSaveable { mutableStateOf("") }
+    var showHiddenGroups by rememberSaveable { mutableStateOf(false) }
     var inspectTarget by remember { mutableStateOf<ProxyInspectTarget?>(null) }
     var diagnosticsTarget by remember { mutableStateOf<ProxyInspectTarget?>(null) }
     var deleteConfirmNode by remember { mutableStateOf<String?>(null) }
@@ -118,12 +121,13 @@ fun ProxyConfigScreen(
     val nodesByName = remember(overview.nodes) { overview.nodes.associateBy { it.name } }
     val groupsByName = remember(overview.groups) { overview.groups.associateBy { it.name } }
     val protocolTone = MaterialTheme.colorScheme.onSurfaceVariant
-    val visibleGroups = remember(overview.groups, search) {
-        val needle = search.trim()
-        overview.groups.filterNot { it.hidden }.filter {
-            needle.isEmpty() || it.name.contains(needle, ignoreCase = true) || it.type.contains(needle, ignoreCase = true)
-        }
+    val partitionedGroups = remember(overview.groups, search) {
+        partitionProxyGroups(overview.groups, search)
     }
+    val visibleGroups = partitionedGroups.visible
+    val hiddenGroups = partitionedGroups.hidden
+    val hiddenExpanded = showHiddenGroups || search.isNotBlank()
+    val totalHiddenCount = remember(overview.groups) { overview.groups.count { it.hidden } }
     val visibleNodes = remember(overview.nodes, search) {
         val needle = search.trim()
         if (needle.isEmpty()) overview.nodes else overview.nodes.filter {
@@ -164,6 +168,10 @@ fun ProxyConfigScreen(
                             MiniTag("${overview.nodes.size} 节点", MaterialTheme.colorScheme.onSurfaceVariant)
                             Spacer(Modifier.width(6.dp))
                             MiniTag("${overview.groups.count { !it.hidden }} 策略组", MaterialTheme.colorScheme.onSurfaceVariant)
+                            if (totalHiddenCount > 0) {
+                                Spacer(Modifier.width(6.dp))
+                                MiniTag("$totalHiddenCount 隐藏", MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
                         }
                         Spacer(Modifier.height(14.dp))
                         Text(
@@ -247,6 +255,58 @@ fun ProxyConfigScreen(
                         )
                         if (index < visibleGroups.lastIndex) {
                             SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                        }
+                    }
+                }
+            }
+
+            // Hidden policy groups remain reachable for editing / unhiding
+            if (hiddenGroups.isNotEmpty()) {
+                item(key = "hidden_groups_spacer") {
+                    if (visibleGroups.isNotEmpty()) Spacer(Modifier.height(22.dp))
+                }
+                item(key = "hidden_groups_toggle") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = search.isBlank()) { showHiddenGroups = !showHiddenGroups }
+                            .padding(start = 4.dp, end = 4.dp, bottom = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "隐藏的策略组 (${hiddenGroups.size})",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (search.isBlank()) {
+                            Text(
+                                text = if (hiddenExpanded) "收起" else "展开编辑",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Spacer(Modifier.width(2.dp))
+                            Icon(
+                                imageVector = if (hiddenExpanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                                contentDescription = if (hiddenExpanded) "收起隐藏策略组" else "展开隐藏策略组",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+                if (hiddenExpanded) {
+                    itemsIndexed(hiddenGroups, key = { _, it -> "hidden_group:${it.name}" }) { index, group ->
+                        Column(Modifier.surgeGroupedRow(index, hiddenGroups.size)) {
+                            SurgePolicyGroupListRow(
+                                group = group,
+                                typeColor = protocolTone,
+                                showHiddenTag = true,
+                                onClick = if (editable) ({ onEditGroup(group.name) }) else onOpenEditor,
+                            )
+                            if (index < hiddenGroups.lastIndex) {
+                                SurgeIndentedDivider(start = 16.dp, end = 16.dp)
+                            }
                         }
                     }
                 }
@@ -459,10 +519,33 @@ private fun SurgeProxyNodeRow(
     }
 }
 
+internal data class PartitionedProxyGroups(
+    val visible: List<ProxyGroupItem>,
+    val hidden: List<ProxyGroupItem>,
+)
+
+internal fun partitionProxyGroups(
+    groups: List<ProxyGroupItem>,
+    query: String,
+): PartitionedProxyGroups {
+    val needle = query.trim()
+    val matched = if (needle.isEmpty()) {
+        groups
+    } else {
+        groups.filter {
+            it.name.contains(needle, ignoreCase = true) ||
+                it.type.contains(needle, ignoreCase = true)
+        }
+    }
+    val (hidden, visible) = matched.partition { it.hidden }
+    return PartitionedProxyGroups(visible = visible, hidden = hidden)
+}
+
 @Composable
 private fun SurgePolicyGroupListRow(
     group: ProxyGroupItem,
     typeColor: Color,
+    showHiddenTag: Boolean = false,
     onClick: () -> Unit,
 ) {
     Row(
@@ -483,6 +566,10 @@ private fun SurgePolicyGroupListRow(
             Spacer(Modifier.height(4.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 MiniTag("${groupTypeLabel(group.type)}策略组", typeColor)
+                if (showHiddenTag) {
+                    Spacer(Modifier.width(6.dp))
+                    MiniTag("已隐藏", typeColor)
+                }
                 Spacer(Modifier.width(7.dp))
                 Text(
                     text = "${group.all.size} 个策略",
