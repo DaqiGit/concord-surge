@@ -22,10 +22,14 @@ object NodeProtocols {
      * purpose: a Snell version or a WireGuard key must not reach a VLESS node.
      */
     private val CARRIED: Map<String, Set<String>> = mapOf(
-        "snell" to setOf("psk", "client-fingerprint"),
+        "snell" to setOf("psk", "client-fingerprint", "reuse"),
         "vless" to STREAM_TLS + TRANSPORT + PACKETS + setOf("uuid", "tls", "servername"),
         "vmess" to STREAM_TLS + TRANSPORT + PACKETS + setOf("uuid", "tls", "servername"),
         "trojan" to STREAM_TLS + TRANSPORT + setOf("password", "sni"),
+        "anytls" to TLS + setOf(
+            "password", "sni", "jls-opts", "shadow-tls-opts", "client-metadata",
+            "idle-session-check-interval", "idle-session-timeout", "min-idle-session", "disable-reuse",
+        ),
         "hysteria2" to TLS + setOf("password", "sni", "up", "down", "ports", "hop-interval"),
         "tuic" to TLS + setOf("uuid", "password", "sni"),
         "ss" to setOf("password", "client-fingerprint", "smux"),
@@ -41,6 +45,7 @@ object NodeProtocols {
         "vless" to mapOf("tls" to true, "udp" to true, "network" to "tcp"),
         "vmess" to mapOf("alterId" to 0, "cipher" to "auto", "tls" to false, "udp" to true, "network" to "tcp"),
         "trojan" to mapOf("udp" to true, "network" to "tcp"),
+        "anytls" to mapOf("udp" to true),
         "hysteria2" to mapOf("skip-cert-verify" to false),
         "tuic" to mapOf("congestion-controller" to "bbr", "udp-relay-mode" to "native"),
         "ss" to mapOf("cipher" to "2022-blake3-aes-128-gcm", "udp" to true),

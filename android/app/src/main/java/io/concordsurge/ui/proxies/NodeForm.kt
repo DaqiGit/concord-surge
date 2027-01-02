@@ -14,6 +14,7 @@ internal enum class ProxyProtocol(val wireType: String, val label: String, val d
     VLESS("vless", "VLESS", 443),
     HYSTERIA2("hysteria2", "Hysteria 2", 443),
     TROJAN("trojan", "Trojan", 443),
+    ANYTLS("anytls", "AnyTLS", 443),
     SS("ss", "Shadowsocks", 8388),
     VMESS("vmess", "VMess", 443),
     TUIC("tuic", "TUIC", 443),
@@ -67,6 +68,30 @@ internal class NodeForm(
     fun setBool(key: String, value: Boolean) {
         bools[key] = value
         touched[key] = true
+    }
+
+    /**
+     * Removes [key] from the form. When editing a stored node that originally carried [key],
+     * keeps it marked touched so [patch] emits it in `removedKeys`; otherwise drops it from
+     * [touched] so untouched YAML stays clean.
+     */
+    fun clearKey(key: String) {
+        fields.remove(key)
+        bools.remove(key)
+        if (hasStoredKey(key)) {
+            touched[key] = true
+        } else {
+            touched.remove(key)
+        }
+    }
+
+    private fun hasStoredKey(path: String): Boolean {
+        val root = stored ?: return false
+        val parts = path.split('.')
+        val parent = parts.dropLast(1).fold(root as JsonObject?) { at, segment ->
+            at?.get(segment) as? JsonObject
+        } ?: return false
+        return parts.last() in parent
     }
 
     /**
@@ -178,8 +203,15 @@ internal class NodeForm(
     }
 
     private companion object {
-        val INT_KEYS = setOf("port", "version", "alterId", "mtu")
-        val BOOL_KEYS = listOf("udp", "tls", "tfo", "skip-cert-verify", "remote-dns-resolve")
+        val INT_KEYS = setOf(
+            "port", "version", "alterId", "mtu",
+            "obfs-opts.version", "plugin-opts.version",
+            "idle-session-check-interval", "idle-session-timeout", "min-idle-session",
+        )
+        val BOOL_KEYS = listOf(
+            "udp", "tls", "tfo", "reuse", "disable-reuse",
+            "skip-cert-verify", "remote-dns-resolve",
+        )
         val TEXT_KEYS = listOf(
             "name", "server", "port", "psk", "version", "mode", "userkey",
             "uuid", "servername", "flow", "network", "client-fingerprint",
@@ -187,16 +219,42 @@ internal class NodeForm(
             "cipher", "plugin", "alterId", "congestion-controller", "udp-relay-mode",
             "ip", "ipv6", "private-key", "public-key", "mtu", "username",
             "ip-version", "dialer-proxy",
+            "idle-session-check-interval", "idle-session-timeout", "min-idle-session", "client-metadata",
         )
         val NESTED_KEYS = listOf(
-            "obfs-opts.mode", "obfs-opts.host",
+            "obfs-opts.mode", "obfs-opts.host", "obfs-opts.password", "obfs-opts.version",
             "reality-opts.public-key", "reality-opts.short-id",
             "ws-opts.path", "ws-opts.headers.Host",
             "grpc-opts.grpc-service-name",
-            "plugin-opts.mode", "plugin-opts.host",
+            "xhttp-opts.host", "xhttp-opts.path", "xhttp-opts.mode",
+            "plugin-opts.mode", "plugin-opts.host", "plugin-opts.password", "plugin-opts.version",
         )
     }
 }
+
+internal fun snellVersionOf(versionRaw: String?): Int =
+    versionRaw?.trim()?.toIntOrNull() ?: 5
+
+internal fun isSnellReuseSupported(versionRaw: String?): Boolean =
+    snellVersionOf(versionRaw) in setOf(2, 4, 5, 6)
+
+internal fun isSnellUdpSupported(versionRaw: String?): Boolean =
+    snellVersionOf(versionRaw) in setOf(3, 4, 5, 6)
+
+internal fun supportsTfo(protocol: ProxyProtocol): Boolean = when (protocol) {
+    ProxyProtocol.HYSTERIA2,
+    ProxyProtocol.TUIC,
+    ProxyProtocol.WIREGUARD,
+    -> false
+    else -> true
+}
+
+internal fun tfoSubtitle(dialerProxy: String?): String =
+    if (!dialerProxy.isNullOrBlank()) {
+        "当前通过跳板代理连接，TFO 仅对直连服务器的 TCP 连接生效"
+    } else {
+        "在支持的服务器与内核上减少 TCP 建连延迟；若遇网络丢包请关闭"
+    }
 
 private fun toJsonElement(v: Any?): JsonElement = when (v) {
     is Boolean -> JsonPrimitive(v)

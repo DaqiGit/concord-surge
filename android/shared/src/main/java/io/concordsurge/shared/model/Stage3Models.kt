@@ -107,6 +107,7 @@ data class NodeEditData(
     val jsonObject: String = "{}",
     val memberGroups: List<String> = emptyList(),
     val availableGroups: List<String> = emptyList(),
+    val availableNodes: List<String> = emptyList(),
     val yamlParseError: String? = null,
 )
 

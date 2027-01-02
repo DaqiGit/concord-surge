@@ -319,7 +319,7 @@ fun ProxiesScreen(
             SheetRow(
                 icon = Icons.Outlined.AccountTree,
                 title = "添加策略组",
-                summary = "创建手动选择、自动测速、故障转移、负载均衡或链式代理组",
+                summary = "创建手动选择、自动测速、故障转移、负载均衡或智能策略组",
             ) { choose { onOpenGroupEditor(null) } }
             SheetRow(
                 icon = Icons.Outlined.Tune,
