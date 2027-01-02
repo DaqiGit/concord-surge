@@ -24,14 +24,19 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.AltRoute
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Extension
 import androidx.compose.material.icons.outlined.FileOpen
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -63,6 +68,7 @@ import io.concordsurge.shared.model.MitmModuleArgumentKind
 import io.concordsurge.shared.model.MitmModuleArgumentSpec
 import io.concordsurge.shared.model.MitmModuleArgumentsState
 import io.concordsurge.shared.model.MitmModuleItem
+import io.concordsurge.shared.model.MitmModuleViewInfo
 import io.concordsurge.shared.model.MitmModulesOverview
 import io.concordsurge.ui.ConcordCard
 import io.concordsurge.ui.ConcordDialog
@@ -82,8 +88,11 @@ import io.concordsurge.ui.SurgeGroupedRow
 import io.concordsurge.ui.SurgeIconTile
 import io.concordsurge.ui.SurgeIndentedDivider
 import io.concordsurge.ui.SurgeInsetGroup
+import io.concordsurge.ui.SurgeInsetShape
 import io.concordsurge.ui.SurgeKeyValueRow
 import io.concordsurge.ui.SurgePillButton
+import io.concordsurge.ui.SurgeQuietAction
+import io.concordsurge.ui.PendingConsentModule
 import io.concordsurge.ui.SurgeSearchBar
 import io.concordsurge.ui.SurgeSecondaryPage
 import io.concordsurge.ui.SurgeSwitch
@@ -99,22 +108,36 @@ fun ModulesScreen(
     iconCache: ModuleIconCache,
     proxyActive: Boolean,
     moduleArguments: MitmModuleArgumentsState?,
+    // --- Package C ---
+    moduleView: MitmModuleViewInfo? = null,
+    moduleViewLoading: Boolean = false,
+    modulePolicy: Map<String, String> = emptyMap(),
+    availablePolicyTargets: List<String> = emptyList(),
+    pendingConsentModule: PendingConsentModule? = null,
     onBack: () -> Unit,
     onInstallFromUrl: (url: String, customName: String) -> Unit,
     onInstallFromText: (name: String, text: String) -> Unit,
     onImportLocalFile: () -> Unit,
     onToggleEnabled: (name: String, enabled: Boolean) -> Unit,
+    onConfirmConsentEnable: (name: String, contentSha256: String) -> Unit = { _, _ -> },
+    onDismissConsentEnable: () -> Unit = {},
     onUpdateModule: (name: String) -> Unit,
     onDeleteModule: (name: String) -> Unit,
     onLoadModuleArguments: (name: String) -> Unit,
     onClearModuleArguments: () -> Unit,
     onOpenModuleArguments: (name: String, title: String) -> Unit,
+    onLoadModuleView: (name: String) -> Unit = {},
+    onClearModuleView: () -> Unit = {},
+    onSaveModulePolicy: (Map<String, String>) -> Unit = {},
+    onOpenNetworkScripts: () -> Unit = {},
     onOpenEditor: () -> Unit,
 ) {
     var addSheetOpen by remember { mutableStateOf(false) }
     var urlDialogOpen by remember { mutableStateOf(false) }
     var pasteDialogOpen by remember { mutableStateOf(false) }
     var selectedModule by remember { mutableStateOf<MitmModuleItem?>(null) }
+    var detailSheetModule by remember { mutableStateOf<MitmModuleItem?>(null) }
+    var policySheetOpen by remember { mutableStateOf(false) }
     var deleteConfirmTarget by remember { mutableStateOf<MitmModuleItem?>(null) }
     var search by rememberSaveable { mutableStateOf("") }
 
@@ -126,7 +149,19 @@ fun ModulesScreen(
             it.displayTitle.contains(needle, ignoreCase = true) ||
                 it.name.contains(needle, ignoreCase = true) ||
                 it.description.contains(needle, ignoreCase = true) ||
-                it.author.contains(needle, ignoreCase = true)
+                it.author.contains(needle, ignoreCase = true) ||
+                it.category.contains(needle, ignoreCase = true)
+        }
+    }
+    val groupedByCategory = remember(shownModules) {
+        val distinctCategories = shownModules.mapNotNull { it.category.trim().takeIf(String::isNotEmpty) }.distinct()
+        if (distinctCategories.isEmpty()) {
+            listOf("已安装模块 (${shownModules.size})" to shownModules)
+        } else {
+            shownModules
+                .groupBy { it.category.trim().ifEmpty { "其他模块" } }
+                .entries
+                .map { (cat, list) -> "$cat (${list.size})" to list }
         }
     }
 
@@ -209,52 +244,77 @@ fun ModulesScreen(
                     }
                 }
 
+                // --- Package C: Quick links for Network Scripts & Module Policy Mapping ---
+                item(key = "module_tools") {
+                    SurgeInsetGroup {
+                        SurgeGroupedRow(
+                            title = "网络脚本",
+                            subtitle = "查看已加载脚本并手动运行 generic / cron 脚本",
+                            onClick = onOpenNetworkScripts,
+                        )
+                        SurgeGroupedRow(
+                            title = "模块策略映射 (module-policy)",
+                            subtitle = "将模块内声明的策略名映射到当前配置的策略组或节点",
+                            value = if (modulePolicy.isEmpty()) "未配置" else "${modulePolicy.size} 项",
+                            enabled = editable && !busy,
+                            divider = false,
+                            onClick = { policySheetOpen = true },
+                        )
+                    }
+                }
+
                 if (overview.modules.size >= 5) {
                     item(key = "search") {
                         SurgeSearchBar(
                             query = search,
-                            placeholder = "搜索模块名称、描述或作者",
+                            placeholder = "搜索模块名称、分类、描述或作者",
                             onChange = { search = it },
                         )
                     }
                 }
 
                 if (shownModules.isNotEmpty()) {
-                    item(key = "modules_list") {
-                        SurgeInsetGroup(
-                            title = "已安装模块 (${shownModules.size})",
-                            footer = "模块可覆盖当前配置的 MITM 主机名、重写规则、脚本、分流规则与本地映射。确保已在「配置 → MitM 与抓包」中启用并信任 CA 证书。",
-                        ) {
-                            shownModules.forEachIndexed { index, mod ->
-                                val summary = when {
-                                    !mod.problem.isNullOrBlank() -> "异常：${mod.problem}"
-                                    mod.description.isNotBlank() -> mod.description.replace('\n', ' ').trim()
-                                    mod.sourceUrl.isNotBlank() -> mod.sourceUrl
-                                    mod.path.isNotBlank() -> mod.path
-                                    mod.hasInlineText -> "内联模块文本"
-                                    else -> null
+                    groupedByCategory.forEachIndexed { groupIdx, (groupTitle, mods) ->
+                        item(key = "modules_group_$groupTitle") {
+                            SurgeInsetGroup(
+                                title = groupTitle,
+                                footer = if (groupIdx == groupedByCategory.lastIndex) {
+                                    "模块可覆盖当前配置的 MITM 主机名、重写规则、脚本、分流规则与本地映射。确保已在「配置 → MitM 与抓包」中启用并信任 CA 证书。"
+                                } else {
+                                    null
+                                },
+                            ) {
+                                mods.forEachIndexed { index, mod ->
+                                    val summary = when {
+                                        !mod.problem.isNullOrBlank() -> "异常：${mod.problem}"
+                                        mod.description.isNotBlank() -> mod.description.replace('\n', ' ').trim()
+                                        mod.sourceUrl.isNotBlank() -> mod.sourceUrl
+                                        mod.path.isNotBlank() -> mod.path
+                                        mod.hasInlineText -> "内联模块文本"
+                                        else -> null
+                                    }
+                                    SurgeGroupedRow(
+                                        title = mod.displayTitle,
+                                        subtitle = summary,
+                                        subtitleMaxLines = 2,
+                                        leading = {
+                                            ModuleIconBadge(
+                                                module = mod,
+                                                iconCache = iconCache,
+                                                proxyActive = proxyActive,
+                                            )
+                                        },
+                                        divider = index < mods.lastIndex,
+                                        onClick = { selectedModule = mod },
+                                        trailing = {
+                                            SurgeSwitch(
+                                                checked = mod.enabled,
+                                                enabled = editable && !busy,
+                                                onCheckedChange = { onToggleEnabled(mod.name, it) },
+                                            )
+                                        },
+                                    )
                                 }
-                                SurgeGroupedRow(
-                                    title = mod.displayTitle,
-                                    subtitle = summary,
-                                    subtitleMaxLines = 2,
-                                    leading = {
-                                        ModuleIconBadge(
-                                            module = mod,
-                                            iconCache = iconCache,
-                                            proxyActive = proxyActive,
-                                        )
-                                    },
-                                    divider = index < shownModules.lastIndex,
-                                    onClick = { selectedModule = mod },
-                                    trailing = {
-                                        SurgeSwitch(
-                                            checked = mod.enabled,
-                                            enabled = editable && !busy,
-                                            onCheckedChange = { onToggleEnabled(mod.name, it) },
-                                        )
-                                    },
-                                )
                             }
                         }
                     }
@@ -369,13 +429,16 @@ fun ModulesScreen(
         val latest = overview.modules.firstOrNull { it.name == mod.name } ?: mod
         LaunchedEffect(latest.name) {
             onLoadModuleArguments(latest.name)
+            onLoadModuleView(latest.name)
         }
         val argsForModule = moduleArguments?.takeIf { it.moduleName == latest.name && it.specs.isNotEmpty() }
+        val viewForModule = moduleView?.takeIf { it.moduleName == latest.name }
         ConcordSheet(
             title = latest.displayTitle,
             onDismiss = {
                 selectedModule = null
                 onClearModuleArguments()
+                onClearModuleView()
             },
             skipPartiallyExpanded = true,
             leading = {
@@ -403,6 +466,33 @@ fun ModulesScreen(
                         modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
                     )
                 }
+                if (viewForModule?.asksConsent == true) {
+                    Surface(
+                        shape = SurgeInsetShape,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.WarningAmber,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.tertiary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = "高权限模块：会修改 DNS、Hosts、路由或跳过证书校验。",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.tertiary,
+                            )
+                        }
+                    }
+                }
                 if (!latest.problem.isNullOrBlank()) {
                     Text(
                         text = "加载异常：${latest.problem}",
@@ -413,7 +503,11 @@ fun ModulesScreen(
                 }
                 Spacer(Modifier.height(6.dp))
                 val details = buildList {
-                    add("状态" to if (latest.enabled) "已启用" else "已停用")
+                    add("状态" to if (latest.enabled) (if (latest.inForce) "已启用（生效中）" else "已启用") else "已停用")
+                    val fmt = viewForModule?.format.orEmpty()
+                    if (fmt.isNotBlank()) add("格式" to fmt)
+                    val cat = latest.category.ifBlank { viewForModule?.category.orEmpty() }
+                    if (cat.isNotBlank()) add("分类" to cat)
                     if (latest.name != latest.displayTitle) add("标识" to latest.name)
                     if (latest.author.isNotBlank()) add("作者" to latest.author)
                     if (latest.path.isNotBlank()) add("文件" to latest.path)
@@ -425,6 +519,23 @@ fun ModulesScreen(
                     }
                 }
                 Spacer(Modifier.height(10.dp))
+                val detailSummary = when {
+                    moduleViewLoading && viewForModule == null -> "正在解析模块规则、重写、脚本与忽略行…"
+                    viewForModule != null && viewForModule.error == null -> buildString {
+                        append("规则 ${viewForModule.rules.size} · 重写 ${viewForModule.rewrites.size} · 脚本 ${viewForModule.scripts.size}")
+                        if (viewForModule.ignored.isNotEmpty()) append(" · 忽略 ${viewForModule.ignored.size}")
+                        if (viewForModule.issues.isNotEmpty()) append(" · 问题 ${viewForModule.issues.size}")
+                    }
+                    else -> "查看生效规则、重写、脚本、远程资源状态与忽略警告"
+                }
+                SheetRow(
+                    icon = Icons.Outlined.Info,
+                    title = "模块解析详情",
+                    summary = detailSummary,
+                ) {
+                    selectedModule = null
+                    detailSheetModule = latest
+                }
                 if (argsForModule != null) {
                     val customizedCount = argsForModule.specs.count { spec -> spec.name in argsForModule.currentValues }
                     SheetRow(
@@ -447,6 +558,7 @@ fun ModulesScreen(
                 ) {
                     selectedModule = null
                     onClearModuleArguments()
+                    onClearModuleView()
                     onUpdateModule(latest.name)
                 }
                 SheetRow(
@@ -457,9 +569,63 @@ fun ModulesScreen(
                 ) {
                     selectedModule = null
                     onClearModuleArguments()
+                    onClearModuleView()
                     deleteConfirmTarget = latest
                 }
             }
+        }
+    }
+
+    detailSheetModule?.let { mod ->
+        val view = moduleView?.takeIf { it.moduleName == mod.name }
+        ModuleViewDetailSheet(
+            moduleTitle = mod.displayTitle,
+            view = view,
+            loading = moduleViewLoading && view == null,
+            onDismiss = {
+                detailSheetModule = null
+                onClearModuleView()
+            },
+        )
+    }
+
+    if (policySheetOpen) {
+        ModulePolicyMappingSheet(
+            currentPolicy = modulePolicy,
+            availableTargets = availablePolicyTargets,
+            onDismiss = { policySheetOpen = false },
+            onSave = { updated ->
+                policySheetOpen = false
+                onSaveModulePolicy(updated)
+            },
+        )
+    }
+
+    pendingConsentModule?.let { consent ->
+        val mod = consent.module
+        val digestTag = consent.contentSha256.take(12)
+        // Use standalone ConcordDialog (not ConfirmDialog) so clicking Confirm invokes
+        // onConfirmConsentEnable directly without calling onDismissConsentEnable first.
+        ConcordDialog(
+            title = "启用高权限模块「${mod.displayTitle}」？",
+            onDismiss = onDismissConsentEnable,
+            dismissOnClickOutside = false,
+            confirmButton = {
+                SurgePillButton(
+                    text = "确认启用",
+                    filled = true,
+                    onClick = { onConfirmConsentEnable(mod.name, consent.contentSha256) },
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = onDismissConsentEnable) { Text("取消") }
+            },
+        ) {
+            Text(
+                text = "核心检测到该模块会修改全局 DNS、Hosts、路由策略、跳过服务器证书校验或扩大解密范围，可能影响当前配置的非重写流量。\n\n模块版本摘要：$digestTag\n确认信任并启用此模块？",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 
@@ -765,5 +931,459 @@ private fun initialValueForSpec(
         MitmModuleArgumentKind.SELECT ->
             if (raw != null && raw in spec.options) raw else defaultValueForSpec(spec)
         MitmModuleArgumentKind.TEXT -> raw ?: spec.defaultValue
+    }
+}
+
+// --- Package C: Full MitmModuleView detail sheet & module-policy mapping sheet ---
+
+@Composable
+private fun ModuleViewDetailSheet(
+    moduleTitle: String,
+    view: MitmModuleViewInfo?,
+    loading: Boolean,
+    onDismiss: () -> Unit,
+) {
+    ConcordSheet(
+        title = "解析详情 · $moduleTitle",
+        onDismiss = onDismiss,
+        skipPartiallyExpanded = true,
+        bottomPadding = 0.dp,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(start = 16.dp, end = 16.dp, bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            when {
+                loading -> {
+                    Text(
+                        text = "正在通过内核 mitm.readModule 解析模块…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
+                view == null || !view.error.isNullOrBlank() -> {
+                    Text(
+                        text = view?.error ?: "无法读取模块详情",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+
+                else -> {
+                    SurgeInsetGroup(title = "元信息") {
+                        SurgeKeyValueRow("格式", view.format.ifBlank { "未知" })
+                        if (view.category.isNotBlank()) SurgeKeyValueRow("分类", view.category)
+                        if (view.author.isNotBlank()) SurgeKeyValueRow("作者", view.author)
+                        if (view.requirement.isNotBlank()) SurgeKeyValueRow("运行条件", view.requirement)
+                        if (view.system.isNotBlank()) SurgeKeyValueRow("声明平台", view.system)
+                        if (!view.offReason.isNullOrBlank()) SurgeKeyValueRow("未生效原因", view.offReason!!)
+                        SurgeKeyValueRow(
+                            "权限影响",
+                            if (view.asksConsent) "高权限（改写 DNS/路由/证书校验）" else "仅限模块自身规则与重写",
+                            last = true,
+                        )
+                    }
+
+                    if (view.hostnames.isNotEmpty()) {
+                        SurgeInsetGroup(title = "MITM Hostname (${view.hostnames.size})") {
+                            Text(
+                                text = view.hostnames.joinToString(", "),
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.padding(14.dp),
+                            )
+                        }
+                    }
+
+                    if (view.resources.isNotEmpty()) {
+                        SurgeInsetGroup(title = "远程脚本与资源状态 (${view.resources.size})") {
+                            view.resources.forEachIndexed { idx, res ->
+                                val stateColor = when (res.state.lowercase()) {
+                                    "ok" -> MaterialTheme.colorScheme.onSurface
+                                    "fetching" -> MaterialTheme.colorScheme.tertiary
+                                    "failed", "missing" -> MaterialTheme.colorScheme.error
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        MiniTag(res.kind.ifBlank { "resource" }, MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Text(
+                                            text = res.state,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = stateColor,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                    Text(
+                                        text = res.url,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (!res.error.isNullOrBlank()) {
+                                        Text(
+                                            text = "错误：${res.error}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.error,
+                                        )
+                                    }
+                                }
+                                if (idx < view.resources.lastIndex) SurgeIndentedDivider(start = 14.dp, end = 14.dp)
+                            }
+                        }
+                    }
+
+                    if (view.scripts.isNotEmpty()) {
+                        SurgeInsetGroup(title = "脚本 (${view.scripts.size})") {
+                            view.scripts.forEachIndexed { idx, script ->
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(
+                                            text = script.name,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        MiniTag(script.kind.label, MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    val detail = script.pattern ?: script.cronexp ?: script.event ?: script.path
+                                    if (detail.isNotBlank()) {
+                                        Text(
+                                            text = detail,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                if (idx < view.scripts.lastIndex) SurgeIndentedDivider(start = 14.dp, end = 14.dp)
+                            }
+                        }
+                    }
+
+                    if (view.rewrites.isNotEmpty()) {
+                        SurgeInsetGroup(title = "重写与本地映射 (${view.rewrites.size})") {
+                            view.rewrites.take(40).forEachIndexed { idx, rw ->
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    MiniTag(rw.section, MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text(
+                                        text = rw.summary,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        maxLines = 3,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (idx < minOf(view.rewrites.size, 40) - 1) SurgeIndentedDivider(start = 14.dp, end = 14.dp)
+                            }
+                            if (view.rewrites.size > 40) {
+                                Text(
+                                    text = "…另有 ${view.rewrites.size - 40} 条",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(14.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    if (view.rules.isNotEmpty()) {
+                        SurgeInsetGroup(title = "分流规则 (${view.rules.size})") {
+                            view.rules.take(40).forEachIndexed { idx, r ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        text = r.rule,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (r.policy.isNotBlank()) {
+                                        MiniTag(r.policy, MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
+                                if (idx < minOf(view.rules.size, 40) - 1) SurgeIndentedDivider(start = 14.dp, end = 14.dp)
+                            }
+                            if (view.rules.size > 40) {
+                                Text(
+                                    text = "…另有 ${view.rules.size - 40} 条规则",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(14.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    if (view.refusedRules.isNotEmpty()) {
+                        SurgeInsetGroup(
+                            title = "被拒绝的规则 (${view.refusedRules.size})",
+                            footer = "可在「模块策略映射 (module-policy)」中为模块使用的策略名绑定有效策略组。",
+                        ) {
+                            view.refusedRules.forEachIndexed { idx, line ->
+                                Text(
+                                    text = line,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.tertiary,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                )
+                                if (idx < view.refusedRules.lastIndex) SurgeIndentedDivider(start = 14.dp, end = 14.dp)
+                            }
+                        }
+                    }
+
+                    if (view.issues.isNotEmpty()) {
+                        SurgeInsetGroup(title = "解析错误 (${view.issues.size})") {
+                            view.issues.forEachIndexed { idx, issue ->
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = "${issue.section} · 第 ${issue.index} 行 (${issue.kind})",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = issue.message,
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                }
+                                if (idx < view.issues.lastIndex) SurgeIndentedDivider(start = 14.dp, end = 14.dp)
+                            }
+                        }
+                    }
+
+                    if (view.ignored.isNotEmpty()) {
+                        SurgeInsetGroup(
+                            title = "已忽略行 (${view.ignored.size})",
+                            footer = "这些行在 Concord 内核中不生效，可能是原客户端专有配置或条件未满足。",
+                        ) {
+                            view.ignored.take(50).forEachIndexed { idx, ig ->
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = "第 ${ig.line} 行 · ${ig.reasonLabel.ifBlank { ig.reason }}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.tertiary,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    if (ig.text.isNotBlank()) {
+                                        Text(
+                                            text = ig.text,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                if (idx < minOf(view.ignored.size, 50) - 1) SurgeIndentedDivider(start = 14.dp, end = 14.dp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModulePolicyMappingSheet(
+    currentPolicy: Map<String, String>,
+    availableTargets: List<String>,
+    onDismiss: () -> Unit,
+    onSave: (Map<String, String>) -> Unit,
+) {
+    var draftMap by remember(currentPolicy) { mutableStateOf(LinkedHashMap(currentPolicy)) }
+    var newPolicyName by remember { mutableStateOf("") }
+    var newTarget by remember { mutableStateOf(availableTargets.firstOrNull() ?: "PROXY") }
+    var targetPickerOpen by remember { mutableStateOf(false) }
+
+    ConcordSheet(
+        title = "模块策略映射 (module-policy)",
+        onDismiss = onDismiss,
+        skipPartiallyExpanded = true,
+        bottomPadding = 0.dp,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Text(
+                text = "当 Surge/Loon 模块中的规则引用了未在当前配置定义的策略名（如 PROXY、Apple、Emby）时，在此将其映射到你的策略组或节点。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            if (draftMap.isEmpty()) {
+                Surface(
+                    shape = SurgeInsetShape,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "暂无策略映射",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(14.dp),
+                    )
+                }
+            } else {
+                SurgeInsetGroup(title = "已配置映射 (${draftMap.size})") {
+                    val entries = draftMap.entries.toList()
+                    entries.forEachIndexed { idx, (src, dst) ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 14.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Outlined.AltRoute,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = "$src  →  $dst",
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            SurgeQuietAction(
+                                text = "删除",
+                                onClick = {
+                                    val next = LinkedHashMap(draftMap)
+                                    next.remove(src)
+                                    draftMap = next
+                                },
+                            )
+                        }
+                        if (idx < entries.lastIndex) SurgeIndentedDivider(start = 14.dp, end = 14.dp)
+                    }
+                }
+            }
+
+            SurgeTextField(
+                value = newPolicyName,
+                onValueChange = { newPolicyName = it },
+                label = "模块原策略名",
+                placeholder = "例如 PROXY、Streaming",
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                SurgeTextField(
+                    value = newTarget,
+                    onValueChange = { newTarget = it },
+                    label = "映射目标策略",
+                    placeholder = "例如 节点选择、DIRECT",
+                    modifier = Modifier.weight(1f),
+                )
+                if (availableTargets.isNotEmpty()) {
+                    SurgeQuietAction(text = "选择", onClick = { targetPickerOpen = true })
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SurgePillButton(
+                    text = "添加映射",
+                    enabled = newPolicyName.trim().isNotEmpty() && newTarget.trim().isNotEmpty(),
+                    onClick = {
+                        val next = LinkedHashMap(draftMap)
+                        next[newPolicyName.trim()] = newTarget.trim()
+                        draftMap = next
+                        newPolicyName = ""
+                    },
+                )
+                SurgePillButton(
+                    text = "保存生效",
+                    filled = true,
+                    onClick = { onSave(draftMap) },
+                )
+            }
+        }
+    }
+
+    if (targetPickerOpen) {
+        ConcordDialog(
+            title = "选择目标策略",
+            onDismiss = { targetPickerOpen = false },
+            confirmButton = { TextButton(onClick = { targetPickerOpen = false }) { Text("关闭") } },
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                availableTargets.forEach { target ->
+                    SurgeGroupedRow(
+                        title = target,
+                        divider = false,
+                        onClick = {
+                            newTarget = target
+                            targetPickerOpen = false
+                        },
+                    )
+                }
+            }
+        }
     }
 }

@@ -39,14 +39,11 @@ class SubscriptionBaseStore(
         prettyPrint = true
     }
 
-    private fun validateProfileId(profileId: String): String {
-        val clean = profileId.trim()
-        require(SAFE_ID_PATTERN.matches(clean)) { "非法的配置 ID: $profileId" }
-        return clean
-    }
+    private fun validateProfileId(profileId: String): String =
+        ProfileIdValidator.requireValidId(profileId, "配置 ID")
 
     private fun profileBaseDir(profileId: String): File =
-        File(baseRootDir, validateProfileId(profileId))
+        ProfileIdValidator.resolveDirectChild(baseRootDir, profileId, "配置 ID")
 
     private fun baseYamlFile(dir: File): File = File(dir, BASE_YAML_FILE)
 
@@ -97,8 +94,9 @@ class SubscriptionBaseStore(
     /** Recursively removes the remote baseline directory for [profileId]. */
     fun deleteBase(profileId: String) = synchronized(lock) {
         val clean = profileId.trim()
-        if (!SAFE_ID_PATTERN.matches(clean)) return
+        if (!ProfileIdValidator.isValidId(clean)) return
         val dir = File(baseRootDir, clean)
+        ProfileIdValidator.assertDirectChildOf(dir, baseRootDir, "订阅基准目录")
         if (dir.exists()) {
             dir.deleteRecursively()
         }
@@ -124,7 +122,6 @@ class SubscriptionBaseStore(
     companion object {
         private const val BASE_YAML_FILE = "base.yaml.gz"
         private const val META_FILE = "meta.json"
-        private val SAFE_ID_PATTERN = Regex("[A-Za-z0-9._-]+")
 
         internal fun sha256Hex(bytes: ByteArray): String =
             MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }

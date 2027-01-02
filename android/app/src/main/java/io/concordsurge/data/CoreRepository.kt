@@ -9,10 +9,14 @@ import android.os.IBinder
 import android.os.SystemClock
 import android.util.Log
 import io.concordsurge.core.ipc.CoreIpcService
+import io.concordsurge.core.mitm.MitmModuleViewParser
+import io.concordsurge.core.runtime.SubscriptionScheduleManager
 import io.concordsurge.data.dns.ProxyDohProbeResponse
 import io.concordsurge.shared.ipc.ICoreCallback
 import io.concordsurge.shared.ipc.ICoreService
 import io.concordsurge.shared.ipc.LargeText
+import io.concordsurge.shared.model.BackupCreateResult
+import io.concordsurge.shared.model.BackupRestoreResult
 import io.concordsurge.shared.model.ControllerAccessMode
 import io.concordsurge.shared.model.ControllerState
 import io.concordsurge.shared.model.CoreStatus
@@ -26,19 +30,28 @@ import io.concordsurge.shared.model.DnsProbeResult
 import io.concordsurge.shared.model.DnsRecord
 import io.concordsurge.shared.model.EngineInfo
 import io.concordsurge.shared.model.Ipv6Mode
+import io.concordsurge.shared.model.LanProxyConfig
 import io.concordsurge.shared.model.LogPage
 import io.concordsurge.shared.model.MemoryBudget
 import io.concordsurge.shared.model.MemorySnapshot
 import io.concordsurge.shared.model.MitmActionInfo
+import io.concordsurge.shared.model.MitmAdvancedUpdateRequest
 import io.concordsurge.shared.model.MitmBodyPayload
 import io.concordsurge.shared.model.MitmConfigState
 import io.concordsurge.shared.model.MitmModuleArgumentsState
+import io.concordsurge.shared.model.MitmModuleViewInfo
 import io.concordsurge.shared.model.MitmModulesOverview
 import io.concordsurge.shared.model.MitmExchangeDetail
 import io.concordsurge.shared.model.MitmExchangeSummary
+import io.concordsurge.shared.model.MitmQueryFacets
 import io.concordsurge.shared.model.MitmQueryPage
+import io.concordsurge.shared.model.MitmRewriteConfig
 import io.concordsurge.shared.model.MitmRouteInfo
+import io.concordsurge.shared.model.MitmScriptRunOutput
 import io.concordsurge.shared.model.MitmTrustStatus
+import io.concordsurge.shared.model.MitmValidateIssue
+import io.concordsurge.shared.model.MitmValidateOutput
+import io.concordsurge.shared.model.NetworkScriptsOverview
 import io.concordsurge.shared.model.NodeEditData
 import io.concordsurge.shared.model.NodeReferences
 import io.concordsurge.shared.model.OperationResult
@@ -58,6 +71,7 @@ import io.concordsurge.shared.model.QuicBlockMode
 import io.concordsurge.shared.model.RejectDropMode
 import io.concordsurge.shared.model.RequestFilterMode
 import io.concordsurge.shared.model.RequestPage
+import io.concordsurge.shared.model.SubscriptionAutoUpdateMode
 import io.concordsurge.shared.model.RequestRecord
 import io.concordsurge.shared.model.RpcCallResult
 import io.concordsurge.shared.model.RulesOverview
@@ -70,6 +84,12 @@ import io.concordsurge.shared.model.TailscalePingResult
 import io.concordsurge.shared.model.ThemeMode
 import io.concordsurge.shared.model.ThemePalette
 import io.concordsurge.shared.model.TrafficSnapshot
+// --- Package B ---
+import io.concordsurge.shared.model.UsageStatsReport
+import io.concordsurge.ui.diagnostics.DnsTraceResultModel
+import io.concordsurge.ui.diagnostics.RouteMatchRequest
+import io.concordsurge.ui.diagnostics.RouteMatchResultModel
+import io.concordsurge.ui.diagnostics.RouteTesterParser
 import io.concordsurge.shared.model.VpnRunState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -866,8 +886,16 @@ class CoreRepository(private val appContext: Context) {
         decodeOpResult(runCatching { service?.installMitmModuleTextJson(name, LargeText(text), sourceUrl) }.getOrNull())
     }
 
-    suspend fun setMitmModuleEnabled(name: String, enabled: Boolean): OperationResult = withContext(Dispatchers.IO) {
-        decodeOpResult(runCatching { service?.setMitmModuleEnabledJson(name, enabled) }.getOrNull())
+    suspend fun setMitmModuleEnabled(
+        name: String,
+        enabled: Boolean,
+        consentSha256: String? = null,
+    ): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(
+            runCatching {
+                service?.setMitmModuleEnabledWithConsentJson(name, enabled, consentSha256.orEmpty())
+            }.getOrNull(),
+        )
     }
 
     suspend fun updateMitmModule(name: String): OperationResult = withContext(Dispatchers.IO) {
@@ -1053,6 +1081,12 @@ class CoreRepository(private val appContext: Context) {
         methods: List<String> = emptyList(),
         statuses: List<String> = emptyList(),
         kinds: List<String> = emptyList(),
+        // --- Package C ---
+        hosts: List<String> = emptyList(),
+        apps: List<String> = emptyList(),
+        rewritten: Boolean? = null,
+        slowMs: Long? = null,
+        includeFacets: Boolean = true,
         before: Long? = null,
         limit: Int = 64,
     ): Result<MitmQueryPage> {
@@ -1061,10 +1095,15 @@ class CoreRepository(private val appContext: Context) {
             if (methods.isNotEmpty()) put("methods", buildJsonArray { methods.forEach { add(JsonPrimitive(it)) } })
             if (statuses.isNotEmpty()) put("statuses", buildJsonArray { statuses.forEach { add(JsonPrimitive(it)) } })
             if (kinds.isNotEmpty()) put("kinds", buildJsonArray { kinds.forEach { add(JsonPrimitive(it)) } })
+            if (hosts.isNotEmpty()) put("hosts", buildJsonArray { hosts.forEach { add(JsonPrimitive(it)) } })
+            if (apps.isNotEmpty()) put("apps", buildJsonArray { apps.forEach { add(JsonPrimitive(it)) } })
+            if (rewritten != null) put("rewritten", rewritten)
+            if (slowMs != null && slowMs > 0L) put("slowMs", slowMs)
         }
         val params = buildJsonObject {
             put("filter", filterObj)
             put("limit", limit.coerceIn(1, 64))
+            if (includeFacets) put("facets", true)
             if (before != null) put("before", before)
         }.toString()
         val res = invokeRpc("mitm.query", params)
@@ -1076,6 +1115,18 @@ class CoreRepository(private val appContext: Context) {
             val exchanges = (obj["exchanges"] as? JsonArray)
                 ?.mapNotNull { (it as? JsonObject)?.let(::parseMitmExchangeSummary) }
                 ?: emptyList()
+            val facets = (obj["facets"] as? JsonObject)?.let { f ->
+                fun parseCounts(key: String): Map<String, Long> =
+                    (f[key] as? JsonObject)?.entries?.mapNotNull { (k, v) ->
+                        (v as? JsonPrimitive)?.longOrNull?.let { k to it }
+                    }?.toMap() ?: emptyMap()
+                MitmQueryFacets(
+                    statuses = parseCounts("status"),
+                    methods = parseCounts("method"),
+                    kinds = parseCounts("kind"),
+                    apps = parseCounts("app"),
+                )
+            }
             MitmQueryPage(
                 capturing = obj["capturing"]?.jsonPrimitive?.booleanOrNull ?: false,
                 version = obj["version"]?.jsonPrimitive?.longOrNull ?: 0L,
@@ -1084,7 +1135,128 @@ class CoreRepository(private val appContext: Context) {
                 matched = obj["matched"]?.jsonPrimitive?.longOrNull ?: 0L,
                 nextBefore = obj["next"]?.let { if (it is JsonNull) null else it.jsonPrimitive.longOrNull },
                 exchanges = exchanges,
+                facets = facets,
             )
+        }
+    }
+
+    // --- Package C ---
+
+    suspend fun getMitmAdvancedConfig(): MitmRewriteConfig = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.getMitmAdvancedConfigJson()?.value }.getOrNull()
+            ?: return@withContext MitmRewriteConfig(yamlParseError = NOT_CONNECTED)
+        runCatching { codec.decodeFromString<MitmRewriteConfig>(raw) }
+            .getOrElse { MitmRewriteConfig(yamlParseError = it.message ?: "解码失败") }
+    }
+
+    suspend fun saveMitmAdvancedConfig(update: MitmAdvancedUpdateRequest): OperationResult =
+        withContext(Dispatchers.IO) {
+            decodeOpResult(
+                runCatching {
+                    service?.saveMitmAdvancedConfigJson(LargeText(codec.encodeToString(update)))
+                }.getOrNull(),
+            )
+        }
+
+    suspend fun readMitmModuleView(moduleName: String): MitmModuleViewInfo = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.readMitmModuleViewJson(moduleName)?.value }.getOrNull()
+            ?: return@withContext MitmModuleViewInfo(moduleName = moduleName, error = NOT_CONNECTED)
+        runCatching { codec.decodeFromString<MitmModuleViewInfo>(raw) }
+            .getOrElse { MitmModuleViewInfo(moduleName = moduleName, error = it.message ?: "解码失败") }
+    }
+
+    suspend fun listNetworkScripts(): NetworkScriptsOverview = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.listNetworkScriptsJson()?.value }.getOrNull()
+            ?: return@withContext NetworkScriptsOverview(error = NOT_CONNECTED)
+        runCatching { codec.decodeFromString<NetworkScriptsOverview>(raw) }
+            .getOrElse { NetworkScriptsOverview(error = it.message ?: "解码失败") }
+    }
+
+    suspend fun runNetworkScript(name: String): MitmScriptRunOutput {
+        val startMs = SystemClock.elapsedRealtime()
+        val params = buildJsonObject { put("name", name) }.toString()
+        val res = invokeRpc("mitm.runScript", params)
+        val elapsedMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
+        if (!res.ok || res.resultJson.isNullOrBlank()) {
+            return MitmScriptRunOutput(
+                ok = false,
+                name = name,
+                elapsedMs = elapsedMs,
+                error = res.errorMessage ?: "脚本运行失败",
+            )
+        }
+        return runCatching {
+            val root = json.parseToJsonElement(res.resultJson!!).jsonObject
+            val outObj = (root["result"] as? JsonObject) ?: root
+            val logs = (outObj["logs"] as? JsonArray)?.mapNotNull {
+                runCatching { it.jsonPrimitive.content }.getOrNull()
+            } ?: emptyList()
+            val doneResult = outObj.str("result")
+            val scriptError = outObj.str("error")
+            MitmScriptRunOutput(
+                ok = scriptError.isNullOrBlank(),
+                name = name,
+                elapsedMs = elapsedMs,
+                logs = logs,
+                result = doneResult,
+                error = scriptError,
+            )
+        }.getOrElse { err ->
+            MitmScriptRunOutput(
+                ok = false,
+                name = name,
+                elapsedMs = elapsedMs,
+                error = err.message ?: "解析脚本输出失败",
+            )
+        }
+    }
+
+    suspend fun validateMitmRewrites(
+        urlRewrite: List<String>,
+        headerRewrite: List<String>,
+        bodyRewrite: List<String>,
+        mapLocal: List<String>,
+    ): MitmValidateOutput {
+        val configObj = buildJsonObject {
+            if (urlRewrite.isNotEmpty()) put("url-rewrite", buildJsonArray { urlRewrite.forEach { add(JsonPrimitive(it)) } })
+            if (headerRewrite.isNotEmpty()) put("header-rewrite", buildJsonArray { headerRewrite.forEach { add(JsonPrimitive(it)) } })
+            if (bodyRewrite.isNotEmpty()) put("body-rewrite", buildJsonArray { bodyRewrite.forEach { add(JsonPrimitive(it)) } })
+            if (mapLocal.isNotEmpty()) put("map-local", buildJsonArray { mapLocal.forEach { add(JsonPrimitive(it)) } })
+        }
+        val params = buildJsonObject { put("config", configObj) }.toString()
+        val res = invokeRpc("mitm.validate", params)
+        if (!res.ok || res.resultJson.isNullOrBlank()) {
+            return MitmValidateOutput(error = res.errorMessage ?: "校验调用失败")
+        }
+        return runCatching {
+            val root = json.parseToJsonElement(res.resultJson!!).jsonObject
+            MitmModuleViewParser.parseValidateResult(root)
+        }.getOrElse { err ->
+            MitmValidateOutput(error = err.message ?: "校验结果解析失败")
+        }
+    }
+
+    suspend fun closeAllConnections(): RpcCallResult =
+        invokeRpc("connection.close", buildJsonObject { put("all", true) }.toString())
+
+    suspend fun closeConnections(ids: List<Long>): RpcCallResult {
+        val distinct = ids.distinct()
+        if (distinct.isEmpty()) return RpcCallResult(ok = true)
+        val params = buildJsonObject {
+            put("ids", buildJsonArray { distinct.forEach { add(JsonPrimitive(it)) } })
+        }.toString()
+        return invokeRpc("connection.close", params)
+    }
+
+    suspend fun setTemporaryRules(rules: List<String>): OperationResult {
+        val params = buildJsonObject {
+            put("rules", buildJsonArray { rules.forEach { add(JsonPrimitive(it)) } })
+        }.toString()
+        val res = invokeRpc("rule.setTemporary", params)
+        return if (res.ok) {
+            OperationResult(ok = true, message = if (rules.isEmpty()) "已清空全部临时规则" else "临时规则已更新（共 ${rules.size} 条）")
+        } else {
+            OperationResult(ok = false, message = res.errorMessage ?: "更新临时规则失败")
         }
     }
 
@@ -1315,6 +1487,57 @@ class CoreRepository(private val appContext: Context) {
             .getOrElse { TailscalePingResult(ok = false, addr = addr, error = it.message ?: "解码失败") }
     }
 
+    // --- Package B ---
+    suspend fun matchRoute(request: RouteMatchRequest): Result<RouteMatchResultModel> = withContext(Dispatchers.IO) {
+        val resolvedUid = request.uid ?: request.process
+            ?.trim()
+            ?.takeIf { '.' in it }
+            ?.let { pkg ->
+                runCatching { appContext.packageManager.getPackageUid(pkg, 0).toLong() }.getOrNull()
+            }
+        val params = RouteTesterParser.buildRuleMatchParams(request.copy(uid = resolvedUid)).toString()
+        val res = invokeRpc("rule.match", params)
+        if (!res.ok || res.resultJson.isNullOrBlank()) {
+            return@withContext Result.failure(IllegalStateException(res.errorMessage ?: "路由匹配测试失败"))
+        }
+        runCatching { RouteTesterParser.parseRuleMatchResult(res.resultJson!!) }
+    }
+
+    suspend fun traceDnsLookup(name: String, qtype: String = "ALL"): Result<DnsTraceResultModel> = withContext(Dispatchers.IO) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return@withContext Result.failure(IllegalArgumentException("域名为空"))
+        val params = RouteTesterParser.buildDnsLookupParams(clean, qtype).toString()
+        val res = invokeRpc("dns.lookup", params)
+        if (!res.ok || res.resultJson.isNullOrBlank()) {
+            return@withContext Result.failure(IllegalStateException(res.errorMessage ?: "DNS 解析溯源失败"))
+        }
+        runCatching { RouteTesterParser.parseDnsLookupResult(res.resultJson!!) }
+    }
+
+    suspend fun probeServicesThroughProxy(
+        proxyName: String,
+        names: List<String> = ServiceUnlockCatalog.DEFAULT_SERVICE_IDS,
+        timeoutMs: Int = ServiceUnlockParser.DEFAULT_TIMEOUT_MS,
+    ): Result<List<ServiceUnlockItem>> = withContext(Dispatchers.IO) {
+        val params = ServiceUnlockParser.buildProbeServicesParams(proxyName, names, timeoutMs).toString()
+        val res = invokeRpc("probe.services", params)
+        if (!res.ok || res.resultJson.isNullOrBlank()) {
+            return@withContext Result.failure(IllegalStateException(res.errorMessage ?: "服务解锁检测失败"))
+        }
+        runCatching { ServiceUnlockParser.parseProbeServicesResult(res.resultJson!!) }
+    }
+
+    suspend fun fetchUsageStats(days: Int): UsageStatsReport = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.queryUsageStatsJson(days)?.value }.getOrNull()
+            ?: return@withContext UsageStatsReport(days = days, error = NOT_CONNECTED)
+        runCatching { codec.decodeFromString<UsageStatsReport>(raw) }
+            .getOrElse { UsageStatsReport(days = days, error = it.message ?: "解码失败") }
+    }
+
+    suspend fun clearUsageStats(): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(runCatching { service?.clearUsageStatsJson() }.getOrNull())
+    }
+
     private companion object {
         const val TAG = "CoreRepository"
         const val NOT_CONNECTED = "核心服务未连接"
@@ -1394,6 +1617,104 @@ class CoreRepository(private val appContext: Context) {
 
     private fun JsonObject.bool(key: String): Boolean? =
         this[key]?.let { if (it is JsonNull) null else it.jsonPrimitive.booleanOrNull }
+
+    // --- Package D ---
+
+    /**
+     * Synchronizes WorkManager periodic subscription updates in the **main process** (never `:core`)
+     * and awaits the asynchronous WorkManager operation result.
+     */
+    suspend fun syncSubscriptionSchedule(
+        config: io.concordsurge.shared.model.SubscriptionAutoUpdateConfig,
+        profiles: List<io.concordsurge.shared.model.ProfileItem>,
+    ): Result<Int?> = SubscriptionScheduleManager.syncSchedule(appContext, config, profiles)
+
+    suspend fun setSubscriptionAutoUpdate(
+        enabled: Boolean,
+        mode: SubscriptionAutoUpdateMode,
+        profiles: List<io.concordsurge.shared.model.ProfileItem>? = null,
+    ): OperationResult = withContext(Dispatchers.IO) {
+        val coreRes = decodeOpResult(
+            runCatching { service?.setSubscriptionAutoUpdateJson(enabled, mode.name) }.getOrNull(),
+        )
+        if (!coreRes.ok) return@withContext coreRes
+        val effectiveProfiles = profiles ?: listProfiles().profiles
+        val effectiveEnabled = enabled && mode != SubscriptionAutoUpdateMode.OFF
+        val effectiveMode = if (effectiveEnabled) mode else SubscriptionAutoUpdateMode.OFF
+        val scheduleRes = syncSubscriptionSchedule(
+            config = io.concordsurge.shared.model.SubscriptionAutoUpdateConfig(
+                enabled = effectiveEnabled,
+                mode = effectiveMode,
+            ),
+            profiles = effectiveProfiles,
+        )
+        scheduleRes.fold(
+            onSuccess = { coreRes },
+            onFailure = { err ->
+                OperationResult(
+                    ok = false,
+                    message = "后台自动更新调度失败：${err.message ?: "WorkManager 不可用"}",
+                )
+            },
+        )
+    }
+
+    suspend fun runAutoSubscriptionUpdates(forceAllDue: Boolean = false): OperationResult =
+        withContext(Dispatchers.IO) {
+            decodeOpResult(
+                runCatching { service?.runAutoSubscriptionUpdatesJson(forceAllDue) }.getOrNull(),
+            )
+        }
+
+    suspend fun fetchLanProxyConfig(): LanProxyConfig = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.getLanProxyConfigJson() }.getOrNull()
+            ?: return@withContext LanProxyConfig(yamlParseError = NOT_CONNECTED)
+        runCatching { codec.decodeFromString<LanProxyConfig>(raw) }
+            .getOrElse { LanProxyConfig(yamlParseError = it.message ?: "解码失败") }
+    }
+
+    suspend fun updateLanProxyConfig(
+        allowLan: Boolean,
+        bindAddress: String,
+        username: String,
+        password: String,
+    ): OperationResult = withContext(Dispatchers.IO) {
+        decodeOpResult(
+            runCatching {
+                service?.updateLanProxyConfigJson(allowLan, bindAddress, username, password)
+            }.getOrNull(),
+        )
+    }
+
+    suspend fun createBackupToFile(
+        destPath: String,
+        password: String?,
+        includeCaKey: Boolean,
+        uiPrefsJson: String?,
+    ): BackupCreateResult = withContext(Dispatchers.IO) {
+        val raw = runCatching {
+            service?.createBackupToFileJson(
+                destPath,
+                password.orEmpty(),
+                includeCaKey,
+                LargeText(uiPrefsJson.orEmpty()),
+            )
+        }.getOrNull() ?: return@withContext BackupCreateResult(ok = false, message = NOT_CONNECTED)
+        runCatching { codec.decodeFromString<BackupCreateResult>(raw) }
+            .getOrElse { BackupCreateResult(ok = false, message = it.message ?: "备份解码失败") }
+    }
+
+    suspend fun restoreBackupFromFile(
+        srcPath: String,
+        password: String?,
+        restoreCaKey: Boolean = false,
+    ): BackupRestoreResult = withContext(Dispatchers.IO) {
+        val raw = runCatching {
+            service?.restoreBackupFromFileWithOptionsJson(srcPath, password.orEmpty(), restoreCaKey)?.value
+        }.getOrNull() ?: return@withContext BackupRestoreResult(ok = false, message = NOT_CONNECTED)
+        runCatching { codec.decodeFromString<BackupRestoreResult>(raw) }
+            .getOrElse { BackupRestoreResult(ok = false, message = it.message ?: "恢复解码失败") }
+    }
 }
 
 internal fun clearObservabilityHistoryWith(clearCall: (() -> Unit)?): OperationResult {

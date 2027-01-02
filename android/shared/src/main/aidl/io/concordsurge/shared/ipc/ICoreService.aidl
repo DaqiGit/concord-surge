@@ -145,4 +145,24 @@ interface ICoreService {
     String setSmartUrlTest(boolean enabled);
     String setRejectDropMode(String mode);
     String setQuicBlockMode(String mode);
+
+    // --- Package B ---
+    LargeText queryUsageStatsJson(int days);
+    String clearUsageStatsJson();
+
+    // --- Package C ---
+    LargeText getMitmAdvancedConfigJson();
+    String saveMitmAdvancedConfigJson(in LargeText updateJson);
+    LargeText readMitmModuleViewJson(String moduleName);
+    LargeText listNetworkScriptsJson();
+
+    // --- Package D ---
+    String setSubscriptionAutoUpdateJson(boolean enabled, String mode);
+    String runAutoSubscriptionUpdatesJson(boolean forceAllDue);
+    String getLanProxyConfigJson();
+    String updateLanProxyConfigJson(boolean allowLan, String bindAddress, String username, String password);
+    String createBackupToFileJson(String destPath, String password, boolean includeCaKey, in LargeText uiPrefsJson);
+    LargeText restoreBackupFromFileJson(String srcPath, String password);
+    LargeText restoreBackupFromFileWithOptionsJson(String srcPath, String password, boolean restoreCaKey);
+    String setMitmModuleEnabledWithConsentJson(String name, boolean enabled, String consentSha256);
 }

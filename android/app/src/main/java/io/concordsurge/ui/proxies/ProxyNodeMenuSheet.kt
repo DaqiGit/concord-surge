@@ -64,6 +64,9 @@ import io.concordsurge.data.ProxyConfigLineFormatter
 import io.concordsurge.data.ProxyDnsLookupResult
 import io.concordsurge.data.ProxyHttpProbeResult
 import io.concordsurge.data.ProxyOutboundIpResult
+// --- Package B ---
+import io.concordsurge.data.ServiceUnlockItem
+import io.concordsurge.data.ServiceUnlockSeverity
 import io.concordsurge.shared.model.PolicyHitItem
 import io.concordsurge.shared.model.ProxyGroupItem
 import io.concordsurge.shared.model.ProxyNodeItem
@@ -72,6 +75,7 @@ import io.concordsurge.ui.Formatters
 import io.concordsurge.ui.MiniTag
 import io.concordsurge.ui.SurgeFilterPill
 import io.concordsurge.ui.SurgePillButton
+import io.concordsurge.ui.SurgeQuietAction
 import io.concordsurge.ui.SurgeTextField
 import io.concordsurge.ui.theme.ConcordShapes
 import io.concordsurge.ui.theme.SurgeAlpha
@@ -602,6 +606,8 @@ fun ProxyDiagnosticsSheet(
     onLookupDns: suspend (host: String) -> Result<ProxyDnsLookupResult>,
     onProbeOutboundIp: suspend (proxyName: String) -> Result<ProxyOutboundIpResult>,
     onProbeHttp: suspend (proxyName: String, url: String) -> Result<ProxyHttpProbeResult>,
+    // --- Package B ---
+    onProbeServices: (suspend (proxyName: String) -> Result<List<ServiceUnlockItem>>)? = null,
     onCopyReport: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -623,6 +629,23 @@ fun ProxyDiagnosticsSheet(
     var httpLoading by remember(name) { mutableStateOf(false) }
     var httpResult by remember(name) { mutableStateOf<ProxyHttpProbeResult?>(null) }
     var httpError by remember(name) { mutableStateOf<String?>(null) }
+
+    // --- Package B ---
+    var servicesLoading by remember(name) { mutableStateOf(false) }
+    var servicesResult by remember(name) { mutableStateOf<List<ServiceUnlockItem>?>(null) }
+    var servicesError by remember(name) { mutableStateOf<String?>(null) }
+
+    fun runServicesUnlock() {
+        val probe = onProbeServices ?: return
+        scope.launch {
+            servicesLoading = true
+            servicesError = null
+            probe(name)
+                .onSuccess { servicesResult = it }
+                .onFailure { servicesError = it.message ?: "服务解锁检测失败" }
+            servicesLoading = false
+        }
+    }
 
     val serverHost = node?.server?.trim().orEmpty()
     val needsDns = serverHost.isNotEmpty() && !ProxyConfigLineFormatter.isIpLiteral(serverHost)
@@ -754,6 +777,8 @@ fun ProxyDiagnosticsSheet(
                                 ipError = ipError,
                                 httpResult = httpResult,
                                 httpError = httpError,
+                                servicesResult = servicesResult,
+                                servicesError = servicesError,
                             ),
                         )
                     },
@@ -875,7 +900,7 @@ fun ProxyDiagnosticsSheet(
                                 Icon(
                                     imageVector = if (okStatus) Icons.Outlined.CheckCircle else Icons.Outlined.ErrorOutline,
                                     contentDescription = null,
-                                    tint = if (okStatus) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.tertiary,
+                                    tint = if (okStatus) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.tertiary,
                                     modifier = Modifier.size(16.dp),
                                 )
                                 Text(
@@ -885,7 +910,7 @@ fun ProxyDiagnosticsSheet(
                                     },
                                     style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"),
                                     fontWeight = FontWeight.SemiBold,
-                                    color = if (okStatus) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurface,
+                                    color = if (okStatus) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.tertiary,
                                 )
                             }
                             if (h.chains.isNotEmpty()) {
@@ -900,7 +925,61 @@ fun ProxyDiagnosticsSheet(
                 }
             }
 
-            // 4. Session telemetry recap
+            // 4. Streaming / AI Service Unlock Detection (probe.services, 13 built-in checks)
+            // --- Package B ---
+            if (onProbeServices != null) {
+                DiagCard(title = "服务解锁", bg = cardBg, loading = servicesLoading) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        val summary = servicesResult?.let { list ->
+                            val avail = list.count { it.severity == ServiceUnlockSeverity.AVAILABLE }
+                            val limited = list.count { it.severity == ServiceUnlockSeverity.RESTRICTED }
+                            val blocked = list.count { it.severity == ServiceUnlockSeverity.BLOCKED }
+                            "可用 $avail · 受限 $limited · 不可用 $blocked"
+                        } ?: "检测 ChatGPT / Claude / Netflix 等 13 项"
+                        Text(
+                            text = summary,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f).padding(end = 8.dp),
+                        )
+                        SurgeQuietAction(
+                            text = if (servicesLoading) "检测中…" else if (servicesResult != null) "重新检测" else "开始检测",
+                            enabled = !servicesLoading,
+                            onClick = {
+                                haptics.tick()
+                                runServicesUnlock()
+                            },
+                        )
+                    }
+                    when {
+                        servicesError != null -> DiagErrorText(servicesError!!)
+                        servicesResult != null -> {
+                            val list = servicesResult!!
+                            if (list.isEmpty()) {
+                                Text(
+                                    text = "未返回服务检测结果",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    list.forEach { svc ->
+                                        ServiceUnlockRow(item = svc)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 5. Session telemetry recap
             DiagCard(title = "会话统计", bg = cardBg, loading = false) {
                 val s = stats
                 DiagKvRow(
@@ -1059,6 +1138,8 @@ private fun buildDiagnosticsReport(
     ipError: String?,
     httpResult: ProxyHttpProbeResult?,
     httpError: String?,
+    servicesResult: List<ServiceUnlockItem>? = null,
+    servicesError: String? = null,
 ): String = buildString {
     appendLine("Concord Surge 节点诊断报告")
     appendLine("节点: $name (${surgeProtocolLabel(node, group, name)})")
@@ -1097,4 +1178,84 @@ private fun buildDiagnosticsReport(
     } else if (httpError != null) {
         appendLine("HTTP 探测错误: $httpError")
     }
+    if (!servicesResult.isNullOrEmpty()) {
+        appendLine("服务解锁:")
+        servicesResult.forEach { svc ->
+            val extra = listOfNotNull(
+                svc.region?.takeIf { it.isNotBlank() },
+                svc.ip?.takeIf { it.isNotBlank() },
+                svc.delayMs?.let { "${it} ms" },
+                svc.error?.takeIf { it.isNotBlank() },
+            ).joinToString(" · ")
+            appendLine("  - ${svc.displayName}: ${svc.statusLabel}" + if (extra.isNotBlank()) " ($extra)" else "")
+        }
+    } else if (servicesError != null) {
+        appendLine("服务解锁错误: $servicesError")
+    }
 }.trimEnd()
+
+@Composable
+private fun ServiceUnlockRow(item: ServiceUnlockItem) {
+    // DESIGN.md §1.1: normal/available = neutral, restricted = amber (tertiary), blocked/failed = vermilion (error)
+    val statusColor = when (item.severity) {
+        ServiceUnlockSeverity.AVAILABLE -> MaterialTheme.colorScheme.onSurface
+        ServiceUnlockSeverity.RESTRICTED -> MaterialTheme.colorScheme.tertiary
+        ServiceUnlockSeverity.BLOCKED -> MaterialTheme.colorScheme.error
+        ServiceUnlockSeverity.UNKNOWN -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val meta = buildList {
+        item.region?.let { add(it) }
+        item.ip?.let { add(it) }
+        item.delayMs?.let { add("$it ms") }
+    }.joinToString(" · ")
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = item.displayName,
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(end = 8.dp),
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = item.statusLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = statusColor,
+                )
+                if (meta.isNotBlank()) {
+                    Text(
+                        text = meta,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+        if (!item.error.isNullOrBlank()) {
+            Text(
+                text = item.error,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.error,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}

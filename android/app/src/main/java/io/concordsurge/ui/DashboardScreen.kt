@@ -90,6 +90,8 @@ fun DashboardScreen(
     onToggleVpn: () -> Unit,
     onOpenProfilesManager: () -> Unit,
     onOpenPolicyStats: () -> Unit,
+    // --- Package B ---
+    onOpenTrafficStats: () -> Unit,
     onOpenTailscale: () -> Unit,
     onSelectMode: (ProxyMode) -> Unit,
     onReleaseMemory: () -> Unit,
@@ -115,6 +117,8 @@ fun DashboardScreen(
                 trafficFlow = traffic,
                 countsFlow = counts,
                 onOpenRequests = { onJumpToTab(AppTab.REQUESTS) },
+                // --- Package B ---
+                onOpenTrafficStats = onOpenTrafficStats,
                 modifier = modifier,
             )
 
@@ -347,6 +351,8 @@ private fun HomeTotals(
     trafficFlow: StateFlow<TrafficSnapshot>,
     countsFlow: StateFlow<ActivityCounts>,
     onOpenRequests: () -> Unit,
+    // --- Package B ---
+    onOpenTrafficStats: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val traffic by trafficFlow.collectAsStateWithLifecycle()
@@ -355,14 +361,37 @@ private fun HomeTotals(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .clip(ConcordShapes.tile)
-            .clickable(onClickLabel = "查看请求", onClick = onOpenRequests)
             .padding(horizontal = 4.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Total("请求", counts.requests.toString(), "", Modifier.weight(1f))
-        Total("连接", counts.active.toString(), "", Modifier.weight(1f))
-        Total("流量", volume, volumeUnit, Modifier.weight(1f))
+        Total(
+            label = "请求",
+            value = counts.requests.toString(),
+            unit = "",
+            modifier = Modifier
+                .weight(1f)
+                .clip(ConcordShapes.tile)
+                .clickable(onClickLabel = "查看请求", onClick = onOpenRequests),
+        )
+        Total(
+            label = "连接",
+            value = counts.active.toString(),
+            unit = "",
+            modifier = Modifier
+                .weight(1f)
+                .clip(ConcordShapes.tile)
+                .clickable(onClickLabel = "查看请求", onClick = onOpenRequests),
+        )
+        // --- Package B ---
+        Total(
+            label = "流量",
+            value = volume,
+            unit = volumeUnit,
+            modifier = Modifier
+                .weight(1f)
+                .clip(ConcordShapes.tile)
+                .clickable(onClickLabel = "查看流量统计", onClick = onOpenTrafficStats),
+        )
     }
 }
 

@@ -41,6 +41,8 @@ import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.GppBad
 import androidx.compose.material.icons.outlined.GppMaybe
+import androidx.compose.material.icons.outlined.IosShare
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.RemoveCircle
 import androidx.compose.material.icons.outlined.SearchOff
@@ -49,11 +51,13 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Verified
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -75,6 +79,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.concordsurge.shared.model.MitmTrustStatus
 import io.concordsurge.ui.ChipRow
+import io.concordsurge.ui.ConcordDialog
+import io.concordsurge.ui.ConcordMenu
 import io.concordsurge.ui.ConfirmDialog
 import io.concordsurge.ui.DiscardChangesDialog
 import io.concordsurge.ui.EmptyState
@@ -92,6 +98,7 @@ import io.concordsurge.ui.SurgePillButton
 import io.concordsurge.ui.SurgeSearchBar
 import io.concordsurge.ui.SurgeSecondaryPage
 import io.concordsurge.ui.SurgeSwitch
+import io.concordsurge.ui.SurgeTextField
 import io.concordsurge.ui.ThinDivider
 import io.concordsurge.ui.UsageBar
 import io.concordsurge.ui.YamlErrorBanner
@@ -114,13 +121,29 @@ fun MitmManagerScreen(
     onBack: () -> Unit,
     onToggleCapture: (Boolean) -> Unit,
     onSaveMitmConfig: (enable: Boolean, decryptTls: Boolean, caFingerprint: String, hostnames: List<String>) -> Unit,
+    // --- Package C ---
+    onToggleH2: (Boolean) -> Unit = {},
+    onOpenRewrites: () -> Unit = {},
+    onOpenNetworkScripts: () -> Unit = {},
+    onExportFilteredHar: () -> Unit = {},
     onRecheckTrust: () -> Unit,
     onGenerateCa: () -> Unit,
     onExportCa: () -> Unit,
-    onSearchGlobalExchanges: (text: String, method: String?, status: String?, kind: String?, before: Long?) -> Unit,
+    onSearchGlobalExchanges: (
+        text: String,
+        method: String?,
+        status: String?,
+        kind: String?,
+        host: String?,
+        app: String?,
+        rewritten: Boolean?,
+        slowMs: Long?,
+        before: Long?,
+    ) -> Unit,
     onOpenExchange: (Long) -> Unit,
 ) {
     var showSessions by rememberSaveable { mutableStateOf(false) }
+    var sessionMenuOpen by remember { mutableStateOf(false) }
     // Also on entering, for the number of sessions in the list.
     LaunchedEffect(showSessions) {
         onSearchGlobalExchanges(
@@ -128,6 +151,10 @@ fun MitmManagerScreen(
             state.mitmSearchMethod,
             state.mitmSearchStatus,
             state.mitmSearchKind,
+            state.mitmSearchHost,
+            state.mitmSearchApp,
+            state.mitmSearchRewritten,
+            state.mitmSearchSlowMs,
             null,
         )
     }
@@ -162,14 +189,52 @@ fun MitmManagerScreen(
                                 state.mitmSearchMethod,
                                 state.mitmSearchStatus,
                                 state.mitmSearchKind,
+                                state.mitmSearchHost,
+                                state.mitmSearchApp,
+                                state.mitmSearchRewritten,
+                                state.mitmSearchSlowMs,
                                 null,
                             )
                         },
                     )
+                    Box {
+                        SurgeCircleButton(
+                            icon = Icons.Outlined.MoreVert,
+                            contentDescription = "更多操作",
+                            onClick = { sessionMenuOpen = true },
+                        )
+                        ConcordMenu(
+                            expanded = sessionMenuOpen,
+                            onDismissRequest = { sessionMenuOpen = false },
+                        ) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        when {
+                                            state.mitmHarExporting -> "正在导出 HAR…"
+                                            state.mitmSearchLoading -> "正在更新筛选结果…"
+                                            state.mitmSearchError != null -> "筛选查询失败，请重试后再导出"
+                                            else -> "导出筛选结果为 HAR（最多 50 条 / 16 MiB）"
+                                        },
+                                    )
+                                },
+                                leadingIcon = { Icon(Icons.Outlined.IosShare, contentDescription = null) },
+                                enabled = state.canExportFilteredMitmHar,
+                                onClick = {
+                                    sessionMenuOpen = false
+                                    onExportFilteredHar()
+                                },
+                            )
+                        }
+                    }
                 },
             ) { padding ->
                 Box(Modifier.fillMaxSize().padding(padding)) {
-                    MitmGlobalCaptureSubTab(state = state, onSearch = onSearchGlobalExchanges, onOpenExchange = onOpenExchange)
+                    MitmGlobalCaptureSubTab(
+                        state = state,
+                        onSearch = onSearchGlobalExchanges,
+                        onOpenExchange = onOpenExchange,
+                    )
                 }
             }
         } else {
@@ -181,11 +246,14 @@ fun MitmManagerScreen(
                 onNewHostInputChange = { newHostInput = it },
                 onBack = onBack,
                 onToggleCapture = onToggleCapture,
+                onToggleH2 = onToggleH2,
                 onSaveMitmConfig = onSaveMitmConfig,
                 onRecheckTrust = onRecheckTrust,
                 onGenerateCa = onGenerateCa,
                 onExportCa = onExportCa,
                 onOpenSessions = { showSessions = true },
+                onOpenRewrites = onOpenRewrites,
+                onOpenNetworkScripts = onOpenNetworkScripts,
             )
         }
     }
@@ -200,11 +268,14 @@ private fun MitmConfigPage(
     onNewHostInputChange: (String) -> Unit,
     onBack: () -> Unit,
     onToggleCapture: (Boolean) -> Unit,
+    onToggleH2: (Boolean) -> Unit,
     onSaveMitmConfig: (enable: Boolean, decryptTls: Boolean, caFingerprint: String, hostnames: List<String>) -> Unit,
     onRecheckTrust: () -> Unit,
     onGenerateCa: () -> Unit,
     onExportCa: () -> Unit,
     onOpenSessions: () -> Unit,
+    onOpenRewrites: () -> Unit,
+    onOpenNetworkScripts: () -> Unit,
 ) {
     val context = LocalContext.current
     var showRotateDialog by remember { mutableStateOf(false) }
@@ -213,6 +284,9 @@ private fun MitmConfigPage(
 
     var enableDraft by remember(state.mitmConfig) { mutableStateOf(state.mitmConfig.enable) }
     var decryptDraft by remember(state.mitmConfig) { mutableStateOf(state.mitmConfig.decryptTls) }
+    var h2Draft by remember(state.mitmConfig.h2, state.mitmRewriteConfig.h2) {
+        mutableStateOf(state.mitmConfig.h2 || state.mitmRewriteConfig.h2)
+    }
     val editable = state.mitmConfig.yamlParseError == null
 
     val trust = state.mitmTrust
@@ -333,6 +407,19 @@ private fun MitmConfigPage(
                             save()
                         },
                     )
+                    // --- Package C: HTTP/2 decryption toggle (mitm.h2) ---
+                    ToggleRow(
+                        title = "HTTP/2 解密 (mitm.h2)",
+                        subtitle = "对支持的 HTTPS 主机启用 HTTP/2 MITM 协商",
+                        checked = h2Draft,
+                        enabled = editable && (enableDraft || h2Draft),
+                        child = true,
+                        dimmed = !enableDraft,
+                        onCheckedChange = {
+                            h2Draft = it
+                            onToggleH2(it)
+                        },
+                    )
                     ToggleRow(
                         title = "记录抓包内容",
                         checked = state.status.mitmCapture,
@@ -345,12 +432,23 @@ private fun MitmConfigPage(
                 }
             }
             item {
-                SurgeInsetGroup {
+                SurgeInsetGroup(title = "抓包、重写与脚本") {
                     SurgeGroupedRow(
                         title = "已捕获 HTTP 会话",
                         value = "${state.mitmQueryPage.held} 条",
-                        divider = false,
                         onClick = onOpenSessions,
+                    )
+                    SurgeGroupedRow(
+                        title = "重写与本地映射",
+                        subtitle = "URL / Header / Body 重写与 Map Local",
+                        value = if (state.mitmRewriteConfig.totalRuleCount > 0) "${state.mitmRewriteConfig.totalRuleCount} 条" else "",
+                        onClick = onOpenRewrites,
+                    )
+                    SurgeGroupedRow(
+                        title = "网络脚本",
+                        subtitle = "查看已加载的 QuickJS 脚本与手动执行",
+                        divider = false,
+                        onClick = onOpenNetworkScripts,
                     )
                 }
             }
@@ -600,12 +698,65 @@ internal fun caDisplayName(fingerprint: String?, pem: String?): String {
 @Composable
 private fun MitmGlobalCaptureSubTab(
     state: MainUiState,
-    onSearch: (text: String, method: String?, status: String?, kind: String?, before: Long?) -> Unit,
+    onSearch: (
+        text: String,
+        method: String?,
+        status: String?,
+        kind: String?,
+        host: String?,
+        app: String?,
+        rewritten: Boolean?,
+        slowMs: Long?,
+        before: Long?,
+    ) -> Unit,
     onOpenExchange: (Long) -> Unit,
 ) {
     val methods = listOf("GET", "POST", "PUT", "DELETE")
     val statuses = listOf("2xx", "3xx", "4xx", "5xx", "failed")
     val kinds = listOf("json", "html", "image", "text")
+
+    var hostFilterDialogOpen by remember { mutableStateOf(false) }
+    var appFilterDialogOpen by remember { mutableStateOf(false) }
+
+    val availableApps = remember(state.mitmQueryPage.facets, state.mitmGlobalExchanges) {
+        val fromFacets = state.mitmQueryPage.facets?.apps?.entries
+            ?.filter { it.key.isNotBlank() }
+            ?.sortedByDescending { it.value }
+            ?.map { it.key to it.value }
+            .orEmpty()
+        if (fromFacets.isNotEmpty()) {
+            fromFacets
+        } else {
+            state.mitmGlobalExchanges
+                .mapNotNull { it.appProcess?.takeIf(String::isNotBlank) }
+                .groupingBy { it }
+                .eachCount()
+                .entries
+                .sortedByDescending { it.value }
+                .map { it.key to it.value.toLong() }
+        }
+    }
+    val availableHosts = remember(state.mitmGlobalExchanges) {
+        state.mitmGlobalExchanges
+            .mapNotNull { it.host.takeIf(String::isNotBlank) }
+            .groupingBy { it }
+            .eachCount()
+            .entries
+            .sortedByDescending { it.value }
+            .map { it.key to it.value }
+    }
+
+    fun triggerSearch(
+        text: String = state.mitmSearchText,
+        method: String? = state.mitmSearchMethod,
+        status: String? = state.mitmSearchStatus,
+        kind: String? = state.mitmSearchKind,
+        host: String? = state.mitmSearchHost,
+        app: String? = state.mitmSearchApp,
+        rewritten: Boolean? = state.mitmSearchRewritten,
+        slowMs: Long? = state.mitmSearchSlowMs,
+        before: Long? = null,
+    ) = onSearch(text, method, status, kind, host, app, rewritten, slowMs, before)
 
     val bottom = ListBottomPadding + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
@@ -614,43 +765,81 @@ private fun MitmGlobalCaptureSubTab(
             query = state.mitmSearchText,
             placeholder = "搜索 URL、类型或应用",
             modifier = Modifier.padding(horizontal = 16.dp),
-            onChange = { text ->
-                onSearch(text, state.mitmSearchMethod, state.mitmSearchStatus, state.mitmSearchKind, null)
-            },
+            onChange = { text -> triggerSearch(text = text) },
         )
 
-        // Method + Status + Kind filter chips
+        // Extended filter chips: Rewritten, Slow, App, Host + Status, Method, Kind
         ChipRow(Modifier.padding(top = 2.dp)) {
+            SurgeFilterPill(
+                text = "已改写",
+                selected = state.mitmSearchRewritten == true,
+            ) {
+                triggerSearch(rewritten = if (state.mitmSearchRewritten == true) null else true)
+            }
+            SurgeFilterPill(
+                text = "慢请求 ≥1s",
+                selected = state.mitmSearchSlowMs != null,
+            ) {
+                triggerSearch(slowMs = if (state.mitmSearchSlowMs != null) null else 1_000L)
+            }
+            SurgeFilterPill(
+                text = state.mitmSearchApp?.let { "应用: ${it.substringAfterLast('.')}" } ?: "应用",
+                selected = !state.mitmSearchApp.isNullOrBlank(),
+            ) {
+                if (!state.mitmSearchApp.isNullOrBlank()) {
+                    triggerSearch(app = null)
+                } else {
+                    appFilterDialogOpen = true
+                }
+            }
+            SurgeFilterPill(
+                text = state.mitmSearchHost?.let { "域名: $it" } ?: "域名",
+                selected = !state.mitmSearchHost.isNullOrBlank(),
+            ) {
+                if (!state.mitmSearchHost.isNullOrBlank()) {
+                    triggerSearch(host = null)
+                } else {
+                    hostFilterDialogOpen = true
+                }
+            }
             statuses.forEach { st ->
                 SurgeFilterPill(if (st == "failed") "失败" else st, state.mitmSearchStatus == st) {
                     val next = if (state.mitmSearchStatus == st) null else st
-                    onSearch(state.mitmSearchText, state.mitmSearchMethod, next, state.mitmSearchKind, null)
+                    triggerSearch(status = next)
                 }
             }
             methods.forEach { m ->
                 SurgeFilterPill(m, state.mitmSearchMethod == m) {
                     val next = if (state.mitmSearchMethod == m) null else m
-                    onSearch(state.mitmSearchText, next, state.mitmSearchStatus, state.mitmSearchKind, null)
+                    triggerSearch(method = next)
                 }
             }
             kinds.forEach { k ->
                 SurgeFilterPill(k, state.mitmSearchKind == k) {
                     val next = if (state.mitmSearchKind == k) null else k
-                    onSearch(state.mitmSearchText, state.mitmSearchMethod, state.mitmSearchStatus, next, null)
+                    triggerSearch(kind = next)
                 }
             }
         }
 
         if (state.mitmGlobalExchanges.isEmpty()) {
-            val filtered = state.mitmSearchText.isNotBlank() || state.mitmSearchMethod != null ||
-                state.mitmSearchStatus != null || state.mitmSearchKind != null
+            val filtered = state.mitmSearchText.isNotBlank() ||
+                state.mitmSearchMethod != null ||
+                state.mitmSearchStatus != null ||
+                state.mitmSearchKind != null ||
+                !state.mitmSearchHost.isNullOrBlank() ||
+                !state.mitmSearchApp.isNullOrBlank() ||
+                state.mitmSearchRewritten != null ||
+                state.mitmSearchSlowMs != null
             if (filtered) {
                 EmptyState(
                     title = "没有匹配的抓包记录",
                     summary = "换一个搜索词或筛选条件",
                     icon = Icons.Outlined.SearchOff,
                     action = {
-                        SurgePillButton("清除筛选", onClick = { onSearch("", null, null, null, null) })
+                        SurgePillButton("清除筛选", onClick = {
+                            onSearch("", null, null, null, null, null, null, null, null)
+                        })
                     },
                 )
             } else {
@@ -675,22 +864,100 @@ private fun MitmGlobalCaptureSubTab(
                 }
                 val nextCursor = state.mitmQueryPage.nextBefore
                 if (nextCursor != null) {
+                    val canLoadMore = !state.mitmSearchLoading &&
+                        state.mitmSearchError == null &&
+                        state.mitmSearchGeneration == state.mitmSearchSucceededGeneration
                     item {
                         Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
                             SurgePillButton(
-                                text = "加载更多",
-                                onClick = {
-                                    onSearch(
-                                        state.mitmSearchText,
-                                        state.mitmSearchMethod,
-                                        state.mitmSearchStatus,
-                                        state.mitmSearchKind,
-                                        nextCursor,
-                                    )
-                                },
+                                text = if (state.mitmSearchLoading) "加载中…" else "加载更多",
+                                enabled = canLoadMore,
+                                onClick = { triggerSearch(before = nextCursor) },
                             )
                         }
                     }
+                }
+            }
+        }
+    }
+
+    if (hostFilterDialogOpen) {
+        var hostInput by remember { mutableStateOf(state.mitmSearchHost.orEmpty()) }
+        ConcordDialog(
+            title = "按域名筛选 (hosts)",
+            onDismiss = { hostFilterDialogOpen = false },
+            confirmButton = {
+                SurgePillButton(
+                    text = "应用",
+                    filled = true,
+                    onClick = {
+                        hostFilterDialogOpen = false
+                        triggerSearch(host = hostInput.trim().takeIf(String::isNotEmpty))
+                    },
+                )
+            },
+            dismissButton = { TextButton(onClick = { hostFilterDialogOpen = false }) { Text("取消") } },
+        ) {
+            SurgeTextField(
+                value = hostInput,
+                onValueChange = { hostInput = it },
+                label = "精确域名",
+                placeholder = "api.example.com",
+                monospace = true,
+            )
+            if (availableHosts.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                availableHosts.take(8).forEach { (h, cnt) ->
+                    SurgeGroupedRow(
+                        title = h,
+                        value = "$cnt 条",
+                        divider = false,
+                        onClick = {
+                            hostFilterDialogOpen = false
+                            triggerSearch(host = h)
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    if (appFilterDialogOpen) {
+        var appInput by remember { mutableStateOf(state.mitmSearchApp.orEmpty()) }
+        ConcordDialog(
+            title = "按应用筛选 (apps)",
+            onDismiss = { appFilterDialogOpen = false },
+            confirmButton = {
+                SurgePillButton(
+                    text = "应用",
+                    filled = true,
+                    onClick = {
+                        appFilterDialogOpen = false
+                        triggerSearch(app = appInput.trim().takeIf(String::isNotEmpty))
+                    },
+                )
+            },
+            dismissButton = { TextButton(onClick = { appFilterDialogOpen = false }) { Text("取消") } },
+        ) {
+            SurgeTextField(
+                value = appInput,
+                onValueChange = { appInput = it },
+                label = "应用包名 / 进程名",
+                placeholder = "com.example.app",
+                monospace = true,
+            )
+            if (availableApps.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                availableApps.take(8).forEach { (pkg, cnt) ->
+                    SurgeGroupedRow(
+                        title = pkg,
+                        value = "$cnt 条",
+                        divider = false,
+                        onClick = {
+                            appFilterDialogOpen = false
+                            triggerSearch(app = pkg)
+                        },
+                    )
                 }
             }
         }

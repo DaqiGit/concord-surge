@@ -384,4 +384,86 @@ class LosslessYamlNodeEditorTest {
         assertEquals(true, savedMap["include-all-providers"])
         assertEquals("keep-this-value", savedMap["extra-opt"])
     }
+
+    @Test
+    fun snellReuseTfoShadowTlsAndVersionDowngradeRoundTripLosslessly() {
+        val patchEnable = buildJsonObject {
+            put("reuse", true)
+            put("tfo", true)
+            put(
+                "obfs-opts",
+                buildJsonObject {
+                    put("mode", "shadow-tls")
+                    put("host", "decoy.example.com")
+                    put("password", "st-secret")
+                    put("version", 3)
+                },
+            )
+        }
+        val (yamlWithReuse, mapWithReuse) = LosslessYamlNodeEditor.upsertNodeFromPatch(
+            yaml = sampleYaml,
+            originalName = "HK-Snell",
+            patch = patchEnable,
+        )
+        assertEquals(true, mapWithReuse["reuse"])
+        assertEquals(true, mapWithReuse["tfo"])
+        val obfs = mapWithReuse["obfs-opts"] as? Map<*, *>
+        assertEquals("shadow-tls", obfs?.get("mode"))
+        assertEquals("st-secret", obfs?.get("password"))
+        assertEquals(3, obfs?.get("version"))
+        assertEquals("keep-me", mapWithReuse["x-custom-snell"])
+        assertTrue(yamlWithReuse.contains("# Top-level user comment"))
+
+        // Downgrading to Snell v3 with removedKeys = setOf("reuse") cleanly deletes reuse
+        val (yamlDowngraded, mapDowngraded) = LosslessYamlNodeEditor.upsertNodeFromPatch(
+            yaml = yamlWithReuse,
+            originalName = "HK-Snell",
+            patch = buildJsonObject { put("version", 3) },
+            removedKeys = setOf("reuse"),
+        )
+        assertEquals(3, mapDowngraded["version"])
+        assertFalse(mapDowngraded.containsKey("reuse"))
+        assertEquals(true, mapDowngraded["tfo"])
+        assertTrue(yamlDowngraded.contains("# Top-level user comment"))
+    }
+
+    @Test
+    fun getNodeEditDataProvidesAvailableNodesExcludingSelfForDialerProxyPicker() {
+        val editData = LosslessYamlNodeEditor.getNodeEditData(sampleYaml, "HK-Snell")
+        assertTrue(editData.found)
+        assertEquals(listOf("JP-VLESS"), editData.availableNodes)
+        assertEquals(listOf("PROXY", "Auto"), editData.availableGroups)
+
+        val newData = LosslessYamlNodeEditor.getNodeEditData(sampleYaml, "")
+        assertFalse(newData.found)
+        assertEquals(listOf("HK-Snell", "JP-VLESS"), newData.availableNodes)
+        assertEquals(listOf("PROXY", "Auto"), newData.availableGroups)
+    }
+
+    @Test
+    fun nodeProtocolsCarriesSnellReuseOnlyForSnellAndSupportsAnyTls() {
+        assertTrue(NodeProtocols.carries("snell", "reuse"))
+        assertFalse(NodeProtocols.carries("vless", "reuse"))
+        assertFalse(NodeProtocols.carries("trojan", "reuse"))
+
+        assertTrue(NodeProtocols.carries("anytls", "password"))
+        assertTrue(NodeProtocols.carries("anytls", "sni"))
+        assertTrue(NodeProtocols.carries("anytls", "disable-reuse"))
+        assertTrue(NodeProtocols.carries("anytls", "min-idle-session"))
+        assertTrue(NodeProtocols.carries("anytls", "idle-session-timeout"))
+        assertEquals(mapOf("udp" to true), NodeProtocols.defaultsFor("anytls"))
+
+        val node = linkedMapOf<String, Any?>(
+            "name" to "n",
+            "type" to "snell",
+            "server" to "h",
+            "port" to 443,
+            "psk" to "p",
+            "reuse" to true,
+            "tfo" to true,
+        )
+        NodeProtocols.switchType(node, "vless")
+        assertFalse(node.containsKey("reuse"))
+        assertEquals(true, node["tfo"])
+    }
 }

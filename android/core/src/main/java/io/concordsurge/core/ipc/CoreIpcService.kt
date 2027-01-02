@@ -12,6 +12,8 @@ import io.concordsurge.core.service.ConcordVpnService
 import io.concordsurge.shared.ipc.ICoreCallback
 import io.concordsurge.shared.ipc.ICoreService
 import io.concordsurge.shared.ipc.LargeText
+import io.concordsurge.shared.model.BackupCreateResult
+import io.concordsurge.shared.model.BackupRestoreResult
 import io.concordsurge.shared.model.ControllerState
 import io.concordsurge.shared.model.CoreStatus
 import io.concordsurge.shared.model.DecodeLinksResult
@@ -19,12 +21,17 @@ import io.concordsurge.shared.model.DnsConfigState
 import io.concordsurge.shared.model.DnsFilterMode
 import io.concordsurge.shared.model.DnsMode
 import io.concordsurge.shared.model.Ipv6Mode
+import io.concordsurge.shared.model.LanProxyConfig
 import io.concordsurge.shared.model.MemoryBudget
 import io.concordsurge.shared.model.MemorySnapshot
+import io.concordsurge.shared.model.MitmAdvancedUpdateRequest
 import io.concordsurge.shared.model.MitmConfigState
 import io.concordsurge.shared.model.MitmModuleArgumentsState
+import io.concordsurge.shared.model.MitmModuleViewInfo
 import io.concordsurge.shared.model.MitmModulesOverview
+import io.concordsurge.shared.model.MitmRewriteConfig
 import io.concordsurge.shared.model.MitmTrustStatus
+import io.concordsurge.shared.model.NetworkScriptsOverview
 import io.concordsurge.shared.model.NodeEditData
 import io.concordsurge.shared.model.OperationResult
 import io.concordsurge.shared.model.PendingSubscriptionUpdatePreview
@@ -46,11 +53,14 @@ import io.concordsurge.shared.model.RulesOverview
 import io.concordsurge.shared.model.SettingsState
 import io.concordsurge.shared.model.SharedJson
 import io.concordsurge.shared.model.StormMatcherRules
+import io.concordsurge.shared.model.SubscriptionAutoUpdateMode
 import io.concordsurge.shared.model.TailscaleConfig
 import io.concordsurge.shared.model.TailscaleOverview
 import io.concordsurge.shared.model.TailscalePingResult
 import io.concordsurge.shared.model.ThemeMode
 import io.concordsurge.shared.model.ThemePalette
+// --- Package B ---
+import io.concordsurge.shared.model.UsageStatsReport
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -497,7 +507,12 @@ class CoreIpcService : Service() {
 
         // ---- Settings, per-app proxy and logs ----
 
-        override fun getSettingsJson(): String = query(SettingsState()) { CoreRuntime.getSettingsState() }
+        override fun getSettingsJson(): String = runBlocking(Dispatchers.IO) {
+            codec.encodeToString(
+                runCatching { CoreRuntime.getSettingsState() }
+                    .getOrElse { SettingsState(loadError = describe(it)) },
+            )
+        }
 
         override fun setMemoryBudget(budget: String): String =
             operation { CoreRuntime.setMemoryBudget(MemoryBudget.valueOf(budget)) }
@@ -591,14 +606,146 @@ class CoreIpcService : Service() {
         ) {
             CoreRuntime.tailscalePing(addr.orEmpty(), timeoutMs)
         }
+
+        // --- Package B ---
+        override fun queryUsageStatsJson(days: Int) = LargeText(
+            query(UsageStatsReport(days = days, error = "流量统计读取失败")) {
+                CoreRuntime.queryUsageStats(days)
+            },
+        )
+
+        override fun clearUsageStatsJson(): String = operation {
+            CoreRuntime.clearUsageStats()
+        }
+
+        // --- Package C ---
+        override fun getMitmAdvancedConfigJson(): LargeText = LargeText(
+            query(MitmRewriteConfig(yamlParseError = "读取 MITM 高级配置失败")) {
+                CoreRuntime.getMitmAdvancedConfig()
+            },
+        )
+
+        override fun saveMitmAdvancedConfigJson(updateJson: LargeText): String = operation {
+            val req = codec.decodeFromString<MitmAdvancedUpdateRequest>(updateJson.value)
+            CoreRuntime.saveMitmAdvancedConfig(req)
+        }
+
+        override fun readMitmModuleViewJson(moduleName: String?): LargeText = LargeText(
+            runBlocking(Dispatchers.IO) {
+                val target = moduleName.orEmpty()
+                codec.encodeToString(
+                    runCatching { CoreRuntime.readMitmModuleView(target) }
+                        .getOrElse { MitmModuleViewInfo(moduleName = target, error = describe(it)) },
+                )
+            },
+        )
+
+        override fun listNetworkScriptsJson(): LargeText = LargeText(
+            runBlocking(Dispatchers.IO) {
+                codec.encodeToString(
+                    runCatching { CoreRuntime.listNetworkScripts() }
+                        .getOrElse { NetworkScriptsOverview(error = describe(it)) },
+                )
+            },
+        )
+
+        // --- Package D ---
+
+        override fun setSubscriptionAutoUpdateJson(enabled: Boolean, mode: String?): String =
+            operation {
+                CoreRuntime.setSubscriptionAutoUpdate(
+                    enabled = enabled,
+                    mode = SubscriptionAutoUpdateMode.fromWire(mode),
+                )
+            }
+
+        override fun runAutoSubscriptionUpdatesJson(forceAllDue: Boolean): String =
+            operation { CoreRuntime.runAutoSubscriptionUpdates(forceAllDue = forceAllDue) }
+
+        override fun getLanProxyConfigJson(): String = query(
+            LanProxyConfig(yamlParseError = "局域网配置读取失败"),
+        ) {
+            CoreRuntime.getLanProxyConfig()
+        }
+
+        override fun updateLanProxyConfigJson(
+            allowLan: Boolean,
+            bindAddress: String?,
+            username: String?,
+            password: String?,
+        ): String = operation {
+            CoreRuntime.updateLanProxyConfig(
+                allowLan = allowLan,
+                bindAddress = bindAddress.orEmpty(),
+                username = username.orEmpty(),
+                password = password.orEmpty(),
+            )
+        }
+
+        override fun createBackupToFileJson(
+            destPath: String?,
+            password: String?,
+            includeCaKey: Boolean,
+            uiPrefsJson: LargeText?,
+        ): String = runBlocking(Dispatchers.IO) {
+            codec.encodeToString(
+                runCatching {
+                    CoreRuntime.createBackupToFile(
+                        destPath = destPath.orEmpty(),
+                        password = password?.takeIf { it.isNotEmpty() },
+                        includeCaKey = includeCaKey,
+                        uiPrefsJson = uiPrefsJson?.value?.takeIf { it.isNotBlank() },
+                    )
+                }.getOrElse {
+                    BackupCreateResult(ok = false, message = describe(it))
+                },
+            )
+        }
+
+        override fun restoreBackupFromFileJson(srcPath: String?, password: String?): LargeText =
+            restoreBackupFromFileWithOptionsJson(srcPath, password, false)
+
+        override fun restoreBackupFromFileWithOptionsJson(
+            srcPath: String?,
+            password: String?,
+            restoreCaKey: Boolean,
+        ): LargeText = LargeText(
+            runBlocking(Dispatchers.IO) {
+                codec.encodeToString(
+                    runCatching {
+                        CoreRuntime.restoreBackupFromFile(
+                            srcPath = srcPath.orEmpty(),
+                            password = password?.takeIf { it.isNotEmpty() },
+                            restoreCaKey = restoreCaKey,
+                        )
+                    }.getOrElse {
+                        BackupRestoreResult(ok = false, message = describe(it))
+                    },
+                )
+            },
+        )
+
+        override fun setMitmModuleEnabledWithConsentJson(
+            name: String?,
+            enabled: Boolean,
+            consentSha256: String?,
+        ): String = operation {
+            CoreRuntime.setMitmModuleEnabled(
+                name = name.orEmpty(),
+                enabled = enabled,
+                consentSha256 = consentSha256?.takeIf { it.isNotBlank() },
+            )
+        }
     }
 
     override fun onCreate() {
         super.onCreate()
         CoreRuntime.attachContext(this)
-        scope.launch {
-            runCatching { CoreRuntime.ensureConfigRunning() }
-                .onFailure { CoreRuntime.reportError("配置加载失败：${describe(it)}") }
+        if (CoreRuntime.isStartupRecoveryHealthy()) {
+            scope.launch {
+                runCatching { CoreRuntime.ensureConfigRunning() }
+                    .onFailure { CoreRuntime.reportError("配置加载失败：${describe(it)}") }
+            }
         }
         scope.launch {
             CoreRuntime.status.collect {

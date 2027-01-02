@@ -17,6 +17,8 @@ data class MitmModuleHeaderMeta(
     val iconUrl: String = "",
     /** Optional `#!icon-color` / YAML `icon-color` hex value (e.g. `#FF3B30`). */
     val iconColor: String = "",
+    // --- Package C ---
+    val category: String = "",
 )
 
 /**
@@ -141,6 +143,7 @@ object MitmModuleHeaderParser {
         var icon = ""
         var iconUrl = ""
         var iconColor = ""
+        var category = ""
         var sawDirective = false
 
         var lineCount = 0
@@ -185,6 +188,9 @@ object MitmModuleHeaderParser {
                     "icon-color", "icon_color", "icon-tint", "icon_tint" -> if (iconColor.isEmpty() && value.isNotEmpty()) {
                         iconColor = value
                     }
+                    "category" -> if (category.isEmpty() && value.isNotEmpty()) {
+                        category = value
+                    }
                 }
                 continue
             }
@@ -203,6 +209,7 @@ object MitmModuleHeaderParser {
             icon = icon,
             iconUrl = iconUrl,
             iconColor = iconColor,
+            category = category,
         )
     }
 
@@ -221,6 +228,7 @@ object MitmModuleHeaderParser {
         var icon = ""
         var iconUrl = ""
         var iconColor = ""
+        var category = ""
         var sawYamlKey = false
 
         var i = 0
@@ -306,12 +314,15 @@ object MitmModuleHeaderParser {
                 "icon-color", "icon_color", "icon-tint", "icon_tint" -> if (iconColor.isEmpty() && value.isNotEmpty()) {
                     iconColor = value
                 }
+                "category" -> if (category.isEmpty() && value.isNotEmpty()) {
+                    category = value
+                }
             }
             i++
         }
 
         if (!sawYamlKey) return null
-        if (title.isEmpty() && description.isEmpty() && author.isEmpty() && icon.isEmpty() && iconColor.isEmpty()) {
+        if (title.isEmpty() && description.isEmpty() && author.isEmpty() && icon.isEmpty() && iconColor.isEmpty() && category.isEmpty()) {
             return null
         }
         return MitmModuleHeaderMeta(
@@ -321,6 +332,7 @@ object MitmModuleHeaderParser {
             icon = icon,
             iconUrl = iconUrl,
             iconColor = iconColor,
+            category = category,
         )
     }
 

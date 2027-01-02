@@ -42,6 +42,12 @@ object YamlMemoryGuard {
      */
     internal const val CODE_PAGES_HEADROOM_BYTES = 64L * MIB
 
+    /** Extra headroom for GeoIP/ASN/Geosite databases and rule sets loaded after `core.init`. */
+    internal const val GEO_AND_RULES_HEADROOM_BYTES = 48L * MIB
+
+    /** Extra headroom for lazy-loaded `libconcord_tsnet.so` (Go runtime) when Tailscale is enabled. */
+    internal const val TSNET_HEADROOM_BYTES = 64L * MIB
+
     fun limitsFor(budget: MemoryBudget): DefaultMitmLimits = when (budget) {
         MemoryBudget.MINIMAL -> DefaultMitmLimits(
             captureEntries = 200,
@@ -76,6 +82,20 @@ object YamlMemoryGuard {
      */
     fun watchdogLimitBytes(budget: MemoryBudget, baselineRssBytes: Long): Long =
         baselineRssBytes.coerceAtLeast(0L) + CODE_PAGES_HEADROOM_BYTES + budget.megabytes * MIB
+
+    /**
+     * Hard enforcement limit for Concord's native memory watchdog (`memoryReportOnly = false`).
+     * Reserves realistic headroom for Geo databases, rule sets, and (when enabled) the lazy-loaded
+     * Tailscale Go runtime so normal operation never triggers false connection closures while
+     * runaway memory growth is reliably bounded.
+     */
+    fun enforcedWatchdogLimitBytes(
+        budget: MemoryBudget,
+        baselineRssBytes: Long,
+        tailscaleEnabled: Boolean = false,
+    ): Long = watchdogLimitBytes(budget, baselineRssBytes) +
+        GEO_AND_RULES_HEADROOM_BYTES +
+        if (tailscaleEnabled) TSNET_HEADROOM_BYTES else 0L
 
     fun watchdogMarginBytes(budget: MemoryBudget): Long = when (budget) {
         MemoryBudget.MINIMAL -> 8L * MIB

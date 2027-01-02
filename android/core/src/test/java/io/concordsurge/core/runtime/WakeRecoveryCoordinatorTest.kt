@@ -231,4 +231,32 @@ class WakeRecoveryCoordinatorTest {
         assertFalse(fullResetCalled)
         assertFalse(closeCalled)
     }
+
+    @Test
+    fun closesPreSleepStaleConnectionsEvenWhenNewProbeSucceeds() = runBlocking {
+        val sleepStart = 1_700_000_010_000L
+        val preSleepOld = RequestRecord(id = 101L, startMs = sleepStart - 60_000L, chains = listOf("HK-01"), active = true)
+        val preSleepDirect = RequestRecord(id = 102L, startMs = sleepStart - 10_000L, chains = listOf("DIRECT"), active = true)
+        val postWakeFresh = RequestRecord(id = 103L, startMs = sleepStart + 5_000L, chains = listOf("HK-01"), active = true)
+        val alreadyClosed = RequestRecord(id = 104L, startMs = sleepStart - 30_000L, chains = listOf("HK-01"), active = false)
+
+        val closedBatches = mutableListOf<List<Long>>()
+        var fullResetCalled = false
+
+        val outcome = WakeRecoveryCoordinator.recover(
+            dnsServers = listOf("223.5.5.5:53"),
+            resetNetwork = {},
+            triggerFullReset = { fullResetCalled = true },
+            activeRecords = { listOf(preSleepOld, preSleepDirect, postWakeFresh, alreadyClosed) },
+            probeProxy = { true },
+            closeConnectionsBatch = { closedBatches += it },
+            delayFn = { throw AssertionError("Should not delay on first-try pass") },
+            staleConnectionBeforeMs = sleepStart,
+        )
+
+        assertFalse(fullResetCalled)
+        assertEquals(WakeRecoveryOutcomeKind.ALL_HEALTHY_FIRST_TRY, outcome.kind)
+        assertEquals(listOf(101L, 102L), outcome.closedConnectionIds)
+        assertEquals(listOf(listOf(101L, 102L)), closedBatches)
+    }
 }
