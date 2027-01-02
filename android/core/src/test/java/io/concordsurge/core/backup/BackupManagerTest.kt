@@ -4,8 +4,11 @@ import io.concordsurge.core.config.ProfileHistoryStore
 import io.concordsurge.core.config.ProfileIdValidator
 import io.concordsurge.core.config.ProfileStore
 import io.concordsurge.core.config.SubscriptionBaseStore
+import io.concordsurge.core.runtime.CoreRuntime
 import io.concordsurge.core.runtime.StartupRecoveryGate
 import io.concordsurge.core.settings.SettingsStore
+import io.concordsurge.shared.model.SubscriptionAutoUpdateMode
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -838,6 +841,96 @@ class BackupManagerTest {
         // Idempotent subsequent retry does not re-run initStores.
         assertTrue(gate.retryRecovery().isSuccess)
         assertEquals(1, initCount)
+    }
+
+    @Test
+    fun runtimeRollbackFailureBlocksCoreRuntimeMutationsNativeInitAndUnblocksOnRetry() = runTest {
+        val srcRoot = folder.newFolder("rt_rb_src")
+        seedWorkspace(srcRoot, profileMode = "global", caPair = caPairA)
+        val archive = BackupManager.createBackup(
+            filesDir = srcRoot,
+            password = "secret-password",
+            includeCaKey = true,
+        )
+
+        val dstRoot = folder.newFolder("rt_rb_dst")
+        seedWorkspace(dstRoot, profileMode = "rule", caPair = caPairB)
+
+        var initCount = 0
+        var recoveredReloadCount = 0
+        val gate = StartupRecoveryGate(
+            recover = { BackupManager.recoverInterruptedRestore(dstRoot) },
+            initStores = { initCount++ },
+            onRecoveredWhenInitialized = { recoveredReloadCount++ },
+        )
+        assertTrue(gate.ensureInitialized().isSuccess)
+        assertEquals(1, initCount)
+        assertFalse(gate.isBlocked)
+
+        CoreRuntime.installStartupGateForTesting(gate)
+        try {
+            assertTrue(CoreRuntime.isStartupRecoveryHealthy())
+
+            val pending = BackupManager.beginRestore(
+                filesDir = dstRoot,
+                archiveBytes = archive.bytes,
+                password = "secret-password",
+                restoreCaKey = true,
+                rollbackFaultInjector = { targetRelPath ->
+                    if (targetRelPath == "concord/mitm/ca.key") {
+                        throw IOException("simulated runtime ca.key rollback failure")
+                    }
+                },
+            )
+
+            var reloadAfterRollbackCalled = false
+            val res = CoreRuntime.finalizePendingRestoreLocked(
+                pending = pending,
+                reloadAndReapply = { throw IOException("simulated reapply failure") },
+                reloadAfterRollback = { reloadAfterRollbackCalled = true },
+            )
+
+            // 1. Restore fails, mixed-state reload/reapply is NOT run, and CoreRuntime gate is blocked!
+            assertFalse(res.ok)
+            assertFalse(
+                "Must NOT reload or reapply mixed-state config after rollback failure",
+                reloadAfterRollbackCalled,
+            )
+            assertFalse(CoreRuntime.isStartupRecoveryHealthy())
+            assertTrue(gate.isBlocked)
+            assertTrue(File(dstRoot, BackupManager.RESTORE_TXN_REL_PATH).isFile)
+
+            // 2. Native Core init, mutating RPC (mitm.generateCertificate), restore, and config writes are ALL blocked!
+            val rpcBlocked = CoreRuntime.invokeRawRpc("mitm.generateCertificate", null)
+            assertFalse("mitm.generateCertificate must be rejected while recovery is blocked", rpcBlocked.ok)
+            assertTrue(rpcBlocked.errorMessage.orEmpty().contains("已阻止"))
+
+            val nativeStartBlocked = runCatching { CoreRuntime.ensureConfigRunning() }
+            assertTrue("ensureConfigRunning/ensureRpcInitialized must throw while blocked", nativeStartBlocked.isFailure)
+
+            val secondRestoreBlocked = CoreRuntime.restoreBackupFromFile("/nonexistent/backup.zip", null)
+            assertFalse("restoreBackupFromFile must be refused while blocked", secondRestoreBlocked.ok)
+            assertTrue(secondRestoreBlocked.message.contains("已阻止"))
+
+            val settingsWriteBlocked = runCatching {
+                CoreRuntime.setSubscriptionAutoUpdate(true, SubscriptionAutoUpdateMode.EVERY_6H)
+            }
+            assertTrue("Config write must throw while blocked", settingsWriteBlocked.isFailure)
+
+            // 3. Retrying recovery executes BackupManager.recoverInterruptedRestore(dstRoot), reloads, and unblocks!
+            val retryResult = CoreRuntime.retryInterruptedRestoreRecovery()
+            assertTrue("Expected retry recovery to succeed: ${retryResult.message}", retryResult.ok)
+            assertTrue(CoreRuntime.isStartupRecoveryHealthy())
+            assertFalse(gate.isBlocked)
+            assertEquals(1, initCount)
+            assertEquals(1, recoveredReloadCount)
+            assertFalse(File(dstRoot, BackupManager.RESTORE_TXN_REL_PATH).exists())
+            assertTrue(File(dstRoot, "concord/profiles/default.yaml").readText().contains("mode: rule"))
+            assertEquals(caPairB.certPem, File(dstRoot, "concord/mitm/ca.crt").readText())
+            assertEquals(caPairB.keyPem, File(dstRoot, "concord/mitm/ca.key").readText())
+        } finally {
+            CoreRuntime.installStartupGateForTesting(null)
+        }
     }
 
     @Test

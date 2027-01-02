@@ -190,7 +190,7 @@ object CoreRuntime {
     private val rpcReconnectCoordinator = RpcReconnectCoordinator(
         scope = scope,
         shouldReconnect = {
-            startedCore.get() && appContext != null && rpcGate.initializedOrNull() == null
+            isStartupRecoveryHealthy() && startedCore.get() && appContext != null && rpcGate.initializedOrNull() == null
         },
         reconnectAttempt = {
             val client = ensureRpcInitialized()
@@ -199,6 +199,7 @@ object CoreRuntime {
                     syncWatchesLocked(client)
                 }
             }
+            usageCollector?.triggerPendingRecordingRestart(scope)
         },
         logger = { msg -> Log.w(TAG, msg) },
     )
@@ -363,28 +364,60 @@ object CoreRuntime {
         }
     }
 
-    /** Retries a previously failed cold-start backup restore recovery and unblocks store init on success. */
-    fun retryInterruptedRestoreRecovery(): OperationResult {
-        requireContext()
+    /**
+     * Retries a previously failed cold-start or runtime-rollback backup restore recovery.
+     * On success, reloads stores/caches (and reapplies the active profile if RPC is connected)
+     * before unblocking normal operations.
+     */
+    suspend fun retryInterruptedRestoreRecovery(): OperationResult = lifecycleMutex.withLock {
         val gate = synchronized(startupLock) { startupGate }
-            ?: return OperationResult(ok = true, message = "无需恢复")
-        return synchronized(startupLock) {
-            gate.retryRecovery().fold(
-                onSuccess = {
-                    _status.update { it.copy(lastError = null) }
-                    OperationResult(ok = true, message = "已恢复中断的备份事务并完成初始化")
-                },
-                onFailure = { err ->
-                    val detail = err.message ?: "恢复重试失败"
-                    reportError("备份恢复异常，已阻止加载配置：$detail")
-                    OperationResult(ok = false, message = detail)
+            ?: return@withLock OperationResult(ok = true, message = "无需恢复")
+        val recovered = synchronized(startupLock) {
+            gate.retryRecovery(
+                onRecoveredWhenAlreadyInitialized = {
+                    if (appContext != null) {
+                        profileMetadataCache.clear()
+                        requireProfileStore().reloadFromDisk()
+                        val settings = requireSettingsStore().reloadFromDiskStrict()
+                        observability.setLimits(settings.maxRequests, settings.maxDns)
+                        _status.update {
+                            it.copy(
+                                profileName = getProfileMeta().name,
+                                mitmCapture = settings.mitmCapture,
+                            )
+                        }
+                    }
                 },
             )
         }
+        recovered.fold(
+            onSuccess = {
+                val liveClient = runningRpcOrNull() ?: rpcGate.initializedOrNull()
+                if (liveClient != null) {
+                    runCatching { reapplyActiveLocked(liveClient) }
+                        .onFailure { runCatching { Log.w(TAG, "Reapply after restore recovery retry failed: ${it.message}") } }
+                }
+                _status.update { it.copy(lastError = null) }
+                OperationResult(ok = true, message = "已恢复中断的备份事务并重新加载配置")
+            },
+            onFailure = { err ->
+                val detail = err.message ?: "恢复重试失败"
+                reportError("备份恢复异常，已阻止加载配置：$detail")
+                OperationResult(ok = false, message = detail)
+            },
+        )
     }
+
+    fun isStartupRecoveryHealthy(): Boolean = startupGate?.isBlocked != true
 
     private fun checkStartupRecoveryHealthy() {
         startupGate?.checkHealthy()
+    }
+
+    internal fun installStartupGateForTesting(gate: StartupRecoveryGate?) {
+        synchronized(startupLock) {
+            startupGate = gate
+        }
     }
 
     private fun requireContext(): Context =
@@ -2784,6 +2817,7 @@ object CoreRuntime {
 
     suspend fun invokeRawRpc(method: String, paramsJson: String?): RpcCallResult {
         return try {
+            checkStartupRecoveryHealthy()
             val client = if (method == "mitm.generateCertificate") ensureRpcInitialized() else readyClient()
             val paramsElem = paramsJson?.takeIf { it.isNotBlank() }?.let { json.parseToJsonElement(it) }
             val result = client.call(method, paramsElem)
@@ -3081,7 +3115,10 @@ object CoreRuntime {
 
     private fun runningRpcOrNull(): JsonRpcClient? = rpcGate.runningOrNull()
 
-    private suspend fun ensureRpcInitialized(): JsonRpcClient = rpcGate.ensureRpcInitialized { existing ->
+    private suspend fun ensureRpcInitialized(): JsonRpcClient {
+        checkStartupRecoveryHealthy()
+        return rpcGate.ensureRpcInitialized { existing ->
+        checkStartupRecoveryHealthy()
         if (startedCore.compareAndSet(false, true)) {
             val rc = ConcordNative.start()
             if (rc != 0) {
@@ -3132,6 +3169,7 @@ object CoreRuntime {
         )
         Log.i(TAG, "core.init succeeded, baseline RSS ${baselineRssBytes / 1024} KiB")
         client
+        }
     }
 
     private fun onRpcSessionUnexpectedlyClosed(lostClient: JsonRpcClient) {
@@ -3160,6 +3198,7 @@ object CoreRuntime {
      * since that is where a broken profile gets fixed.
      */
     private suspend fun ensureReadyLocked(requireConfig: Boolean = false): JsonRpcClient {
+        checkStartupRecoveryHealthy()
         val client = ensureRpcInitialized()
         if (!configRunning && (requireConfig || !applyAttempted)) {
             applyAttempted = true
@@ -3457,10 +3496,10 @@ object CoreRuntime {
                     )
                 },
                 isRecordingActive = {
-                    runningRpcOrNull() != null &&
-                        (_status.value.state == VpnRunState.RUNNING ||
-                            _status.value.localProxy == VpnRunState.RUNNING)
+                    _status.value.state == VpnRunState.RUNNING ||
+                        _status.value.localProxy == VpnRunState.RUNNING
                 },
+                retryScope = scope,
                 onWarning = { msg -> Log.w(TAG, msg) },
                 initialCoreInstanceId = coreInstanceId,
             ).also { usageCollector = it }
@@ -3474,6 +3513,7 @@ object CoreRuntime {
         val collector = requireUsageCollector()
         if (active) {
             collector.startPeriodic(scope)
+            collector.triggerPendingRecordingRestart(scope)
         } else {
             collector.stopPeriodic()
         }
@@ -3497,10 +3537,18 @@ object CoreRuntime {
     }
 
     suspend fun clearUsageStats(): OperationResult = try {
-        requireUsageCollector().clearAllSerialized()
-        OperationResult(ok = true, message = "流量统计已清空")
+        when (requireUsageCollector().clearAllSerialized()) {
+            io.concordsurge.core.observability.UsageClearResult.Cleared ->
+                OperationResult(ok = true, message = "流量统计已清空")
+            is io.concordsurge.core.observability.UsageClearResult.ClearedRestartPending ->
+                OperationResult(
+                    ok = true,
+                    message = "流量统计已清空，计量恢复将在后台自动重试",
+                    data = "RESTART_PENDING",
+                )
+        }
     } catch (err: Throwable) {
-        Log.w(TAG, "clearUsageStats failed: ${err.message}")
+        runCatching { Log.w(TAG, "clearUsageStats failed: ${err.message}") }
         OperationResult(
             ok = false,
             message = "清空流量统计失败：${err.message ?: "无法重置核心计量边界"}",
@@ -3681,6 +3729,7 @@ object CoreRuntime {
         includeCaKey: Boolean,
         uiPrefsJson: String?,
     ): BackupCreateResult = lifecycleMutex.withLock {
+        checkStartupRecoveryHealthy()
         val ctx = requireContext()
         val destFile = File(destPath)
         val appVersion = runCatching {
@@ -3709,6 +3758,14 @@ object CoreRuntime {
         password: String?,
         restoreCaKey: Boolean = false,
     ): BackupRestoreResult = lifecycleMutex.withLock {
+        try {
+            checkStartupRecoveryHealthy()
+        } catch (blocked: Throwable) {
+            return@withLock BackupRestoreResult(
+                ok = false,
+                message = blocked.message ?: "上次备份恢复异常未解决，已阻止再次恢复",
+            )
+        }
         val ctx = requireContext()
         val srcFile = File(srcPath)
         if (!srcFile.isFile) {
@@ -3752,66 +3809,84 @@ object CoreRuntime {
             )
         }
 
-        // Reload in-memory stores strictly, reapply active profile, AND durably persist COMMITTED
-        // inside the rollback-protected scope. Only post-COMMITTED .old cleanup stays outside rollback.
+        finalizePendingRestoreLocked(
+            pending = pending,
+            reloadAndReapply = {
+                profileMetadataCache.clear()
+                requireProfileStore().reloadFromDisk()
+                val restoredSettings = requireSettingsStore().reloadFromDiskStrict()
+                observability.setLimits(restoredSettings.maxRequests, restoredSettings.maxDns)
+                _status.update {
+                    it.copy(
+                        profileName = getProfileMeta().name,
+                        mitmCapture = restoredSettings.mitmCapture,
+                    )
+                }
+                val client = ensureReadyLocked(requireConfig = false)
+                reapplyActiveLocked(client)
+            },
+            reloadAfterRollback = {
+                profileMetadataCache.clear()
+                requireProfileStore().reloadFromDisk()
+                val prevSettings = requireSettingsStore().reloadFromDisk()
+                observability.setLimits(prevSettings.maxRequests, prevSettings.maxDns)
+                _status.update {
+                    it.copy(
+                        profileName = getProfileMeta().name,
+                        mitmCapture = prevSettings.mitmCapture,
+                    )
+                }
+                runningRpcOrNull()?.let { liveClient ->
+                    reapplyActiveLocked(liveClient)
+                }
+            },
+        )
+    }
+
+    /**
+     * Completes a staged [BackupManager.PendingRestore] inside `lifecycleMutex`:
+     * - Runs [reloadAndReapply] and durably persists `COMMITTED` inside the rollback-protected scope.
+     * - If rollback fails, immediately transitions [startupGate] into the blocked state and returns
+     *   failure WITHOUT reloading or reapplying potentially mixed-state disk files.
+     * - Only post-`COMMITTED` cleanup stays outside rollback.
+     */
+    internal suspend fun finalizePendingRestoreLocked(
+        pending: BackupManager.PendingRestore,
+        reloadAndReapply: suspend () -> Unit,
+        reloadAfterRollback: suspend () -> Unit,
+    ): BackupRestoreResult {
         try {
-            profileMetadataCache.clear()
-            requireProfileStore().reloadFromDisk()
-            val restoredSettings = requireSettingsStore().reloadFromDiskStrict()
-            observability.setLimits(restoredSettings.maxRequests, restoredSettings.maxDns)
-            _status.update {
-                it.copy(
-                    profileName = getProfileMeta().name,
-                    mitmCapture = restoredSettings.mitmCapture,
-                )
-            }
-            val client = ensureReadyLocked(requireConfig = false)
-            reapplyActiveLocked(client)
+            reloadAndReapply()
             pending.markCommitted()
         } catch (reloadOrCommitErr: Throwable) {
             if (!pending.isCommitted) {
                 val rollbackErr = runCatching { pending.rollback() }.exceptionOrNull()
-                // Reload stores & live engine back to the rolled-back disk state so caches + engine match disk.
-                runCatching {
-                    profileMetadataCache.clear()
-                    requireProfileStore().reloadFromDisk()
-                    val prevSettings = requireSettingsStore().reloadFromDisk()
-                    observability.setLimits(prevSettings.maxRequests, prevSettings.maxDns)
-                    _status.update {
-                        it.copy(
-                            profileName = getProfileMeta().name,
-                            mitmCapture = prevSettings.mitmCapture,
-                        )
-                    }
-                    runningRpcOrNull()?.let { liveClient ->
-                        reapplyActiveLocked(liveClient)
-                    }
+                if (rollbackErr != null) {
+                    val blockReason = "备份回滚失败，已阻止后续配置写入与启动：${rollbackErr.message ?: rollbackErr.javaClass.simpleName}"
+                    startupGate?.markBlocked(blockReason)
+                    reportError(blockReason)
+                    val msg = "恢复后配置重载或提交失败，且回滚出现异常（${rollbackErr.message}），已阻断后续配置修改，请重试恢复。原始错误：${reloadOrCommitErr.message ?: "未知错误"}"
+                    return BackupRestoreResult(ok = false, message = msg)
                 }
-                val msg = buildString {
-                    append("恢复后配置重载或提交失败，")
-                    if (rollbackErr == null) {
-                        append("已自动回滚到恢复前状态：")
-                    } else {
-                        append("且回滚出现异常（${rollbackErr.message}），原始错误：")
-                    }
-                    append(reloadOrCommitErr.message ?: "未知错误")
-                }
-                return@withLock BackupRestoreResult(ok = false, message = msg)
+                // Rollback succeeded cleanly: reload stores & live engine back to the pre-restore state.
+                runCatching { reloadAfterRollback() }
+                val msg = "恢复后配置重载或提交失败，已自动回滚到恢复前状态：${reloadOrCommitErr.message ?: "未知错误"}"
+                return BackupRestoreResult(ok = false, message = msg)
             }
             // COMMITTED was already durably persisted; never roll back.
-            Log.w(TAG, "Non-fatal error after durable COMMITTED: ${reloadOrCommitErr.message}")
+            runCatching { Log.w(TAG, "Non-fatal error after durable COMMITTED: ${reloadOrCommitErr.message}") }
         }
 
         // Post-COMMITTED cleanup of .old backups/temp CA dir: failure is non-fatal and deferred to next startup.
         runCatching { pending.cleanupAfterCommit() }
-            .onFailure { Log.w(TAG, "Post-commit backup cleanup deferred to next startup: ${it.message}") }
+            .onFailure { runCatching { Log.w(TAG, "Post-commit backup cleanup deferred to next startup: ${it.message}") } }
 
         val outcome = pending.outcome
         val msg = buildString {
             append("已恢复 ${outcome.restoredFileCount} 个文件并重新加载配置")
             if (outcome.includedCaKey) append("（含 MITM CA 凭据）")
         }
-        BackupRestoreResult(
+        return BackupRestoreResult(
             ok = true,
             message = msg,
             restoredFileCount = outcome.restoredFileCount,
@@ -3823,13 +3898,15 @@ object CoreRuntime {
 }
 
 /**
- * Pure-JVM cold-start recovery gate ensuring that if [BackupManager.recoverInterruptedRestore]
- * fails on startup, normal store initialization and reads/writes are blocked until [retryRecovery]
- * succeeds (preventing default profile/settings recreation from corrupting the interrupted state).
+ * Pure-JVM recovery gate covering both cold-start interrupted restore recovery AND runtime
+ * rollback failures. While blocked ([isBlocked] == true), store initialization, config/credential
+ * reads & writes, native Core initialization, and mutating RPCs are refused until [retryRecovery]
+ * succeeds.
  */
 internal class StartupRecoveryGate(
     private val recover: () -> Boolean,
     private val initStores: () -> Unit,
+    private val onRecoveredWhenInitialized: (() -> Unit)? = null,
 ) {
     @Volatile
     var restoreRecoveryError: String? = null
@@ -3839,32 +3916,49 @@ internal class StartupRecoveryGate(
     var initialized: Boolean = false
         private set
 
+    val isBlocked: Boolean
+        get() = restoreRecoveryError != null
+
     @Synchronized
-    fun ensureInitialized(): Result<Unit> {
-        if (initialized) return Result.success(Unit)
-        return runRecoveryAndInit()
+    fun markBlocked(error: Throwable) {
+        val msg = error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
+        restoreRecoveryError = msg
     }
 
     @Synchronized
-    fun retryRecovery(): Result<Unit> {
-        if (initialized && restoreRecoveryError == null) return Result.success(Unit)
-        return runRecoveryAndInit()
+    fun markBlocked(message: String) {
+        restoreRecoveryError = message.ifBlank { "备份恢复异常" }
+    }
+
+    @Synchronized
+    fun ensureInitialized(): Result<Unit> {
+        if (initialized && !isBlocked) return Result.success(Unit)
+        return runRecoveryAndInit(onRecoveredOverride = null)
+    }
+
+    @Synchronized
+    fun retryRecovery(onRecoveredWhenAlreadyInitialized: (() -> Unit)? = null): Result<Unit> {
+        if (initialized && !isBlocked) return Result.success(Unit)
+        return runRecoveryAndInit(onRecoveredOverride = onRecoveredWhenAlreadyInitialized)
     }
 
     fun checkHealthy() {
         val err = restoreRecoveryError
         if (err != null) {
-            throw IllegalStateException("上次备份恢复异常未解决，已阻止读写配置：$err")
+            throw IllegalStateException("上次备份恢复异常未解决，已阻止读写配置与启动核心：$err")
         }
     }
 
-    private fun runRecoveryAndInit(): Result<Unit> {
+    private fun runRecoveryAndInit(onRecoveredOverride: (() -> Unit)?): Result<Unit> {
         return try {
             recover()
             restoreRecoveryError = null
             if (!initialized) {
                 initStores()
                 initialized = true
+            } else {
+                onRecoveredWhenInitialized?.invoke()
+                onRecoveredOverride?.invoke()
             }
             Result.success(Unit)
         } catch (err: Throwable) {

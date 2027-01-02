@@ -2,9 +2,13 @@ package io.concordsurge.core.observability
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
@@ -297,24 +301,29 @@ class UsageCollectorAndDatabaseTest {
     }
 
     @Test
-    fun clearAllSerializedImmediatelyRestartsRecordingViaUsageTakeWhenCoreActive() = runTest {
+    fun clearAllSerializedImmediatelyRestartsRecordingAndPersistsNewPostClearTraffic() = runTest {
         val store = InMemoryUsageStore(zoneId = utc)
         store.recordBatch(
             listOf(UsageRecordRow(baseDayEpoch, "com.old", "old.com", "HK-01", false, 300, 700, 0)),
             nowDayEpoch = baseDayEpoch,
         )
         val events = mutableListOf<String>()
+        var postClearBatch: UsageBatchPayload = UsageBatchPayload(
+            id = 99L,
+            entries = listOf(
+                UsageRawEntry(msAtDay(0), "com.new", "new.com", "new.com", "HK-01", false, 10, 20, 0),
+            ),
+        )
         val collector = UsageCollector(
             takeBatch = {
                 events += "take"
-                UsageBatchPayload(
-                    id = 99L,
-                    entries = listOf(
-                        UsageRawEntry(msAtDay(0), "com.pre", "pre.com", "pre.com", "HK-01", false, 10, 20, 0),
-                    ),
-                )
+                postClearBatch
             },
-            ackBatch = { id -> events += "ack:$id" },
+            ackBatch = { id ->
+                // Confirm new post-clear traffic was persisted BEFORE usage.ack is sent.
+                assertEquals(30L, store.queryReport(1, msAtDay(0)).totalBytes)
+                events += "ack:$id"
+            },
             store = store,
             stopUsageRecording = { events += "stop" },
             isRecordingActive = { true },
@@ -322,11 +331,128 @@ class UsageCollectorAndDatabaseTest {
             zoneId = { utc },
         )
 
-        collector.clearAllSerialized()
+        val result = collector.clearAllSerialized()
 
+        assertEquals(UsageClearResult.Cleared, result)
+        assertFalse(collector.isPendingRecordingRestart())
         assertEquals(listOf("stop", "take", "ack:99"), events)
-        assertEquals("Restart take batch after clear must be discarded, not re-stored", 0L, store.queryReport(1, msAtDay(0)).totalBytes)
+        // Old 1000B traffic is gone; post-clear 30B traffic from restarted recording is preserved!
+        val report = store.queryReport(1, msAtDay(0))
+        assertEquals(30L, report.totalBytes)
+        assertEquals(listOf("com.new"), report.topApps.map { it.key })
+        assertEquals(1, store.committedBatchCount())
+
+        // When restart usage.take returns an empty batch (id = 0), clear succeeds cleanly without ack.
+        events.clear()
+        postClearBatch = UsageBatchPayload(id = 0L, entries = emptyList())
+        val emptyResult = collector.clearAllSerialized()
+        assertEquals(UsageClearResult.Cleared, emptyResult)
+        assertFalse(collector.isPendingRecordingRestart())
+        assertEquals(listOf("stop", "take"), events)
+        assertEquals(0L, store.queryReport(1, msAtDay(0)).totalBytes)
         assertEquals(0, store.committedBatchCount())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun clearAllSerializedRestartFailureArmsBackoffRetryAndReconnectRecoveryWithoutReCallingStop() = runTest {
+        val store = InMemoryUsageStore(zoneId = utc)
+        store.recordBatch(
+            listOf(UsageRecordRow(baseDayEpoch, "com.old", "old.com", "HK-01", false, 400, 600, 0)),
+            nowDayEpoch = baseDayEpoch,
+        )
+
+        var stopCalls = 0
+        var takeAttempt = 0
+        val acked = mutableListOf<Long>()
+
+        val collector = UsageCollector(
+            takeBatch = {
+                takeAttempt++
+                when (takeAttempt) {
+                    1 -> throw IOException("rpc dropped right after usage.stop")
+                    2 -> null // RPC still reconnecting on first backoff retry
+                    else -> UsageBatchPayload(
+                        id = 101L,
+                        entries = listOf(
+                            UsageRawEntry(msAtDay(0), "com.recovered", "rec.com", "rec.com", "JP-01", false, 200, 300, 0),
+                        ),
+                    )
+                }
+            },
+            ackBatch = { id -> acked += id },
+            store = store,
+            stopUsageRecording = { stopCalls++ },
+            isRecordingActive = { true },
+            retryScope = backgroundScope,
+            restartRetryDelaysMs = listOf(2_000L, 5_000L, 15_000L),
+            nowMs = { msAtDay(0) },
+            zoneId = { utc },
+        )
+
+        // 1. Clear wipes old DB, initial usage.take fails -> ClearedRestartPending + armed backoff retry!
+        val clearRes = collector.clearAllSerialized()
+        assertTrue("Expected ClearedRestartPending, got $clearRes", clearRes is UsageClearResult.ClearedRestartPending)
+        assertTrue(collector.isPendingRecordingRestart())
+        assertEquals(1, stopCalls)
+        assertEquals(1, takeAttempt)
+        assertEquals(0L, store.queryReport(1, msAtDay(0)).totalBytes)
+
+        // 2. First backoff (2s) sees RpcUnavailable -> stays pending.
+        advanceTimeBy(2_000L)
+        runCurrent()
+        assertEquals(2, takeAttempt)
+        assertTrue(collector.isPendingRecordingRestart())
+        assertEquals(1, stopCalls)
+
+        // 3. Second backoff (5s) succeeds -> persists post-clear traffic, acks, clears pending flag, NEVER re-calls stop!
+        advanceTimeBy(5_000L)
+        runCurrent()
+        assertEquals(3, takeAttempt)
+        assertFalse(collector.isPendingRecordingRestart())
+        assertEquals(1, stopCalls)
+        assertEquals(listOf(101L), acked)
+        assertEquals(500L, store.queryReport(1, msAtDay(0)).totalBytes)
+
+        // 4. Separate RPC-reconnect recovery path when takeBatch returns null right after clear:
+        var rpcReady = false
+        var reconnectStopCalls = 0
+        val reconnectAcked = mutableListOf<Long>()
+        val reconnectStore = InMemoryUsageStore(zoneId = utc)
+        val reconnectCollector = UsageCollector(
+            takeBatch = {
+                if (!rpcReady) {
+                    null
+                } else {
+                    UsageBatchPayload(
+                        id = 202L,
+                        entries = listOf(
+                            UsageRawEntry(msAtDay(0), "com.reconn", "reconn.com", "reconn.com", "SG-01", false, 50, 150, 0),
+                        ),
+                    )
+                }
+            },
+            ackBatch = { reconnectAcked += it },
+            store = reconnectStore,
+            stopUsageRecording = { reconnectStopCalls++ },
+            isRecordingActive = { true },
+            nowMs = { msAtDay(0) },
+            zoneId = { utc },
+        )
+
+        val pendingRes = reconnectCollector.clearAllSerialized()
+        assertTrue(pendingRes is UsageClearResult.ClearedRestartPending)
+        assertTrue(reconnectCollector.isPendingRecordingRestart())
+        assertEquals(1, reconnectStopCalls)
+
+        // RPC reconnects -> proactive recovery immediately restarts recording without calling usage.stop again!
+        rpcReady = true
+        val outcome = reconnectCollector.retryPendingRecordingRestartNow()
+        assertEquals(UsageCollectOutcome.Collected(202L, 1), outcome)
+        assertFalse(reconnectCollector.isPendingRecordingRestart())
+        assertEquals(1, reconnectStopCalls)
+        assertEquals(listOf(202L), reconnectAcked)
+        assertEquals(200L, reconnectStore.queryReport(1, msAtDay(0)).totalBytes)
     }
 
     @Test

@@ -77,11 +77,23 @@ object UsageBatchParser {
 
 sealed interface UsageCollectOutcome {
     data object Empty : UsageCollectOutcome
+    data object RpcUnavailable : UsageCollectOutcome
     data class Collected(val batchId: Long, val persistedRows: Int) : UsageCollectOutcome
     data class AckedRetry(val batchId: Long) : UsageCollectOutcome
     data class TakeFailed(val error: Throwable) : UsageCollectOutcome
     data class StoreFailed(val batchId: Long, val error: Throwable) : UsageCollectOutcome
     data class AckFailed(val batchId: Long, val error: Throwable) : UsageCollectOutcome
+}
+
+sealed interface UsageClearResult {
+    /** Local DB cleared and (if recording is active) Rust recording resumed via `usage.take`. */
+    data object Cleared : UsageClearResult
+    /**
+     * `usage.stop` and local DB clear succeeded, but restarting Rust recording via `usage.take`
+     * failed or RPC was temporarily unavailable. Short-backoff compensation retry and reconnect
+     * recovery are armed without re-calling `usage.stop`.
+     */
+    data class ClearedRestartPending(val reason: String) : UsageClearResult
 }
 
 /**
@@ -104,6 +116,8 @@ class UsageCollector(
     private val store: UsageStore,
     private val stopUsageRecording: suspend () -> Unit = {},
     private val isRecordingActive: () -> Boolean = { false },
+    private val retryScope: CoroutineScope? = null,
+    private val restartRetryDelaysMs: List<Long> = DEFAULT_RESTART_RETRY_DELAYS_MS,
     private val nowMs: () -> Long = System::currentTimeMillis,
     private val zoneId: () -> ZoneId = ZoneId::systemDefault,
     private val intervalMs: Long = DEFAULT_INTERVAL_MS,
@@ -113,14 +127,22 @@ class UsageCollector(
     private val collectMutex = Mutex()
     private val jobLock = Any()
     private var periodicJob: Job? = null
+    private var periodicScope: CoroutineScope? = null
+    private var restartRetryJob: Job? = null
+
+    @Volatile
+    private var pendingRecordingRestart: Boolean = false
 
     @Volatile
     private var currentCoreInstanceId: String = initialCoreInstanceId.ifBlank { UUID.randomUUID().toString() }
 
     fun coreInstanceId(): String = currentCoreInstanceId
 
+    fun isPendingRecordingRestart(): Boolean = pendingRecordingRestart
+
     fun startPeriodic(scope: CoroutineScope) {
         synchronized(jobLock) {
+            periodicScope = scope
             if (periodicJob?.isActive == true) return
             periodicJob = scope.launch {
                 while (isActive) {
@@ -154,24 +176,106 @@ class UsageCollector(
      *    failing without wiping the local DB if the Core boundary cannot be reliably reset.
      * 2. Atomically clears local persisted traffic rows + deduplication table and rotates the
      *    instance generation.
-     * 3. If [isRecordingActive] is true, immediately invokes `usage.take` (discarding & acking any
-     *    returned batch) so Concord resumes recording new traffic immediately instead of leaving
-     *    up to a 2-minute blind window until the next periodic collection.
+     * 3. If [isRecordingActive] is true, immediately invokes [collectOnceLocked] (`usage.take`):
+     *    - Empty batch -> recording resumed cleanly.
+     *    - Non-empty batch (new traffic arriving right after `usage.stop`) -> persisted via the
+     *      normal SQLite deduplicated transaction BEFORE `usage.ack` so zero post-clear traffic is lost.
+     *    - RPC unavailable or `usage.take` failure -> marks [pendingRecordingRestart] = true and
+     *      arms short-backoff background retries + RPC reconnect recovery without re-calling `usage.stop`.
      */
-    suspend fun clearAllSerialized() = collectMutex.withLock {
+    suspend fun clearAllSerialized(): UsageClearResult = collectMutex.withLock {
         stopUsageRecording()
         store.clearAll()
         currentCoreInstanceId = UUID.randomUUID().toString()
-        if (isRecordingActive()) {
-            try {
-                val restarted = takeBatch()
-                if (restarted != null && restarted.id > 0L) {
-                    ackBatch(restarted.id)
+        if (!isRecordingActive()) {
+            clearPendingRecordingRestart()
+            return@withLock UsageClearResult.Cleared
+        }
+        when (val outcome = collectOnceLocked()) {
+            is UsageCollectOutcome.TakeFailed -> {
+                val reason = outcome.error.message ?: outcome.error.javaClass.simpleName
+                markPendingRecordingRestart()
+                scheduleRestartRetries()
+                UsageClearResult.ClearedRestartPending(reason)
+            }
+            UsageCollectOutcome.RpcUnavailable -> {
+                markPendingRecordingRestart()
+                scheduleRestartRetries()
+                UsageClearResult.ClearedRestartPending("Core RPC temporarily unavailable")
+            }
+            UsageCollectOutcome.Empty,
+            is UsageCollectOutcome.Collected,
+            is UsageCollectOutcome.AckedRetry,
+            is UsageCollectOutcome.StoreFailed,
+            is UsageCollectOutcome.AckFailed -> {
+                // `usage.take` reached Concord and restarted native recording.
+                clearPendingRecordingRestart()
+                UsageClearResult.Cleared
+            }
+        }
+    }
+
+    /**
+     * Immediately triggers a non-blocking compensation `collectOnce()` on RPC reconnect or
+     * collector state sync when [pendingRecordingRestart] is armed (never re-calls `usage.stop`).
+     */
+    fun triggerPendingRecordingRestart(targetScope: CoroutineScope? = null) {
+        if (!pendingRecordingRestart) return
+        val launchScope = targetScope ?: retryScope ?: synchronized(jobLock) { periodicScope } ?: return
+        launchScope.launch {
+            retryPendingRecordingRestartNow()
+        }
+    }
+
+    /**
+     * Attempts once immediately to resume recording via `collectOnce()` if [pendingRecordingRestart]
+     * is set (never re-calling `usage.stop`). Re-arms backoff retries if RPC is still unavailable.
+     */
+    suspend fun retryPendingRecordingRestartNow(): UsageCollectOutcome? {
+        if (!pendingRecordingRestart || !isRecordingActive()) return null
+        val outcome = collectOnce()
+        if (pendingRecordingRestart) {
+            scheduleRestartRetries()
+        }
+        return outcome
+    }
+
+    private fun markPendingRecordingRestart() {
+        pendingRecordingRestart = true
+    }
+
+    private fun clearPendingRecordingRestart() {
+        pendingRecordingRestart = false
+        synchronized(jobLock) {
+            restartRetryJob?.cancel()
+            restartRetryJob = null
+        }
+    }
+
+    private fun scheduleRestartRetries(targetScope: CoroutineScope? = null) {
+        val launchScope = targetScope ?: retryScope ?: synchronized(jobLock) { periodicScope } ?: return
+        synchronized(jobLock) {
+            if (restartRetryJob?.isActive == true) return
+            restartRetryJob = launchScope.launch {
+                try {
+                    for (delayMs in restartRetryDelaysMs) {
+                        if (!pendingRecordingRestart) return@launch
+                        delay(delayMs)
+                        if (!pendingRecordingRestart) return@launch
+                        if (!isRecordingActive()) continue
+                        val outcome = collectOnce()
+                        if (!pendingRecordingRestart) return@launch
+                        if (outcome !is UsageCollectOutcome.TakeFailed &&
+                            outcome !is UsageCollectOutcome.RpcUnavailable
+                        ) {
+                            return@launch
+                        }
+                    }
+                } finally {
+                    synchronized(jobLock) {
+                        restartRetryJob = null
+                    }
                 }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                onWarning("usage.take restart after clear failed: ${t.message}")
             }
         }
     }
@@ -180,18 +284,27 @@ class UsageCollector(
     suspend fun flushBeforeStop(): UsageCollectOutcome = collectOnce()
 
     suspend fun collectOnce(): UsageCollectOutcome = collectMutex.withLock {
+        collectOnceLocked()
+    }
+
+    private suspend fun collectOnceLocked(): UsageCollectOutcome {
         val batch = try {
             takeBatch()
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
             onWarning("usage.take failed: ${t.message}")
-            return@withLock UsageCollectOutcome.TakeFailed(t)
-        } ?: return@withLock UsageCollectOutcome.Empty
+            return UsageCollectOutcome.TakeFailed(t)
+        } ?: return UsageCollectOutcome.RpcUnavailable
+
+        // `usage.take` succeeded against Concord, so native recording is definitely active again.
+        if (pendingRecordingRestart) {
+            clearPendingRecordingRestart()
+        }
 
         // Concord schema: id == 0 is the empty batch (nothing to store or ack).
         if (batch.id <= 0L) {
-            return@withLock UsageCollectOutcome.Empty
+            return UsageCollectOutcome.Empty
         }
 
         val instanceId = currentCoreInstanceId
@@ -224,10 +337,10 @@ class UsageCollector(
             throw ce
         } catch (t: Throwable) {
             onWarning("Usage persistence failed for batch ${batch.id}: ${t.message}")
-            return@withLock UsageCollectOutcome.StoreFailed(batch.id, t)
+            return UsageCollectOutcome.StoreFailed(batch.id, t)
         }
 
-        try {
+        return try {
             ackBatch(batch.id)
             if (committedNow) {
                 UsageCollectOutcome.Collected(batch.id, rows.size)
@@ -244,6 +357,7 @@ class UsageCollector(
 
     companion object {
         const val DEFAULT_INTERVAL_MS = 120_000L
+        val DEFAULT_RESTART_RETRY_DELAYS_MS = listOf(2_000L, 5_000L, 15_000L)
     }
 }
 

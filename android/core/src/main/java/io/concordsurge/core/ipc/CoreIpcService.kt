@@ -741,9 +741,11 @@ class CoreIpcService : Service() {
     override fun onCreate() {
         super.onCreate()
         CoreRuntime.attachContext(this)
-        scope.launch {
-            runCatching { CoreRuntime.ensureConfigRunning() }
-                .onFailure { CoreRuntime.reportError("配置加载失败：${describe(it)}") }
+        if (CoreRuntime.isStartupRecoveryHealthy()) {
+            scope.launch {
+                runCatching { CoreRuntime.ensureConfigRunning() }
+                    .onFailure { CoreRuntime.reportError("配置加载失败：${describe(it)}") }
+            }
         }
         scope.launch {
             CoreRuntime.status.collect {
