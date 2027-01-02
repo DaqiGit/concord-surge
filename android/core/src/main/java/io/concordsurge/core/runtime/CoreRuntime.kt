@@ -378,7 +378,7 @@ object CoreRuntime {
     private val watchMutex = Mutex()
     private val json = Json { ignoreUnknownKeys = true }
 
-    private val lifecycle = CoreLifecycleCoordinator(
+    private val lifecycle: CoreLifecycleCoordinator = CoreLifecycleCoordinator(
         transport = ConcordNative,
         homeDirProvider = { concordHomeDir().absolutePath },
         sdkIntProvider = { Build.VERSION.SDK_INT },
@@ -401,7 +401,7 @@ object CoreRuntime {
     @Volatile
     private var internalHttpFaulted: Boolean = false
 
-    private val watchCoordinator by lazy {
+    private val watchCoordinator: WatchSubscriptionCoordinator by lazy {
         WatchSubscriptionCoordinator(
             scope = scope,
             observability = observability,
@@ -2194,7 +2194,7 @@ object CoreRuntime {
         }
     }
 
-    private suspend fun resetStreams() = watchMutex.withLock {
+    private suspend fun resetStreams(): Unit = watchMutex.withLock {
         watchCoordinator.resetSession()
         trafficStream = null
         trafficIntervalMs = 0
@@ -2208,7 +2208,7 @@ object CoreRuntime {
     }
 
     /** Brings every subscription in line with the current state, whatever order changes came in. */
-    private suspend fun syncWatches(client: JsonRpcClient) = watchMutex.withLock {
+    private suspend fun syncWatches(client: JsonRpcClient): Unit = watchMutex.withLock {
         if (!client.isOpen()) return@withLock
         // Closed connections still deliver exact final totals with counters=false (per api.json);
         // WatchSubscriptionCoordinator handles lossless subscribe-before-cancel handoff.
