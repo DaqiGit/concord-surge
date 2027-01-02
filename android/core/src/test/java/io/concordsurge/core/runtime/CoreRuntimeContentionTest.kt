@@ -480,6 +480,8 @@ class CoreRuntimeContentionTest {
                   text: |
                     #!name=Inline Module
                     #!desc=Test inline module
+                    [MITM]
+                    hostname = %APPEND% inline.example.com
             proxies:
               - name: HK-1
                 type: ss

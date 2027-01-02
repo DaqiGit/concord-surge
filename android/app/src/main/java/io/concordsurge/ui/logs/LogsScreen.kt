@@ -2,7 +2,6 @@ package io.concordsurge.ui.logs
 
 import android.content.ClipData
 import android.content.ClipboardManager
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -188,7 +187,7 @@ fun LogsScreen(
                             }
                         }
                     }
-                    AnimatedVisibility(
+                    androidx.compose.animation.AnimatedVisibility(
                         visible = showScrollTop,
                         enter = if (reducedMotion) {
                             fadeIn(tween(SurgeMotion.MicroMs, easing = SurgeMotion.SnappyOutCurve))
