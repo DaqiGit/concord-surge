@@ -37,7 +37,39 @@ class LogBufferTest {
     @Test
     fun cutsOversizedLinesAndSkipsMalformedOnes() {
         val buffer = LogBuffer()
-        buffer.append(listOf(Json.parseToJsonElement("{}"), entry("x".repeat(5000))))
+        buffer.append(
+            listOf(
+                Json.parseToJsonElement("{}"),
+                Json.parseToJsonElement("""{"text":{"nested":true}}"""),
+                entry("x".repeat(5000)),
+            ),
+        )
         assertEquals(2001, buffer.since(0).items.single().text.length)
+    }
+
+    @Test
+    fun sinceHandlesExactBoundariesAfterWrapAroundAndClear() {
+        val buffer = LogBuffer(capacity = 4)
+        assertTrue(buffer.since(0).items.isEmpty())
+        assertTrue(buffer.since(-10).items.isEmpty())
+
+        buffer.append((1..10).map { entry("line$it") })
+        // Ring holds seq 7, 8, 9, 10.
+        assertEquals(listOf(7L, 8L, 9L, 10L), buffer.since(-1).items.map { it.seq })
+        assertEquals(listOf(7L, 8L, 9L, 10L), buffer.since(6).items.map { it.seq })
+        assertEquals(listOf(8L, 9L, 10L), buffer.since(7).items.map { it.seq })
+        assertEquals(listOf(9L, 10L), buffer.since(8).items.map { it.seq })
+        assertEquals(listOf(10L), buffer.since(9).items.map { it.seq })
+        assertTrue(buffer.since(10).items.isEmpty())
+        assertTrue(buffer.since(999).items.isEmpty())
+
+        buffer.clear()
+        assertTrue(buffer.since(0).items.isEmpty())
+        assertEquals(10L, buffer.since(0).lastSeq)
+
+        buffer.append(listOf(entry("after-clear-1"), entry("after-clear-2")))
+        assertEquals(listOf(11L, 12L), buffer.since(10).items.map { it.seq })
+        assertEquals(listOf(12L), buffer.since(11).items.map { it.seq })
+        assertTrue(buffer.since(12).items.isEmpty())
     }
 }
