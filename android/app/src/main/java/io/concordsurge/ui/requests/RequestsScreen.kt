@@ -27,18 +27,26 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.AltRoute
 import androidx.compose.material.icons.automirrored.outlined.Rule
 import androidx.compose.material.icons.outlined.Apps
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteSweep
+import androidx.compose.material.icons.outlined.FilterList
+import androidx.compose.material.icons.outlined.LinkOff
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.SearchOff
 import androidx.compose.material.icons.outlined.SwapVert
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -58,11 +66,15 @@ import io.concordsurge.data.AppInfoCache
 import io.concordsurge.shared.model.RequestFilterMode
 import io.concordsurge.shared.model.RequestRecord
 import io.concordsurge.ui.ChipRow
+import io.concordsurge.ui.ConcordMenu
+import io.concordsurge.ui.ConcordSheet
+import io.concordsurge.ui.ConfirmDialog
 import io.concordsurge.ui.EmptyState
 import io.concordsurge.ui.Formatters
 import io.concordsurge.ui.ListBottomPadding
 import io.concordsurge.ui.MainUiState
 import io.concordsurge.ui.MiniTag
+import io.concordsurge.ui.SheetRow
 import io.concordsurge.ui.SurgeCircleButton
 import io.concordsurge.ui.SurgeFilterPill
 import io.concordsurge.ui.SurgeIndentedDivider
@@ -121,18 +133,31 @@ fun RequestsScreen(
     },
     onTogglePause: () -> Unit,
     onClearHistory: () -> Unit,
+    // --- Package C ---
+    onCloseConnection: (Long) -> Unit = {},
+    onCloseAllConnections: () -> Unit = {},
+    onCloseConnections: (List<Long>) -> Unit = {},
+    onCopied: (String) -> Unit = {},
     onSelectRequest: (RequestRecord) -> Unit,
     onAddQuickRule: (String) -> Unit,
     onAddTemporaryRule: (String) -> Unit,
     onBypassApp: (String) -> Unit,
     onBack: (() -> Unit)? = null,
 ) {
+    val clipboard = LocalClipboardManager.current
     var searchOpen by rememberSaveable { mutableStateOf(state.requestQuery.isNotEmpty()) }
     var quickRuleTarget by remember { mutableStateOf<QuickRuleTargetContext?>(null) }
+    var actionSheetRecord by remember { mutableStateOf<RequestRecord?>(null) }
+    var moreMenuOpen by remember { mutableStateOf(false) }
+    var confirmCloseAll by remember { mutableStateOf(false) }
+    var confirmCloseFiltered by remember { mutableStateOf(false) }
     val displayedItems = if (state.requestsPaused) {
         state.pausedRequestSnapshot
     } else {
         state.requestsPage.items
+    }
+    val filteredActiveIds = remember(displayedItems) {
+        displayedItems.filter { it.active }.map { it.id }.distinct()
     }
     val snapshotNowMs = remember(displayedItems) { System.currentTimeMillis() }
 
@@ -157,9 +182,57 @@ fun RequestsScreen(
                     icon = if (state.requestsPaused) Icons.Outlined.PlayArrow else Icons.Outlined.Pause,
                     contentDescription = if (state.requestsPaused) "恢复滚动" else "暂停滚动",
                     onClick = onTogglePause,
-                    tint = if (state.requestsPaused) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurface,
+                    tint = if (state.requestsPaused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                 )
-                SurgeCircleButton(Icons.Outlined.DeleteSweep, "清空历史", onClearHistory)
+                Box {
+                    SurgeCircleButton(
+                        icon = Icons.Outlined.MoreVert,
+                        contentDescription = "更多操作",
+                        onClick = { moreMenuOpen = true },
+                    )
+                    ConcordMenu(
+                        expanded = moreMenuOpen,
+                        onDismissRequest = { moreMenuOpen = false },
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("清空历史") },
+                            leadingIcon = { Icon(Icons.Outlined.DeleteSweep, contentDescription = null) },
+                            onClick = {
+                                moreMenuOpen = false
+                                onClearHistory()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                val activeCount = state.requestsPage.activeCount
+                                Text(
+                                    text = if (activeCount > 0) "断开全部活跃连接 ($activeCount)" else "断开全部活跃连接",
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Outlined.LinkOff,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                )
+                            },
+                            onClick = {
+                                moreMenuOpen = false
+                                confirmCloseAll = true
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("断开当前筛选结果 (${filteredActiveIds.size})") },
+                            leadingIcon = { Icon(Icons.Outlined.FilterList, contentDescription = null) },
+                            enabled = filteredActiveIds.isNotEmpty(),
+                            onClick = {
+                                moreMenuOpen = false
+                                confirmCloseFiltered = true
+                            },
+                        )
+                    }
+                }
                 SurgeCircleButton(
                     icon = Icons.Outlined.Search,
                     contentDescription = "搜索",
@@ -222,7 +295,7 @@ fun RequestsScreen(
             ) {
                 Surface(
                     onClick = onTogglePause,
-                    color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.12f),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 4.dp),
@@ -240,8 +313,8 @@ fun RequestsScreen(
                                 "已暂停滚动 · 点击恢复实时流"
                             },
                             style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.tertiary,
-                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            fontWeight = FontWeight.Medium,
                         )
                         Text(
                             text = "恢复",
@@ -287,6 +360,7 @@ fun RequestsScreen(
                             nowMs = if (record.active) snapshotNowMs else 0L,
                             appInfoCache = appInfoCache,
                             onClick = { onSelectRequest(record) },
+                            onLongClick = { actionSheetRecord = record },
                             onQuickRule = { openQuickRule(record) },
                         )
                         if (index < displayedItems.lastIndex) {
@@ -295,6 +369,88 @@ fun RequestsScreen(
                     }
                 }
             }
+        }
+
+        actionSheetRecord?.let { rec ->
+            ConcordSheet(
+                title = rec.displayHost,
+                onDismiss = { actionSheetRecord = null },
+            ) {
+                SheetRow(
+                    icon = Icons.Outlined.ContentCopy,
+                    title = "复制域名 / 目标",
+                    summary = "${rec.displayHost}:${rec.destinationPort}",
+                ) {
+                    clipboard.setText(AnnotatedString(rec.displayHost))
+                    onCopied("已复制 ${rec.displayHost}")
+                    actionSheetRecord = null
+                }
+                if (rec.active) {
+                    SheetRow(
+                        icon = Icons.Outlined.LinkOff,
+                        title = "断开此连接",
+                        summary = "立即关闭连接 #${rec.id}",
+                        destructive = true,
+                    ) {
+                        actionSheetRecord = null
+                        onCloseConnection(rec.id)
+                    }
+                }
+                val proc = rec.process?.takeIf { it.isNotBlank() }
+                if (proc != null) {
+                    SheetRow(
+                        icon = Icons.Outlined.Apps,
+                        title = "仅看此应用",
+                        summary = proc,
+                    ) {
+                        actionSheetRecord = null
+                        searchOpen = true
+                        onQueryChange(proc)
+                    }
+                }
+                val policy = rec.exitNode.takeIf { it.isNotBlank() }
+                if (policy != null) {
+                    SheetRow(
+                        icon = Icons.AutoMirrored.Outlined.AltRoute,
+                        title = "仅看此策略",
+                        summary = policy,
+                    ) {
+                        actionSheetRecord = null
+                        searchOpen = true
+                        onQueryChange(policy)
+                    }
+                }
+                SheetRow(
+                    icon = Icons.AutoMirrored.Outlined.Rule,
+                    title = "添加规则…",
+                    summary = "为此连接创建永久或临时分流规则",
+                ) {
+                    actionSheetRecord = null
+                    openQuickRule(rec)
+                }
+            }
+        }
+
+        if (confirmCloseAll) {
+            ConfirmDialog(
+                title = "断开全部活跃连接？",
+                text = "将调用内核关闭当前所有活跃 TCP/UDP 连接，正在传输的请求会中断并由应用重连。",
+                confirm = "全部断开",
+                destructive = true,
+                onDismiss = { confirmCloseAll = false },
+                onConfirm = onCloseAllConnections,
+            )
+        }
+
+        if (confirmCloseFiltered) {
+            ConfirmDialog(
+                title = "断开当前筛选的 ${filteredActiveIds.size} 条活跃连接？",
+                text = "仅关闭当前列表中处于活跃状态的匹配连接。",
+                confirm = "断开所选",
+                destructive = true,
+                onDismiss = { confirmCloseFiltered = false },
+                onConfirm = { onCloseConnections(filteredActiveIds) },
+            )
         }
 
         quickRuleTarget?.let { target ->
@@ -357,6 +513,7 @@ private fun SurgeFlatRequestRow(
     nowMs: Long,
     appInfoCache: AppInfoCache,
     onClick: () -> Unit,
+    onLongClick: () -> Unit,
     onQuickRule: () -> Unit,
 ) {
     val haptics = LocalHapticFeedback.current
@@ -377,7 +534,7 @@ private fun SurgeFlatRequestRow(
                 onClick = onClick,
                 onLongClick = {
                     haptics.longPress()
-                    onQuickRule()
+                    onLongClick()
                 },
             )
             .padding(start = 16.dp, end = 8.dp, top = 11.dp, bottom = 11.dp),

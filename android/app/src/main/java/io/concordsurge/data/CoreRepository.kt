@@ -30,15 +30,23 @@ import io.concordsurge.shared.model.LogPage
 import io.concordsurge.shared.model.MemoryBudget
 import io.concordsurge.shared.model.MemorySnapshot
 import io.concordsurge.shared.model.MitmActionInfo
+import io.concordsurge.shared.model.MitmAdvancedUpdateRequest
 import io.concordsurge.shared.model.MitmBodyPayload
 import io.concordsurge.shared.model.MitmConfigState
 import io.concordsurge.shared.model.MitmModuleArgumentsState
+import io.concordsurge.shared.model.MitmModuleViewInfo
 import io.concordsurge.shared.model.MitmModulesOverview
 import io.concordsurge.shared.model.MitmExchangeDetail
 import io.concordsurge.shared.model.MitmExchangeSummary
+import io.concordsurge.shared.model.MitmQueryFacets
 import io.concordsurge.shared.model.MitmQueryPage
+import io.concordsurge.shared.model.MitmRewriteConfig
 import io.concordsurge.shared.model.MitmRouteInfo
+import io.concordsurge.shared.model.MitmScriptRunOutput
 import io.concordsurge.shared.model.MitmTrustStatus
+import io.concordsurge.shared.model.MitmValidateIssue
+import io.concordsurge.shared.model.MitmValidateOutput
+import io.concordsurge.shared.model.NetworkScriptsOverview
 import io.concordsurge.shared.model.NodeEditData
 import io.concordsurge.shared.model.NodeReferences
 import io.concordsurge.shared.model.OperationResult
@@ -1053,6 +1061,12 @@ class CoreRepository(private val appContext: Context) {
         methods: List<String> = emptyList(),
         statuses: List<String> = emptyList(),
         kinds: List<String> = emptyList(),
+        // --- Package C ---
+        hosts: List<String> = emptyList(),
+        apps: List<String> = emptyList(),
+        rewritten: Boolean? = null,
+        slowMs: Long? = null,
+        includeFacets: Boolean = true,
         before: Long? = null,
         limit: Int = 64,
     ): Result<MitmQueryPage> {
@@ -1061,10 +1075,15 @@ class CoreRepository(private val appContext: Context) {
             if (methods.isNotEmpty()) put("methods", buildJsonArray { methods.forEach { add(JsonPrimitive(it)) } })
             if (statuses.isNotEmpty()) put("statuses", buildJsonArray { statuses.forEach { add(JsonPrimitive(it)) } })
             if (kinds.isNotEmpty()) put("kinds", buildJsonArray { kinds.forEach { add(JsonPrimitive(it)) } })
+            if (hosts.isNotEmpty()) put("hosts", buildJsonArray { hosts.forEach { add(JsonPrimitive(it)) } })
+            if (apps.isNotEmpty()) put("apps", buildJsonArray { apps.forEach { add(JsonPrimitive(it)) } })
+            if (rewritten != null) put("rewritten", rewritten)
+            if (slowMs != null && slowMs > 0L) put("slowMs", slowMs)
         }
         val params = buildJsonObject {
             put("filter", filterObj)
             put("limit", limit.coerceIn(1, 64))
+            if (includeFacets) put("facets", true)
             if (before != null) put("before", before)
         }.toString()
         val res = invokeRpc("mitm.query", params)
@@ -1076,6 +1095,18 @@ class CoreRepository(private val appContext: Context) {
             val exchanges = (obj["exchanges"] as? JsonArray)
                 ?.mapNotNull { (it as? JsonObject)?.let(::parseMitmExchangeSummary) }
                 ?: emptyList()
+            val facets = (obj["facets"] as? JsonObject)?.let { f ->
+                fun parseCounts(key: String): Map<String, Long> =
+                    (f[key] as? JsonObject)?.entries?.mapNotNull { (k, v) ->
+                        (v as? JsonPrimitive)?.longOrNull?.let { k to it }
+                    }?.toMap() ?: emptyMap()
+                MitmQueryFacets(
+                    statuses = parseCounts("status"),
+                    methods = parseCounts("method"),
+                    kinds = parseCounts("kind"),
+                    apps = parseCounts("app"),
+                )
+            }
             MitmQueryPage(
                 capturing = obj["capturing"]?.jsonPrimitive?.booleanOrNull ?: false,
                 version = obj["version"]?.jsonPrimitive?.longOrNull ?: 0L,
@@ -1084,7 +1115,141 @@ class CoreRepository(private val appContext: Context) {
                 matched = obj["matched"]?.jsonPrimitive?.longOrNull ?: 0L,
                 nextBefore = obj["next"]?.let { if (it is JsonNull) null else it.jsonPrimitive.longOrNull },
                 exchanges = exchanges,
+                facets = facets,
             )
+        }
+    }
+
+    // --- Package C ---
+
+    suspend fun getMitmAdvancedConfig(): MitmRewriteConfig = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.getMitmAdvancedConfigJson()?.value }.getOrNull()
+            ?: return@withContext MitmRewriteConfig(yamlParseError = NOT_CONNECTED)
+        runCatching { codec.decodeFromString<MitmRewriteConfig>(raw) }
+            .getOrElse { MitmRewriteConfig(yamlParseError = it.message ?: "解码失败") }
+    }
+
+    suspend fun saveMitmAdvancedConfig(update: MitmAdvancedUpdateRequest): OperationResult =
+        withContext(Dispatchers.IO) {
+            decodeOpResult(
+                runCatching {
+                    service?.saveMitmAdvancedConfigJson(LargeText(codec.encodeToString(update)))
+                }.getOrNull(),
+            )
+        }
+
+    suspend fun readMitmModuleView(moduleName: String): MitmModuleViewInfo = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.readMitmModuleViewJson(moduleName)?.value }.getOrNull()
+            ?: return@withContext MitmModuleViewInfo(moduleName = moduleName, error = NOT_CONNECTED)
+        runCatching { codec.decodeFromString<MitmModuleViewInfo>(raw) }
+            .getOrElse { MitmModuleViewInfo(moduleName = moduleName, error = it.message ?: "解码失败") }
+    }
+
+    suspend fun listNetworkScripts(): NetworkScriptsOverview = withContext(Dispatchers.IO) {
+        val raw = runCatching { service?.listNetworkScriptsJson()?.value }.getOrNull()
+            ?: return@withContext NetworkScriptsOverview(error = NOT_CONNECTED)
+        runCatching { codec.decodeFromString<NetworkScriptsOverview>(raw) }
+            .getOrElse { NetworkScriptsOverview(error = it.message ?: "解码失败") }
+    }
+
+    suspend fun runNetworkScript(name: String): MitmScriptRunOutput {
+        val startMs = SystemClock.elapsedRealtime()
+        val params = buildJsonObject { put("name", name) }.toString()
+        val res = invokeRpc("mitm.runScript", params)
+        val elapsedMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
+        if (!res.ok || res.resultJson.isNullOrBlank()) {
+            return MitmScriptRunOutput(
+                ok = false,
+                name = name,
+                elapsedMs = elapsedMs,
+                error = res.errorMessage ?: "脚本运行失败",
+            )
+        }
+        return runCatching {
+            val root = json.parseToJsonElement(res.resultJson!!).jsonObject
+            val outObj = (root["result"] as? JsonObject) ?: root
+            val logs = (outObj["logs"] as? JsonArray)?.mapNotNull {
+                runCatching { it.jsonPrimitive.content }.getOrNull()
+            } ?: emptyList()
+            val doneResult = outObj.str("result")
+            val scriptError = outObj.str("error")
+            MitmScriptRunOutput(
+                ok = scriptError.isNullOrBlank(),
+                name = name,
+                elapsedMs = elapsedMs,
+                logs = logs,
+                result = doneResult,
+                error = scriptError,
+            )
+        }.getOrElse { err ->
+            MitmScriptRunOutput(
+                ok = false,
+                name = name,
+                elapsedMs = elapsedMs,
+                error = err.message ?: "解析脚本输出失败",
+            )
+        }
+    }
+
+    suspend fun validateMitmRewrites(
+        urlRewrite: List<String>,
+        headerRewrite: List<String>,
+        bodyRewrite: List<String>,
+        mapLocal: List<String>,
+    ): MitmValidateOutput {
+        val configObj = buildJsonObject {
+            if (urlRewrite.isNotEmpty()) put("url-rewrite", buildJsonArray { urlRewrite.forEach { add(JsonPrimitive(it)) } })
+            if (headerRewrite.isNotEmpty()) put("header-rewrite", buildJsonArray { headerRewrite.forEach { add(JsonPrimitive(it)) } })
+            if (bodyRewrite.isNotEmpty()) put("body-rewrite", buildJsonArray { bodyRewrite.forEach { add(JsonPrimitive(it)) } })
+            if (mapLocal.isNotEmpty()) put("map-local", buildJsonArray { mapLocal.forEach { add(JsonPrimitive(it)) } })
+        }
+        val params = buildJsonObject { put("config", configObj) }.toString()
+        val res = invokeRpc("mitm.validate", params)
+        if (!res.ok || res.resultJson.isNullOrBlank()) {
+            return MitmValidateOutput(error = res.errorMessage ?: "校验调用失败")
+        }
+        return runCatching {
+            val root = json.parseToJsonElement(res.resultJson!!).jsonObject
+            val issuesObj = root["issues"] as? JsonObject
+            val issues = mutableListOf<MitmValidateIssue>()
+            issuesObj?.forEach { (section, rawArr) ->
+                (rawArr as? JsonArray)?.forEach { el ->
+                    val o = el as? JsonObject ?: return@forEach
+                    issues += MitmValidateIssue(
+                        section = section,
+                        index = o.int("index") ?: 0,
+                        kind = o.str("kind").orEmpty(),
+                        message = o.str("message").orEmpty(),
+                    )
+                }
+            }
+            MitmValidateOutput(issues = issues)
+        }.getOrElse { err ->
+            MitmValidateOutput(error = err.message ?: "校验结果解析失败")
+        }
+    }
+
+    suspend fun closeAllConnections(): RpcCallResult =
+        invokeRpc("connection.close", buildJsonObject { put("all", true) }.toString())
+
+    suspend fun closeConnections(ids: List<Long>): RpcCallResult {
+        val distinct = ids.distinct()
+        if (distinct.isEmpty()) return RpcCallResult(ok = true)
+        val params = buildJsonObject {
+            put("ids", buildJsonArray { distinct.forEach { add(JsonPrimitive(it)) } })
+        }.toString()
+        return invokeRpc("connection.close", params)
+    }
+
+    suspend fun setTemporaryRules(rules: List<String>): OperationResult {
+        val params = buildJsonObject {
+            put("rules", buildJsonArray { rules.forEach { add(JsonPrimitive(it)) } })
+        }.toString()
+        val res = invokeRpc("rule.setTemporary", params)
+        return if (res.ok) {
+            OperationResult(ok = true, message = if (rules.isEmpty()) "已清空全部临时规则" else "临时规则已更新（共 ${rules.size} 条）")
+        } else {
+            OperationResult(ok = false, message = res.errorMessage ?: "更新临时规则失败")
         }
     }
 

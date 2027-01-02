@@ -132,6 +132,7 @@ object YamlConfigEditor {
         val mitmEnd = findBlockEnd(lines, mitmIndex, parentIndent = 0)
         var enable = false
         var decryptTls = false
+        var h2 = false
         var caFingerprint = ""
         val hostnames = mutableListOf<String>()
 
@@ -152,6 +153,12 @@ object YamlConfigEditor {
 
                 isYamlKey(trimmed, "decrypt-tls") -> {
                     decryptTls = valueAfterColon(trimmed).equals("true", ignoreCase = true)
+                    i++
+                }
+
+                // --- Package C ---
+                isYamlKey(trimmed, "h2") -> {
+                    h2 = valueAfterColon(trimmed).equals("true", ignoreCase = true)
                     i++
                 }
 
@@ -198,6 +205,7 @@ object YamlConfigEditor {
             decryptTls = decryptTls,
             caFingerprint = caFingerprint,
             hostnames = hostnames,
+            h2 = h2,
         )
     }
 
@@ -336,6 +344,7 @@ object YamlConfigEditor {
         val mitm = LosslessYamlNodeEditor.expandMergeIfPresent(rawMitm)
         val enable = parseBoolScalar(mitm["enable"])
         val decryptTls = parseBoolScalar(mitm["decrypt-tls"])
+        val h2 = parseBoolScalar(mitm["h2"])
         val caFingerprint = mitm["ca-fingerprint"]?.toString()?.trim().orEmpty()
         val hostnames = (mitm["hostname"] as? List<*>)
             ?.mapNotNull { it?.toString()?.trim()?.takeIf(String::isNotEmpty) }
@@ -345,6 +354,7 @@ object YamlConfigEditor {
             decryptTls = decryptTls,
             caFingerprint = caFingerprint,
             hostnames = hostnames,
+            h2 = h2,
         )
     }
 

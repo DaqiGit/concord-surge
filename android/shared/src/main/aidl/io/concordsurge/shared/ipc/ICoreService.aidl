@@ -145,4 +145,10 @@ interface ICoreService {
     String setSmartUrlTest(boolean enabled);
     String setRejectDropMode(String mode);
     String setQuicBlockMode(String mode);
+
+    // --- Package C ---
+    LargeText getMitmAdvancedConfigJson();
+    String saveMitmAdvancedConfigJson(in LargeText updateJson);
+    LargeText readMitmModuleViewJson(String moduleName);
+    LargeText listNetworkScriptsJson();
 }

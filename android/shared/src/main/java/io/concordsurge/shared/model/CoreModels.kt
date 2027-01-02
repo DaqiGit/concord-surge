@@ -361,6 +361,8 @@ data class MitmConfigState(
     val hostnames: List<String> = emptyList(),
     /** Set when the section could not be read: saving would then write defaults over it. */
     val yamlParseError: String? = null,
+    // --- Package C ---
+    val h2: Boolean = false,
 )
 
 @Serializable
@@ -379,6 +381,8 @@ data class MitmModuleItem(
     val inForce: Boolean = false,
     val problem: String? = null,
     val hasInlineText: Boolean = false,
+    // --- Package C ---
+    val category: String = "",
 ) {
     val displayTitle: String
         get() = title.ifBlank { name }
@@ -460,6 +464,8 @@ data class MitmQueryPage(
     val matched: Long = 0L,
     val nextBefore: Long? = null,
     val exchanges: List<MitmExchangeSummary> = emptyList(),
+    // --- Package C ---
+    val facets: MitmQueryFacets? = null,
 )
 
 @Serializable

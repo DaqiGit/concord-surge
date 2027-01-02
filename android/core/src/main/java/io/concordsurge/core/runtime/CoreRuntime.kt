@@ -35,8 +35,10 @@ import io.concordsurge.core.mitm.MitmHostOptions
 import io.concordsurge.core.mitm.MitmModuleArguments
 import io.concordsurge.core.mitm.MitmModuleIconStore
 import io.concordsurge.core.mitm.MitmModulePathResolver
+import io.concordsurge.core.mitm.MitmModuleViewParser
 import io.concordsurge.core.mitm.MitmTrustChecker
 import io.concordsurge.core.mitm.MitmTrustStateTracker
+import io.concordsurge.core.mitm.YamlRewriteEditor
 import io.concordsurge.core.observability.ObservabilityStore
 import io.concordsurge.core.rpc.JsonRpcClient
 import io.concordsurge.core.rpc.RpcException
@@ -54,13 +56,18 @@ import io.concordsurge.shared.model.EngineListener
 import io.concordsurge.shared.model.Ipv6Mode
 import io.concordsurge.shared.model.MemoryBudget
 import io.concordsurge.shared.model.MemorySnapshot
+import io.concordsurge.shared.model.MitmAdvancedUpdateRequest
 import io.concordsurge.shared.model.MitmConfigState
 import io.concordsurge.shared.model.MitmModuleArgumentsState
 import io.concordsurge.shared.model.MitmModuleHeaderMeta
 import io.concordsurge.shared.model.MitmModuleHeaderParser
 import io.concordsurge.shared.model.MitmModuleItem
+import io.concordsurge.shared.model.MitmModuleViewInfo
 import io.concordsurge.shared.model.MitmModulesOverview
+import io.concordsurge.shared.model.MitmRewriteConfig
+import io.concordsurge.shared.model.MitmScriptItem
 import io.concordsurge.shared.model.MitmTrustStatus
+import io.concordsurge.shared.model.NetworkScriptsOverview
 import io.concordsurge.shared.model.NO_LOCAL_PORT
 import io.concordsurge.shared.model.NodeEditData
 import io.concordsurge.shared.model.NodeReferences
@@ -219,6 +226,28 @@ object CoreRuntime {
                 }
             },
             log = { msg -> Log.w(TAG, msg) },
+        )
+    }
+
+    // --- Package C ---
+    private val eventsCoordinator by lazy {
+        CoreEventsCoordinator(
+            scope = scope,
+            onResyncResubscribe = { originClient, action ->
+                scope.launch {
+                    lifecycleMutex.withLock {
+                        if (rpc !== originClient || !originClient.isOpen()) return@withLock
+                        action(originClient)
+                    }
+                }
+            },
+            notificationPoster = { notificationId, event ->
+                appContext?.let { ctx ->
+                    CoreEventsCoordinator.postAndroidNotification(ctx, notificationId, event)
+                }
+            },
+            logInfo = { msg -> Log.i(TAG, msg) },
+            logWarn = { msg -> Log.w(TAG, msg) },
         )
     }
 
@@ -1194,6 +1223,8 @@ object CoreRuntime {
                 iconColor = meta.iconColor,
                 inForce = live?.first ?: item.enabled,
                 problem = live?.second,
+                // --- Package C ---
+                category = meta.category,
             )
         }
         MitmModulesOverview(modules = enriched)
@@ -1532,6 +1563,111 @@ object CoreRuntime {
             runCatching { YamlConfigEditor.parseMitmModuleInlineTexts(yaml)[name] }.getOrNull()
         }
         return rawText?.takeIf { it.isNotBlank() }?.let { item to it }
+    }
+
+    // --- Package C ---
+
+    fun getMitmAdvancedConfig(): MitmRewriteConfig =
+        YamlRewriteEditor.readRewriteConfig(readActiveProfileYaml())
+
+    suspend fun saveMitmAdvancedConfig(
+        update: MitmAdvancedUpdateRequest,
+        source: ProfileHistorySource = ProfileHistorySource.MANUAL,
+    ): OperationResult {
+        editActiveProfile(source = source) { yaml ->
+            YamlRewriteEditor.applyUpdate(yaml, update)
+        }
+        return OperationResult(ok = true, message = "MITM 高级配置已保存并生效")
+    }
+
+    suspend fun readMitmModuleView(name: String): MitmModuleViewInfo = withContext(Dispatchers.IO) {
+        val loaded = try {
+            loadModuleEntryAndText(name)
+        } catch (err: SecurityException) {
+            return@withContext MitmModuleViewInfo(
+                moduleName = name,
+                error = err.message ?: "非法模块路径",
+            )
+        }
+            ?: return@withContext MitmModuleViewInfo(
+                moduleName = name,
+                error = "未找到模块或模块内容不可读",
+            )
+        val (item, rawText) = loaded
+        val liveStatusObj = runningRpcOrNull()?.let { client ->
+            runCatching {
+                val res = client.call("mitm.moduleStatus", timeoutMs = READ_RPC_TIMEOUT_MS).jsonObject
+                (res["modules"] as? JsonArray)
+                    ?.mapNotNull { it as? JsonObject }
+                    ?.firstOrNull { it["name"]?.jsonPrimitive?.contentOrNull == item.name }
+            }.getOrNull()
+        }
+        runCatching {
+            val params = buildJsonObject {
+                put("text", rawText)
+                if (item.arguments.isNotEmpty()) {
+                    put("arguments", buildJsonObject {
+                        item.arguments.forEach { (k, v) -> put(k, v) }
+                    })
+                }
+            }
+            val view = ensureRpcInitialized().call("mitm.readModule", params, READ_RPC_TIMEOUT_MS).jsonObject
+            val label = runCatching {
+                MitmModuleHeaderParser.parse(rawText).title.ifBlank { item.name }
+            }.getOrDefault(item.name)
+            MitmModuleViewParser.parseModuleView(
+                moduleName = item.name,
+                viewObj = view,
+                statusObj = liveStatusObj,
+                sourceLabel = label,
+            ).copy(enabled = item.enabled)
+        }.getOrElse { err ->
+            MitmModuleViewInfo(
+                moduleName = item.name,
+                enabled = item.enabled,
+                error = err.message ?: "读取模块详情失败",
+            )
+        }
+    }
+
+    suspend fun listNetworkScripts(): NetworkScriptsOverview = withContext(Dispatchers.IO) {
+        val yaml = runCatching { readActiveProfileYaml() }.getOrElse { err ->
+            return@withContext NetworkScriptsOverview(error = err.message ?: "无法读取当前配置")
+        }
+        val profileName = runCatching { getProfileMeta().name }.getOrDefault("当前配置")
+        val scripts = mutableListOf<MitmScriptItem>()
+
+        // 1. Profile-level `mitm.script`
+        val profileLines = YamlRewriteEditor.readProfileScriptLines(yaml)
+        if (profileLines.isNotEmpty()) {
+            val parsedProfileScripts = runCatching {
+                val validateParams = buildJsonObject {
+                    put("config", buildJsonObject {
+                        put("script", buildJsonArray { profileLines.forEach { add(JsonPrimitive(it)) } })
+                    })
+                }
+                val res = ensureRpcInitialized().call("mitm.validate", validateParams, READ_RPC_TIMEOUT_MS).jsonObject
+                MitmModuleViewParser.parseScriptsFromValidateViews(res, source = profileName)
+            }.getOrElse {
+                MitmModuleViewParser.parseFallbackScriptLines(profileLines, source = profileName)
+            }
+            scripts.addAll(parsedProfileScripts)
+        }
+
+        // 2. Enabled modules' scripts via `mitm.readModule`
+        val overview = runCatching { listMitmModules() }.getOrNull()
+        val enabledModules = overview?.modules?.filter { it.enabled }.orEmpty()
+        for (mod in enabledModules) {
+            val view = readMitmModuleView(mod.name)
+            if (view.error == null && view.scripts.isNotEmpty()) {
+                scripts.addAll(
+                    view.scripts.map { s ->
+                        s.copy(source = mod.displayTitle, sourceModule = mod.name)
+                    },
+                )
+            }
+        }
+        NetworkScriptsOverview(scripts = scripts)
     }
 
     private suspend fun readModuleArgumentsSpecsOrNull(rawText: String): MitmModuleArguments.ParsedModuleArguments? =
@@ -2461,6 +2597,9 @@ object CoreRuntime {
         ensureTrafficWatchLocked(client)
         ensureLogWatchLocked(client)
         ensureMeshWatchLocked(client)
+        // --- Package C ---
+        runCatching { eventsCoordinator.syncLocked(client) }
+            .onFailure { Log.w(TAG, "events.watch sync failed: ${it.message}") }
         if (engineStream == null && configRunning) refreshEngineLocked(client)
     }
 
@@ -2809,6 +2948,8 @@ object CoreRuntime {
         } else {
             // Subscriptions and cached MITM patch state die with their session.
             watchCoordinator.resetSession()
+            // --- Package C ---
+            eventsCoordinator.resetSession()
             trafficStream = null
             logStream = null
             engineStream = null
@@ -2850,6 +2991,8 @@ object CoreRuntime {
         if (!rpcGate.clearIfSame(lostClient)) return
         Log.w(TAG, "Concord RPC session closed unexpectedly; scheduling reconnect")
         watchCoordinator.resetSession()
+        // --- Package C ---
+        eventsCoordinator.resetSession()
         trafficStream = null
         logStream = null
         engineStream = null

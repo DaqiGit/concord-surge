@@ -46,15 +46,26 @@ import io.concordsurge.shared.model.Ipv6Mode
 import io.concordsurge.shared.model.LogRecord
 import io.concordsurge.shared.model.MemoryBudget
 import io.concordsurge.shared.model.MemorySnapshot
+import io.concordsurge.shared.model.MitmAdvancedUpdateRequest
 import io.concordsurge.shared.model.MitmBodyPayload
 import io.concordsurge.shared.model.MitmConfigState
 import io.concordsurge.shared.model.MitmExchangeDetail
 import io.concordsurge.shared.model.MitmExchangeSummary
 import io.concordsurge.shared.model.MitmModuleArgumentsState
 import io.concordsurge.shared.model.MitmModuleHeaderParser
+import io.concordsurge.shared.model.MitmModuleItem
+import io.concordsurge.shared.model.MitmModuleViewInfo
 import io.concordsurge.shared.model.MitmModulesOverview
 import io.concordsurge.shared.model.MitmQueryPage
+import io.concordsurge.shared.model.MitmRewriteConfig
+import io.concordsurge.shared.model.MitmScriptRunOutput
 import io.concordsurge.shared.model.MitmTrustStatus
+import io.concordsurge.shared.model.MitmValidateOutput
+import io.concordsurge.shared.model.NetworkScriptsOverview
+import io.concordsurge.ui.mitm.HarExchangeInput
+import io.concordsurge.ui.mitm.HarShareHelper
+import io.concordsurge.ui.mitm.HttpExportFormatter
+import io.concordsurge.ui.mitm.RewriteDraftSeed
 import io.concordsurge.shared.model.NO_LOCAL_PORT
 import io.concordsurge.shared.model.NodeEditData
 import io.concordsurge.shared.model.NodeReferences
@@ -180,6 +191,9 @@ sealed class OverlayScreen {
     data class Tailscale(val returnTo: OverlayScreen = None) : OverlayScreen()
     data class AppUpdate(val returnTo: OverlayScreen = None) : OverlayScreen()
     data class YamlEditor(val returnTo: OverlayScreen) : OverlayScreen()
+    // --- Package C ---
+    data class RewriteManager(val returnTo: OverlayScreen = MitmManager) : OverlayScreen()
+    data class NetworkScripts(val returnTo: OverlayScreen = MitmManager) : OverlayScreen()
 }
 
 internal fun overlayDepth(overlay: OverlayScreen): Int = when (overlay) {
@@ -197,6 +211,9 @@ internal fun overlayDepth(overlay: OverlayScreen): Int = when (overlay) {
     is OverlayScreen.ProfileHistoryDiff -> 1 + overlayDepth(overlay.returnTo)
     is OverlayScreen.SubscriptionUpdateConfirm -> 1 + overlayDepth(overlay.returnTo)
     is OverlayScreen.ModuleArguments -> 1 + overlayDepth(overlay.returnTo)
+    // --- Package C ---
+    is OverlayScreen.RewriteManager -> 1 + overlayDepth(overlay.returnTo)
+    is OverlayScreen.NetworkScripts -> 1 + overlayDepth(overlay.returnTo)
     else -> 1
 }
 
@@ -293,6 +310,24 @@ data class MainUiState(
     val mitmSearchMethod: String? = null,
     val mitmSearchStatus: String? = null,
     val mitmSearchKind: String? = null,
+    // --- Package C ---
+    val mitmSearchHost: String? = null,
+    val mitmSearchApp: String? = null,
+    val mitmSearchRewritten: Boolean? = null,
+    val mitmSearchSlowMs: Long? = null,
+    val mitmHarExporting: Boolean = false,
+    val mitmRewriteConfig: MitmRewriteConfig = MitmRewriteConfig(),
+    val mitmRewriteSaving: Boolean = false,
+    val mitmRewriteValidating: Boolean = false,
+    val mitmRewriteValidation: MitmValidateOutput? = null,
+    val pendingRewriteSeed: RewriteDraftSeed? = null,
+    val mitmModuleView: MitmModuleViewInfo? = null,
+    val mitmModuleViewLoading: Boolean = false,
+    val pendingConsentModule: MitmModuleItem? = null,
+    val networkScripts: NetworkScriptsOverview = NetworkScriptsOverview(),
+    val networkScriptsLoading: Boolean = false,
+    val runningScriptName: String? = null,
+    val lastScriptRunOutput: MitmScriptRunOutput? = null,
     val mitmQueryPage: MitmQueryPage = MitmQueryPage(),
     val mitmGlobalExchanges: List<MitmExchangeSummary> = emptyList(),
 
@@ -920,6 +955,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     moduleArgumentsLoading = false,
                     moduleArgumentsSaving = false,
                     moduleArgumentsSaveError = null,
+                    mitmModuleView = null,
+                    mitmModuleViewLoading = false,
+                    pendingConsentModule = null,
+                )
+            }
+
+            // --- Package C ---
+            is OverlayScreen.RewriteManager -> _uiState.update {
+                it.copy(
+                    overlay = current.returnTo,
+                    mitmRewriteValidation = null,
+                    pendingRewriteSeed = null,
+                )
+            }
+
+            is OverlayScreen.NetworkScripts -> _uiState.update {
+                it.copy(
+                    overlay = current.returnTo,
+                    lastScriptRunOutput = null,
                 )
             }
 
@@ -941,12 +995,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openMitmManager() {
         _uiState.update { it.copy(overlay = OverlayScreen.MitmManager) }
-        viewModelScope.launch { inParallel({ refreshMitmState(forceTrustCheck = true) }, ::refreshMemory) }
+        viewModelScope.launch {
+            inParallel({ refreshMitmState(forceTrustCheck = true) }, ::refreshMemory, ::refreshMitmAdvancedConfig)
+        }
     }
 
     fun openModulesManager() {
         _uiState.update { it.copy(overlay = OverlayScreen.Modules) }
-        viewModelScope.launch { refreshMitmModules() }
+        viewModelScope.launch {
+            inParallel(::refreshMitmModules, ::refreshMitmAdvancedConfig, ::refreshRules)
+        }
     }
 
     fun openScripting() {
@@ -2819,7 +2877,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         method: String?,
         status: String?,
         kind: String?,
-        before: Long?,
+        host: String? = null,
+        app: String? = null,
+        rewritten: Boolean? = null,
+        slowMs: Long? = null,
+        before: Long? = null,
     ) {
         val prevText = _uiState.value.mitmSearchText
         val immediate = before != null || text.isEmpty() || text == prevText
@@ -2829,6 +2891,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 mitmSearchMethod = method,
                 mitmSearchStatus = status,
                 mitmSearchKind = kind,
+                mitmSearchHost = host,
+                mitmSearchApp = app,
+                mitmSearchRewritten = rewritten,
+                mitmSearchSlowMs = slowMs,
             )
         }
         mitmSearchController.submit(immediate = immediate) {
@@ -2837,6 +2903,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 methods = listOfNotNull(method),
                 statuses = listOfNotNull(status),
                 kinds = listOfNotNull(kind),
+                hosts = listOfNotNull(host?.trim()?.takeIf(String::isNotEmpty)),
+                apps = listOfNotNull(app?.trim()?.takeIf(String::isNotEmpty)),
+                rewritten = rewritten,
+                slowMs = slowMs,
+                includeFacets = true,
                 before = before,
                 limit = 64,
             )
@@ -2844,7 +2915,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (latest.mitmSearchText != text ||
                 latest.mitmSearchMethod != method ||
                 latest.mitmSearchStatus != status ||
-                latest.mitmSearchKind != kind
+                latest.mitmSearchKind != kind ||
+                latest.mitmSearchHost != host ||
+                latest.mitmSearchApp != app ||
+                latest.mitmSearchRewritten != rewritten ||
+                latest.mitmSearchSlowMs != slowMs
             ) {
                 return@submit
             }
@@ -2859,6 +2934,299 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }.onFailure { err ->
                 _uiState.update { it.copy(snackbarMessage = err.message ?: "查询 MITM 抓包失败") }
+            }
+        }
+    }
+
+    // --- Package C: Rewrites, H2, Module Policy, Module View / Consent, Network Scripts, Batch Close, HAR, Temp Rules ---
+
+    private var moduleViewLoadJob: Job? = null
+
+    private suspend fun refreshMitmAdvancedConfig() {
+        val cfg = repository.getMitmAdvancedConfig()
+        _uiState.update { it.copy(mitmRewriteConfig = cfg) }
+    }
+
+    fun openRewriteManager(seed: RewriteDraftSeed? = null) {
+        val returnTo = _uiState.value.overlay
+        _uiState.update {
+            it.copy(
+                overlay = OverlayScreen.RewriteManager(returnTo = returnTo),
+                mitmRewriteValidation = null,
+                pendingRewriteSeed = seed,
+            )
+        }
+        viewModelScope.launch { refreshMitmAdvancedConfig() }
+    }
+
+    fun consumeRewriteSeed() {
+        _uiState.update { it.copy(pendingRewriteSeed = null) }
+    }
+
+    fun validateMitmRewrites(
+        urlRewrite: List<String>,
+        headerRewrite: List<String>,
+        bodyRewrite: List<String>,
+        mapLocal: List<String>,
+    ) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(mitmRewriteValidating = true) }
+            val result = repository.validateMitmRewrites(urlRewrite, headerRewrite, bodyRewrite, mapLocal)
+            _uiState.update {
+                it.copy(
+                    mitmRewriteValidating = false,
+                    mitmRewriteValidation = result,
+                )
+            }
+        }
+    }
+
+    fun clearMitmRewriteValidation() {
+        _uiState.update { it.copy(mitmRewriteValidation = null) }
+    }
+
+    fun saveMitmRewrites(
+        urlRewrite: List<String>,
+        headerRewrite: List<String>,
+        bodyRewrite: List<String>,
+        mapLocal: List<String>,
+    ) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(mitmRewriteSaving = true) }
+            val validation = repository.validateMitmRewrites(urlRewrite, headerRewrite, bodyRewrite, mapLocal)
+            if (validation.issues.isNotEmpty()) {
+                _uiState.update {
+                    it.copy(
+                        mitmRewriteSaving = false,
+                        mitmRewriteValidation = validation,
+                        snackbarMessage = "发现 ${validation.issues.size} 处语法问题，请修正后再保存",
+                    )
+                }
+                return@launch
+            }
+            val res = repository.saveMitmAdvancedConfig(
+                MitmAdvancedUpdateRequest(
+                    urlRewrite = urlRewrite,
+                    headerRewrite = headerRewrite,
+                    bodyRewrite = bodyRewrite,
+                    mapLocal = mapLocal,
+                ),
+            )
+            if (res.ok) {
+                inParallel(::refreshMitmAdvancedConfig, ::refreshMitmState, ::refreshProfiles)
+            }
+            _uiState.update {
+                it.copy(
+                    mitmRewriteSaving = false,
+                    mitmRewriteValidation = if (res.ok) null else it.mitmRewriteValidation,
+                    snackbarMessage = res.message.ifBlank { if (res.ok) "重写与本地映射已保存并生效" else "保存失败" },
+                )
+            }
+        }
+    }
+
+    fun setMitmH2(enabled: Boolean) {
+        viewModelScope.launch {
+            val res = repository.saveMitmAdvancedConfig(MitmAdvancedUpdateRequest(h2 = enabled))
+            inParallel(::refreshMitmAdvancedConfig, ::refreshMitmState)
+            showToast(if (res.ok) (if (enabled) "已启用 HTTP/2 解密" else "已关闭 HTTP/2 解密") else res.message)
+        }
+    }
+
+    fun saveModulePolicy(policy: Map<String, String>) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(mitmModulesBusy = true) }
+            val res = repository.saveMitmAdvancedConfig(MitmAdvancedUpdateRequest(modulePolicy = policy))
+            inParallel(::refreshMitmAdvancedConfig, ::refreshMitmModules)
+            _uiState.update {
+                it.copy(
+                    mitmModulesBusy = false,
+                    snackbarMessage = if (res.ok) "模块策略映射已保存并生效" else res.message,
+                )
+            }
+        }
+    }
+
+    fun loadMitmModuleView(moduleName: String) {
+        val clean = moduleName.trim()
+        if (clean.isEmpty()) return
+        moduleViewLoadJob?.cancel()
+        _uiState.update {
+            it.copy(
+                mitmModuleView = it.mitmModuleView?.takeIf { cur -> cur.moduleName == clean },
+                mitmModuleViewLoading = true,
+            )
+        }
+        moduleViewLoadJob = viewModelScope.launch {
+            val loaded = repository.readMitmModuleView(clean)
+            _uiState.update { state ->
+                if (state.overlay != OverlayScreen.Modules) return@update state
+                state.copy(mitmModuleView = loaded, mitmModuleViewLoading = false)
+            }
+        }
+    }
+
+    fun clearMitmModuleView() {
+        moduleViewLoadJob?.cancel()
+        _uiState.update { it.copy(mitmModuleView = null, mitmModuleViewLoading = false) }
+    }
+
+    fun requestToggleMitmModule(name: String, enabled: Boolean) {
+        if (!enabled) {
+            setMitmModuleEnabled(name, false)
+            return
+        }
+        viewModelScope.launch {
+            val targetMod = _uiState.value.mitmModules.modules.firstOrNull { it.name == name }
+            val view = repository.readMitmModuleView(name)
+            if (view.asksConsent && targetMod != null) {
+                _uiState.update { it.copy(pendingConsentModule = targetMod) }
+            } else {
+                setMitmModuleEnabled(name, true)
+            }
+        }
+    }
+
+    fun confirmConsentEnableModule(name: String) {
+        _uiState.update { it.copy(pendingConsentModule = null) }
+        setMitmModuleEnabled(name, true)
+    }
+
+    fun dismissConsentEnableModule() {
+        _uiState.update { it.copy(pendingConsentModule = null) }
+    }
+
+    fun openNetworkScripts() {
+        val returnTo = _uiState.value.overlay
+        _uiState.update {
+            it.copy(
+                overlay = OverlayScreen.NetworkScripts(returnTo = returnTo),
+                networkScriptsLoading = true,
+                lastScriptRunOutput = null,
+            )
+        }
+        viewModelScope.launch { refreshNetworkScripts() }
+    }
+
+    fun refreshNetworkScripts() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(networkScriptsLoading = true) }
+            val overview = repository.listNetworkScripts()
+            _uiState.update {
+                it.copy(
+                    networkScripts = overview,
+                    networkScriptsLoading = false,
+                )
+            }
+        }
+    }
+
+    fun runNetworkScript(name: String) {
+        if (_uiState.value.runningScriptName != null) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(runningScriptName = name) }
+            val output = repository.runNetworkScript(name)
+            _uiState.update {
+                it.copy(
+                    runningScriptName = null,
+                    lastScriptRunOutput = output,
+                )
+            }
+        }
+    }
+
+    fun clearScriptRunOutput() {
+        _uiState.update { it.copy(lastScriptRunOutput = null) }
+    }
+
+    fun enableMitmForHost(host: String) {
+        val cleanHost = host.trim()
+        if (cleanHost.isEmpty()) return
+        viewModelScope.launch {
+            val cfg = repository.getMitmConfig()
+            if (cfg.yamlParseError != null) {
+                showToast("无法修改 MITM 配置：${cfg.yamlParseError}")
+                return@launch
+            }
+            val trust = repository.getMitmTrust(forceRefresh = false)
+            val fp = trust.fingerprint.orEmpty().ifBlank { cfg.caFingerprint }
+            val updatedHosts = (cfg.hostnames + cleanHost).distinct()
+            val status = repository.updateMitmConfigAndApply(
+                enable = true,
+                decryptTls = true,
+                caFingerprint = fp,
+                hostnames = updatedHosts,
+            )
+            refreshMitmState()
+            val error = if (status == null) "核心服务未连接" else status.lastError
+            showToast(error ?: "已为 $cleanHost 启用 MITM，重新发起请求即可抓包")
+        }
+    }
+
+    fun closeAllConnections() {
+        viewModelScope.launch {
+            val res = repository.closeAllConnections()
+            showToast(if (res.ok) "已请求断开全部活跃连接" else res.errorMessage ?: "断开全部连接失败")
+            refreshRequests()
+        }
+    }
+
+    fun closeConnections(ids: List<Long>) {
+        val clean = ids.distinct()
+        if (clean.isEmpty()) return
+        viewModelScope.launch {
+            val res = repository.closeConnections(clean)
+            showToast(if (res.ok) "已请求断开 ${clean.size} 条活跃连接" else res.errorMessage ?: "批量断开失败")
+            refreshRequests()
+        }
+    }
+
+    fun setTemporaryRules(rules: List<String>) {
+        viewModelScope.launch {
+            val res = repository.setTemporaryRules(rules)
+            if (res.ok) refreshRules()
+            showToast(res.message)
+        }
+    }
+
+    fun exportFilteredMitmHar() {
+        if (_uiState.value.mitmHarExporting) return
+        val targets = _uiState.value.mitmGlobalExchanges.take(50)
+        if (targets.isEmpty()) {
+            showToast("当前筛选结果为空")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(mitmHarExporting = true) }
+            try {
+                val inputs = withContext(Dispatchers.IO) {
+                    val out = ArrayList<HarExchangeInput>(targets.size)
+                    for (ex in targets) {
+                        val detail = repository.fetchMitmExchangeDetail(ex.id).getOrNull() ?: continue
+                        val reqBody = if (detail.summary.requestSize in 1..262_144) {
+                            repository.fetchMitmBody(ex.id, response = false).getOrNull()
+                        } else {
+                            null
+                        }
+                        val respBody = if (detail.summary.responseSize in 1..524_288) {
+                            repository.fetchMitmBody(ex.id, response = true).getOrNull()
+                        } else {
+                            null
+                        }
+                        out += HarExchangeInput(detail = detail, requestBody = reqBody, responseBody = respBody)
+                    }
+                    out
+                }
+                if (inputs.isEmpty()) {
+                    showToast("抓包记录已过期，无法导出 HAR")
+                    return@launch
+                }
+                val har = withContext(Dispatchers.Default) { HttpExportFormatter.formatHar(inputs) }
+                HarShareHelper.shareHarText(getApplication(), har, filePrefix = "mitm-capture-${inputs.size}")
+                    .onSuccess { name -> showToast("已导出 ${inputs.size} 条记录至 $name") }
+                    .onFailure { err -> showToast("导出 HAR 失败：${err.message}") }
+            } finally {
+                _uiState.update { it.copy(mitmHarExporting = false) }
             }
         }
     }

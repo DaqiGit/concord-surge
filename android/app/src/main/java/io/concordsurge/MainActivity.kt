@@ -88,6 +88,8 @@ import io.concordsurge.ui.mitm.HttpExchangeDetailScreen
 import io.concordsurge.ui.mitm.MitmManagerScreen
 import io.concordsurge.ui.mitm.ModuleArgumentsScreen
 import io.concordsurge.ui.mitm.ModulesScreen
+import io.concordsurge.ui.mitm.NetworkScriptsScreen
+import io.concordsurge.ui.mitm.RewriteManagerScreen
 import io.concordsurge.ui.profiles.ProfileHistoryDiffScreen
 import io.concordsurge.ui.profiles.ProfileHistoryScreen
 import io.concordsurge.ui.profiles.ProfilesScreen
@@ -323,6 +325,11 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                             onClearFilters = viewModel::clearRequestFilters,
                             onTogglePause = viewModel::toggleRequestsPaused,
                             onClearHistory = viewModel::clearHistory,
+                            // --- Package C ---
+                            onCloseConnection = viewModel::closeConnection,
+                            onCloseAllConnections = viewModel::closeAllConnections,
+                            onCloseConnections = viewModel::closeConnections,
+                            onCopied = viewModel::showToast,
                             onSelectRequest = viewModel::openRequestDetail,
                             onAddQuickRule = viewModel::addQuickRule,
                             onAddTemporaryRule = viewModel::addTemporaryRule,
@@ -342,6 +349,9 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                             appInfoCache = viewModel.appInfoCache,
                             availableTargets = state.rulesOverview.availableTargets,
                             mitmEnabled = state.mitmConfig.enable || state.status.mitmCapture,
+                            // --- Package C ---
+                            mitmTrusted = state.status.mitmTrusted || state.mitmTrust.trusted,
+                            onEnableMitmForHost = viewModel::enableMitmForHost,
                             onBack = viewModel::navigateBack,
                             onCloseConnection = viewModel::closeConnection,
                             onAddQuickRule = viewModel::addQuickRule,
@@ -363,11 +373,47 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                         onBack = viewModel::navigateBack,
                         onToggleCapture = viewModel::setMitmCapture,
                         onSaveMitmConfig = viewModel::saveMitmConfig,
+                        // --- Package C ---
+                        onToggleH2 = viewModel::setMitmH2,
+                        onOpenRewrites = { viewModel.openRewriteManager() },
+                        onOpenNetworkScripts = viewModel::openNetworkScripts,
+                        onExportFilteredHar = viewModel::exportFilteredMitmHar,
                         onRecheckTrust = viewModel::recheckMitmTrust,
                         onGenerateCa = viewModel::generateMitmCa,
                         onExportCa = viewModel::exportMitmCa,
                         onSearchGlobalExchanges = viewModel::searchGlobalMitmExchanges,
                         onOpenExchange = viewModel::openExchangeDetail,
+                    )
+                }
+
+                // --- Package C ---
+                is OverlayScreen.RewriteManager -> {
+                    RewriteManagerScreen(
+                        config = state.mitmRewriteConfig,
+                        saving = state.mitmRewriteSaving,
+                        validating = state.mitmRewriteValidating,
+                        validationOutput = state.mitmRewriteValidation,
+                        initialSeed = state.pendingRewriteSeed,
+                        onConsumeSeed = viewModel::consumeRewriteSeed,
+                        onBack = viewModel::navigateBack,
+                        onValidate = viewModel::validateMitmRewrites,
+                        onSave = viewModel::saveMitmRewrites,
+                        onClearValidation = viewModel::clearMitmRewriteValidation,
+                        onOpenEditor = viewModel::openYamlEditor,
+                    )
+                }
+
+                is OverlayScreen.NetworkScripts -> {
+                    NetworkScriptsScreen(
+                        overview = state.networkScripts,
+                        loading = state.networkScriptsLoading,
+                        runningScriptName = state.runningScriptName,
+                        lastRunOutput = state.lastScriptRunOutput,
+                        onBack = viewModel::navigateBack,
+                        onRefresh = viewModel::refreshNetworkScripts,
+                        onRunScript = viewModel::runNetworkScript,
+                        onClearRunOutput = viewModel::clearScriptRunOutput,
+                        onCopied = viewModel::showToast,
                     )
                 }
 
@@ -383,16 +429,28 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                         iconCache = viewModel.moduleIconCache,
                         proxyActive = proxyReady,
                         moduleArguments = state.moduleArguments,
+                        // --- Package C ---
+                        moduleView = state.mitmModuleView,
+                        moduleViewLoading = state.mitmModuleViewLoading,
+                        modulePolicy = state.mitmRewriteConfig.modulePolicy,
+                        availablePolicyTargets = state.rulesOverview.availableTargets,
+                        pendingConsentModule = state.pendingConsentModule,
                         onBack = viewModel::navigateBack,
                         onInstallFromUrl = viewModel::installMitmModuleFromUrl,
                         onInstallFromText = viewModel::installMitmModuleFromText,
                         onImportLocalFile = ::pickModuleFile,
-                        onToggleEnabled = viewModel::setMitmModuleEnabled,
+                        onToggleEnabled = viewModel::requestToggleMitmModule,
+                        onConfirmConsentEnable = viewModel::confirmConsentEnableModule,
+                        onDismissConsentEnable = viewModel::dismissConsentEnableModule,
                         onUpdateModule = viewModel::updateMitmModule,
                         onDeleteModule = viewModel::deleteMitmModule,
                         onLoadModuleArguments = viewModel::loadMitmModuleArguments,
                         onClearModuleArguments = viewModel::clearMitmModuleArguments,
                         onOpenModuleArguments = viewModel::openMitmModuleArguments,
+                        onLoadModuleView = viewModel::loadMitmModuleView,
+                        onClearModuleView = viewModel::clearMitmModuleView,
+                        onSaveModulePolicy = viewModel::saveModulePolicy,
+                        onOpenNetworkScripts = viewModel::openNetworkScripts,
                         onOpenEditor = viewModel::openYamlEditor,
                     )
                 }
@@ -481,6 +539,8 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                         onBack = viewModel::navigateBack,
                         onLoadBody = viewModel::loadExchangeBody,
                         onCopied = viewModel::showToast,
+                        // --- Package C ---
+                        onCreateRewriteFromExchange = { seed -> viewModel.openRewriteManager(seed) },
                     )
                 }
 
@@ -518,6 +578,9 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                         saving = state.rulesSaving,
                         onBack = viewModel::navigateBack,
                         onSaveRules = viewModel::saveRulesList,
+                        // --- Package C ---
+                        onAddTemporaryRule = viewModel::addTemporaryRule,
+                        onSetTemporaryRules = viewModel::setTemporaryRules,
                         onOpenEditor = viewModel::openYamlEditor,
                     )
                 }
