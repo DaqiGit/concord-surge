@@ -304,6 +304,7 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                             onAddTemporaryRule = viewModel::addTemporaryRule,
                             onBypassApp = viewModel::bypassApp,
                             onBack = viewModel::navigateBack,
+                            onCloseAllConnections = viewModel::closeAllConnections,
                         )
                     }
 
@@ -326,6 +327,7 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                             onProbeDns = viewModel::openDnsProbeDialog,
                             onOpenExchange = viewModel::openExchangeDetail,
                             onCopied = viewModel::showToast,
+                            onEnableMitmForHost = viewModel::enableMitmForHost,
                         )
                     } else {
                         LaunchedEffect(Unit) { viewModel.navigateBack() }
@@ -430,6 +432,7 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                         onBack = viewModel::navigateBack,
                         onLoadBody = viewModel::loadExchangeBody,
                         onCopied = viewModel::showToast,
+                        onClearBodies = viewModel::clearExchangeBodies,
                     )
                 }
 
@@ -468,6 +471,9 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                         onBack = viewModel::navigateBack,
                         onSaveRules = viewModel::saveRulesList,
                         onOpenEditor = viewModel::openYamlEditor,
+                        onMatchRule = { host, port, network, process ->
+                            viewModel.matchRule(host, port, network, process)
+                        },
                     )
                 }
 
