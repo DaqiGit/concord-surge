@@ -10,6 +10,8 @@ import androidx.work.WorkManager
 import io.concordsurge.shared.model.ProfileItem
 import io.concordsurge.shared.model.SubscriptionAutoUpdateConfig
 import io.concordsurge.shared.model.SubscriptionAutoUpdateMode
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.util.concurrent.TimeUnit
 
 /**
@@ -17,8 +19,8 @@ import java.util.concurrent.TimeUnit
  *
  * IMPORTANT (Android multi-process contract):
  * [syncSchedule] and [cancel] MUST only be invoked from the main app process where WorkManager's
- * App Startup initializer runs. Never call them from the `:core` process, and never swallow
- * WorkManager scheduling errors silently.
+ * App Startup initializer runs, and they await `Operation.result.get()` on [Dispatchers.IO] so
+ * async WorkManager database/enqueue failures are never silently dropped.
  *
  * Pure policy helpers ([resolveIntervalHours], [effectiveIntervalHoursForProfile],
  * [isProfileDueForUpdate]) are safe to call from any process (including `:core`).
@@ -93,41 +95,49 @@ object SubscriptionScheduleManager {
     }
 
     /**
-     * Synchronizes the unique periodic WorkManager job from the main app process.
-     * Returns [Result.failure] instead of swallowing errors when WorkManager is unavailable.
+     * Synchronizes the unique periodic WorkManager job from the main app process and awaits
+     * the WorkManager [androidx.work.Operation] result on [Dispatchers.IO].
+     * Returns [Result.failure] if WorkManager is unavailable or fails asynchronously.
      */
-    fun syncSchedule(
+    suspend fun syncSchedule(
         context: Context,
         config: SubscriptionAutoUpdateConfig,
         profiles: List<ProfileItem>,
-    ): Result<Int?> = runCatching {
-        val wm = WorkManager.getInstance(context.applicationContext)
-        val intervalHours = resolveIntervalHours(config, profiles)
-        if (intervalHours == null) {
-            wm.cancelUniqueWork(WORK_NAME)
-            return@runCatching null
+    ): Result<Int?> = withContext(Dispatchers.IO) {
+        runCatching {
+            val wm = WorkManager.getInstance(context.applicationContext)
+            val intervalHours = resolveIntervalHours(config, profiles)
+            if (intervalHours == null) {
+                wm.cancelUniqueWork(WORK_NAME).result.get()
+                return@runCatching null
+            }
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .setRequiresBatteryNotLow(true)
+                .build()
+            val request = PeriodicWorkRequestBuilder<SubscriptionAutoUpdateWorker>(
+                intervalHours.toLong(),
+                TimeUnit.HOURS,
+            )
+                .setConstraints(constraints)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.MINUTES)
+                .build()
+            wm.enqueueUniquePeriodicWork(
+                WORK_NAME,
+                ExistingPeriodicWorkPolicy.UPDATE,
+                request,
+            ).result.get()
+            intervalHours
         }
-        val constraints = Constraints.Builder()
-            .setRequiredNetworkType(NetworkType.CONNECTED)
-            .setRequiresBatteryNotLow(true)
-            .build()
-        val request = PeriodicWorkRequestBuilder<SubscriptionAutoUpdateWorker>(
-            intervalHours.toLong(),
-            TimeUnit.HOURS,
-        )
-            .setConstraints(constraints)
-            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.MINUTES)
-            .build()
-        wm.enqueueUniquePeriodicWork(
-            WORK_NAME,
-            ExistingPeriodicWorkPolicy.UPDATE,
-            request,
-        )
-        intervalHours
     }
 
-    fun cancel(context: Context): Result<Unit> = runCatching {
-        WorkManager.getInstance(context.applicationContext).cancelUniqueWork(WORK_NAME)
-        Unit
+    suspend fun cancel(context: Context): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            WorkManager.getInstance(context.applicationContext)
+                .cancelUniqueWork(WORK_NAME)
+                .result
+                .get()
+            Unit
+        }
     }
 }

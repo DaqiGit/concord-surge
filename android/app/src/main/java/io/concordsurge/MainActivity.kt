@@ -446,6 +446,7 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                         config = state.mitmRewriteConfig,
                         loaded = state.mitmRewriteLoaded,
                         configVersion = state.mitmRewriteConfigVersion,
+                        lastSavedVersion = state.mitmRewriteSavedVersion,
                         saving = state.mitmRewriteSaving,
                         validating = state.mitmRewriteValidating,
                         validationOutput = state.mitmRewriteValidation,

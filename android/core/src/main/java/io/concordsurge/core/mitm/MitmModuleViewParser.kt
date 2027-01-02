@@ -40,7 +40,16 @@ object MitmModuleViewParser {
         val requirement = meta?.str("requirement").orEmpty()
         val argumentsDesc = meta?.str("argumentsDesc").orEmpty()
         val offReason = (viewObj["off"] as? JsonObject)?.str("reason")
-        val asksConsent = viewObj.bool("asksConsent") ?: false
+        // Strict fail-closed check: `asksConsent` is a required JSON boolean in `MitmModuleView`.
+        // Missing, null, or non-boolean values (including string "false") MUST fail closed.
+        val rawAsksConsent = viewObj["asksConsent"]
+        val asksConsent = (rawAsksConsent as? JsonPrimitive)
+            ?.takeIf { it !is JsonNull && !it.isString }
+            ?.booleanOrNull
+            ?: return MitmModuleViewInfo(
+                moduleName = moduleName,
+                error = "模块权限响应缺少合法的 asksConsent 布尔字段",
+            )
 
         // Parse views (url-rewrite, header-rewrite, body-rewrite, map-local, script, hostname, etc.)
         val viewsObj = viewObj["views"] as? JsonObject
@@ -214,9 +223,35 @@ object MitmModuleViewParser {
         )
     }
 
+    /**
+     * Strictly validates `mitm.validate` responses against Concord schema (`issues` is required
+     * and must be a JSON object mapping section names to arrays of issue objects). Malformed
+     * structures fail closed with a non-null [MitmValidateOutput.error].
+     */
     fun parseValidateResult(obj: JsonObject): MitmValidateOutput {
-        val issues = parseIssuesMap(obj["issues"] as? JsonObject)
-        return MitmValidateOutput(issues = issues)
+        val rawIssues = obj["issues"]
+            ?: return MitmValidateOutput(error = "校验响应缺少必需的 issues 字段")
+        val issuesObj = rawIssues as? JsonObject
+            ?: return MitmValidateOutput(error = "校验响应中 issues 字段类型无效")
+        val out = mutableListOf<MitmValidateIssue>()
+        for ((section, rawSection) in issuesObj) {
+            val arr = rawSection as? JsonArray
+                ?: return MitmValidateOutput(error = "校验响应中 issues.$section 不是数组")
+            for (el in arr) {
+                val issueObj = el as? JsonObject
+                    ?: return MitmValidateOutput(error = "校验响应中 issues.$section 包含非对象条目")
+                val idxPrim = issueObj["index"] as? JsonPrimitive
+                val idx = idxPrim?.takeIf { it !is JsonNull && !it.isString }?.intOrNull
+                    ?: return MitmValidateOutput(error = "校验响应中 issues.$section 条目缺少合法 index")
+                out += MitmValidateIssue(
+                    section = section,
+                    index = idx,
+                    kind = issueObj.str("kind").orEmpty(),
+                    message = issueObj.str("message").orEmpty(),
+                )
+            }
+        }
+        return MitmValidateOutput(issues = out)
     }
 
     fun parseScriptsFromValidateViews(

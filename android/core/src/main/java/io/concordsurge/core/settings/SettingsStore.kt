@@ -23,6 +23,21 @@ class SettingsStore(private val file: File) {
         load().also { cached = it }
     }
 
+    /**
+     * Strictly reloads settings from disk without falling back to default [CoreSettings] on
+     * deserialization or type errors. Used during transactional backup restore so corrupt
+     * `settings.json` triggers rollback instead of silently resetting user preferences.
+     */
+    fun reloadFromDiskStrict(): CoreSettings = synchronized(lock) {
+        cached = null
+        val loaded = if (file.isFile) {
+            decodeStrict(file.readText(Charsets.UTF_8))
+        } else {
+            CoreSettings()
+        }
+        loaded.also { cached = it }
+    }
+
     fun update(transform: (CoreSettings) -> CoreSettings): CoreSettings = synchronized(lock) {
         val current = get()
         val next = sanitize(transform(current))
@@ -35,25 +50,8 @@ class SettingsStore(private val file: File) {
     }
 
     private fun load(): CoreSettings = runCatching {
-        sanitize(SharedJson.codec.decodeFromString<CoreSettings>(file.readText()))
+        decodeStrict(file.readText(Charsets.UTF_8))
     }.getOrDefault(CoreSettings())
-
-    private fun sanitize(raw: CoreSettings): CoreSettings = raw.copy(
-        maxRequests = raw.maxRequests.coerceIn(MIN_HISTORY, MAX_HISTORY),
-        maxDns = raw.maxDns.coerceIn(MIN_HISTORY, MAX_HISTORY),
-        perApp = raw.perApp.copy(
-            packages = raw.perApp.packages.map(String::trim).filter(String::isNotEmpty).distinct().sorted(),
-        ),
-        tailscale = raw.tailscale.copy(
-            hostname = raw.tailscale.hostname.trim(),
-            authKey = raw.tailscale.authKey.trim(),
-            controlUrl = raw.tailscale.controlUrl.trim(),
-            exitNode = raw.tailscale.exitNode.trim(),
-            dialerProxy = raw.tailscale.dialerProxy.trim(),
-            inboundTcpPorts = raw.tailscale.inboundTcpPorts.filter { it in 2..65535 }.distinct().sorted(),
-            inboundUdpPorts = raw.tailscale.inboundUdpPorts.filter { it in 1..65535 }.distinct().sorted(),
-        ),
-    )
 
     companion object {
         private const val MIN_HISTORY = 100
@@ -61,5 +59,29 @@ class SettingsStore(private val file: File) {
 
         /** Written by `:core` only. The UI process reads it once, to start in the right theme. */
         fun fileIn(filesDir: File) = File(filesDir, "concord/settings.json")
+
+        /**
+         * Strictly decodes [rawJson] as [CoreSettings] using [SharedJson.codec] without silently
+         * swallowing malformed JSON or field type mismatches.
+         */
+        fun decodeStrict(rawJson: String): CoreSettings =
+            sanitize(SharedJson.codec.decodeFromString<CoreSettings>(rawJson))
+
+        private fun sanitize(raw: CoreSettings): CoreSettings = raw.copy(
+            maxRequests = raw.maxRequests.coerceIn(MIN_HISTORY, MAX_HISTORY),
+            maxDns = raw.maxDns.coerceIn(MIN_HISTORY, MAX_HISTORY),
+            perApp = raw.perApp.copy(
+                packages = raw.perApp.packages.map(String::trim).filter(String::isNotEmpty).distinct().sorted(),
+            ),
+            tailscale = raw.tailscale.copy(
+                hostname = raw.tailscale.hostname.trim(),
+                authKey = raw.tailscale.authKey.trim(),
+                controlUrl = raw.tailscale.controlUrl.trim(),
+                exitNode = raw.tailscale.exitNode.trim(),
+                dialerProxy = raw.tailscale.dialerProxy.trim(),
+                inboundTcpPorts = raw.tailscale.inboundTcpPorts.filter { it in 2..65535 }.distinct().sorted(),
+                inboundUdpPorts = raw.tailscale.inboundUdpPorts.filter { it in 1..65535 }.distinct().sorted(),
+            ),
+        )
     }
 }

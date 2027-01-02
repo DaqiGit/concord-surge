@@ -604,14 +604,29 @@ fun ModulesScreen(
     pendingConsentModule?.let { consent ->
         val mod = consent.module
         val digestTag = consent.contentSha256.take(12)
-        ConfirmDialog(
+        // Use standalone ConcordDialog (not ConfirmDialog) so clicking Confirm invokes
+        // onConfirmConsentEnable directly without calling onDismissConsentEnable first.
+        ConcordDialog(
             title = "启用高权限模块「${mod.displayTitle}」？",
-            text = "核心检测到该模块会修改全局 DNS、Hosts、路由策略、跳过服务器证书校验或扩大解密范围，可能影响当前配置的非重写流量。\n\n模块版本摘要：$digestTag\n确认信任并启用此模块？",
-            confirm = "确认启用",
-            destructive = true,
             onDismiss = onDismissConsentEnable,
-            onConfirm = { onConfirmConsentEnable(mod.name, consent.contentSha256) },
-        )
+            dismissOnClickOutside = false,
+            confirmButton = {
+                SurgePillButton(
+                    text = "确认启用",
+                    filled = true,
+                    onClick = { onConfirmConsentEnable(mod.name, consent.contentSha256) },
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = onDismissConsentEnable) { Text("取消") }
+            },
+        ) {
+            Text(
+                text = "核心检测到该模块会修改全局 DNS、Hosts、路由策略、跳过服务器证书校验或扩大解密范围，可能影响当前配置的非重写流量。\n\n模块版本摘要：$digestTag\n确认信任并启用此模块？",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 
     deleteConfirmTarget?.let { target ->

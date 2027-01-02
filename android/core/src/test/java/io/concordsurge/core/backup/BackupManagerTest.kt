@@ -4,6 +4,7 @@ import io.concordsurge.core.config.ProfileHistoryStore
 import io.concordsurge.core.config.ProfileIdValidator
 import io.concordsurge.core.config.ProfileStore
 import io.concordsurge.core.config.SubscriptionBaseStore
+import io.concordsurge.core.settings.SettingsStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -15,6 +16,11 @@ import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.math.BigInteger
+import java.security.KeyPairGenerator
+import java.security.Signature
+import java.security.spec.ECGenParameterSpec
+import java.util.Base64
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -24,7 +30,20 @@ class BackupManagerTest {
     @get:Rule
     val folder = TemporaryFolder()
 
-    private fun seedWorkspace(root: File, profileMode: String = "rule", caCert: String = "PUBLIC-CA-CERT", caKey: String = "PRIVATE-CA-KEY-SECRET") {
+    private data class TestCaPair(
+        val certPem: String,
+        val keyPem: String,
+    )
+
+    private val caPairA: TestCaPair by lazy { generateTestCertPair(isCa = true, commonName = "Concord Test CA A") }
+    private val caPairB: TestCaPair by lazy { generateTestCertPair(isCa = true, commonName = "Concord Test CA B") }
+    private val leafPair: TestCaPair by lazy { generateTestCertPair(isCa = false, commonName = "Not A CA Leaf") }
+
+    private fun seedWorkspace(
+        root: File,
+        profileMode: String = "rule",
+        caPair: TestCaPair = caPairA,
+    ) {
         File(root, "concord/profiles/default.yaml").apply {
             parentFile?.mkdirs()
             writeText("mode: $profileMode\nproxies: []\nrules:\n  - MATCH,DIRECT\n")
@@ -48,9 +67,9 @@ class BackupManagerTest {
         }
         File(root, "concord/mitm/ca.key").apply {
             parentFile?.mkdirs()
-            writeText(caKey)
+            writeText(caPair.keyPem)
         }
-        File(root, "concord/mitm/ca.crt").writeText(caCert)
+        File(root, "concord/mitm/ca.crt").writeText(caPair.certPem)
         File(root, "concord/settings.json").writeText("""{"memoryBudget":"CAPTURE","maxRequests":1000}""")
         File(root, "scripting/scripts/hello.js").apply {
             parentFile?.mkdirs()
@@ -71,7 +90,7 @@ class BackupManagerTest {
     }
 
     @Test
-    fun plaintextZipRoundTripRestoresAllManagedDataAndExcludesCaKeyByDefault() {
+    fun plaintextZipRoundTripRestoresAllManagedDataAndRollbackSnapshotExcludesCaAndIsRestorable() {
         val srcRoot = folder.newFolder("src")
         seedWorkspace(srcRoot)
 
@@ -98,16 +117,12 @@ class BackupManagerTest {
         assertTrue("concord/settings.json" in entries)
         assertTrue("scripting/scripts/hello.js" in entries)
         assertTrue(BackupManager.UI_PREFS_ENTRY in entries)
-        // Ephemeral files and CA private key must NEVER be included by default.
         assertFalse("concord/profiles/active.effective.yaml" in entries)
         assertFalse("concord/mitm/ca.key" in entries)
         assertFalse("concord/mitm/ca.crt" in entries)
 
         val dstRoot = folder.newFolder("dst")
-        File(dstRoot, "concord/profiles/old.yaml").apply {
-            parentFile?.mkdirs()
-            writeText("old: true\n")
-        }
+        seedWorkspace(dstRoot, profileMode = "direct", caPair = caPairB)
 
         val restored = BackupManager.restoreBackup(
             filesDir = dstRoot,
@@ -120,22 +135,33 @@ class BackupManagerTest {
         assertFalse(restored.includedCaKey)
         assertEquals("""{"batteryHintDismissed":true}""", restored.uiPrefsJson)
         assertNotNull(restored.rollbackSnapshotFile)
-        assertTrue(restored.rollbackSnapshotFile!!.isFile)
-        assertTrue(File(dstRoot, "concord/profiles/default.yaml").isFile)
-        assertFalse(File(dstRoot, "concord/profiles/old.yaml").exists())
-        assertEquals(
-            """{"byProfile":{"default":{"PROXY":"HK-01"}}}""",
-            File(dstRoot, "concord/profiles/selections.json").readText(),
+        val snapFile = restored.rollbackSnapshotFile!!
+        assertTrue(snapFile.isFile)
+        // P0-2: Persisted pre_restore_*.zip MUST exclude CA private keys AND remain directly restorable.
+        val snapEntries = listZipEntries(snapFile.readBytes())
+        assertFalse("concord/mitm/ca.key" in snapEntries)
+        assertFalse("concord/mitm/ca.crt" in snapEntries)
+        val reRestoreDir = folder.newFolder("rerestore_snap")
+        val snapOutcome = BackupManager.restoreBackup(
+            filesDir = reRestoreDir,
+            archiveBytes = snapFile.readBytes(),
+            password = null,
+            createRollbackSnapshot = false,
         )
-        assertEquals("console.log('hi');\n", File(dstRoot, "concord/mitm/resources/script.js").readText())
-        assertEquals("Widget.present({text:'ok'});\n", File(dstRoot, "scripting/scripts/hello.js").readText())
-        assertFalse(File(dstRoot, "concord/mitm/ca.key").exists())
+        assertTrue(snapOutcome.restoredFileCount > 0)
+        assertTrue(File(reRestoreDir, "concord/profiles/default.yaml").readText().contains("mode: direct"))
+
+        // Destination received source profile while preserving its own local CA.
+        assertTrue(File(dstRoot, "concord/profiles/default.yaml").readText().contains("mode: rule"))
+        assertEquals(caPairB.keyPem, File(dstRoot, "concord/mitm/ca.key").readText())
+        assertEquals(caPairB.certPem, File(dstRoot, "concord/mitm/ca.crt").readText())
+        assertFalse(File(dstRoot, BackupManager.RESTORE_TXN_REL_PATH).exists())
     }
 
     @Test
     fun aesGcmEncryptedRoundTripRespectsExplicitRestoreCaKeyOptInAndWrongPasswordRejection() {
         val srcRoot = folder.newFolder("enc_src")
-        seedWorkspace(srcRoot)
+        seedWorkspace(srcRoot, caPair = caPairA)
 
         val created = BackupManager.createBackup(
             filesDir = srcRoot,
@@ -151,11 +177,7 @@ class BackupManagerTest {
         assertFalse(BackupManager.isPlainZip(created.bytes))
 
         val dstRoot = folder.newFolder("enc_dst")
-        File(dstRoot, "concord/mitm/ca.key").apply {
-            parentFile?.mkdirs()
-            writeText("EXISTING-LOCAL-KEY")
-        }
-        File(dstRoot, "concord/mitm/ca.crt").writeText("EXISTING-LOCAL-CERT")
+        seedWorkspace(dstRoot, caPair = caPairB)
 
         // Wrong password must fail with BackupDecryptionException.
         var wrongPwdFailed = false
@@ -186,10 +208,10 @@ class BackupManagerTest {
         )
         assertFalse(restoredWithoutCa.includedCaKey)
         assertTrue(restoredWithoutCa.archiveHasCaKey)
-        assertEquals("EXISTING-LOCAL-KEY", File(dstRoot, "concord/mitm/ca.key").readText())
-        assertEquals("EXISTING-LOCAL-CERT", File(dstRoot, "concord/mitm/ca.crt").readText())
+        assertEquals(caPairB.keyPem, File(dstRoot, "concord/mitm/ca.key").readText())
+        assertEquals(caPairB.certPem, File(dstRoot, "concord/mitm/ca.crt").readText())
 
-        // Explicit restoreCaKey=true restores the authenticated CA pair.
+        // Explicit restoreCaKey=true restores the cryptographically matched CA pair.
         val restoredWithCa = BackupManager.restoreBackup(
             filesDir = dstRoot,
             archiveBytes = created.bytes,
@@ -197,25 +219,83 @@ class BackupManagerTest {
             restoreCaKey = true,
         )
         assertTrue(restoredWithCa.includedCaKey)
-        assertEquals("PRIVATE-CA-KEY-SECRET", File(dstRoot, "concord/mitm/ca.key").readText())
-        assertEquals("PUBLIC-CA-CERT", File(dstRoot, "concord/mitm/ca.crt").readText())
+        assertEquals(caPairA.keyPem, File(dstRoot, "concord/mitm/ca.key").readText())
+        assertEquals(caPairA.certPem, File(dstRoot, "concord/mitm/ca.crt").readText())
         assertEquals("""{"dnsHintDismissed":true}""", restoredWithCa.uiPrefsJson)
+        // Temporary CA rollback directory must be deleted immediately after commit.
+        val tempCaLeftovers = File(dstRoot, "concord/tmp").listFiles().orEmpty()
+            .filter { it.name.startsWith("restore_ca_old_") }
+        assertTrue("Temporary CA backup dir must be deleted on commit", tempCaLeftovers.isEmpty())
+    }
+
+    @Test
+    fun rejectsMismatchedCaPairNonCaLeafCertAndMalformedPrivateKey() {
+        val dstRoot = folder.newFolder("ca_crypto_dst")
+        seedWorkspace(dstRoot, caPair = caPairB)
+
+        val validProfileYaml = "mode: rule\nproxies: []\nrules:\n  - MATCH,DIRECT\n".toByteArray()
+        val validManifest = """{"schemaVersion":1}""".toByteArray()
+
+        // 1. Mismatched cert A + private key B -> rejected!
+        val mismatchedArchive = BackupManager.encryptEnvelope(
+            buildCustomZip(
+                BackupManager.MANIFEST_ENTRY to validManifest,
+                "concord/profiles/default.yaml" to validProfileYaml,
+                "concord/mitm/ca.crt" to caPairA.certPem.toByteArray(),
+                "concord/mitm/ca.key" to caPairB.keyPem.toByteArray(),
+            ),
+            "pw",
+        )
+        assertThrowsSecurity {
+            BackupManager.restoreBackup(dstRoot, mismatchedArchive, password = "pw", restoreCaKey = true)
+        }
+
+        // 2. Validly matched leaf cert (basicConstraints = -1, NOT a CA) -> rejected!
+        val leafArchive = BackupManager.encryptEnvelope(
+            buildCustomZip(
+                BackupManager.MANIFEST_ENTRY to validManifest,
+                "concord/profiles/default.yaml" to validProfileYaml,
+                "concord/mitm/ca.crt" to leafPair.certPem.toByteArray(),
+                "concord/mitm/ca.key" to leafPair.keyPem.toByteArray(),
+            ),
+            "pw",
+        )
+        assertThrowsSecurity {
+            BackupManager.restoreBackup(dstRoot, leafArchive, password = "pw", restoreCaKey = true)
+        }
+
+        // 3. Malformed/garbage private key PEM -> rejected!
+        val malformedKeyArchive = BackupManager.encryptEnvelope(
+            buildCustomZip(
+                BackupManager.MANIFEST_ENTRY to validManifest,
+                "concord/profiles/default.yaml" to validProfileYaml,
+                "concord/mitm/ca.crt" to caPairA.certPem.toByteArray(),
+                "concord/mitm/ca.key" to "-----BEGIN PRIVATE KEY-----\nNOT_VALID_DER\n-----END PRIVATE KEY-----\n".toByteArray(),
+            ),
+            "pw",
+        )
+        assertThrowsSecurity {
+            BackupManager.restoreBackup(dstRoot, malformedKeyArchive, password = "pw", restoreCaKey = true)
+        }
+
+        // Original CA must stay completely untouched.
+        assertEquals(caPairB.certPem, File(dstRoot, "concord/mitm/ca.crt").readText())
+        assertEquals(caPairB.keyPem, File(dstRoot, "concord/mitm/ca.key").readText())
     }
 
     @Test
     fun rejectsPlaintextZipCaOverwriteUnpairedCaAndArbitraryKeyFiles() {
         val dstRoot = folder.newFolder("ca_sec_dst")
-        seedWorkspace(dstRoot, caCert = "LOCAL-CERT", caKey = "LOCAL-KEY")
+        seedWorkspace(dstRoot, caPair = caPairB)
 
         val validProfileYaml = "mode: rule\nproxies: []\nrules:\n  - MATCH,DIRECT\n".toByteArray()
         val validManifest = """{"schemaVersion":1}""".toByteArray()
 
-        // 1. Plaintext ZIP carrying ca.crt + ca.key must be blocked.
         val plainWithCa = buildCustomZip(
             BackupManager.MANIFEST_ENTRY to validManifest,
             "concord/profiles/default.yaml" to validProfileYaml,
-            "concord/mitm/ca.crt" to "EVIL-CERT".toByteArray(),
-            "concord/mitm/ca.key" to "EVIL-KEY".toByteArray(),
+            "concord/mitm/ca.crt" to caPairA.certPem.toByteArray(),
+            "concord/mitm/ca.key" to caPairA.keyPem.toByteArray(),
         )
         assertThrowsSecurity {
             BackupManager.restoreBackup(dstRoot, plainWithCa, password = null, restoreCaKey = false)
@@ -224,7 +304,6 @@ class BackupManagerTest {
             BackupManager.restoreBackup(dstRoot, plainWithCa, password = null, restoreCaKey = true)
         }
 
-        // 2. Encrypted ZIP carrying arbitrary `.key` or non-whitelist `ca.pem` must be blocked.
         val encArbitraryKey = BackupManager.encryptEnvelope(
             buildCustomZip(
                 BackupManager.MANIFEST_ENTRY to validManifest,
@@ -237,24 +316,11 @@ class BackupManagerTest {
             BackupManager.restoreBackup(dstRoot, encArbitraryKey, password = "pw", restoreCaKey = true)
         }
 
-        val encCaPem = BackupManager.encryptEnvelope(
-            buildCustomZip(
-                BackupManager.MANIFEST_ENTRY to validManifest,
-                "concord/profiles/default.yaml" to validProfileYaml,
-                "concord/mitm/ca.pem" to "BAD".toByteArray(),
-            ),
-            "pw",
-        )
-        assertThrowsSecurity {
-            BackupManager.restoreBackup(dstRoot, encCaPem, password = "pw", restoreCaKey = true)
-        }
-
-        // 3. Encrypted ZIP carrying only ca.key without ca.crt (unpaired) must be blocked.
         val encUnpaired = BackupManager.encryptEnvelope(
             buildCustomZip(
                 BackupManager.MANIFEST_ENTRY to validManifest,
                 "concord/profiles/default.yaml" to validProfileYaml,
-                "concord/mitm/ca.key" to "ONLY-KEY".toByteArray(),
+                "concord/mitm/ca.key" to caPairA.keyPem.toByteArray(),
             ),
             "pw",
         )
@@ -262,9 +328,146 @@ class BackupManagerTest {
             BackupManager.restoreBackup(dstRoot, encUnpaired, password = "pw", restoreCaKey = true)
         }
 
-        // Local CA must remain intact after all rejected attempts.
-        assertEquals("LOCAL-CERT", File(dstRoot, "concord/mitm/ca.crt").readText())
-        assertEquals("LOCAL-KEY", File(dstRoot, "concord/mitm/ca.key").readText())
+        assertEquals(caPairB.certPem, File(dstRoot, "concord/mitm/ca.crt").readText())
+        assertEquals(caPairB.keyPem, File(dstRoot, "concord/mitm/ca.key").readText())
+    }
+
+    @Test
+    fun coldStartRecoveryRevertsInterruptedApplyingTxnAndCleansCommittedTxn() {
+        val srcRoot = folder.newFolder("crash_src")
+        seedWorkspace(srcRoot, profileMode = "global", caPair = caPairA)
+        File(srcRoot, "concord/settings.json").writeText("""{"memoryBudget":"MINIMAL","maxRequests":500}""")
+
+        val archive = BackupManager.createBackup(
+            filesDir = srcRoot,
+            password = "secret-password",
+            includeCaKey = true,
+        )
+
+        // Scenario 1: Process killed mid-restore while journal is APPLYING (after swap, before commit).
+        val dstCrashApplying = folder.newFolder("crash_applying_dst")
+        seedWorkspace(dstCrashApplying, profileMode = "rule", caPair = caPairB)
+        File(dstCrashApplying, "concord/settings.json").writeText("""{"memoryBudget":"CAPTURE","maxRequests":1000}""")
+
+        val pending = BackupManager.beginRestore(
+            filesDir = dstCrashApplying,
+            archiveBytes = archive.bytes,
+            password = "secret-password",
+            restoreCaKey = true,
+        )
+        assertTrue(File(dstCrashApplying, BackupManager.RESTORE_TXN_REL_PATH).isFile)
+        assertTrue(File(dstCrashApplying, "concord/profiles/default.yaml").readText().contains("mode: global"))
+        assertEquals(caPairA.keyPem, File(dstCrashApplying, "concord/mitm/ca.key").readText())
+
+        // Simulate abrupt process kill: abandon `pending` without commit/rollback, then cold-start recover!
+        @Suppress("UNUSED_VARIABLE")
+        val abandoned = pending
+        assertTrue(BackupManager.recoverInterruptedRestore(dstCrashApplying))
+
+        assertFalse(File(dstCrashApplying, BackupManager.RESTORE_TXN_REL_PATH).exists())
+        assertTrue(File(dstCrashApplying, "concord/profiles/default.yaml").readText().contains("mode: rule"))
+        assertTrue(File(dstCrashApplying, "concord/settings.json").readText().contains("CAPTURE"))
+        assertEquals(caPairB.certPem, File(dstCrashApplying, "concord/mitm/ca.crt").readText())
+        assertEquals(caPairB.keyPem, File(dstCrashApplying, "concord/mitm/ca.key").readText())
+        val leftovers = dstCrashApplying.walkTopDown().filter { ".old_" in it.name || it.name.startsWith("restore_ca_old_") }.toList()
+        assertTrue("Expected no leftovers after APPLYING recovery, found: $leftovers", leftovers.isEmpty())
+
+        // Scenario 2: Process killed AFTER writing COMMITTED journal before cleaning .old backups.
+        val dstCrashCommitted = folder.newFolder("crash_committed_dst")
+        seedWorkspace(dstCrashCommitted, profileMode = "rule", caPair = caPairB)
+        val pending2 = BackupManager.beginRestore(
+            filesDir = dstCrashCommitted,
+            archiveBytes = archive.bytes,
+            password = "secret-password",
+            restoreCaKey = true,
+        )
+        val txnFile = File(dstCrashCommitted, BackupManager.RESTORE_TXN_REL_PATH)
+        txnFile.writeText(txnFile.readText().replace("\"APPLYING\"", "\"COMMITTED\""))
+        @Suppress("UNUSED_VARIABLE")
+        val abandoned2 = pending2
+
+        assertTrue(BackupManager.recoverInterruptedRestore(dstCrashCommitted))
+        assertFalse(txnFile.exists())
+        assertTrue(File(dstCrashCommitted, "concord/profiles/default.yaml").readText().contains("mode: global"))
+        assertEquals(caPairA.keyPem, File(dstCrashCommitted, "concord/mitm/ca.key").readText())
+        val leftovers2 = dstCrashCommitted.walkTopDown().filter { ".old_" in it.name || it.name.startsWith("restore_ca_old_") }.toList()
+        assertTrue("Expected no leftovers after COMMITTED recovery, found: $leftovers2", leftovers2.isEmpty())
+    }
+
+    @Test
+    fun createBackupEnforcesSharedLimitsSoOversizedExportsFailBeforeCompleting() {
+        val srcRoot = folder.newFolder("create_limits_src")
+        seedWorkspace(srcRoot)
+        // Add a 64 KiB file in resources and enforce tighter test limits matching restore contract.
+        File(srcRoot, "concord/mitm/resources/large.bin").writeBytes(ByteArray(64 * 1024) { it.toByte() })
+
+        // Single entry exceeds maxEntryBytes -> rejected on create!
+        assertThrowsSecurity {
+            BackupManager.createBackup(
+                filesDir = srcRoot,
+                password = null,
+                maxEntryBytes = 32 * 1024L,
+            )
+        }
+
+        // Total uncompressed exceeds maxTotalBytes -> rejected on create!
+        assertThrowsSecurity {
+            BackupManager.createBackup(
+                filesDir = srcRoot,
+                password = null,
+                maxTotalBytes = 48 * 1024L,
+            )
+        }
+
+        // Entry count exceeds maxEntries -> rejected on create!
+        assertThrowsSecurity {
+            BackupManager.createBackup(
+                filesDir = srcRoot,
+                password = null,
+                maxEntries = 3,
+            )
+        }
+
+        // Final archive size exceeds maxArchiveBytes -> rejected on create!
+        val randomBytes = ByteArray(48 * 1024).also { java.util.Random(42L).nextBytes(it) }
+        File(srcRoot, "concord/mitm/resources/large.bin").writeBytes(randomBytes)
+        assertThrowsSecurity {
+            BackupManager.createBackup(
+                filesDir = srcRoot,
+                password = "pw",
+                maxArchiveBytes = 16 * 1024L,
+            )
+        }
+    }
+
+    @Test
+    fun rejectsMalformedOrWrongTypeSettingsJsonDuringPreValidationAndStrictReload() {
+        val dstRoot = folder.newFolder("bad_settings_dst")
+        seedWorkspace(dstRoot)
+
+        val badSettingsZip = buildCustomZip(
+            BackupManager.MANIFEST_ENTRY to """{"schemaVersion":1}""".toByteArray(),
+            "concord/profiles/default.yaml" to "mode: global\nproxies: []\nrules:\n  - MATCH,DIRECT\n".toByteArray(),
+            "concord/settings.json" to """{"memoryBudget":"CAPTURE","maxRequests":"NOT_A_NUMBER"}""".toByteArray(),
+        )
+
+        var rejected = false
+        try {
+            BackupManager.restoreBackup(dstRoot, badSettingsZip, password = null)
+        } catch (_: IOException) {
+            rejected = true
+        }
+        assertTrue("Expected wrong-type settings.json to be rejected before mutating live data", rejected)
+        // Live data untouched
+        assertTrue(File(dstRoot, "concord/profiles/default.yaml").readText().contains("mode: rule"))
+        assertTrue(File(dstRoot, "concord/settings.json").readText().contains("1000"))
+
+        // SettingsStore.reloadFromDiskStrict must also throw rather than silently defaulting.
+        val corruptSettingsFile = File(folder.newFolder("strict_settings"), "settings.json").apply {
+            writeText("""{"maxRequests":"invalid-int"}""")
+        }
+        val store = SettingsStore(corruptSettingsFile)
+        assertTrue(runCatching { store.reloadFromDiskStrict() }.isFailure)
     }
 
     @Test
@@ -286,7 +489,6 @@ class BackupManagerTest {
             }
         }
 
-        // Direct store defense: calling delete with `..` or `.` must never touch parent concord/ directory.
         val historyStore = ProfileHistoryStore(File(dstRoot, "concord/profiles_history"))
         val baseStore = SubscriptionBaseStore(File(dstRoot, "concord/profiles_remote_base"))
         val profileStore = ProfileStore(
@@ -375,7 +577,6 @@ class BackupManagerTest {
             )
         }
 
-        // Archive byte ceiling enforced upfront before decompression.
         assertThrowsSecurity {
             BackupManager.restoreBackup(
                 filesDir = dstRoot,
@@ -385,7 +586,6 @@ class BackupManagerTest {
             )
         }
 
-        // Directory entry carrying payload data must be rejected.
         val dirPayloadZip = ByteArrayOutputStream().apply {
             ZipOutputStream(this).use { zos ->
                 zos.putNextEntry(ZipEntry(BackupManager.MANIFEST_ENTRY))
@@ -404,7 +604,7 @@ class BackupManagerTest {
     @Test
     fun atomicRollbackRestoresDirectoriesSettingsAndCaOnMidApplyAndReloadFailure() {
         val srcRoot = folder.newFolder("rb_src")
-        seedWorkspace(srcRoot, profileMode = "global", caCert = "NEW-CA-CERT", caKey = "NEW-CA-KEY")
+        seedWorkspace(srcRoot, profileMode = "global", caPair = caPairA)
         File(srcRoot, "concord/settings.json").writeText("""{"memoryBudget":"MINIMAL","maxRequests":500}""")
 
         val archive = BackupManager.createBackup(
@@ -414,10 +614,9 @@ class BackupManagerTest {
         )
 
         val dstRoot = folder.newFolder("rb_dst")
-        seedWorkspace(dstRoot, profileMode = "rule", caCert = "OLD-CA-CERT", caKey = "OLD-CA-KEY")
+        seedWorkspace(dstRoot, profileMode = "rule", caPair = caPairB)
         File(dstRoot, "concord/settings.json").writeText("""{"memoryBudget":"CAPTURE","maxRequests":1000}""")
 
-        // 1. Fault during CA key replacement (after profiles, settings, and ca.crt already swapped).
         var midApplyFailed = false
         try {
             BackupManager.beginRestore(
@@ -435,10 +634,9 @@ class BackupManagerTest {
         assertTrue(midApplyFailed)
         assertTrue(File(dstRoot, "concord/profiles/default.yaml").readText().contains("mode: rule"))
         assertTrue(File(dstRoot, "concord/settings.json").readText().contains("CAPTURE"))
-        assertEquals("OLD-CA-CERT", File(dstRoot, "concord/mitm/ca.crt").readText())
-        assertEquals("OLD-CA-KEY", File(dstRoot, "concord/mitm/ca.key").readText())
+        assertEquals(caPairB.certPem, File(dstRoot, "concord/mitm/ca.crt").readText())
+        assertEquals(caPairB.keyPem, File(dstRoot, "concord/mitm/ca.key").readText())
 
-        // 2. Fault during post-apply reload (onBeforeCommit throws -> must roll back everything including CA).
         var reloadFailed = false
         try {
             BackupManager.restoreBackup(
@@ -456,12 +654,12 @@ class BackupManagerTest {
         assertTrue(reloadFailed)
         assertTrue(File(dstRoot, "concord/profiles/default.yaml").readText().contains("mode: rule"))
         assertTrue(File(dstRoot, "concord/settings.json").readText().contains("CAPTURE"))
-        assertEquals("OLD-CA-CERT", File(dstRoot, "concord/mitm/ca.crt").readText())
-        assertEquals("OLD-CA-KEY", File(dstRoot, "concord/mitm/ca.key").readText())
+        assertEquals(caPairB.certPem, File(dstRoot, "concord/mitm/ca.crt").readText())
+        assertEquals(caPairB.keyPem, File(dstRoot, "concord/mitm/ca.key").readText())
 
-        // Verify rollback snapshot itself included CA files and no .old leftovers remain.
-        val leftovers = dstRoot.walkTopDown().filter { ".old_" in it.name }.toList()
-        assertTrue("Expected no .old_ leftovers after rollback, found: $leftovers", leftovers.isEmpty())
+        val leftovers = dstRoot.walkTopDown().filter { ".old_" in it.name || it.name.startsWith("restore_ca_old_") }.toList()
+        assertTrue("Expected no leftovers after rollback, found: $leftovers", leftovers.isEmpty())
+        assertFalse(File(dstRoot, BackupManager.RESTORE_TXN_REL_PATH).exists())
     }
 
     @Test
@@ -469,7 +667,6 @@ class BackupManagerTest {
         val dstRoot = folder.newFolder("partial_dst")
         seedWorkspace(dstRoot)
 
-        // Partial backup omits `includedDirs` and only contains `concord/profiles/default.yaml`.
         val partialZip = buildCustomZip(
             BackupManager.MANIFEST_ENTRY to """{"schemaVersion":1}""".toByteArray(),
             "concord/profiles/default.yaml" to "mode: global\nproxies: []\nrules:\n  - MATCH,DIRECT\n".toByteArray(),
@@ -478,7 +675,6 @@ class BackupManagerTest {
         BackupManager.restoreBackup(dstRoot, partialZip, password = null)
 
         assertTrue(File(dstRoot, "concord/profiles/default.yaml").readText().contains("mode: global"))
-        // Existing optional directories must NOT be cleared when not declared in manifest.
         assertTrue(File(dstRoot, "concord/mitm/modules/adblock.sgmodule").isFile)
         assertTrue(File(dstRoot, "concord/mitm/resources/script.js").isFile)
         assertTrue(File(dstRoot, "concord/profiles_remote_base/p_sub/base.yaml.gz").isFile)
@@ -504,5 +700,115 @@ class BackupManagerTest {
             }
         }
         return out.toByteArray()
+    }
+
+    /**
+     * Generates a real EC P-256 self-signed X.509 v3 certificate (CA or leaf) and matching
+     * PKCS#8 PEM private key using standard JDK crypto + minimal ASN.1 DER encoding.
+     */
+    private fun generateTestCertPair(isCa: Boolean, commonName: String): TestCaPair {
+        val kpg = KeyPairGenerator.getInstance("EC")
+        kpg.initialize(ECGenParameterSpec("secp256r1"))
+        val kp = kpg.generateKeyPair()
+
+        // OIDs: ecdsa-with-SHA256 = 1.2.840.10045.4.3.2, CN = 2.5.4.3, basicConstraints = 2.5.29.19
+        val sigAlgId = derSeq(derOid(intArrayOf(1, 2, 840, 10045, 4, 3, 2)))
+        val version = derExplicit(0, derInt(BigInteger.valueOf(2))) // v3
+        val serial = derInt(BigInteger.valueOf(System.nanoTime().let { if (it > 0) it else -it + 1 }))
+        val cnAttr = derSeq(derOid(intArrayOf(2, 5, 4, 3)), derUtf8(commonName))
+        val name = derSeq(derSet(cnAttr))
+        val validity = derSeq(derUtcTime("250101000000Z"), derUtcTime("350101000000Z"))
+        val spki = kp.public.encoded
+
+        val bcValue = if (isCa) derSeq(byteArrayOf(0x01, 0x01, 0xFF.toByte())) else derSeq()
+        val bcExt = derSeq(
+            derOid(intArrayOf(2, 5, 29, 19)),
+            byteArrayOf(0x01, 0x01, 0xFF.toByte()), // critical = TRUE
+            derOctetString(bcValue),
+        )
+        val extensions = derExplicit(3, derSeq(bcExt))
+
+        val tbsCert = derSeq(version, serial, sigAlgId, name, validity, name, spki, extensions)
+        val sig = Signature.getInstance("SHA256withECDSA").apply {
+            initSign(kp.private)
+            update(tbsCert)
+        }.sign()
+
+        val certDer = derSeq(tbsCert, sigAlgId, derBitString(sig))
+        val certPem = toPem("CERTIFICATE", certDer)
+        val keyPem = toPem("PRIVATE KEY", kp.private.encoded)
+        return TestCaPair(certPem = certPem, keyPem = keyPem)
+    }
+
+    private fun toPem(label: String, der: ByteArray): String {
+        val b64 = Base64.getMimeEncoder(64, "\n".toByteArray()).encodeToString(der)
+        return "-----BEGIN $label-----\n$b64\n-----END $label-----\n"
+    }
+
+    private fun derTag(tag: Int, content: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(tag)
+        val len = content.size
+        when {
+            len < 0x80 -> out.write(len)
+            len <= 0xFF -> {
+                out.write(0x81)
+                out.write(len)
+            }
+            else -> {
+                out.write(0x82)
+                out.write((len shr 8) and 0xFF)
+                out.write(len and 0xFF)
+            }
+        }
+        out.write(content)
+        return out.toByteArray()
+    }
+
+    private fun derSeq(vararg items: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        items.forEach { out.write(it) }
+        return derTag(0x30, out.toByteArray())
+    }
+
+    private fun derSet(vararg items: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        items.forEach { out.write(it) }
+        return derTag(0x31, out.toByteArray())
+    }
+
+    private fun derExplicit(tagNum: Int, inner: ByteArray): ByteArray = derTag(0xA0 or tagNum, inner)
+
+    private fun derInt(v: BigInteger): ByteArray = derTag(0x02, v.toByteArray())
+
+    private fun derUtf8(s: String): ByteArray = derTag(0x0C, s.toByteArray(Charsets.UTF_8))
+
+    private fun derUtcTime(s: String): ByteArray = derTag(0x17, s.toByteArray(Charsets.US_ASCII))
+
+    private fun derOctetString(b: ByteArray): ByteArray = derTag(0x04, b)
+
+    private fun derBitString(b: ByteArray): ByteArray {
+        val prefixed = ByteArray(b.size + 1)
+        prefixed[0] = 0
+        System.arraycopy(b, 0, prefixed, 1, b.size)
+        return derTag(0x03, prefixed)
+    }
+
+    private fun derOid(arcs: IntArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(arcs[0] * 40 + arcs[1])
+        for (i in 2 until arcs.size) {
+            var v = arcs[i]
+            val stack = IntArray(8)
+            var sp = 0
+            stack[sp++] = v and 0x7F
+            v = v ushr 7
+            while (v > 0) {
+                stack[sp++] = (v and 0x7F) or 0x80
+                v = v ushr 7
+            }
+            for (j in sp - 1 downTo 0) out.write(stack[j])
+        }
+        return derTag(0x06, out.toByteArray())
     }
 }

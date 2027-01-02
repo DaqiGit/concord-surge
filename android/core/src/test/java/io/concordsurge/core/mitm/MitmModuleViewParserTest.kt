@@ -228,4 +228,41 @@ class MitmModuleViewParserTest {
         val afterRemove = TemporaryRules.remove(afterAdd2, listOf("DOMAIN,a.example.com,DIRECT"))
         assertEquals(listOf("DOMAIN-SUFFIX,ads.com,REJECT-DROP"), afterRemove)
     }
+
+    @Test
+    fun parseModuleViewFailsClosedWhenAsksConsentIsMissingOrWrongType() {
+        val cases = listOf(
+            """{"format":"surge","meta":{},"views":{}}""",
+            """{"format":"surge","meta":{},"asksConsent":null,"views":{}}""",
+            """{"format":"surge","meta":{},"asksConsent":"false","views":{}}""",
+            """{"format":"surge","meta":{},"asksConsent":0,"views":{}}""",
+            """{"format":"surge","meta":{},"asksConsent":{},"views":{}}""",
+        )
+        for (raw in cases) {
+            val obj = Json.parseToJsonElement(raw).jsonObject
+            val parsed = MitmModuleViewParser.parseModuleView("mod-x", obj)
+            assertTrue("Expected error for invalid asksConsent payload: $raw", !parsed.error.isNullOrBlank())
+        }
+    }
+
+    @Test
+    fun parseValidateResultFailsClosedOnMissingOrMalformedIssuesStructure() {
+        val malformedPayloads = listOf(
+            """{}""",
+            """{"issues":null}""",
+            """{"issues":[]}""",
+            """{"issues":{"url-rewrite":"not-an-array"}}""",
+            """{"issues":{"url-rewrite":[123]}}""",
+            """{"issues":{"url-rewrite":[{"index":"0","kind":"syntax","message":"bad"}]}}""",
+        )
+        for (raw in malformedPayloads) {
+            val obj = Json.parseToJsonElement(raw).jsonObject
+            val out = MitmModuleViewParser.parseValidateResult(obj)
+            assertTrue("Expected error for malformed mitm.validate response: $raw", !out.error.isNullOrBlank())
+            assertTrue("Expected !isValid for malformed mitm.validate response: $raw", !out.isValid)
+        }
+
+        val validEmpty = MitmModuleViewParser.parseValidateResult(Json.parseToJsonElement("""{"issues":{}}""").jsonObject)
+        assertTrue(validEmpty.isValid)
+    }
 }

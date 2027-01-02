@@ -2,16 +2,29 @@ package io.concordsurge.core.backup
 
 import io.concordsurge.core.config.LosslessYamlNodeEditor
 import io.concordsurge.core.config.ProfileIdValidator
+import io.concordsurge.core.config.writeAtomically
+import io.concordsurge.core.settings.SettingsStore
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.security.GeneralSecurityException
+import java.security.KeyFactory
 import java.security.SecureRandom
+import java.security.Signature
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
+import java.security.spec.PKCS8EncodedKeySpec
+import java.util.Base64
+import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -39,18 +52,34 @@ import javax.crypto.spec.SecretKeySpec
  * Encryption envelope (`CSBK01`):
  * `[6B magic "CSBK01"][16B random salt][12B random IV][AES-256-GCM ciphertext + 16B auth tag]`
  * Key derived via `PBKDF2WithHmacSHA256` with 120,000 iterations; AAD binds magic + salt.
+ *
+ * Atomicity & crash safety:
+ * - Writes a persistent transaction journal (`concord/.restore_txn.json`) before each live
+ *   mutation (`phase = APPLYING`), switches to `phase = COMMITTED` only after runtime reload
+ *   succeeds, and cleans up `.old` backups and temporary CA rollback files afterward.
+ * - [recoverInterruptedRestore] must be called on `:core` startup before initializing
+ *   `ProfileStore`, `SettingsStore`, or MITM state.
+ * - Long-lived local safety snapshots (`concord/backups/pre_restore_*.zip`) strictly exclude
+ *   CA private keys so sensitive keys are never persisted in plaintext ZIPs and snapshots stay
+ *   directly restorable.
  */
 object BackupManager {
     private val MAGIC = "CSBK01".toByteArray(Charsets.US_ASCII)
     private const val SALT_BYTES = 16
     private const val IV_BYTES = 12
     private const val GCM_TAG_BITS = 128
+    private const val GCM_TAG_BYTES = GCM_TAG_BITS / 8
     private const val KEY_BITS = 256
+    private const val STREAM_CHUNK_BYTES = 64 * 1024 // 64 KiB streaming chunk size
     const val PBKDF2_ITERATIONS = 120_000
     const val SCHEMA_VERSION = 1
 
     const val MANIFEST_ENTRY = "backup_manifest.json"
     const val UI_PREFS_ENTRY = "ui_prefs.json"
+    const val RESTORE_TXN_REL_PATH = "concord/.restore_txn.json"
+
+    private const val PHASE_APPLYING = "APPLYING"
+    private const val PHASE_COMMITTED = "COMMITTED"
 
     const val MAX_ARCHIVE_BYTES = 50L * 1024L * 1024L // 50 MiB compressed archive ceiling
     const val MAX_ENTRY_COUNT = 2_000
@@ -121,8 +150,34 @@ object BackupManager {
         val id: String = "",
     )
 
+    @Serializable
+    internal data class PersistedRestoreStep(
+        val targetRelPath: String,
+        val backupRelPath: String? = null,
+        val existed: Boolean,
+        val isDirectory: Boolean,
+    )
+
+    @Serializable
+    internal data class PersistedRestoreTxn(
+        val txnId: String,
+        val phase: String,
+        val stagingDirRelPath: String,
+        val tempCaBackupDirRelPath: String? = null,
+        val steps: List<PersistedRestoreStep> = emptyList(),
+    )
+
     data class CreateOutcome(
         val bytes: ByteArray,
+        val encrypted: Boolean,
+        val includeCaKey: Boolean,
+        val entryCount: Int,
+        val totalUncompressedBytes: Long,
+    )
+
+    data class CreateFileOutcome(
+        val destFile: File,
+        val archiveBytes: Long,
         val encrypted: Boolean,
         val includeCaKey: Boolean,
         val entryCount: Int,
@@ -139,77 +194,56 @@ object BackupManager {
     )
 
     /**
-     * Represents an in-flight transactional restore whose `.old` backups and old CA credentials
-     * are preserved on disk until [commit] is called (after runtime reload succeeds), or reverted
-     * in strict reverse order via [rollback].
+     * Represents an in-flight transactional restore backed by `concord/.restore_txn.json`.
+     * All `.old` backups and temporary old CA credentials stay on disk until [commit] marks the
+     * journal `COMMITTED` and cleans them up, or [rollback] reverts them in reverse order.
      */
     class PendingRestore internal constructor(
         val outcome: RestoreOutcome,
-        private val appliedSteps: List<RollbackStep>,
-        private val stagingDir: File,
+        private val filesDir: File,
+        private val txnId: String,
+        private val appliedSteps: List<PersistedRestoreStep>,
+        private val stagingDirRelPath: String,
+        private val tempCaBackupDirRelPath: String?,
     ) {
         private var finished = false
 
         fun commit() {
             if (finished) return
             finished = true
-            for (step in appliedSteps) {
-                step.backupFile?.let { backup ->
-                    if (backup.exists()) {
-                        runCatching { backup.deleteRecursively() }
-                    }
-                }
-            }
-            runCatching { stagingDir.deleteRecursively() }
+            // 1. Atomic commit point: transition persisted journal to COMMITTED before deleting .old backups.
+            writeRestoreTxn(
+                filesDir,
+                PersistedRestoreTxn(
+                    txnId = txnId,
+                    phase = PHASE_COMMITTED,
+                    stagingDirRelPath = stagingDirRelPath,
+                    tempCaBackupDirRelPath = tempCaBackupDirRelPath,
+                    steps = appliedSteps,
+                ),
+            )
+            // 2. Clean up .old backups, temporary CA rollback dir, staging dir, and journal.
+            cleanupCommittedTxn(
+                filesDir = filesDir,
+                txn = PersistedRestoreTxn(
+                    txnId = txnId,
+                    phase = PHASE_COMMITTED,
+                    stagingDirRelPath = stagingDirRelPath,
+                    tempCaBackupDirRelPath = tempCaBackupDirRelPath,
+                    steps = appliedSteps,
+                ),
+            )
         }
 
         fun rollback() {
             if (finished) return
             finished = true
-            val errors = mutableListOf<Throwable>()
-            for (step in appliedSteps.asReversed()) {
-                try {
-                    step.revert()
-                } catch (t: Throwable) {
-                    errors += t
-                }
-            }
-            runCatching { stagingDir.deleteRecursively() }
-            if (errors.isNotEmpty()) {
-                val primary = IOException("恢复回滚失败（${errors.size} 项）：${errors.first().message}", errors.first())
-                errors.drop(1).forEach { primary.addSuppressed(it) }
-                throw primary
-            }
-        }
-    }
-
-    internal data class RollbackStep(
-        val liveTarget: File,
-        val backupFile: File?,
-        val isDirectory: Boolean,
-    ) {
-        fun revert() {
-            if (liveTarget.exists()) {
-                val deleted = if (liveTarget.isDirectory) liveTarget.deleteRecursively() else liveTarget.delete()
-                if (!deleted && liveTarget.exists()) {
-                    throw IOException("回滚时无法清理新写入路径：${liveTarget.path}")
-                }
-            }
-            if (backupFile != null && backupFile.exists()) {
-                liveTarget.parentFile?.mkdirs()
-                if (!backupFile.renameTo(liveTarget)) {
-                    if (isDirectory) {
-                        backupFile.copyRecursively(liveTarget, overwrite = true)
-                        backupFile.deleteRecursively()
-                    } else {
-                        backupFile.copyTo(liveTarget, overwrite = true)
-                        backupFile.delete()
-                    }
-                }
-                if (!liveTarget.exists()) {
-                    throw IOException("回滚时未能恢复原有数据：${liveTarget.path}")
-                }
-            }
+            revertPersistedSteps(
+                filesDir = filesDir,
+                steps = appliedSteps,
+                stagingDirRelPath = stagingDirRelPath,
+                tempCaBackupDirRelPath = tempCaBackupDirRelPath,
+            )
         }
     }
 
@@ -218,9 +252,19 @@ object BackupManager {
     class BackupSecurityException(message: String) : SecurityException(message)
 
     fun isEncryptedBackup(bytes: ByteArray): Boolean {
-        if (bytes.size < MAGIC.size + SALT_BYTES + IV_BYTES + (GCM_TAG_BITS / 8)) return false
+        if (bytes.size < MAGIC.size + SALT_BYTES + IV_BYTES + GCM_TAG_BYTES) return false
         for (i in MAGIC.indices) {
             if (bytes[i] != MAGIC[i]) return false
+        }
+        return true
+    }
+
+    fun isEncryptedBackupFile(file: File): Boolean {
+        if (!file.isFile || file.length() < (MAGIC.size + SALT_BYTES + IV_BYTES + GCM_TAG_BYTES).toLong()) return false
+        val header = readHeaderBytes(file, MAGIC.size)
+        if (header.size < MAGIC.size) return false
+        for (i in MAGIC.indices) {
+            if (header[i] != MAGIC[i]) return false
         }
         return true
     }
@@ -231,9 +275,98 @@ object BackupManager {
             bytes[1] == 0x4B.toByte() &&
             (bytes[2] == 0x03.toByte() || bytes[2] == 0x05.toByte())
 
+    fun isPlainZipFile(file: File): Boolean {
+        if (!file.isFile || file.length() < 4L) return false
+        return isPlainZip(readHeaderBytes(file, 4))
+    }
+
+    private fun readHeaderBytes(file: File, maxLen: Int): ByteArray {
+        val buf = ByteArray(maxLen)
+        FileInputStream(file).use { fis ->
+            var offset = 0
+            while (offset < maxLen) {
+                val n = fis.read(buf, offset, maxLen - offset)
+                if (n < 0) break
+                offset += n
+            }
+            return if (offset == maxLen) buf else buf.copyOf(offset)
+        }
+    }
+
     /**
-     * Packages application data from [filesDir] into a standard ZIP or an AES-256-GCM encrypted
-     * `CSBK01` envelope when [password] is provided.
+     * Recovers any restore transaction interrupted by process kill/crash.
+     * MUST be called at `:core` startup BEFORE initializing `ProfileStore`, `SettingsStore`,
+     * or MITM state.
+     *
+     * - `phase == APPLYING`: reverts recorded steps in reverse order, restores original data &
+     *   old CA credentials, cleans staging/temp CA dirs, and deletes the journal.
+     * - `phase == COMMITTED`: cleans up leftover `.old` backups, temporary CA rollback dir,
+     *   staging dir, and deletes the journal.
+     *
+     * Returns `true` if an interrupted transaction was found and recovered.
+     */
+    fun recoverInterruptedRestore(filesDir: File): Boolean {
+        val txnFile = File(filesDir, RESTORE_TXN_REL_PATH)
+        if (!txnFile.isFile) return false
+        val txn = runCatching {
+            json.decodeFromString<PersistedRestoreTxn>(txnFile.readText(Charsets.UTF_8))
+        }.getOrElse { err ->
+            throw IOException("恢复事务日志损坏，无法自动恢复：${err.message}", err)
+        }
+        when (txn.phase) {
+            PHASE_COMMITTED -> cleanupCommittedTxn(filesDir, txn)
+            PHASE_APPLYING -> revertPersistedSteps(
+                filesDir = filesDir,
+                steps = txn.steps,
+                stagingDirRelPath = txn.stagingDirRelPath,
+                tempCaBackupDirRelPath = txn.tempCaBackupDirRelPath,
+            )
+            else -> throw IOException("无法识别的恢复事务阶段：${txn.phase}")
+        }
+        return true
+    }
+
+    /**
+     * Streams application data from [filesDir] directly into [destFile] as a standard ZIP or an
+     * AES-256-GCM encrypted `CSBK01` envelope when [password] is provided, enforcing the exact
+     * same entry-count, single-entry, uncompressed-total, and final archive byte ceilings as
+     * restore so an exported backup can never exceed what this app can restore.
+     */
+    fun createBackupToFile(
+        filesDir: File,
+        destFile: File,
+        password: String? = null,
+        includeCaKey: Boolean = false,
+        uiPrefsJson: String? = null,
+        appVersion: String = "",
+        nowMs: Long = System.currentTimeMillis(),
+        maxArchiveBytes: Long = MAX_ARCHIVE_BYTES,
+        maxTotalBytes: Long = MAX_TOTAL_UNCOMPRESSED_BYTES,
+        maxEntryBytes: Long = MAX_SINGLE_ENTRY_BYTES,
+        maxEntries: Int = MAX_ENTRY_COUNT,
+    ): CreateFileOutcome {
+        val cleanPassword = password?.takeIf { it.isNotEmpty() }
+        if (includeCaKey) {
+            require(cleanPassword != null) { "包含 CA 私钥时必须设置加密密码" }
+        }
+        return createArchiveToFileInternal(
+            filesDir = filesDir,
+            destFile = destFile,
+            password = cleanPassword,
+            includeCaKey = includeCaKey,
+            uiPrefsJson = uiPrefsJson,
+            appVersion = appVersion,
+            nowMs = nowMs,
+            maxArchiveBytes = maxArchiveBytes,
+            maxTotalBytes = maxTotalBytes,
+            maxEntryBytes = maxEntryBytes,
+            maxEntries = maxEntries,
+        )
+    }
+
+    /**
+     * Packages application data from [filesDir] into a byte array (delegating to streaming
+     * [createBackupToFile] with shared limits).
      */
     fun createBackup(
         filesDir: File,
@@ -242,38 +375,65 @@ object BackupManager {
         uiPrefsJson: String? = null,
         appVersion: String = "",
         nowMs: Long = System.currentTimeMillis(),
+        maxArchiveBytes: Long = MAX_ARCHIVE_BYTES,
+        maxTotalBytes: Long = MAX_TOTAL_UNCOMPRESSED_BYTES,
+        maxEntryBytes: Long = MAX_SINGLE_ENTRY_BYTES,
+        maxEntries: Int = MAX_ENTRY_COUNT,
     ): CreateOutcome {
-        val cleanPassword = password?.takeIf { it.isNotEmpty() }
-        if (includeCaKey) {
-            require(cleanPassword != null) { "包含 CA 私钥时必须设置加密密码" }
+        val tmpRoot = File(filesDir, "concord/tmp").apply { mkdirs() }
+        val tmpOut = File(tmpRoot, "create_bytes_${nowMs}_${System.nanoTime()}.tmp")
+        try {
+            val fileOutcome = createBackupToFile(
+                filesDir = filesDir,
+                destFile = tmpOut,
+                password = password,
+                includeCaKey = includeCaKey,
+                uiPrefsJson = uiPrefsJson,
+                appVersion = appVersion,
+                nowMs = nowMs,
+                maxArchiveBytes = maxArchiveBytes,
+                maxTotalBytes = maxTotalBytes,
+                maxEntryBytes = maxEntryBytes,
+                maxEntries = maxEntries,
+            )
+            return CreateOutcome(
+                bytes = tmpOut.readBytes(),
+                encrypted = fileOutcome.encrypted,
+                includeCaKey = fileOutcome.includeCaKey,
+                entryCount = fileOutcome.entryCount,
+                totalUncompressedBytes = fileOutcome.totalUncompressedBytes,
+            )
+        } finally {
+            runCatching { tmpOut.delete() }
         }
-        return createArchiveInternal(
-            filesDir = filesDir,
-            password = cleanPassword,
-            includeCaKey = includeCaKey,
-            allowPartialCaForInternalRollback = false,
-            uiPrefsJson = uiPrefsJson,
-            appVersion = appVersion,
-            nowMs = nowMs,
-        )
     }
 
-    private fun createArchiveInternal(
+    private data class PlannedFileEntry(
+        val zipPath: String,
+        val sourceFile: File,
+        val expectedBytes: Long,
+    )
+
+    private fun createArchiveToFileInternal(
         filesDir: File,
+        destFile: File,
         password: String?,
         includeCaKey: Boolean,
-        allowPartialCaForInternalRollback: Boolean,
         uiPrefsJson: String?,
         appVersion: String,
         nowMs: Long,
-    ): CreateOutcome {
-        val collected = LinkedHashMap<String, ByteArray>()
+        maxArchiveBytes: Long,
+        maxTotalBytes: Long,
+        maxEntryBytes: Long,
+        maxEntries: Int,
+    ): CreateFileOutcome {
+        val planned = ArrayList<PlannedFileEntry>(64)
 
         // 1. profiles/ (profiles YAML, profiles_index.json, selections.json)
-        collectDirectory(
+        scanDirectory(
             baseDir = File(filesDir, "concord/profiles"),
             zipPrefix = "concord/profiles/",
-            out = collected,
+            out = planned,
             filter = { rel, file ->
                 file.isFile &&
                     !file.name.endsWith(".tmp") &&
@@ -283,24 +443,24 @@ object BackupManager {
         )
 
         // 2. profiles_remote_base/
-        collectDirectory(
+        scanDirectory(
             baseDir = File(filesDir, "concord/profiles_remote_base"),
             zipPrefix = "concord/profiles_remote_base/",
-            out = collected,
+            out = planned,
             filter = { _, file -> file.isFile && !file.name.endsWith(".tmp") },
         )
 
         // 3. mitm/modules/ and mitm/resources/
-        collectDirectory(
+        scanDirectory(
             baseDir = File(filesDir, "concord/mitm/modules"),
             zipPrefix = "concord/mitm/modules/",
-            out = collected,
+            out = planned,
             filter = { _, file -> file.isFile && !file.name.endsWith(".tmp") },
         )
-        collectDirectory(
+        scanDirectory(
             baseDir = File(filesDir, "concord/mitm/resources"),
             zipPrefix = "concord/mitm/resources/",
-            out = collected,
+            out = planned,
             filter = { _, file -> file.isFile && !file.name.endsWith(".tmp") },
         )
 
@@ -313,85 +473,180 @@ object BackupManager {
             val hasCert = certFile.isFile && certFile.length() > 0L
             val hasKey = keyFile.isFile && keyFile.length() > 0L
             if (hasCert && hasKey) {
-                collected["concord/mitm/$CA_CERT_FILE_NAME"] = certFile.readBytes()
-                collected["concord/mitm/$CA_KEY_FILE_NAME"] = keyFile.readBytes()
+                planned += PlannedFileEntry("concord/mitm/$CA_CERT_FILE_NAME", certFile, certFile.length())
+                planned += PlannedFileEntry("concord/mitm/$CA_KEY_FILE_NAME", keyFile, keyFile.length())
                 packedCa = true
             } else if (hasCert || hasKey) {
-                if (allowPartialCaForInternalRollback) {
-                    if (hasCert) collected["concord/mitm/$CA_CERT_FILE_NAME"] = certFile.readBytes()
-                    if (hasKey) collected["concord/mitm/$CA_KEY_FILE_NAME"] = keyFile.readBytes()
-                    packedCa = true
-                } else {
-                    throw IOException("MITM CA 证书与私钥不完整（缺少 $CA_CERT_FILE_NAME 或 $CA_KEY_FILE_NAME），无法打包 CA 凭据")
-                }
+                throw IOException("MITM CA 证书与私钥不完整（缺少 $CA_CERT_FILE_NAME 或 $CA_KEY_FILE_NAME），无法打包 CA 凭据")
             }
         }
 
         // 5. SettingsStore settings.json
         val settingsFile = File(filesDir, "concord/settings.json")
         if (settingsFile.isFile) {
-            collected["concord/settings.json"] = settingsFile.readBytes()
+            planned += PlannedFileEntry("concord/settings.json", settingsFile, settingsFile.length())
         }
 
         // 6. Scripting directory
-        collectDirectory(
+        scanDirectory(
             baseDir = File(filesDir, "scripting"),
             zipPrefix = "scripting/",
-            out = collected,
+            out = planned,
             filter = { _, file -> file.isFile && !file.name.endsWith(".tmp") },
         )
 
         // 7. Optional UI preferences snapshot
-        val cleanUiPrefs = uiPrefsJson?.takeIf { it.isNotBlank() }
-        if (cleanUiPrefs != null) {
-            collected[UI_PREFS_ENTRY] = cleanUiPrefs.toByteArray(Charsets.UTF_8)
+        val cleanUiPrefsBytes = uiPrefsJson?.takeIf { it.isNotBlank() }?.toByteArray(Charsets.UTF_8)
+
+        val dataEntryCount = planned.size + if (cleanUiPrefsBytes != null) 1 else 0
+        val totalZipEntryCount = dataEntryCount + 1 // +1 for backup_manifest.json
+        if (totalZipEntryCount > maxEntries) {
+            throw BackupSecurityException("备份文件数量（$totalZipEntryCount）超过上限（$maxEntries），无法导出")
         }
 
-        val totalUncompressed = collected.values.sumOf { it.size.toLong() }
+        var plannedTotalUncompressed = 0L
+        for (entry in planned) {
+            if (entry.expectedBytes > maxEntryBytes) {
+                throw BackupSecurityException("单个文件体积超过上限（${maxEntryBytes / (1024 * 1024)} MiB）：${entry.zipPath}")
+            }
+            plannedTotalUncompressed += entry.expectedBytes
+            if (plannedTotalUncompressed > maxTotalBytes) {
+                throw BackupSecurityException("备份总未压缩体积超过上限（${maxTotalBytes / (1024 * 1024)} MiB），无法导出")
+            }
+        }
+        if (cleanUiPrefsBytes != null) {
+            if (cleanUiPrefsBytes.size.toLong() > maxEntryBytes) {
+                throw BackupSecurityException("UI 偏好设置快照超过单文件上限")
+            }
+            plannedTotalUncompressed += cleanUiPrefsBytes.size.toLong()
+        }
+
         val manifest = BackupManifest(
             schemaVersion = SCHEMA_VERSION,
             appVersion = appVersion,
             createdAtMs = nowMs,
             includeCaKey = packedCa,
-            entryCount = collected.size,
-            totalUncompressedBytes = totalUncompressed,
-            hasUiPrefs = cleanUiPrefs != null,
+            entryCount = dataEntryCount,
+            totalUncompressedBytes = plannedTotalUncompressed,
+            hasUiPrefs = cleanUiPrefsBytes != null,
             includedDirs = MANAGED_DIRS,
         )
         val manifestBytes = json.encodeToString(manifest).toByteArray(Charsets.UTF_8)
-
-        val zipBytes = buildZipBytes(manifestBytes, collected)
-        val finalBytes = if (password != null) {
-            encryptEnvelope(zipBytes, password)
-        } else {
-            zipBytes
+        if (manifestBytes.size.toLong() > maxEntryBytes) {
+            throw BackupSecurityException("备份清单超过单文件上限")
+        }
+        if (plannedTotalUncompressed + manifestBytes.size.toLong() > maxTotalBytes) {
+            throw BackupSecurityException("备份总未压缩体积（含清单）超过上限（${maxTotalBytes / (1024 * 1024)} MiB），无法导出")
         }
 
-        return CreateOutcome(
-            bytes = finalBytes,
-            encrypted = password != null,
-            includeCaKey = packedCa,
-            entryCount = collected.size,
-            totalUncompressedBytes = totalUncompressed,
-        )
+        val tmpRoot = File(filesDir, "concord/tmp").apply { mkdirs() }
+        val nonce = System.nanoTime()
+        val tmpZipFile = File(tmpRoot, "create_zip_${nowMs}_$nonce.tmp")
+        val tmpFinalFile = File(tmpRoot, "create_final_${nowMs}_$nonce.tmp")
+
+        try {
+            var actualTotalUncompressed = manifestBytes.size.toLong()
+            ZipOutputStream(BufferedOutputStream(FileOutputStream(tmpZipFile), STREAM_CHUNK_BYTES)).use { zos ->
+                zos.putNextEntry(ZipEntry(MANIFEST_ENTRY))
+                zos.write(manifestBytes)
+                zos.closeEntry()
+
+                val buf = ByteArray(STREAM_CHUNK_BYTES)
+                for (item in planned) {
+                    zos.putNextEntry(ZipEntry(item.zipPath))
+                    var entryBytes = 0L
+                    FileInputStream(item.sourceFile).use { fis ->
+                        while (true) {
+                            val read = fis.read(buf)
+                            if (read <= 0) break
+                            entryBytes += read
+                            actualTotalUncompressed += read
+                            if (entryBytes > maxEntryBytes) {
+                                throw BackupSecurityException("单个文件体积超过上限：${item.zipPath}")
+                            }
+                            if (actualTotalUncompressed > maxTotalBytes) {
+                                throw BackupSecurityException("备份总未压缩体积超过上限，已中止导出")
+                            }
+                            zos.write(buf, 0, read)
+                        }
+                    }
+                    zos.closeEntry()
+                }
+
+                if (cleanUiPrefsBytes != null) {
+                    zos.putNextEntry(ZipEntry(UI_PREFS_ENTRY))
+                    zos.write(cleanUiPrefsBytes)
+                    zos.closeEntry()
+                    actualTotalUncompressed += cleanUiPrefsBytes.size.toLong()
+                    if (actualTotalUncompressed > maxTotalBytes) {
+                        throw BackupSecurityException("备份总未压缩体积超过上限，已中止导出")
+                    }
+                }
+            }
+
+            val finalSource: File
+            if (password != null) {
+                val overhead = (MAGIC.size + SALT_BYTES + IV_BYTES + GCM_TAG_BYTES).toLong()
+                if (tmpZipFile.length() + overhead > maxArchiveBytes) {
+                    throw BackupSecurityException(
+                        "加密备份最终体积将超过上限（${maxArchiveBytes / (1024 * 1024)} MiB），无法导出",
+                    )
+                }
+                encryptFileToEnvelope(
+                    plainZipFile = tmpZipFile,
+                    destEnvelopeFile = tmpFinalFile,
+                    password = password,
+                    maxArchiveBytes = maxArchiveBytes,
+                )
+                finalSource = tmpFinalFile
+            } else {
+                if (tmpZipFile.length() > maxArchiveBytes) {
+                    throw BackupSecurityException(
+                        "备份归档体积（${tmpZipFile.length() / (1024 * 1024)} MiB）超过上限（${maxArchiveBytes / (1024 * 1024)} MiB），无法导出",
+                    )
+                }
+                finalSource = tmpZipFile
+            }
+
+            val finalSize = finalSource.length()
+            if (finalSize > maxArchiveBytes) {
+                throw BackupSecurityException(
+                    "备份归档体积（${finalSize / (1024 * 1024)} MiB）超过上限（${maxArchiveBytes / (1024 * 1024)} MiB），无法导出",
+                )
+            }
+
+            destFile.parentFile?.mkdirs()
+            val destTmp = File(destFile.parentFile, ".${destFile.name}.write_$nonce.tmp")
+            try {
+                if (!finalSource.renameTo(destTmp)) {
+                    copyFileStreaming(finalSource, destTmp)
+                }
+                if (!destTmp.renameTo(destFile)) {
+                    copyFileStreaming(destTmp, destFile)
+                    destTmp.delete()
+                }
+            } catch (t: Throwable) {
+                runCatching { destTmp.delete() }
+                throw t
+            }
+
+            return CreateFileOutcome(
+                destFile = destFile,
+                archiveBytes = finalSize,
+                encrypted = password != null,
+                includeCaKey = packedCa,
+                entryCount = dataEntryCount,
+                totalUncompressedBytes = (actualTotalUncompressed - manifestBytes.size.toLong()).coerceAtLeast(0L),
+            )
+        } finally {
+            runCatching { tmpZipFile.delete() }
+            runCatching { tmpFinalFile.delete() }
+        }
     }
 
     /**
-     * Validates, creates a rollback snapshot, and applies a backup archive transactionally.
-     *
-     * Security & atomicity guarantees:
-     * 1. Enforces archive size ceiling ([maxArchiveBytes]), AES-256-GCM decryption when encrypted,
-     *    strict Zip-Slip canonical path checks, directory-entry payload rejection, entry whitelist,
-     *    and Zip-Bomb byte/count ceilings.
-     * 2. Rejects any CA files in plaintext ZIPs; allows CA restore ONLY from authenticated
-     *    encrypted backups when [restoreCaKey] is explicitly true and both `ca.crt` & `ca.key`
-     *    appear as a non-empty pair.
-     * 3. Pre-validates `backup_manifest.json`, `profiles_index.json` profile IDs, profile YAMLs,
-     *    and optional JSON files before touching any live data.
-     * 4. Creates a complete local rollback snapshot (including existing CA files) without
-     *    swallowing errors; retains all `.old` directories & old CA credentials until every
-     *    replacement and optional [onBeforeCommit] reload succeeds. Any failure rolls back in
-     *    reverse order without swallowing rollback errors.
+     * Validates, creates a rollback snapshot, and applies a backup archive transactionally from
+     * in-memory [archiveBytes].
      */
     fun restoreBackup(
         filesDir: File,
@@ -406,9 +661,50 @@ object BackupManager {
         nowMs: Long = System.currentTimeMillis(),
         onBeforeCommit: ((RestoreOutcome) -> Unit)? = null,
     ): RestoreOutcome {
-        val pending = beginRestore(
+        require(archiveBytes.isNotEmpty()) { "备份文件为空" }
+        if (archiveBytes.size.toLong() > maxArchiveBytes) {
+            throw BackupSecurityException(
+                "备份归档体积（${archiveBytes.size / (1024 * 1024)} MiB）超过上限（${maxArchiveBytes / (1024 * 1024)} MiB）",
+            )
+        }
+        val tmpRoot = File(filesDir, "concord/tmp").apply { mkdirs() }
+        val tmpArchive = File(tmpRoot, "restore_in_${nowMs}_${System.nanoTime()}.tmp")
+        try {
+            tmpArchive.writeBytes(archiveBytes)
+            return restoreBackupFromFile(
+                filesDir = filesDir,
+                archiveFile = tmpArchive,
+                password = password,
+                restoreCaKey = restoreCaKey,
+                createRollbackSnapshot = createRollbackSnapshot,
+                maxArchiveBytes = maxArchiveBytes,
+                maxTotalBytes = maxTotalBytes,
+                maxEntryBytes = maxEntryBytes,
+                maxEntries = maxEntries,
+                nowMs = nowMs,
+                onBeforeCommit = onBeforeCommit,
+            )
+        } finally {
+            runCatching { tmpArchive.delete() }
+        }
+    }
+
+    fun restoreBackupFromFile(
+        filesDir: File,
+        archiveFile: File,
+        password: String? = null,
+        restoreCaKey: Boolean = false,
+        createRollbackSnapshot: Boolean = true,
+        maxArchiveBytes: Long = MAX_ARCHIVE_BYTES,
+        maxTotalBytes: Long = MAX_TOTAL_UNCOMPRESSED_BYTES,
+        maxEntryBytes: Long = MAX_SINGLE_ENTRY_BYTES,
+        maxEntries: Int = MAX_ENTRY_COUNT,
+        nowMs: Long = System.currentTimeMillis(),
+        onBeforeCommit: ((RestoreOutcome) -> Unit)? = null,
+    ): RestoreOutcome {
+        val pending = beginRestoreFromFile(
             filesDir = filesDir,
-            archiveBytes = archiveBytes,
+            archiveFile = archiveFile,
             password = password,
             restoreCaKey = restoreCaKey,
             createRollbackSnapshot = createRollbackSnapshot,
@@ -432,11 +728,6 @@ object BackupManager {
         return pending.outcome
     }
 
-    /**
-     * Stages, validates, snapshots, and applies a restore into [filesDir], returning a
-     * [PendingRestore] that retains all `.old` backups and old CA files until [PendingRestore.commit]
-     * or reverts them on [PendingRestore.rollback].
-     */
     fun beginRestore(
         filesDir: File,
         archiveBytes: ByteArray,
@@ -456,23 +747,66 @@ object BackupManager {
                 "备份归档体积（${archiveBytes.size / (1024 * 1024)} MiB）超过上限（${maxArchiveBytes / (1024 * 1024)} MiB）",
             )
         }
+        val tmpRoot = File(filesDir, "concord/tmp").apply { mkdirs() }
+        val tmpArchive = File(tmpRoot, "restore_begin_${nowMs}_${System.nanoTime()}.tmp")
+        try {
+            tmpArchive.writeBytes(archiveBytes)
+            return beginRestoreFromFile(
+                filesDir = filesDir,
+                archiveFile = tmpArchive,
+                password = password,
+                restoreCaKey = restoreCaKey,
+                createRollbackSnapshot = createRollbackSnapshot,
+                maxArchiveBytes = maxArchiveBytes,
+                maxTotalBytes = maxTotalBytes,
+                maxEntryBytes = maxEntryBytes,
+                maxEntries = maxEntries,
+                nowMs = nowMs,
+                faultInjector = faultInjector,
+            )
+        } finally {
+            runCatching { tmpArchive.delete() }
+        }
+    }
 
-        val fromEncryptedEnvelope = isEncryptedBackup(archiveBytes)
-        val zipBytes = if (fromEncryptedEnvelope) {
-            val pwd = password?.takeIf { it.isNotEmpty() }
-                ?: throw BackupDecryptionException("该备份已加密，请输入密码")
-            decryptEnvelope(archiveBytes, pwd)
-        } else if (isPlainZip(archiveBytes)) {
-            if (restoreCaKey) {
-                throw BackupSecurityException("明文备份不允许恢复 MITM CA 私钥，仅允许认证加密备份")
-            }
-            archiveBytes
-        } else {
-            throw IOException("无法识别的备份文件格式（既非加密备份也非标准 ZIP）")
+    /**
+     * Stages, validates (including cryptographic X.509 CA + PKCS#8 key pairing and strict
+     * [CoreSettings] decoding), creates a non-CA local rollback snapshot, persists
+     * `concord/.restore_txn.json`, and atomically applies staged files via same-filesystem
+     * renames. Returns a [PendingRestore] whose `.old` backups and temporary CA rollback files
+     * remain intact until [PendingRestore.commit] or [PendingRestore.rollback].
+     */
+    fun beginRestoreFromFile(
+        filesDir: File,
+        archiveFile: File,
+        password: String? = null,
+        restoreCaKey: Boolean = false,
+        createRollbackSnapshot: Boolean = true,
+        maxArchiveBytes: Long = MAX_ARCHIVE_BYTES,
+        maxTotalBytes: Long = MAX_TOTAL_UNCOMPRESSED_BYTES,
+        maxEntryBytes: Long = MAX_SINGLE_ENTRY_BYTES,
+        maxEntries: Int = MAX_ENTRY_COUNT,
+        nowMs: Long = System.currentTimeMillis(),
+        faultInjector: ((stepName: String) -> Unit)? = null,
+    ): PendingRestore {
+        if (!archiveFile.isFile || archiveFile.length() <= 0L) {
+            throw IllegalArgumentException("备份文件为空或不存在")
+        }
+        if (archiveFile.length() > maxArchiveBytes) {
+            throw BackupSecurityException(
+                "备份归档体积（${archiveFile.length() / (1024 * 1024)} MiB）超过上限（${maxArchiveBytes / (1024 * 1024)} MiB）",
+            )
         }
 
+        // Clean up or recover any leftover interrupted restore before starting a new one.
+        recoverInterruptedRestore(filesDir)
+
+        val txnId = "${nowMs}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
         val tmpRoot = File(filesDir, "concord/tmp").apply { mkdirs() }
-        val stagingDir = File(tmpRoot, "restore_staging_${nowMs}_${System.nanoTime()}")
+        val decryptedZipTemp = File(tmpRoot, "restore_dec_$txnId.zip")
+        val stagingDirRelPath = "concord/tmp/restore_staging_$txnId"
+        val stagingDir = File(filesDir, stagingDirRelPath)
+        val tempCaBackupDirRelPath = "concord/tmp/restore_ca_old_$txnId"
         if (stagingDir.exists()) stagingDir.deleteRecursively()
         if (!stagingDir.mkdirs()) {
             throw IOException("无法创建恢复临时目录：${stagingDir.path}")
@@ -480,16 +814,40 @@ object BackupManager {
 
         var handoffToPending = false
         try {
-            val staged = extractAndValidateZip(
-                zipBytes = zipBytes,
-                stagingDir = stagingDir,
-                maxTotalBytes = maxTotalBytes,
-                maxEntryBytes = maxEntryBytes,
-                maxEntries = maxEntries,
-            )
+            val fromEncryptedEnvelope = isEncryptedBackupFile(archiveFile)
+            val zipSourceFile = if (fromEncryptedEnvelope) {
+                val pwd = password?.takeIf { it.isNotEmpty() }
+                    ?: throw BackupDecryptionException("该备份已加密，请输入密码")
+                decryptEnvelopeFileToTempFile(
+                    envelopeFile = archiveFile,
+                    password = pwd,
+                    destZipFile = decryptedZipTemp,
+                    maxArchiveBytes = maxArchiveBytes,
+                )
+                decryptedZipTemp
+            } else if (isPlainZipFile(archiveFile)) {
+                if (restoreCaKey) {
+                    throw BackupSecurityException("明文备份不允许恢复 MITM CA 私钥，仅允许认证加密备份")
+                }
+                archiveFile
+            } else {
+                throw IOException("无法识别的备份文件格式（既非加密备份也非标准 ZIP）")
+            }
+
+            val staged = FileInputStream(zipSourceFile).use { fis ->
+                extractAndValidateZip(
+                    zipStream = BufferedInputStream(fis, STREAM_CHUNK_BYTES),
+                    stagingDir = stagingDir,
+                    maxTotalBytes = maxTotalBytes,
+                    maxEntryBytes = maxEntryBytes,
+                    maxEntries = maxEntries,
+                )
+            }
+            // Decrypted temp ZIP is no longer needed once staging is complete.
+            runCatching { decryptedZipTemp.delete() }
 
             // Strict CA policy: plaintext ZIP may NEVER contain or overwrite CA credentials;
-            // encrypted archives must contain a complete (ca.crt + ca.key) pair if any CA file is present.
+            // encrypted archives must contain a cryptographically matched (ca.crt + ca.key) CA pair.
             if (staged.caFileNames.isNotEmpty()) {
                 if (!fromEncryptedEnvelope) {
                     throw BackupSecurityException("明文 ZIP 备份禁止包含或覆盖 MITM CA 证书/私钥")
@@ -499,20 +857,23 @@ object BackupManager {
                         "备份中的 MITM CA 证书与私钥必须成对出现（$CA_CERT_FILE_NAME 与 $CA_KEY_FILE_NAME）",
                     )
                 }
-                for (caName in CA_WHITELIST) {
-                    val stagedCa = File(stagingDir, "concord/mitm/$caName")
-                    if (!stagedCa.isFile || stagedCa.length() <= 0L) {
-                        throw BackupSecurityException("备份中的 MITM CA 文件无效或为空：$caName")
-                    }
+                val stagedCert = File(stagingDir, "concord/mitm/$CA_CERT_FILE_NAME")
+                val stagedKey = File(stagingDir, "concord/mitm/$CA_KEY_FILE_NAME")
+                if (!stagedCert.isFile || stagedCert.length() <= 0L || !stagedKey.isFile || stagedKey.length() <= 0L) {
+                    throw BackupSecurityException("备份中的 MITM CA 文件无效或为空")
                 }
+                validateCaCertificateAndKeyPair(
+                    certBytes = stagedCert.readBytes(),
+                    keyBytes = stagedKey.readBytes(),
+                )
             }
             val archiveHasCaPair = fromEncryptedEnvelope && staged.caFileNames == CA_WHITELIST
             val willRestoreCa = archiveHasCaPair && restoreCaKey
 
             val manifest = validateStagedContents(stagingDir)
 
-            // Create complete local rollback snapshot (including CA) before mutating any live file.
-            // Never swallow errors here: abort restore if rollback safety cannot be established.
+            // Create local safety rollback snapshot (strictly WITHOUT CA private key so no plaintext
+            // CA ever persists on disk and the snapshot remains directly restorable).
             val rollbackFile = if (createRollbackSnapshot) {
                 createLocalRollbackSnapshot(filesDir, nowMs)
             } else {
@@ -522,10 +883,26 @@ object BackupManager {
             val uiPrefsFile = File(stagingDir, UI_PREFS_ENTRY)
             val uiPrefsJson = if (uiPrefsFile.isFile) uiPrefsFile.readText(Charsets.UTF_8) else null
 
-            val appliedSteps = mutableListOf<RollbackStep>()
+            val appliedSteps = mutableListOf<PersistedRestoreStep>()
+            val activeTempCaDir = if (willRestoreCa) tempCaBackupDirRelPath else null
+            // Persist initial APPLYING journal BEFORE touching any live file.
+            writeRestoreTxn(
+                filesDir,
+                PersistedRestoreTxn(
+                    txnId = txnId,
+                    phase = PHASE_APPLYING,
+                    stagingDirRelPath = stagingDirRelPath,
+                    tempCaBackupDirRelPath = activeTempCaDir,
+                    steps = emptyList(),
+                ),
+            )
+
             try {
                 applyStagedRestoreTransaction(
+                    txnId = txnId,
                     stagingDir = stagingDir,
+                    stagingDirRelPath = stagingDirRelPath,
+                    tempCaBackupDirRelPath = activeTempCaDir,
                     filesDir = filesDir,
                     manifest = manifest,
                     restoreCaKey = willRestoreCa,
@@ -533,15 +910,16 @@ object BackupManager {
                     faultInjector = faultInjector,
                 )
             } catch (applyErr: Throwable) {
-                val rollbackErrors = mutableListOf<Throwable>()
-                for (step in appliedSteps.asReversed()) {
-                    try {
-                        step.revert()
-                    } catch (rbErr: Throwable) {
-                        rollbackErrors += rbErr
-                    }
+                try {
+                    revertPersistedSteps(
+                        filesDir = filesDir,
+                        steps = appliedSteps,
+                        stagingDirRelPath = stagingDirRelPath,
+                        tempCaBackupDirRelPath = activeTempCaDir,
+                    )
+                } catch (rbErr: Throwable) {
+                    applyErr.addSuppressed(rbErr)
                 }
-                rollbackErrors.forEach { applyErr.addSuppressed(it) }
                 throw applyErr
             }
 
@@ -562,13 +940,91 @@ object BackupManager {
             handoffToPending = true
             return PendingRestore(
                 outcome = outcome,
+                filesDir = filesDir,
+                txnId = txnId,
                 appliedSteps = appliedSteps.toList(),
-                stagingDir = stagingDir,
+                stagingDirRelPath = stagingDirRelPath,
+                tempCaBackupDirRelPath = activeTempCaDir,
             )
         } finally {
+            runCatching { decryptedZipTemp.delete() }
             if (!handoffToPending) {
                 runCatching { stagingDir.deleteRecursively() }
             }
+        }
+    }
+
+    /**
+     * Cryptographically validates that [certBytes] is a valid X.509 CA certificate
+     * (`basicConstraints >= 0`), [keyBytes] is a valid PKCS#8 PEM private key matching the
+     * certificate's algorithm (EC/RSA/EdDSA), and that a freshly signed random challenge verifies
+     * cleanly against the certificate's public key.
+     */
+    internal fun validateCaCertificateAndKeyPair(certBytes: ByteArray, keyBytes: ByteArray) {
+        val cert = try {
+            val cf = CertificateFactory.getInstance("X.509")
+            cf.generateCertificate(ByteArrayInputStream(certBytes)) as? X509Certificate
+                ?: throw BackupSecurityException("CA 证书格式无效（非 X.509 证书）")
+        } catch (se: BackupSecurityException) {
+            throw se
+        } catch (t: Throwable) {
+            throw BackupSecurityException("无法解析 CA 证书（$CA_CERT_FILE_NAME）：${t.message}")
+        }
+
+        if (cert.basicConstraints < 0) {
+            throw BackupSecurityException("提供的证书不是有效的 CA 证书（缺少 BasicConstraints CA=true）")
+        }
+
+        val keyPem = keyBytes.toString(Charsets.UTF_8)
+        val beginMarker = "-----BEGIN PRIVATE KEY-----"
+        val endMarker = "-----END PRIVATE KEY-----"
+        val startIdx = keyPem.indexOf(beginMarker)
+        val endIdx = keyPem.indexOf(endMarker)
+        if (startIdx < 0 || endIdx <= startIdx) {
+            throw BackupSecurityException("CA 私钥格式无效（仅支持未加密 PKCS#8 PEM 私钥）")
+        }
+        val b64Body = keyPem
+            .substring(startIdx + beginMarker.length, endIdx)
+            .replace(Regex("\\s+"), "")
+        if (b64Body.isEmpty()) {
+            throw BackupSecurityException("CA 私钥内容为空")
+        }
+        val keyDer = try {
+            Base64.getDecoder().decode(b64Body)
+        } catch (t: Throwable) {
+            throw BackupSecurityException("CA 私钥 Base64 解码失败：${t.message}")
+        }
+
+        val pubAlg = cert.publicKey.algorithm
+        val sigAlg = when (pubAlg.uppercase()) {
+            "EC", "ECDSA" -> "SHA256withECDSA"
+            "RSA" -> "SHA256withRSA"
+            "EDDSA", "ED25519" -> "Ed25519"
+            else -> throw BackupSecurityException("不支持的 CA 公钥算法：$pubAlg")
+        }
+        val keyFactoryAlg = if (pubAlg.equals("ECDSA", ignoreCase = true)) "EC" else pubAlg
+        val privateKey = try {
+            KeyFactory.getInstance(keyFactoryAlg).generatePrivate(PKCS8EncodedKeySpec(keyDer))
+        } catch (t: Throwable) {
+            throw BackupSecurityException("CA 私钥与证书算法（$pubAlg）不兼容或格式损坏：${t.message}")
+        }
+
+        val challenge = ByteArray(32).also(secureRandom::nextBytes)
+        val verified = try {
+            val signer = Signature.getInstance(sigAlg)
+            signer.initSign(privateKey)
+            signer.update(challenge)
+            val sigBytes = signer.sign()
+
+            val verifier = Signature.getInstance(sigAlg)
+            verifier.initVerify(cert.publicKey)
+            verifier.update(challenge)
+            verifier.verify(sigBytes)
+        } catch (t: Throwable) {
+            throw BackupSecurityException("CA 证书与私钥配对验证失败：${t.message}")
+        }
+        if (!verified) {
+            throw BackupSecurityException("CA 证书与私钥不匹配（签名验签失败），已拒绝恢复 CA")
         }
     }
 
@@ -578,7 +1034,7 @@ object BackupManager {
     )
 
     private fun extractAndValidateZip(
-        zipBytes: ByteArray,
+        zipStream: InputStream,
         stagingDir: File,
         maxTotalBytes: Long,
         maxEntryBytes: Long,
@@ -590,7 +1046,7 @@ object BackupManager {
         var restoredDataFiles = 0
         val caFileNames = LinkedHashSet<String>()
 
-        ZipInputStream(ByteArrayInputStream(zipBytes)).use { zis ->
+        ZipInputStream(zipStream).use { zis ->
             val buffer = ByteArray(16 * 1024)
             val dirProbe = ByteArray(64)
             while (true) {
@@ -738,14 +1194,13 @@ object BackupManager {
                 }
         }
 
-        // Validate settings.json if present.
+        // Strictly validate settings.json against CoreSettings schema (no silent default fallback).
         val stagedSettings = File(stagingDir, "concord/settings.json")
         if (stagedSettings.isFile) {
-            val parsed = runCatching { json.parseToJsonElement(stagedSettings.readText(Charsets.UTF_8)) }.getOrElse { err ->
-                throw IOException("备份中的 settings.json 格式损坏：${err.message}", err)
-            }
-            if (parsed !is JsonObject) {
-                throw IOException("备份中的 settings.json 根节点必须为 JSON 对象")
+            runCatching {
+                SettingsStore.decodeStrict(stagedSettings.readText(Charsets.UTF_8))
+            }.getOrElse { err ->
+                throw IOException("备份中的 settings.json 字段格式或类型无效：${err.message}", err)
             }
         }
 
@@ -764,34 +1219,71 @@ object BackupManager {
     }
 
     private fun applyStagedRestoreTransaction(
+        txnId: String,
         stagingDir: File,
+        stagingDirRelPath: String,
+        tempCaBackupDirRelPath: String?,
         filesDir: File,
         manifest: BackupManifest,
         restoreCaKey: Boolean,
-        appliedSteps: MutableList<RollbackStep>,
+        appliedSteps: MutableList<PersistedRestoreStep>,
         faultInjector: ((stepName: String) -> Unit)?,
     ) {
-        val nonce = System.nanoTime()
         val declaredDirs = manifest.includedDirs.toSet()
+
+        fun persistCurrentJournal() {
+            writeRestoreTxn(
+                filesDir,
+                PersistedRestoreTxn(
+                    txnId = txnId,
+                    phase = PHASE_APPLYING,
+                    stagingDirRelPath = stagingDirRelPath,
+                    tempCaBackupDirRelPath = tempCaBackupDirRelPath,
+                    steps = appliedSteps.toList(),
+                ),
+            )
+        }
 
         for (rel in MANAGED_DIRS) {
             val stagedDir = File(stagingDir, rel)
             val liveDir = File(filesDir, rel)
             if (stagedDir.isDirectory) {
                 faultInjector?.invoke("dir:$rel")
-                replaceDirectoryTransactional(
+                val parentRel = rel.substringBeforeLast('/', "")
+                val name = rel.substringAfterLast('/')
+                val backupRel = if (parentRel.isEmpty()) ".$name.old_$txnId" else "$parentRel/.$name.old_$txnId"
+                val existed = liveDir.exists()
+                val step = PersistedRestoreStep(
+                    targetRelPath = rel,
+                    backupRelPath = if (existed) backupRel else null,
+                    existed = existed,
+                    isDirectory = true,
+                )
+                appliedSteps += step
+                persistCurrentJournal()
+
+                replaceDirectoryAtomicSameFs(
                     stagedDir = stagedDir,
                     liveDir = liveDir,
-                    nonce = nonce,
-                    appliedSteps = appliedSteps,
+                    backupDir = if (existed) File(filesDir, backupRel) else null,
                 )
             } else if (rel in OPTIONAL_CLEARABLE_DIRS && rel in declaredDirs && liveDir.isDirectory) {
-                // Only clear optional live directories when the backup manifest explicitly declared them.
                 faultInjector?.invoke("clear:$rel")
-                clearDirectoryTransactional(
+                val parentRel = rel.substringBeforeLast('/', "")
+                val name = rel.substringAfterLast('/')
+                val backupRel = if (parentRel.isEmpty()) ".$name.old_$txnId" else "$parentRel/.$name.old_$txnId"
+                val step = PersistedRestoreStep(
+                    targetRelPath = rel,
+                    backupRelPath = backupRel,
+                    existed = true,
+                    isDirectory = true,
+                )
+                appliedSteps += step
+                persistCurrentJournal()
+
+                clearDirectoryAtomicSameFs(
                     liveDir = liveDir,
-                    nonce = nonce,
-                    appliedSteps = appliedSteps,
+                    backupDir = File(filesDir, backupRel),
                 )
             }
         }
@@ -800,149 +1292,214 @@ object BackupManager {
         val stagedSettings = File(stagingDir, "concord/settings.json")
         if (stagedSettings.isFile) {
             faultInjector?.invoke("file:concord/settings.json")
-            replaceFileTransactional(
+            val liveRel = "concord/settings.json"
+            val liveSettings = File(filesDir, liveRel)
+            val existed = liveSettings.exists()
+            val backupRel = "concord/.settings.json.old_$txnId"
+            val step = PersistedRestoreStep(
+                targetRelPath = liveRel,
+                backupRelPath = if (existed) backupRel else null,
+                existed = existed,
+                isDirectory = false,
+            )
+            appliedSteps += step
+            persistCurrentJournal()
+
+            replaceFileAtomicSameFs(
                 stagedFile = stagedSettings,
-                liveFile = File(filesDir, "concord/settings.json"),
-                nonce = nonce,
-                appliedSteps = appliedSteps,
+                liveFile = liveSettings,
+                backupFile = if (existed) File(filesDir, backupRel) else null,
             )
         }
 
-        // Optional CA credentials (`ca.crt` and `ca.key`) directly in concord/mitm/
+        // Optional CA credentials (`ca.crt` and `ca.key`) backed up in dedicated temp txn directory
+        // (never in long-lived plaintext ZIP) and removed immediately on commit.
         if (restoreCaKey) {
+            val caBackupDirRel = requireNotNull(tempCaBackupDirRelPath)
+            val caBackupDir = File(filesDir, caBackupDirRel).apply { mkdirs() }
             val stagedMitm = File(stagingDir, "concord/mitm")
-            val liveMitm = File(filesDir, "concord/mitm").apply { mkdirs() }
+            File(filesDir, "concord/mitm").mkdirs()
+
             for (caName in listOf(CA_CERT_FILE_NAME, CA_KEY_FILE_NAME)) {
                 faultInjector?.invoke("ca:$caName")
-                val stagedCa = File(stagedMitm, caName)
-                val liveCa = File(liveMitm, caName)
-                replaceFileTransactional(
-                    stagedFile = stagedCa,
+                val liveRel = "concord/mitm/$caName"
+                val liveCa = File(filesDir, liveRel)
+                val existed = liveCa.exists()
+                val backupRel = "$caBackupDirRel/$caName"
+                val step = PersistedRestoreStep(
+                    targetRelPath = liveRel,
+                    backupRelPath = if (existed) backupRel else null,
+                    existed = existed,
+                    isDirectory = false,
+                )
+                appliedSteps += step
+                persistCurrentJournal()
+
+                replaceFileAtomicSameFs(
+                    stagedFile = File(stagedMitm, caName),
                     liveFile = liveCa,
-                    nonce = nonce,
-                    appliedSteps = appliedSteps,
+                    backupFile = if (existed) File(caBackupDir, caName) else null,
                 )
             }
         }
     }
 
-    private fun replaceDirectoryTransactional(
+    private fun replaceDirectoryAtomicSameFs(
         stagedDir: File,
         liveDir: File,
-        nonce: Long,
-        appliedSteps: MutableList<RollbackStep>,
+        backupDir: File?,
     ) {
         val parent = liveDir.parentFile ?: throw IOException("Missing parent dir for ${liveDir.path}")
         parent.mkdirs()
-        val oldBackup = File(parent, ".${liveDir.name}.old_$nonce")
-        if (oldBackup.exists()) oldBackup.deleteRecursively()
-
-        val backupRef = if (liveDir.exists()) {
-            moveOrCopyDir(liveDir, oldBackup)
-            oldBackup
-        } else {
-            null
+        if (backupDir != null) {
+            if (backupDir.exists()) backupDir.deleteRecursively()
+            if (!liveDir.renameTo(backupDir)) {
+                throw IOException("无法原子移走现有目录（已中止以防部分写入）：${liveDir.path}")
+            }
         }
-
-        val step = RollbackStep(liveTarget = liveDir, backupFile = backupRef, isDirectory = true)
-        appliedSteps += step
-        moveOrCopyDir(stagedDir, liveDir)
+        if (!stagedDir.renameTo(liveDir)) {
+            throw IOException("无法原子移入新目录：${liveDir.path}")
+        }
     }
 
-    private fun clearDirectoryTransactional(
+    private fun clearDirectoryAtomicSameFs(
         liveDir: File,
-        nonce: Long,
-        appliedSteps: MutableList<RollbackStep>,
+        backupDir: File,
     ) {
-        val parent = liveDir.parentFile ?: throw IOException("Missing parent dir for ${liveDir.path}")
-        parent.mkdirs()
-        val oldBackup = File(parent, ".${liveDir.name}.old_$nonce")
-        if (oldBackup.exists()) oldBackup.deleteRecursively()
-
-        moveOrCopyDir(liveDir, oldBackup)
-        val step = RollbackStep(liveTarget = liveDir, backupFile = oldBackup, isDirectory = true)
-        appliedSteps += step
+        if (backupDir.exists()) backupDir.deleteRecursively()
+        if (!liveDir.renameTo(backupDir)) {
+            throw IOException("无法原子移走可选目录：${liveDir.path}")
+        }
         if (!liveDir.mkdirs() && !liveDir.isDirectory) {
             throw IOException("无法重建目录：${liveDir.path}")
         }
     }
 
-    private fun replaceFileTransactional(
+    private fun replaceFileAtomicSameFs(
         stagedFile: File,
         liveFile: File,
-        nonce: Long,
-        appliedSteps: MutableList<RollbackStep>,
+        backupFile: File?,
     ) {
-        val parent = liveFile.parentFile ?: throw IOException("Missing parent dir for ${liveFile.path}")
-        parent.mkdirs()
-        val oldBackup = File(parent, ".${liveFile.name}.old_$nonce")
-        if (oldBackup.exists()) oldBackup.delete()
-
-        val backupRef = if (liveFile.exists()) {
-            if (!liveFile.renameTo(oldBackup)) {
-                liveFile.copyTo(oldBackup, overwrite = true)
-                if (!liveFile.delete()) {
-                    throw IOException("无法移走旧文件：${liveFile.path}")
-                }
+        liveFile.parentFile?.mkdirs()
+        if (backupFile != null) {
+            backupFile.parentFile?.mkdirs()
+            if (backupFile.exists()) backupFile.delete()
+            if (!liveFile.renameTo(backupFile)) {
+                throw IOException("无法原子移走现有文件（已中止以防部分写入）：${liveFile.path}")
             }
-            oldBackup
-        } else {
-            null
         }
-
-        val step = RollbackStep(liveTarget = liveFile, backupFile = backupRef, isDirectory = false)
-        appliedSteps += step
-        val tmp = File(parent, ".${liveFile.name}.restore_$nonce.tmp")
-        try {
-            stagedFile.copyTo(tmp, overwrite = true)
-            if (!tmp.renameTo(liveFile)) {
-                tmp.copyTo(liveFile, overwrite = true)
-                tmp.delete()
-            }
-        } catch (t: Throwable) {
-            runCatching { tmp.delete() }
-            throw t
+        if (!stagedFile.renameTo(liveFile)) {
+            throw IOException("无法原子移入新文件：${liveFile.path}")
         }
     }
 
-    private fun moveOrCopyDir(src: File, dst: File) {
-        if (src.renameTo(dst)) return
-        src.copyRecursively(dst, overwrite = true)
-        if (!src.deleteRecursively() && src.exists()) {
-            throw IOException("无法清理源目录：${src.path}")
+    private fun writeRestoreTxn(filesDir: File, txn: PersistedRestoreTxn) {
+        val txnFile = File(filesDir, RESTORE_TXN_REL_PATH)
+        txnFile.parentFile?.mkdirs()
+        txnFile.writeAtomically(json.encodeToString(txn).toByteArray(Charsets.UTF_8))
+    }
+
+    private fun cleanupCommittedTxn(filesDir: File, txn: PersistedRestoreTxn) {
+        for (step in txn.steps) {
+            val backupRel = step.backupRelPath ?: continue
+            val backup = runCatching { resolveInsideFilesDir(filesDir, backupRel) }.getOrNull() ?: continue
+            if (backup.exists()) {
+                runCatching { backup.deleteRecursively() }
+            }
         }
+        txn.tempCaBackupDirRelPath?.let { rel ->
+            runCatching { resolveInsideFilesDir(filesDir, rel).deleteRecursively() }
+        }
+        runCatching { resolveInsideFilesDir(filesDir, txn.stagingDirRelPath).deleteRecursively() }
+        runCatching { File(filesDir, RESTORE_TXN_REL_PATH).delete() }
+    }
+
+    private fun revertPersistedSteps(
+        filesDir: File,
+        steps: List<PersistedRestoreStep>,
+        stagingDirRelPath: String,
+        tempCaBackupDirRelPath: String?,
+    ) {
+        val errors = mutableListOf<Throwable>()
+        for (step in steps.asReversed()) {
+            try {
+                val liveTarget = resolveInsideFilesDir(filesDir, step.targetRelPath)
+                val backup = step.backupRelPath?.let { resolveInsideFilesDir(filesDir, it) }
+                if (step.existed) {
+                    if (backup != null && backup.exists()) {
+                        // Backup exists -> original was moved out. Remove any partially placed liveTarget and restore backup.
+                        if (liveTarget.exists()) {
+                            val deleted = if (liveTarget.isDirectory) liveTarget.deleteRecursively() else liveTarget.delete()
+                            if (!deleted && liveTarget.exists()) {
+                                throw IOException("回滚时无法清理新写入路径：${liveTarget.path}")
+                            }
+                        }
+                        liveTarget.parentFile?.mkdirs()
+                        if (!backup.renameTo(liveTarget)) {
+                            throw IOException("回滚时无法恢复原有路径：${liveTarget.path}")
+                        }
+                    }
+                    // If backup does not exist while existed==true, process died before moving original out; keep liveTarget intact!
+                } else {
+                    // Target did not exist before restore -> delete it if created.
+                    if (liveTarget.exists()) {
+                        val deleted = if (liveTarget.isDirectory) liveTarget.deleteRecursively() else liveTarget.delete()
+                        if (!deleted && liveTarget.exists()) {
+                            throw IOException("回滚时无法清理新建路径：${liveTarget.path}")
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                errors += t
+            }
+        }
+        tempCaBackupDirRelPath?.let { rel ->
+            runCatching { resolveInsideFilesDir(filesDir, rel).deleteRecursively() }
+        }
+        runCatching { resolveInsideFilesDir(filesDir, stagingDirRelPath).deleteRecursively() }
+        if (errors.isNotEmpty()) {
+            val primary = IOException("恢复回滚失败（${errors.size} 项）：${errors.first().message}", errors.first())
+            errors.drop(1).forEach { primary.addSuppressed(it) }
+            throw primary
+        }
+        runCatching { File(filesDir, RESTORE_TXN_REL_PATH).delete() }
+    }
+
+    private fun resolveInsideFilesDir(filesDir: File, relPath: String): File {
+        validateEntryPath(relPath)
+        val canonicalBase = filesDir.canonicalPath + File.separator
+        val candidate = File(filesDir, relPath)
+        if (!candidate.canonicalPath.startsWith(canonicalBase)) {
+            throw BackupSecurityException("恢复事务路径越界：$relPath")
+        }
+        return candidate
     }
 
     /**
-     * Creates a complete local rollback snapshot (including existing MITM CA credentials if any)
-     * under `concord/backups/`. Propagates any I/O error instead of swallowing it.
+     * Creates a local safety rollback snapshot under `concord/backups/pre_restore_<ts>.zip`
+     * strictly WITHOUT MITM CA private keys (`includeCaKey = false`) so sensitive CA keys never
+     * persist in plaintext ZIPs and the snapshot can be restored directly by this app.
+     * Streams directly to disk without buffering all files in memory, and propagates any I/O error.
      */
     private fun createLocalRollbackSnapshot(filesDir: File, nowMs: Long): File {
         val backupsDir = File(filesDir, "concord/backups")
         if (!backupsDir.isDirectory && !backupsDir.mkdirs()) {
             throw IOException("无法创建回滚快照目录：${backupsDir.path}")
         }
-        val snap = createArchiveInternal(
+        val outFile = File(backupsDir, "pre_restore_$nowMs.zip")
+        createArchiveToFileInternal(
             filesDir = filesDir,
+            destFile = outFile,
             password = null,
-            includeCaKey = true,
-            allowPartialCaForInternalRollback = true,
+            includeCaKey = false,
             uiPrefsJson = null,
             appVersion = "rollback",
             nowMs = nowMs,
+            maxArchiveBytes = MAX_ARCHIVE_BYTES,
+            maxTotalBytes = MAX_TOTAL_UNCOMPRESSED_BYTES,
+            maxEntryBytes = MAX_SINGLE_ENTRY_BYTES,
+            maxEntries = MAX_ENTRY_COUNT,
         )
-        val outFile = File(backupsDir, "pre_restore_$nowMs.zip")
-        val tmp = File(backupsDir, "pre_restore_${nowMs}_${System.nanoTime()}.zip.tmp")
-        try {
-            tmp.writeBytes(snap.bytes)
-            if (!tmp.renameTo(outFile)) {
-                tmp.copyTo(outFile, overwrite = true)
-                tmp.delete()
-            }
-        } catch (t: Throwable) {
-            runCatching { tmp.delete() }
-            throw IOException("无法写入恢复前安全快照：${t.message}", t)
-        }
         // Prune older rollback snapshots, keeping the most recent MAX_ROLLBACK_SNAPSHOTS.
         backupsDir.listFiles().orEmpty()
             .filter { it.isFile && it.name.startsWith("pre_restore_") && it.name.endsWith(".zip") }
@@ -986,10 +1543,10 @@ object BackupManager {
     internal fun isCaCredentialFile(fileName: String): Boolean =
         fileName in CA_WHITELIST
 
-    private fun collectDirectory(
+    private fun scanDirectory(
         baseDir: File,
         zipPrefix: String,
-        out: MutableMap<String, ByteArray>,
+        out: MutableList<PlannedFileEntry>,
         filter: (String, File) -> Boolean,
     ) {
         if (!baseDir.isDirectory) return
@@ -1002,25 +1559,141 @@ object BackupManager {
                 if (!canonical.startsWith(basePath + File.separator)) return@forEach
                 val rel = canonical.removePrefix(basePath + File.separator).replace(File.separatorChar, '/')
                 if (filter(rel, file)) {
-                    out[zipPrefix + rel] = file.readBytes()
+                    out += PlannedFileEntry(zipPrefix + rel, file, file.length())
                 }
             }
     }
 
-    private fun buildZipBytes(manifestBytes: ByteArray, entries: Map<String, ByteArray>): ByteArray {
-        val baos = ByteArrayOutputStream()
-        ZipOutputStream(baos).use { zos ->
-            zos.putNextEntry(ZipEntry(MANIFEST_ENTRY))
-            zos.write(manifestBytes)
-            zos.closeEntry()
-
-            for ((path, data) in entries) {
-                zos.putNextEntry(ZipEntry(path))
-                zos.write(data)
-                zos.closeEntry()
+    private fun copyFileStreaming(src: File, dst: File) {
+        val buf = ByteArray(STREAM_CHUNK_BYTES)
+        FileInputStream(src).use { fis ->
+            FileOutputStream(dst).use { fos ->
+                while (true) {
+                    val read = fis.read(buf)
+                    if (read <= 0) break
+                    fos.write(buf, 0, read)
+                }
             }
         }
-        return baos.toByteArray()
+    }
+
+    private fun encryptFileToEnvelope(
+        plainZipFile: File,
+        destEnvelopeFile: File,
+        password: String,
+        maxArchiveBytes: Long,
+    ) {
+        val salt = ByteArray(SALT_BYTES).also(secureRandom::nextBytes)
+        val iv = ByteArray(IV_BYTES).also(secureRandom::nextBytes)
+        val key = deriveAesKey(password, salt)
+
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+        cipher.updateAAD(MAGIC)
+        cipher.updateAAD(salt)
+
+        var written = 0L
+        BufferedOutputStream(FileOutputStream(destEnvelopeFile), STREAM_CHUNK_BYTES).use { bos ->
+            bos.write(MAGIC)
+            bos.write(salt)
+            bos.write(iv)
+            written += (MAGIC.size + SALT_BYTES + IV_BYTES).toLong()
+
+            val inBuf = ByteArray(STREAM_CHUNK_BYTES)
+            FileInputStream(plainZipFile).use { fis ->
+                while (true) {
+                    val read = fis.read(inBuf)
+                    if (read <= 0) break
+                    val outChunk = cipher.update(inBuf, 0, read)
+                    if (outChunk != null && outChunk.isNotEmpty()) {
+                        written += outChunk.size.toLong()
+                        if (written > maxArchiveBytes) {
+                            throw BackupSecurityException("加密备份归档超过体积上限，已中止导出")
+                        }
+                        bos.write(outChunk)
+                    }
+                }
+            }
+            val finalBlock = cipher.doFinal()
+            if (finalBlock.isNotEmpty()) {
+                written += finalBlock.size.toLong()
+                if (written > maxArchiveBytes) {
+                    throw BackupSecurityException("加密备份归档超过体积上限，已中止导出")
+                }
+                bos.write(finalBlock)
+            }
+            bos.flush()
+        }
+    }
+
+    /**
+     * Streams an encrypted `CSBK01` envelope in 64 KiB chunks via `cipher.update()` into
+     * [destZipFile] and verifies the 128-bit GCM auth tag via `cipher.doFinal()`.
+     * Deletes [destZipFile] immediately on any authentication or I/O error before returning.
+     */
+    private fun decryptEnvelopeFileToTempFile(
+        envelopeFile: File,
+        password: String,
+        destZipFile: File,
+        maxArchiveBytes: Long,
+    ) {
+        val headerSize = MAGIC.size + SALT_BYTES + IV_BYTES
+        val minSize = (headerSize + GCM_TAG_BYTES).toLong()
+        val fileLen = envelopeFile.length()
+        if (fileLen < minSize || fileLen > maxArchiveBytes) {
+            throw BackupDecryptionException("加密备份头部无效或体积超出上限")
+        }
+
+        try {
+            FileInputStream(envelopeFile).use { fis ->
+                val header = ByteArray(headerSize)
+                var readHeader = 0
+                while (readHeader < headerSize) {
+                    val n = fis.read(header, readHeader, headerSize - readHeader)
+                    if (n < 0) break
+                    readHeader += n
+                }
+                if (readHeader < headerSize) {
+                    throw BackupDecryptionException("加密备份头部不完整")
+                }
+                for (i in MAGIC.indices) {
+                    if (header[i] != MAGIC[i]) {
+                        throw BackupDecryptionException("加密备份魔数无效")
+                    }
+                }
+                val salt = header.copyOfRange(MAGIC.size, MAGIC.size + SALT_BYTES)
+                val iv = header.copyOfRange(MAGIC.size + SALT_BYTES, headerSize)
+                val key = deriveAesKey(password, salt)
+
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+                cipher.updateAAD(MAGIC)
+                cipher.updateAAD(salt)
+
+                BufferedOutputStream(FileOutputStream(destZipFile), STREAM_CHUNK_BYTES).use { bos ->
+                    val inBuf = ByteArray(STREAM_CHUNK_BYTES)
+                    while (true) {
+                        val n = fis.read(inBuf)
+                        if (n <= 0) break
+                        val plainChunk = cipher.update(inBuf, 0, n)
+                        if (plainChunk != null && plainChunk.isNotEmpty()) {
+                            bos.write(plainChunk)
+                        }
+                    }
+                    val tail = cipher.doFinal()
+                    if (tail.isNotEmpty()) {
+                        bos.write(tail)
+                    }
+                    bos.flush()
+                }
+            }
+        } catch (err: GeneralSecurityException) {
+            runCatching { destZipFile.delete() }
+            throw BackupDecryptionException("密码错误或备份文件已被篡改", err)
+        } catch (err: Throwable) {
+            runCatching { destZipFile.delete() }
+            throw err
+        }
     }
 
     internal fun encryptEnvelope(plainZipBytes: ByteArray, password: String): ByteArray {
@@ -1047,7 +1720,7 @@ object BackupManager {
     }
 
     internal fun decryptEnvelope(envelopeBytes: ByteArray, password: String): ByteArray {
-        val minSize = MAGIC.size + SALT_BYTES + IV_BYTES + (GCM_TAG_BITS / 8)
+        val minSize = MAGIC.size + SALT_BYTES + IV_BYTES + GCM_TAG_BYTES
         if (!isEncryptedBackup(envelopeBytes) || envelopeBytes.size < minSize) {
             throw BackupDecryptionException("加密备份头部无效或文件已损坏")
         }

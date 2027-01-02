@@ -237,28 +237,20 @@ class UsageCollectorAndDatabaseTest {
     }
 
     @Test
-    fun clearAllSerializedDrainsPendingBatchesAndSerializesWithCollectOnce() = runTest {
+    fun clearAllSerializedStopsServerRecordingAndRefusesToClearWhenRpcFails() = runTest {
         val store = InMemoryUsageStore(zoneId = utc)
         val takeEntered = CompletableDeferred<Unit>()
         val allowTakeFinish = CompletableDeferred<Unit>()
-        var pendingQueue = ArrayDeque(
-            listOf(
-                UsageBatchPayload(
-                    id = 5L,
-                    entries = listOf(
-                        UsageRawEntry(msAtDay(0), "com.pre", "old.com", "old.com", "HK-01", false, 500, 500, 0),
-                    ),
-                ),
-                UsageBatchPayload(
-                    id = 6L,
-                    entries = listOf(
-                        UsageRawEntry(msAtDay(0), "com.pre", "old2.com", "old2.com", "HK-01", false, 200, 300, 0),
-                    ),
-                ),
+        var failStop = true
+        var stopCalls = 0
+        var firstTake = true
+
+        val batch = UsageBatchPayload(
+            id = 5L,
+            entries = listOf(
+                UsageRawEntry(msAtDay(0), "com.pre", "old.com", "old.com", "HK-01", false, 500, 500, 0),
             ),
         )
-        val acked = mutableListOf<Long>()
-        var firstTake = true
 
         val collector = UsageCollector(
             takeBatch = {
@@ -267,34 +259,40 @@ class UsageCollectorAndDatabaseTest {
                     takeEntered.complete(Unit)
                     allowTakeFinish.await()
                 }
-                pendingQueue.firstOrNull() ?: UsageBatchPayload(0L, emptyList())
+                batch
             },
-            ackBatch = { id ->
-                acked += id
-                if (pendingQueue.firstOrNull()?.id == id) {
-                    pendingQueue.removeFirst()
-                }
-            },
+            ackBatch = {},
             store = store,
+            stopUsageRecording = {
+                stopCalls++
+                if (failStop) throw IOException("usage.stop RPC failed")
+            },
             nowMs = { msAtDay(0) },
             zoneId = { utc },
             initialCoreInstanceId = "core-instance-clear",
         )
 
-        // Start a collectOnce that is paused mid-flight inside collectMutex.
         val collectJob = async { collector.collectOnce() }
         takeEntered.await()
 
-        // Invoke clearAllSerialized concurrently: it must wait for collectOnce, drain remaining
-        // batch 6 from Core, and wipe both usage rows and committed batch records.
-        val clearJob = async { collector.clearAllSerialized() }
+        // Invoke clearAllSerialized concurrently while RPC usage.stop fails:
+        // must wait for collectOnce, fail without wiping local DB, and preserve dedup state.
+        val failedClearJob = async { runCatching { collector.clearAllSerialized() } }
         allowTakeFinish.complete(Unit)
 
         assertEquals(UsageCollectOutcome.Collected(5L, 1), collectJob.await())
-        clearJob.await()
+        assertTrue("clearAllSerialized must fail when usage.stop fails", failedClearJob.await().isFailure)
+        assertEquals(1, stopCalls)
+        assertEquals(1000L, store.queryReport(1, msAtDay(0)).totalBytes)
+        assertEquals(1, store.committedBatchCount())
 
-        assertEquals(listOf(5L, 6L), acked)
+        // Once usage.stop succeeds, local DB and dedup table are wiped and generation rotates.
+        val prevGen = collector.coreInstanceId()
+        failStop = false
+        collector.clearAllSerialized()
+        assertEquals(2, stopCalls)
         assertEquals(0L, store.queryReport(1, msAtDay(0)).totalBytes)
         assertEquals(0, store.committedBatchCount())
+        assertTrue("Core instance generation must rotate after clear", collector.coreInstanceId() != prevGen)
     }
 }

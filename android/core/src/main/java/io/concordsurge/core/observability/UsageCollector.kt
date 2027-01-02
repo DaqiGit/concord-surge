@@ -102,6 +102,7 @@ class UsageCollector(
     private val takeBatch: suspend () -> UsageBatchPayload?,
     private val ackBatch: suspend (Long) -> Unit,
     private val store: UsageStore,
+    private val stopUsageRecording: suspend () -> Unit = {},
     private val nowMs: () -> Long = System::currentTimeMillis,
     private val zoneId: () -> ZoneId = ZoneId::systemDefault,
     private val intervalMs: Long = DEFAULT_INTERVAL_MS,
@@ -148,28 +149,15 @@ class UsageCollector(
 
     /**
      * Serializes stats clearing with ongoing [collectOnce] calls under [collectMutex]:
-     * first drains & acknowledges pending batches from Core to advance the ledger boundary,
-     * then atomically clears persisted traffic rows and batch deduplication records.
+     * first resets the Core server-side accounting boundary via [stopUsageRecording] (`usage.stop`),
+     * failing without wiping the local DB if the Core boundary cannot be reliably reset, and only
+     * then atomically clears local persisted traffic rows + deduplication table and rotates the
+     * instance generation so pre-clear data can never resurface.
      */
     suspend fun clearAllSerialized() = collectMutex.withLock {
-        for (attempt in 0 until MAX_DRAIN_BATCHES_ON_CLEAR) {
-            val pending = try {
-                takeBatch()
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Throwable) {
-                null
-            } ?: break
-            if (pending.id <= 0L) break
-            try {
-                ackBatch(pending.id)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Throwable) {
-                break
-            }
-        }
+        stopUsageRecording()
         store.clearAll()
+        currentCoreInstanceId = UUID.randomUUID().toString()
     }
 
     /** Best-effort final collection right before the Core engine or TUN stops. */
@@ -240,6 +228,5 @@ class UsageCollector(
 
     companion object {
         const val DEFAULT_INTERVAL_MS = 120_000L
-        private const val MAX_DRAIN_BATCHES_ON_CLEAR = 8
     }
 }

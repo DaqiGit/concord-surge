@@ -9,6 +9,7 @@ import android.os.IBinder
 import android.os.SystemClock
 import android.util.Log
 import io.concordsurge.core.ipc.CoreIpcService
+import io.concordsurge.core.mitm.MitmModuleViewParser
 import io.concordsurge.core.runtime.SubscriptionScheduleManager
 import io.concordsurge.data.dns.ProxyDohProbeResponse
 import io.concordsurge.shared.ipc.ICoreCallback
@@ -1229,20 +1230,7 @@ class CoreRepository(private val appContext: Context) {
         }
         return runCatching {
             val root = json.parseToJsonElement(res.resultJson!!).jsonObject
-            val issuesObj = root["issues"] as? JsonObject
-            val issues = mutableListOf<MitmValidateIssue>()
-            issuesObj?.forEach { (section, rawArr) ->
-                (rawArr as? JsonArray)?.forEach { el ->
-                    val o = el as? JsonObject ?: return@forEach
-                    issues += MitmValidateIssue(
-                        section = section,
-                        index = o.int("index") ?: 0,
-                        kind = o.str("kind").orEmpty(),
-                        message = o.str("message").orEmpty(),
-                    )
-                }
-            }
-            MitmValidateOutput(issues = issues)
+            MitmModuleViewParser.parseValidateResult(root)
         }.getOrElse { err ->
             MitmValidateOutput(error = err.message ?: "校验结果解析失败")
         }
@@ -1633,10 +1621,10 @@ class CoreRepository(private val appContext: Context) {
     // --- Package D ---
 
     /**
-     * Synchronizes WorkManager periodic subscription updates in the **main process** (never `:core`).
-     * Propagates any scheduling failure to callers instead of swallowing it.
+     * Synchronizes WorkManager periodic subscription updates in the **main process** (never `:core`)
+     * and awaits the asynchronous WorkManager operation result.
      */
-    fun syncSubscriptionSchedule(
+    suspend fun syncSubscriptionSchedule(
         config: io.concordsurge.shared.model.SubscriptionAutoUpdateConfig,
         profiles: List<io.concordsurge.shared.model.ProfileItem>,
     ): Result<Int?> = SubscriptionScheduleManager.syncSchedule(appContext, config, profiles)

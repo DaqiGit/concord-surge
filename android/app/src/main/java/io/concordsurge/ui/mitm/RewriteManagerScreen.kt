@@ -56,6 +56,7 @@ import io.concordsurge.shared.model.MitmValidateOutput
 import io.concordsurge.ui.ChipRow
 import io.concordsurge.ui.ConcordCard
 import io.concordsurge.ui.ConcordDialog
+import io.concordsurge.ui.ConfirmDialog
 import io.concordsurge.ui.DiscardChangesDialog
 import io.concordsurge.ui.EmptyState
 import io.concordsurge.ui.ListBottomPadding
@@ -119,6 +120,7 @@ fun RewriteManagerScreen(
     config: MitmRewriteConfig,
     loaded: Boolean,
     configVersion: Long,
+    lastSavedVersion: Long,
     saving: Boolean,
     validating: Boolean,
     validationOutput: MitmValidateOutput?,
@@ -151,6 +153,7 @@ fun RewriteManagerScreen(
     var baseConfig by remember { mutableStateOf<MitmRewriteConfig?>(null) }
     var initializedVersion by remember { mutableStateOf<Long?>(null) }
     var externalChangeConflict by remember { mutableStateOf(false) }
+    var confirmOverwriteConflict by remember { mutableStateOf(false) }
 
     val parseError = config.yamlParseError
     val editable = loaded && parseError == null && !saving
@@ -167,10 +170,11 @@ fun RewriteManagerScreen(
         }
     }
 
-    LaunchedEffect(loaded, configVersion, config) {
+    LaunchedEffect(loaded, configVersion, lastSavedVersion, config) {
         if (!loaded || config.yamlParseError != null) return@LaunchedEffect
         val prevVersion = initializedVersion
-        if (prevVersion == null || !dirty) {
+        val isOwnSaveRefresh = lastSavedVersion == configVersion && configVersion > 0L
+        if (prevVersion == null || !dirty || isOwnSaveRefresh) {
             urlDrafts.clear(); urlDrafts.addAll(config.urlRewrite)
             headerDrafts.clear(); headerDrafts.addAll(config.headerRewrite)
             bodyDrafts.clear(); bodyDrafts.addAll(config.bodyRewrite)
@@ -179,7 +183,7 @@ fun RewriteManagerScreen(
             initializedVersion = configVersion
             externalChangeConflict = false
         } else if (prevVersion != configVersion) {
-            // Preserve user's unsaved edits and notify about the external config update.
+            // Preserve user's unsaved edits and require explicit reload or overwrite confirmation.
             externalChangeConflict = true
         }
     }
@@ -268,7 +272,7 @@ fun RewriteManagerScreen(
                     SurgePillButton(
                         text = if (saving) "保存中…" else "保存生效",
                         filled = true,
-                        enabled = editable && !validating,
+                        enabled = editable && !validating && !externalChangeConflict,
                         onClick = ::runSave,
                     )
                 }
@@ -293,37 +297,48 @@ fun RewriteManagerScreen(
 
             if (externalChangeConflict) {
                 ConcordCard(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Icon(
-                            imageVector = Icons.Outlined.WarningAmber,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.tertiary,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = "配置已在外部更新，当前保留你的草稿",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.weight(1f),
-                        )
-                        TextButton(
-                            onClick = {
-                                urlDrafts.clear(); urlDrafts.addAll(config.urlRewrite)
-                                headerDrafts.clear(); headerDrafts.addAll(config.headerRewrite)
-                                bodyDrafts.clear(); bodyDrafts.addAll(config.bodyRewrite)
-                                mapLocalDrafts.clear(); mapLocalDrafts.addAll(config.mapLocal)
-                                baseConfig = config
-                                initializedVersion = configVersion
-                                externalChangeConflict = false
-                                onClearValidation()
-                            },
-                        ) { Text("重载") }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Outlined.WarningAmber,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.tertiary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "配置已在外部更新，为防止覆盖已禁用直接保存",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                        ) {
+                            TextButton(
+                                onClick = {
+                                    urlDrafts.clear(); urlDrafts.addAll(config.urlRewrite)
+                                    headerDrafts.clear(); headerDrafts.addAll(config.headerRewrite)
+                                    bodyDrafts.clear(); bodyDrafts.addAll(config.bodyRewrite)
+                                    mapLocalDrafts.clear(); mapLocalDrafts.addAll(config.mapLocal)
+                                    baseConfig = config
+                                    initializedVersion = configVersion
+                                    externalChangeConflict = false
+                                    onClearValidation()
+                                },
+                            ) { Text("重新加载最新配置") }
+                            TextButton(
+                                enabled = editable && !validating,
+                                onClick = { confirmOverwriteConflict = true },
+                            ) { Text("覆盖保存", color = MaterialTheme.colorScheme.error) }
+                        }
                     }
                 }
             }
@@ -536,6 +551,20 @@ fun RewriteManagerScreen(
                 }
             }
         }
+    }
+
+    if (confirmOverwriteConflict) {
+        ConfirmDialog(
+            title = "确认覆盖外部更新？",
+            text = "配置在你编辑期间已被外部修改。继续保存将用当前草稿覆盖磁盘上的重写与本地映射规则。",
+            confirm = "覆盖保存",
+            destructive = true,
+            onDismiss = { confirmOverwriteConflict = false },
+            onConfirm = {
+                confirmOverwriteConflict = false
+                runSave()
+            },
+        )
     }
 
     if (confirmLeave) {

@@ -330,6 +330,9 @@ object CoreRuntime {
         if (appContext == null) {
             val app = context.applicationContext
             appContext = app
+            // Recover any backup restore interrupted by crash/kill BEFORE opening stores or MITM.
+            runCatching { BackupManager.recoverInterruptedRestore(app.filesDir) }
+                .onFailure { Log.e(TAG, "Failed to recover interrupted backup restore: ${it.message}", it) }
             requireProfileStore()
             val settings = settings()
             observability.setLimits(settings.maxRequests, settings.maxDns)
@@ -1645,7 +1648,7 @@ object CoreRuntime {
                 error = "未找到模块或模块内容不可读",
             )
         val (item, rawText) = loaded
-        val contentSha = sha256Hex(rawText.toByteArray(Charsets.UTF_8))
+        val contentSha = buildModuleConsentDigest(item.name, rawText, item.arguments)
         val liveStatusObj = runningRpcOrNull()?.let { client ->
             runCatching {
                 val res = client.call("mitm.moduleStatus", timeoutMs = READ_RPC_TIMEOUT_MS).jsonObject
@@ -1667,17 +1670,22 @@ object CoreRuntime {
             val label = runCatching {
                 MitmModuleHeaderParser.parse(rawText).title.ifBlank { item.name }
             }.getOrDefault(item.name)
-            MitmModuleViewParser.parseModuleView(
+            val parsed = MitmModuleViewParser.parseModuleView(
                 moduleName = item.name,
                 viewObj = view,
                 statusObj = liveStatusObj,
                 sourceLabel = label,
-            ).copy(enabled = item.enabled, contentSha256 = contentSha)
+            )
+            if (parsed.error != null) {
+                parsed.copy(enabled = item.enabled, contentSha256 = "")
+            } else {
+                parsed.copy(enabled = item.enabled, contentSha256 = contentSha)
+            }
         }.getOrElse { err ->
             MitmModuleViewInfo(
                 moduleName = item.name,
                 enabled = item.enabled,
-                contentSha256 = contentSha,
+                contentSha256 = "",
                 error = err.message ?: "读取模块详情失败",
             )
         }
@@ -3344,6 +3352,25 @@ object CoreRuntime {
         return digest.joinToString("") { "%02x".format(it) }
     }
 
+    /**
+     * Binds consent digest to module identity, raw module text, and effective module arguments
+     * so editing module arguments invalidates any prior high-privilege approval.
+     */
+    private fun buildModuleConsentDigest(
+        moduleName: String,
+        rawText: String,
+        arguments: Map<String, String>,
+    ): String {
+        val material = buildString(rawText.length + 128) {
+            append("name=").append(moduleName).append('\u0000')
+            arguments.entries.sortedBy { it.key }.forEach { (k, v) ->
+                append(k).append('=').append(v).append('\u0000')
+            }
+            append('\u0000').append(rawText)
+        }
+        return sha256Hex(material.toByteArray(Charsets.UTF_8))
+    }
+
     // --- Package B ---
     private fun requireUsageDatabase(): UsageDatabase {
         usageDatabase?.let { return it }
@@ -3366,6 +3393,21 @@ object CoreRuntime {
                     client.call("usage.ack", buildJsonObject { put("id", id) })
                 },
                 store = requireUsageDatabase(),
+                stopUsageRecording = {
+                    val client = runningRpcOrNull()
+                    val coreActive = _status.value.state == VpnRunState.RUNNING ||
+                        _status.value.localProxy == VpnRunState.RUNNING
+                    when {
+                        client != null -> {
+                            client.call("usage.stop")
+                            Unit
+                        }
+                        coreActive -> {
+                            throw IllegalStateException("核心 RPC 暂不可用，无法重置流量计量边界")
+                        }
+                        else -> Unit
+                    }
+                },
                 onWarning = { msg -> Log.w(TAG, msg) },
                 initialCoreInstanceId = coreInstanceId,
             ).also { usageCollector = it }
@@ -3401,9 +3443,15 @@ object CoreRuntime {
         return db.queryReport(days = days.coerceIn(1, 90))
     }
 
-    suspend fun clearUsageStats(): OperationResult {
+    suspend fun clearUsageStats(): OperationResult = try {
         requireUsageCollector().clearAllSerialized()
-        return OperationResult(ok = true, message = "流量统计已清空")
+        OperationResult(ok = true, message = "流量统计已清空")
+    } catch (err: Throwable) {
+        Log.w(TAG, "clearUsageStats failed: ${err.message}")
+        OperationResult(
+            ok = false,
+            message = "清空流量统计失败：${err.message ?: "无法重置核心计量边界"}",
+        )
     }
 
     // --- Package D ---
@@ -3432,6 +3480,13 @@ object CoreRuntime {
 
     suspend fun runAutoSubscriptionUpdates(forceAllDue: Boolean = false): OperationResult {
         val cfg = settings().subscriptionAutoUpdate
+        if (!forceAllDue && (!cfg.enabled || cfg.mode == SubscriptionAutoUpdateMode.OFF)) {
+            return OperationResult(
+                ok = true,
+                message = "订阅自动更新已关闭",
+                data = SubscriptionAutoUpdateWorker.DISABLED_STATUS,
+            )
+        }
         val nowMs = System.currentTimeMillis()
         val remoteProfiles = requireProfileStore().listProfiles().second
             .filter { !it.sourceUrl.isNullOrBlank() }
@@ -3578,22 +3633,21 @@ object CoreRuntime {
         val appVersion = runCatching {
             ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName.orEmpty()
         }.getOrDefault("")
-        val outcome = BackupManager.createBackup(
+        val outcome = BackupManager.createBackupToFile(
             filesDir = ctx.filesDir,
+            destFile = destFile,
             password = password,
             includeCaKey = includeCaKey,
             uiPrefsJson = uiPrefsJson,
             appVersion = appVersion,
         )
-        destFile.parentFile?.mkdirs()
-        destFile.writeAtomically(outcome.bytes)
         BackupCreateResult(
             ok = true,
             message = if (outcome.encrypted) "已生成加密备份（${outcome.entryCount} 个文件）" else "已生成备份（${outcome.entryCount} 个文件）",
             encrypted = outcome.encrypted,
             includeCaKey = outcome.includeCaKey,
             entryCount = outcome.entryCount,
-            archiveBytes = outcome.bytes.size.toLong(),
+            archiveBytes = outcome.archiveBytes,
         )
     }
 
@@ -3617,8 +3671,7 @@ object CoreRuntime {
                 message = "备份文件超过上限（${BackupManager.MAX_ARCHIVE_BYTES / (1024 * 1024)} MiB）",
             )
         }
-        val bytes = srcFile.readBytes()
-        if (BackupManager.isEncryptedBackup(bytes) && password.isNullOrEmpty()) {
+        if (BackupManager.isEncryptedBackupFile(srcFile) && password.isNullOrEmpty()) {
             return@withLock BackupRestoreResult(
                 ok = false,
                 message = "该备份已加密，请输入解密密码",
@@ -3626,9 +3679,9 @@ object CoreRuntime {
             )
         }
         val pending = try {
-            BackupManager.beginRestore(
+            BackupManager.beginRestoreFromFile(
                 filesDir = ctx.filesDir,
-                archiveBytes = bytes,
+                archiveFile = srcFile,
                 password = password,
                 restoreCaKey = restoreCaKey,
                 createRollbackSnapshot = true,
@@ -3646,11 +3699,11 @@ object CoreRuntime {
             )
         }
 
-        // Reload in-memory stores & reapply active profile BEFORE committing/cleaning .old backups.
+        // Reload in-memory stores strictly & reapply active profile BEFORE committing .old backups.
         try {
             profileMetadataCache.clear()
             requireProfileStore().reloadFromDisk()
-            val restoredSettings = requireSettingsStore().reloadFromDisk()
+            val restoredSettings = requireSettingsStore().reloadFromDiskStrict()
             observability.setLimits(restoredSettings.maxRequests, restoredSettings.maxDns)
             _status.update {
                 it.copy(

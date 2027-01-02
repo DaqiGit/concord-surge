@@ -213,12 +213,13 @@ fun MitmManagerScreen(
                                         when {
                                             state.mitmHarExporting -> "正在导出 HAR…"
                                             state.mitmSearchLoading -> "正在更新筛选结果…"
+                                            state.mitmSearchError != null -> "筛选查询失败，请重试后再导出"
                                             else -> "导出筛选结果为 HAR（最多 50 条 / 16 MiB）"
                                         },
                                     )
                                 },
                                 leadingIcon = { Icon(Icons.Outlined.IosShare, contentDescription = null) },
-                                enabled = !state.mitmHarExporting && !state.mitmSearchLoading && state.mitmGlobalExchanges.isNotEmpty(),
+                                enabled = state.canExportFilteredMitmHar,
                                 onClick = {
                                     sessionMenuOpen = false
                                     onExportFilteredHar()

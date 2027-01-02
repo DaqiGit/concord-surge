@@ -124,9 +124,16 @@ internal data class FlattenedJsonTree(
     val truncated: Boolean,
 )
 
+private fun escapeJsonPointerSegment(token: String): String =
+    token.replace("~", "~0").replace("/", "~1")
+
 /**
  * Pure deterministic DFS flattener that builds a bounded flat list of visible JSON rows for
  * `LazyColumn` rendering and immediately stops traversal once [maxNodes] rows are collected.
+ *
+ * Uses unambiguous RFC 6901-escaped structured paths (`/k:<escapedKey>` for object keys and
+ * `/i:<index>` for array elements) so keys like `"a.b"` vs `a.b`, `"a[0]"` vs `a[0]`, `"a/b"`,
+ * `"a~1b"`, and `""` can never collide in `expanded` state or `LazyColumn` item keys.
  */
 internal fun flattenJsonTree(
     root: JsonElement,
@@ -160,7 +167,7 @@ internal fun flattenJsonTree(
                             truncated = true
                             return
                         }
-                        visit("$path.$k", k, v, depth + 1)
+                        visit("$path/k:${escapeJsonPointerSegment(k)}", k, v, depth + 1)
                     }
                 }
             }
@@ -182,7 +189,7 @@ internal fun flattenJsonTree(
                             truncated = true
                             return
                         }
-                        visit("$path[$idx]", "[$idx]", element[idx], depth + 1)
+                        visit("$path/i:$idx", "[$idx]", element[idx], depth + 1)
                     }
                 }
             }

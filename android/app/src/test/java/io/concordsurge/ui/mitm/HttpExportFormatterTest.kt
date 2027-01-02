@@ -4,6 +4,12 @@ import io.concordsurge.data.UiPrefs
 import io.concordsurge.shared.model.MitmBodyPayload
 import io.concordsurge.shared.model.MitmExchangeDetail
 import io.concordsurge.shared.model.MitmExchangeSummary
+import io.concordsurge.shared.model.MitmModuleItem
+import io.concordsurge.ui.MainUiState
+import io.concordsurge.ui.PendingConsentModule
+import io.concordsurge.ui.consumePendingModuleConsent
+import io.concordsurge.ui.dismissPendingModuleConsent
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -276,5 +282,96 @@ class HttpExportFormatterTest {
         val legacySnap = UiPrefs.decodeSnapshot("""{"batteryHintDismissed":true}""")!!
         assertNull(legacySnap.homeCardLayoutEncoded)
         assertFalse(legacySnap.resetHomeCardLayoutToDefault)
+    }
+
+    @Test
+    fun flattenJsonTreePreventsPathCollisionsAcrossDotsBracketsSlashesTildesAndEmptyKeys() {
+        val tricky = Json.parseToJsonElement(
+            """
+            {
+              "a.b": 1,
+              "a": { "b": 2 },
+              "arr[0]": 3,
+              "arr": [4],
+              "x/y": 5,
+              "x~1y": 6,
+              "x": { "y": 7 },
+              "": 8,
+              "k:": 9,
+              "0": 10
+            }
+            """.trimIndent(),
+        )
+        // Expand every single container node so every leaf & container enters LazyColumn simultaneously.
+        val expandedAll = mapOf(
+            "$" to true,
+            "$/k:a" to true,
+            "$/k:arr" to true,
+            "$/k:x" to true,
+        )
+        val flat = flattenJsonTree(tricky, expanded = expandedAll, maxNodes = 600)
+        val paths = flat.rows.map { it.path }
+        assertEquals("Every JSON tree row must have a unique LazyColumn key path: $paths", paths.size, paths.toSet().size)
+        // Confirm all nested children are present alongside colliding top-level keys.
+        assertTrue("$/k:a.b" in paths)
+        assertTrue("$/k:a/k:b" in paths)
+        assertTrue("$/k:arr[0]" in paths)
+        assertTrue("$/k:arr/i:0" in paths)
+        assertTrue("$/k:x~1y" in paths)
+        assertTrue("$/k:x~01y" in paths)
+        assertTrue("$/k:x/k:y" in paths)
+        assertTrue("$/k:" in paths)
+    }
+
+    @Test
+    fun moduleConsentStateConsumesAtomicallyAndHarExportBlocksStaleFailedFilter() {
+        val mod = MitmModuleItem(name = "high-priv", title = "High Priv")
+        val state = MutableStateFlow(
+            MainUiState(
+                pendingConsentModule = PendingConsentModule(module = mod, contentSha256 = "sha-abc"),
+            ),
+        )
+
+        // Confirm with matching (name, sha) succeeds and atomically clears pending consent.
+        val consumed = consumePendingModuleConsent(state, "high-priv", "sha-abc")
+        assertEquals("sha-abc", consumed?.contentSha256)
+        assertNull(state.value.pendingConsentModule)
+
+        // Re-confirming after consumption fails closed.
+        assertNull(consumePendingModuleConsent(state, "high-priv", "sha-abc"))
+
+        // Mismatched sha clears pending consent and refuses.
+        state.value = state.value.copy(
+            pendingConsentModule = PendingConsentModule(module = mod, contentSha256 = "sha-v2"),
+        )
+        assertNull(consumePendingModuleConsent(state, "high-priv", "sha-v1"))
+        assertNull(state.value.pendingConsentModule)
+
+        // Dismiss clears pending consent cleanly.
+        state.value = state.value.copy(
+            pendingConsentModule = PendingConsentModule(module = mod, contentSha256 = "sha-v3"),
+        )
+        dismissPendingModuleConsent(state)
+        assertNull(state.value.pendingConsentModule)
+
+        // HAR export gating: must be disabled when query failed or generation mismatches.
+        val sampleEx = sampleDetail().summary
+        val staleFailed = MainUiState(
+            mitmGlobalExchanges = listOf(sampleEx),
+            mitmSearchLoading = false,
+            mitmSearchGeneration = 2L,
+            mitmSearchSucceededGeneration = 1L,
+            mitmSearchError = "RPC failed",
+        )
+        assertFalse(staleFailed.canExportFilteredMitmHar)
+
+        val validFresh = MainUiState(
+            mitmGlobalExchanges = listOf(sampleEx),
+            mitmSearchLoading = false,
+            mitmSearchGeneration = 2L,
+            mitmSearchSucceededGeneration = 2L,
+            mitmSearchError = null,
+        )
+        assertTrue(validFresh.canExportFilteredMitmHar)
     }
 }

@@ -47,7 +47,7 @@ class ConcordSurgeApplication : Application() {
     }
 
     /** Schedules/cancels background subscription auto-updates strictly in the main app process. */
-    fun syncSubscriptionSchedule(
+    suspend fun syncSubscriptionSchedule(
         config: SubscriptionAutoUpdateConfig,
         profiles: List<ProfileItem>,
     ): Result<Int?> {

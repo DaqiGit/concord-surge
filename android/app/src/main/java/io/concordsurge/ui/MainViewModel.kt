@@ -361,10 +361,13 @@ data class MainUiState(
     val mitmSearchSlowMs: Long? = null,
     val mitmSearchLoading: Boolean = false,
     val mitmSearchGeneration: Long = 0L,
+    val mitmSearchSucceededGeneration: Long = 0L,
+    val mitmSearchError: String? = null,
     val mitmHarExporting: Boolean = false,
     val mitmRewriteConfig: MitmRewriteConfig = MitmRewriteConfig(),
     val mitmRewriteLoaded: Boolean = false,
     val mitmRewriteConfigVersion: Long = 0L,
+    val mitmRewriteSavedVersion: Long = 0L,
     val mitmRewriteSaving: Boolean = false,
     val mitmRewriteValidating: Boolean = false,
     val mitmRewriteValidation: MitmValidateOutput? = null,
@@ -463,7 +466,15 @@ data class MainUiState(
     val lanProxyBusy: Boolean = false,
     val backupBusy: Boolean = false,
     val backupLastMessage: String? = null,
-)
+) {
+    /** Only allow HAR export when the latest filter query succeeded and is not in flight. */
+    val canExportFilteredMitmHar: Boolean
+        get() = !mitmHarExporting &&
+            !mitmSearchLoading &&
+            mitmSearchError == null &&
+            mitmSearchGeneration == mitmSearchSucceededGeneration &&
+            mitmGlobalExchanges.isNotEmpty()
+}
 
 /**
  * Picks the errors nobody was told about yet. Going by their number, a failure that repeats is
@@ -3086,6 +3097,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 mitmSearchSlowMs = slowMs,
                 mitmSearchLoading = true,
                 mitmSearchGeneration = nextGen,
+                mitmSearchError = null,
             )
         }
         val queryGen = nextGen
@@ -3119,14 +3131,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         mitmQueryPage = page,
                         mitmGlobalExchanges = merged,
                         mitmSearchLoading = false,
+                        mitmSearchSucceededGeneration = queryGen,
+                        mitmSearchError = null,
                     )
                 }
             }.onFailure { err ->
+                val errMsg = err.message ?: "查询 MITM 抓包失败"
                 _uiState.update { cur ->
                     if (cur.mitmSearchGeneration != queryGen) return@update cur
                     cur.copy(
+                        mitmGlobalExchanges = if (before == null) emptyList() else cur.mitmGlobalExchanges,
                         mitmSearchLoading = false,
-                        snackbarMessage = err.message ?: "查询 MITM 抓包失败",
+                        mitmSearchError = errMsg,
+                        snackbarMessage = errMsg,
                     )
                 }
             }
@@ -3138,12 +3155,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var moduleViewLoadJob: Job? = null
 
     private suspend fun refreshMitmAdvancedConfig() {
+        refreshMitmAdvancedConfigInternal(markAsSaved = false)
+    }
+
+    private suspend fun refreshMitmAdvancedConfigInternal(markAsSaved: Boolean) {
         val cfg = repository.getMitmAdvancedConfig()
         _uiState.update { cur ->
+            val nextVer = cur.mitmRewriteConfigVersion + 1L
             cur.copy(
                 mitmRewriteConfig = cfg,
                 mitmRewriteLoaded = true,
-                mitmRewriteConfigVersion = cur.mitmRewriteConfigVersion + 1L,
+                mitmRewriteConfigVersion = nextVer,
+                mitmRewriteSavedVersion = if (markAsSaved) nextVer else cur.mitmRewriteSavedVersion,
             )
         }
     }
@@ -3223,7 +3246,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ),
             )
             if (res.ok) {
-                inParallel(::refreshMitmAdvancedConfig, ::refreshMitmState, ::refreshProfiles)
+                inParallel({ refreshMitmAdvancedConfigInternal(markAsSaved = true) }, ::refreshMitmState, ::refreshProfiles)
             }
             _uiState.update {
                 it.copy(
@@ -3314,17 +3337,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun confirmConsentEnableModule(name: String, expectedSha256: String) {
-        val pending = _uiState.value.pendingConsentModule
-        _uiState.update { it.copy(pendingConsentModule = null) }
-        if (pending == null || pending.module.name != name || pending.contentSha256 != expectedSha256) {
+        val consumed = consumePendingModuleConsent(_uiState, name, expectedSha256)
+        if (consumed == null) {
             showToast("模块授权确认已失效，请重新尝试启用")
             return
         }
-        setMitmModuleEnabled(name, true, consentSha256 = expectedSha256)
+        setMitmModuleEnabled(consumed.module.name, true, consentSha256 = consumed.contentSha256)
     }
 
     fun dismissConsentEnableModule() {
-        _uiState.update { it.copy(pendingConsentModule = null) }
+        dismissPendingModuleConsent(_uiState)
     }
 
     fun openNetworkScripts() {
@@ -3425,6 +3447,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (snap.mitmHarExporting) return
         if (snap.mitmSearchLoading) {
             showToast("正在更新筛选结果，请稍候再导出")
+            return
+        }
+        if (snap.mitmSearchError != null || snap.mitmSearchGeneration != snap.mitmSearchSucceededGeneration) {
+            showToast("当前筛选查询未成功，已禁止导出过期结果，请重试筛选")
             return
         }
         val queryGen = snap.mitmSearchGeneration
@@ -3740,11 +3766,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private var scheduleSyncJob: Job? = null
+
     private fun syncSubscriptionScheduleIfReady() {
         val cur = _uiState.value
         val cfg = cur.settings?.settings?.subscriptionAutoUpdate ?: return
-        if (cur.profiles.isEmpty()) return
-        repository.syncSubscriptionSchedule(cfg, cur.profiles)
+        val profiles = cur.profiles
+        if (profiles.isEmpty()) return
+        scheduleSyncJob?.cancel()
+        scheduleSyncJob = viewModelScope.launch {
+            val result = repository.syncSubscriptionSchedule(cfg, profiles)
+            result.onFailure { err ->
+                showToast("后台订阅自动更新调度失败：${err.message ?: "WorkManager 不可用"}")
+            }
+        }
     }
 
     // --- Package D ---
@@ -4064,6 +4099,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 runCatching { stagedFile.delete() }
             }
         }
+    }
+}
+
+internal fun consumePendingModuleConsent(
+    stateFlow: MutableStateFlow<MainUiState>,
+    name: String,
+    expectedSha256: String,
+): PendingConsentModule? {
+    var matched: PendingConsentModule? = null
+    stateFlow.update { cur ->
+        val pending = cur.pendingConsentModule
+        matched = if (pending != null && pending.module.name == name && pending.contentSha256 == expectedSha256) {
+            pending
+        } else {
+            null
+        }
+        if (pending == null) cur else cur.copy(pendingConsentModule = null)
+    }
+    return matched
+}
+
+internal fun dismissPendingModuleConsent(stateFlow: MutableStateFlow<MainUiState>) {
+    stateFlow.update { cur ->
+        if (cur.pendingConsentModule == null) cur else cur.copy(pendingConsentModule = null)
     }
 }
 

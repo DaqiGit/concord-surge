@@ -12,10 +12,7 @@ import androidx.work.WorkerParameters
 import io.concordsurge.core.ipc.CoreIpcService
 import io.concordsurge.shared.ipc.ICoreService
 import io.concordsurge.shared.model.OperationResult
-import io.concordsurge.shared.model.SettingsState
 import io.concordsurge.shared.model.SharedJson
-import io.concordsurge.shared.model.SubscriptionAutoUpdateConfig
-import io.concordsurge.shared.model.SubscriptionAutoUpdateMode
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -27,6 +24,9 @@ import kotlinx.coroutines.withTimeoutOrNull
  *
  * Strictly never calls `CoreRuntime.attachContext()` or writes profile/settings files from the
  * main process; all disk writes and runtime reloads execute single-point inside `:core`.
+ *
+ * Never relies on `getSettingsJson()` (whose fallback default has `enabled = false`) to cancel
+ * the schedule; cancels ONLY when `:core` explicitly returns [DISABLED_STATUS].
  */
 class SubscriptionAutoUpdateWorker(
     appContext: Context,
@@ -44,33 +44,35 @@ class SubscriptionAutoUpdateWorker(
         internal const val MAX_RETRY_ATTEMPTS = 2
         private const val BIND_TIMEOUT_MS = 10_000L
         internal const val RETRYABLE_FAILURE = "RETRYABLE_FAILURE"
+        internal const val DISABLED_STATUS = "AUTO_UPDATE_DISABLED"
 
         internal suspend fun executeAutoUpdateWork(
             runAttemptCount: Int,
             withCoreService: suspend (suspend (ICoreService) -> ListenableWorker.Result) -> ListenableWorker.Result?,
-            cancelSchedule: () -> Unit,
+            cancelSchedule: suspend () -> Unit,
         ): ListenableWorker.Result {
             return try {
                 val boundResult = withCoreService { service ->
-                    val settingsRaw = withContext(Dispatchers.IO) { service.settingsJson.orEmpty() }
-                    val cfg: SubscriptionAutoUpdateConfig? = runCatching {
-                        SharedJson.codec.decodeFromString<SettingsState>(settingsRaw)
-                            .settings
-                            .subscriptionAutoUpdate
-                    }.getOrNull()
-                    if (cfg != null && (!cfg.enabled || cfg.mode == SubscriptionAutoUpdateMode.OFF)) {
-                        cancelSchedule()
-                        return@withCoreService ListenableWorker.Result.success()
-                    }
                     val outcomeRaw = withContext(Dispatchers.IO) {
                         service.runAutoSubscriptionUpdatesJson(false).orEmpty()
                     }
                     val outcome = runCatching {
                         SharedJson.codec.decodeFromString<OperationResult>(outcomeRaw)
-                    }.getOrElse {
-                        OperationResult(ok = false, message = "decode failed", data = RETRYABLE_FAILURE)
+                    }.getOrNull()
+                    if (outcome == null) {
+                        // Malformed IPC payload: keep schedule intact and retry.
+                        return@withCoreService if (runAttemptCount < MAX_RETRY_ATTEMPTS) {
+                            ListenableWorker.Result.retry()
+                        } else {
+                            ListenableWorker.Result.success()
+                        }
                     }
-                    if (!outcome.ok && outcome.data == RETRYABLE_FAILURE && runAttemptCount < MAX_RETRY_ATTEMPTS) {
+                    if (outcome.ok && outcome.data == DISABLED_STATUS) {
+                        // Only cancel WorkManager when :core explicitly confirms user disabled auto-update.
+                        cancelSchedule()
+                        return@withCoreService ListenableWorker.Result.success()
+                    }
+                    if (!outcome.ok && runAttemptCount < MAX_RETRY_ATTEMPTS) {
                         ListenableWorker.Result.retry()
                     } else {
                         ListenableWorker.Result.success()
