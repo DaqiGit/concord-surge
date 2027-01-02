@@ -1,5 +1,6 @@
 package io.concordsurge.data
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -31,11 +32,13 @@ enum class HomeCardId(
     }
 }
 
+@Immutable
 data class HomeCardItem(
     val card: HomeCardId,
     val visible: Boolean = true,
 )
 
+@Immutable
 data class HomeCardLayout(
     val items: List<HomeCardItem> = defaultItems(),
 ) {
@@ -69,8 +72,11 @@ data class HomeCardLayout(
     }
 }
 
+@Immutable
 sealed class HomeCardRow {
+    @Immutable
     data class Full(val card: HomeCardId) : HomeCardRow()
+    @Immutable
     data class Pair(val first: HomeCardId, val second: HomeCardId) : HomeCardRow()
 }
 

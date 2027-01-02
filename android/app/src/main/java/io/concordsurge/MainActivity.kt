@@ -1,6 +1,7 @@
 package io.concordsurge
 
 import android.Manifest
+import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -102,8 +103,6 @@ import io.concordsurge.ui.tailscale.TailscaleScreen
 import io.concordsurge.ui.theme.ConcordSurgeTheme
 import io.concordsurge.ui.theme.SurgeMotion
 import io.concordsurge.ui.theme.isDark
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 
 class MainActivity : ComponentActivity() {
 
@@ -112,12 +111,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            val themeMode by remember { viewModel.uiState.map { it.themeMode }.distinctUntilChanged() }
-                .collectAsStateWithLifecycle(viewModel.uiState.value.themeMode)
-            val themePalette by remember { viewModel.uiState.map { it.themePalette }.distinctUntilChanged() }
-                .collectAsStateWithLifecycle(viewModel.uiState.value.themePalette)
-            val dark = themeMode.isDark()
-            ConcordSurgeTheme(dark = dark, palette = themePalette) {
+            val theme by viewModel.themeState.collectAsStateWithLifecycle()
+            val dark = theme.mode.isDark()
+            ConcordSurgeTheme(dark = dark, palette = theme.palette) {
                 val canvas = MaterialTheme.colorScheme.background.toArgb()
                 SideEffect {
                     val bars = if (dark) {
@@ -146,6 +142,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            viewModel.clearExchangeBodies()
+        }
         viewModel.onTrimMemory(level)
     }
 }
@@ -699,7 +698,7 @@ private fun ConcordSurgeApp(viewModel: MainViewModel) {
                         }
                     }
                     SurgeDock(
-                        tabs = DockTabs.map { it.second },
+                        tabs = DockTabItems,
                         selectedIndex = DockTabs.indexOfFirst { it.first == state.selectedTab },
                         onSelect = { viewModel.selectTab(DockTabs[it].first) },
                         modifier = Modifier.align(Alignment.BottomCenter),
@@ -799,3 +798,5 @@ private val DockTabs: List<Pair<AppTab, SurgeTab>> = listOf(
     AppTab.PROXIES to SurgeTab(AppTab.PROXIES.label, Icons.Outlined.Route, Icons.Rounded.Route),
     AppTab.MORE to SurgeTab(AppTab.MORE.label, Icons.Outlined.MoreHoriz, Icons.Rounded.MoreHoriz),
 )
+
+private val DockTabItems: List<SurgeTab> = DockTabs.map { it.second }
