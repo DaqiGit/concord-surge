@@ -1,16 +1,17 @@
 package io.concordsurge.ui
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -31,10 +32,12 @@ import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.rounded.UnfoldMore
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,7 +45,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -50,6 +59,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -66,18 +76,27 @@ import io.concordsurge.shared.model.RulesOverview
 import io.concordsurge.shared.model.TailscaleOverview
 import io.concordsurge.shared.model.TailscaleState
 import io.concordsurge.shared.model.TrafficSnapshot
+import io.concordsurge.shared.model.VpnRunState
 import io.concordsurge.ui.stats.StormRuleMatcher
 import io.concordsurge.ui.stats.formatCompactCount
 import io.concordsurge.ui.theme.ConcordShapes
+import io.concordsurge.ui.theme.LocalReducedMotion
+import io.concordsurge.ui.theme.SurgeAlpha
 import io.concordsurge.ui.theme.SurgeHaptics.tick
 import io.concordsurge.ui.theme.SurgeInteraction
+import io.concordsurge.ui.theme.SurgeMotion
 import io.concordsurge.ui.theme.extraColors
-import io.concordsurge.ui.theme.surgeFloat
+import io.concordsurge.ui.theme.surgeCardMaterial
+import io.concordsurge.ui.theme.telemetryColors
 import kotlinx.coroutines.flow.StateFlow
 
 /**
- * Home: the sea window first ([TideHero]), then the totals and the outbound mode directly on the
- * canvas, then the few cards that lead somewhere.
+ * Tide 2.0 Bento Telemetry Dashboard:
+ * - Subtle atmospheric top wash when VPN is live.
+ * - [TideHero] live signal canvas with egress node/RTT pill & 60s scrub.
+ * - Specular Bento telemetry pods, clipped-layer Outbound Mode switcher, fixed-height balanced
+ *   Memory & DNS gauge tiles (zero `IntrinsicSize.Min` double-measure), and smoothly animated
+ *   [PolicyShareCard].
  */
 @Composable
 fun DashboardScreen(
@@ -107,6 +126,27 @@ fun DashboardScreen(
 ) {
     var editSheetOpen by remember { mutableStateOf(false) }
     val cardRows = remember(state.homeCardLayout) { buildHomeCardRows(state.homeCardLayout) }
+    val memoryBudgetMb = state.settings?.settings?.memoryBudget?.megabytes ?: 96
+    val vpnLive = state.status.state == VpnRunState.RUNNING
+    val extras = MaterialTheme.extraColors
+    val canvas = MaterialTheme.colorScheme.background
+
+    // Derive primary active proxy node + latest RTT for the TideHero egress pill.
+    val primaryEgress = remember(state.proxyOverview.groups, state.liveDelays, state.status.mode) {
+        if (state.status.mode == ProxyMode.DIRECT) {
+            "直连模式" to null
+        } else {
+            val primaryGroup = state.proxyOverview.groups.firstOrNull {
+                !it.hidden && !it.name.equals("GLOBAL", ignoreCase = true) && it.now.isNotBlank()
+            } ?: state.proxyOverview.groups.firstOrNull { !it.hidden && it.now.isNotBlank() }
+            val nodeName = primaryGroup?.now?.takeIf { it.isNotBlank() }
+            if (nodeName != null) {
+                nodeName to state.liveDelays[nodeName]
+            } else {
+                null
+            }
+        }
+    }
 
     @Composable
     fun HomeCardSlot(card: HomeCardId, modifier: Modifier = Modifier) {
@@ -126,6 +166,7 @@ fun DashboardScreen(
 
             HomeCardId.MEMORY -> MemoryTile(
                 flow = memory,
+                budgetMb = memoryBudgetMb,
                 onRelease = onReleaseMemory,
                 modifier = modifier,
             )
@@ -154,18 +195,34 @@ fun DashboardScreen(
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .drawWithCache {
+                val topAura = Brush.radialGradient(
+                    colors = listOf(extras.seaAura.copy(alpha = 0.16f), Color.Transparent),
+                    center = Offset(size.width * 0.5f, 0f),
+                    radius = size.width * 0.92f,
+                )
+                onDrawBehind {
+                    drawRect(canvas)
+                    if (vpnLive) {
+                        drawRect(topAura, size = Size(size.width, size.height * 0.45f))
+                    }
+                }
+            },
+    ) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = ListBottomPadding),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            item(key = "header") {
+            item(key = "header", contentType = "header") {
                 HomeHeader(profile = state.status.profileName, onOpenProfiles = onOpenProfilesManager)
             }
 
             state.status.lastError?.takeIf { it.isNotBlank() }?.let { error ->
-                item(key = "vpn_error") {
+                item(key = "vpn_error", contentType = "notice") {
                     NoticeCard(
                         icon = Icons.Outlined.ErrorOutline,
                         title = "运行异常",
@@ -176,7 +233,7 @@ fun DashboardScreen(
                 }
             }
 
-            item(key = "tide") {
+            item(key = "tide", contentType = "hero") {
                 TideHero(
                     status = state.status,
                     connected = state.ipcConnected,
@@ -184,46 +241,64 @@ fun DashboardScreen(
                     historyFlow = trafficHistory,
                     onToggleVpn = onToggleVpn,
                     onOpenRequests = { onJumpToTab(AppTab.REQUESTS) },
+                    egressLabel = primaryEgress?.first,
+                    egressDelayMs = primaryEgress?.second,
                 )
             }
 
             cardRows.forEach { row ->
                 when (row) {
-                    is HomeCardRow.Pair -> item(key = "pair_${row.first.id}_${row.second.id}") {
+                    is HomeCardRow.Pair -> item(
+                        key = "pair_${row.first.id}_${row.second.id}",
+                        contentType = "home_pair",
+                    ) {
+                        // Fixed balanced tile height replaces IntrinsicSize.Min (eliminates double-measure on counts ticks).
                         Row(
-                            modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .animateItem(placementSpec = SurgeMotion.placementSpring()),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            HomeCardSlot(row.first, Modifier.weight(1f).fillMaxHeight())
-                            HomeCardSlot(row.second, Modifier.weight(1f).fillMaxHeight())
+                            HomeCardSlot(row.first, Modifier.weight(1f))
+                            HomeCardSlot(row.second, Modifier.weight(1f))
                         }
                     }
 
-                    is HomeCardRow.Full -> item(key = "card_${row.card.id}") {
-                        HomeCardSlot(row.card, Modifier.fillMaxWidth())
+                    is HomeCardRow.Full -> item(
+                        key = "card_${row.card.id}",
+                        contentType = "home_${row.card.id}",
+                    ) {
+                        HomeCardSlot(
+                            card = row.card,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .animateItem(placementSpec = SurgeMotion.placementSpring()),
+                        )
                     }
                 }
             }
 
             val warnings = state.allWarnings ?: state.status.warnings
             if (warnings.isNotEmpty()) {
-                item(key = "warnings") {
+                item(key = "warnings", contentType = "notice") {
                     WarningCards(shown = warnings, total = state.status.warningTotal, onShowAll = onShowAllWarnings)
                 }
             }
             if (!state.notificationsEnabled) {
-                item(key = "notifications") { NotificationsOffCard(onOpenSettings = onOpenNotificationSettings) }
+                item(key = "notifications", contentType = "notice") {
+                    NotificationsOffCard(onOpenSettings = onOpenNotificationSettings)
+                }
             }
             if (state.status.engine.faults.isNotEmpty()) {
-                item(key = "engine_faults") { EngineFaultsBanner(state) }
+                item(key = "engine_faults", contentType = "notice") { EngineFaultsBanner(state) }
             }
             if (!state.batteryUnrestricted && !state.batteryHintDismissed) {
-                item(key = "battery") {
+                item(key = "battery", contentType = "notice") {
                     BatteryHintCard(onDisableBatteryOptimization, onOpenAppDetails, onDismissBatteryHint)
                 }
             }
 
-            item(key = "edit_home") {
+            item(key = "edit_home", contentType = "footer_action") {
                 Box(
                     modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
                     contentAlignment = Alignment.Center,
@@ -251,7 +326,7 @@ fun DashboardScreen(
     }
 }
 
-/** The mark and the name on the left; the profile in force, which opens the profiles, on the right. */
+/** The mark and the name on the left; the profile pill on the right opens Profiles. */
 @Composable
 private fun HomeHeader(profile: String, onOpenProfiles: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
@@ -259,7 +334,7 @@ private fun HomeHeader(profile: String, onOpenProfiles: () -> Unit) {
         modifier = Modifier.fillMaxWidth().padding(start = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        WaveMark(color = MaterialTheme.colorScheme.secondary, modifier = Modifier.size(28.dp))
+        WaveMark(color = MaterialTheme.telemetryColors.flow, modifier = Modifier.size(28.dp))
         Spacer(Modifier.width(8.dp))
         Text(text = "Surge", style = MaterialTheme.typography.headlineMedium, maxLines = 1)
         Spacer(Modifier.weight(1f).widthIn(min = 16.dp))
@@ -267,7 +342,7 @@ private fun HomeHeader(profile: String, onOpenProfiles: () -> Unit) {
             modifier = Modifier
                 .minimumInteractiveComponentSize()
                 .pressScale(interaction, pressedScale = SurgeInteraction.ScalePill)
-                .clip(CircleShape)
+                .surgeCardMaterial(shape = CircleShape, elevation = 2.dp)
                 .clickable(
                     interactionSource = interaction,
                     indication = null,
@@ -276,7 +351,7 @@ private fun HomeHeader(profile: String, onOpenProfiles: () -> Unit) {
                     onClick = onOpenProfiles,
                 )
                 .heightIn(min = 36.dp)
-                .padding(start = 12.dp, end = 4.dp),
+                .padding(start = 12.dp, end = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -291,38 +366,43 @@ private fun HomeHeader(profile: String, onOpenProfiles: () -> Unit) {
                 Icons.Rounded.UnfoldMore,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(17.dp),
             )
         }
     }
 }
 
-/** Plain card of the home screen: tone lifts it off the canvas, and a soft shadow lets it float. */
+/** Specular elevated card of the home screen with tactile press compression when clickable. */
 @Composable
 private fun HomeCard(modifier: Modifier = Modifier, onClick: (() -> Unit)? = null, content: @Composable () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .then(if (onClick != null) Modifier.pressScale(interaction, pressedScale = SurgeInteraction.ScaleWideCard) else Modifier)
-            .surgeFloat(ConcordShapes.card)
-            .clip(ConcordShapes.card)
-            .background(MaterialTheme.colorScheme.surfaceContainer)
-            .then(
-                if (onClick != null) {
-                    Modifier.clickable(interactionSource = interaction, indication = null, onClick = onClick)
-                } else {
-                    Modifier
-                },
-            ),
-    ) {
-        content()
+    CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
+        Box(
+            modifier = modifier
+                .fillMaxWidth()
+                .then(if (onClick != null) Modifier.pressScale(interaction, pressedScale = SurgeInteraction.ScaleWideCard) else Modifier)
+                .surgeCardMaterial(ConcordShapes.card)
+                .then(
+                    if (onClick != null) {
+                        Modifier.clickable(interactionSource = interaction, indication = null, onClick = onClick)
+                    } else {
+                        Modifier
+                    },
+                ),
+        ) {
+            content()
+        }
     }
 }
 
 /** One Text, so that the small unit shares the baseline of the value. */
 @Composable
-private fun Figure(value: String, unit: String = "", style: TextStyle = MaterialTheme.typography.titleLarge) {
+private fun Figure(
+    value: String,
+    unit: String = "",
+    style: TextStyle = MaterialTheme.typography.titleLarge,
+    color: Color = MaterialTheme.colorScheme.onSurface,
+) {
     val unitStyle = MaterialTheme.typography.labelMedium.toSpanStyle()
     val unitColor = MaterialTheme.colorScheme.onSurfaceVariant
     Text(
@@ -336,12 +416,13 @@ private fun Figure(value: String, unit: String = "", style: TextStyle = Material
             }
         },
         style = style,
+        color = color,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
     )
 }
 
-/** What has gone through since the start, without a card around it. */
+/** Bento 3-pod specular totals strip: Requests, Active connections (with live indicator), and Total volume. */
 @Composable
 private fun HomeTotals(
     trafficFlow: StateFlow<TrafficSnapshot>,
@@ -352,32 +433,94 @@ private fun HomeTotals(
     val traffic by trafficFlow.collectAsStateWithLifecycle()
     val counts by countsFlow.collectAsStateWithLifecycle()
     val (volume, volumeUnit) = Formatters.formatBytesParts(traffic.totalUp + traffic.totalDown)
+    val telemetry = MaterialTheme.telemetryColors
+    val interaction = remember { MutableInteractionSource() }
+
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .clip(ConcordShapes.tile)
-            .clickable(onClickLabel = "查看请求", onClick = onOpenRequests)
-            .padding(horizontal = 4.dp, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+            .pressScale(interaction, pressedScale = SurgeInteraction.ScaleWideCard)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClickLabel = "查看请求",
+                onClick = onOpenRequests,
+            ),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Total("请求", counts.requests.toString(), "", Modifier.weight(1f))
-        Total("连接", counts.active.toString(), "", Modifier.weight(1f))
-        Total("流量", volume, volumeUnit, Modifier.weight(1f))
+        BentoTotalPod(
+            label = "请求",
+            value = formatCompactCount(counts.requests.toLong()),
+            unit = "",
+            dotColor = null,
+            modifier = Modifier.weight(1f),
+        )
+        BentoTotalPod(
+            label = "活跃连接",
+            value = counts.active.toString(),
+            unit = "",
+            dotColor = if (counts.active > 0) telemetry.healthy else null,
+            valueColor = if (counts.active > 0) telemetry.flow else MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.weight(1f),
+        )
+        BentoTotalPod(
+            label = "总流量",
+            value = volume,
+            unit = volumeUnit,
+            dotColor = null,
+            modifier = Modifier.weight(1.15f),
+        )
     }
 }
 
 @Composable
-private fun Total(label: String, value: String, unit: String, modifier: Modifier) {
-    Column(modifier) {
-        Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Figure(value, unit)
+private fun BentoTotalPod(
+    label: String,
+    value: String,
+    unit: String,
+    dotColor: Color?,
+    modifier: Modifier = Modifier,
+    valueColor: Color = MaterialTheme.colorScheme.onSurface,
+) {
+    Column(
+        modifier = modifier
+            .surgeCardMaterial(ConcordShapes.compact)
+            .padding(horizontal = 13.dp, vertical = 11.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            if (dotColor != null) {
+                Box(Modifier.size(6.dp).background(dotColor, CircleShape))
+            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Figure(
+            value = value,
+            unit = unit,
+            style = MaterialTheme.typography.titleMedium,
+            color = valueColor,
+        )
     }
 }
 
-/** The outbound mode, one tap away, and under it the two quiet facts about the local side. */
+/** Outbound mode clipped-layer switcher + live local-proxy and MITM status pills. */
 @Composable
 private fun HomeOutbound(state: MainUiState, onSelectMode: (ProxyMode) -> Unit, modifier: Modifier = Modifier) {
-    val localPort = extractRunningLocalAddress(state.status.engine.listeners).ifBlank { "未开启" }
+    val localAddress = extractRunningLocalAddress(state.status.engine.listeners)
+    val localListening = localAddress.isNotBlank()
+    val mitmCapturing = state.status.mitmCapture
+    val mitmEnabled = state.mitmConfig.enable
+    val telemetry = MaterialTheme.telemetryColors
+
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SurgePillSegments(
             options = ProxyMode.entries,
@@ -388,27 +531,56 @@ private fun HomeOutbound(state: MainUiState, onSelectMode: (ProxyMode) -> Unit, 
         )
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                text = "本地端口 $localPort",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            StatusChipInline(
+                label = if (localListening) "本地 $localAddress" else "本地端口未开启",
+                dotColor = if (localListening) telemetry.healthy else MaterialTheme.colorScheme.outline.copy(alpha = SurgeAlpha.Disabled),
                 modifier = Modifier.weight(1f),
             )
-            Text(
-                text = if (state.mitmConfig.enable) "MITM 已启用" else "MITM 未启用",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
+            StatusChipInline(
+                label = when {
+                    mitmCapturing -> "MITM 抓包中"
+                    mitmEnabled -> "MITM 已启用"
+                    else -> "MITM 未启用"
+                },
+                dotColor = when {
+                    mitmCapturing -> telemetry.encrypted
+                    mitmEnabled -> telemetry.flow
+                    else -> MaterialTheme.colorScheme.outline.copy(alpha = SurgeAlpha.Disabled)
+                },
             )
         }
     }
 }
 
-/** Label and its one action on top, then the figure, then a line of context. */
+@Composable
+private fun StatusChipInline(
+    label: String,
+    dotColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Box(Modifier.size(6.dp).background(dotColor, CircleShape))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/**
+ * Balanced fixed-height Bento tile: label + quiet action on top, primary figure + gauge bar +
+ * context line below. Uniform height lets paired tiles sit side-by-side without `IntrinsicSize.Min`.
+ */
 @Composable
 private fun HomeTile(
     title: String,
@@ -418,8 +590,14 @@ private fun HomeTile(
     onClick: (() -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
-    HomeCard(modifier = modifier, onClick = onClick) {
-        Column(modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, top = 6.dp, bottom = 16.dp)) {
+    val growth = 1f + (LocalDensity.current.fontScale - 1f).coerceIn(0f, 0.8f) * 0.55f
+    HomeCard(modifier = modifier.heightIn(min = 132.dp * growth), onClick = onClick) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 15.dp, end = 12.dp, top = 8.dp, bottom = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                     Text(title, style = MaterialTheme.typography.titleSmall, maxLines = 1)
@@ -433,15 +611,30 @@ private fun HomeTile(
 }
 
 @Composable
-private fun MemoryTile(flow: StateFlow<MemoryUsage>, onRelease: () -> Unit, modifier: Modifier = Modifier) {
+private fun MemoryTile(
+    flow: StateFlow<MemoryUsage>,
+    budgetMb: Int,
+    onRelease: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val usage by flow.collectAsStateWithLifecycle()
+    val telemetry = MaterialTheme.telemetryColors
+    val coreMb = usage.core.corePssKb / 1024f
+    val budget = budgetMb.coerceAtLeast(32).toFloat()
+    val fraction = (coreMb / budget).coerceIn(0f, 1f)
+    val gaugeColor = when {
+        fraction >= 0.90f -> telemetry.critical
+        fraction >= 0.72f -> telemetry.caution
+        else -> telemetry.healthy
+    }
     HomeTile(title = "内存", action = "释放", onAction = onRelease, modifier = modifier) {
         val (value, unit) = Formatters.splitValueUnit(Formatters.formatKbAsMb(usage.core.corePssKb))
         Figure(value, unit)
+        UsageBar(fraction = fraction, color = gaugeColor)
         TileNote(
             buildString {
                 append("界面 ${Formatters.formatKbAsMb(usage.appPssKb)}")
-                usage.core.tailscaleGoBytes?.takeIf { it > 0L }?.let { append("，TS ${Formatters.formatBytes(it)}") }
+                usage.core.tailscaleGoBytes?.takeIf { it > 0L }?.let { append(" · TS ${Formatters.formatBytes(it)}") }
             },
         )
     }
@@ -457,9 +650,16 @@ private fun DnsTile(
 ) {
     val counts by countsFlow.collectAsStateWithLifecycle()
     val usage by memoryFlow.collectAsStateWithLifecycle()
+    val telemetry = MaterialTheme.telemetryColors
+    val cacheEntries = usage.core.dnsCacheEntries
+    val cacheFill = ((cacheEntries ?: 0).toFloat() / 500f).coerceIn(0f, 1f)
     HomeTile(title = "DNS", action = "清空", onAction = onClearDns, onClick = onOpenDns, modifier = modifier) {
         Figure(counts.dns.toString(), "次查询")
-        TileNote(usage.core.dnsCacheEntries?.let { "缓存 $it 条" } ?: "最近的查询记录")
+        UsageBar(
+            fraction = if (cacheEntries != null && cacheEntries > 0) cacheFill.coerceAtLeast(0.06f) else 0f,
+            color = telemetry.dns,
+        )
+        TileNote(cacheEntries?.let { "缓存 $it 条" } ?: "最近的查询记录")
     }
 }
 
@@ -474,6 +674,7 @@ private fun TileNote(text: String) = Text(
 
 @Composable
 private fun TailscaleCard(overview: TailscaleOverview?, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    val telemetry = MaterialTheme.telemetryColors
     val enabled = overview?.config?.enable == true
     val st = overview?.status
     val (subtitle, badge, tone) = if (!enabled || st == null) {
@@ -495,10 +696,10 @@ private fun TailscaleCard(overview: TailscaleOverview?, onClick: () -> Unit, mod
             else -> st.state.label
         }
         val stateTone = when (st.state) {
-            TailscaleState.RUNNING -> MaterialTheme.colorScheme.secondary
+            TailscaleState.RUNNING -> telemetry.healthy
             TailscaleState.STARTING, TailscaleState.STOPPED -> MaterialTheme.colorScheme.onSurfaceVariant
-            TailscaleState.NEEDS_LOGIN, TailscaleState.NEEDS_APPROVAL -> MaterialTheme.colorScheme.tertiary
-            TailscaleState.FAILED -> MaterialTheme.colorScheme.error
+            TailscaleState.NEEDS_LOGIN, TailscaleState.NEEDS_APPROVAL -> telemetry.caution
+            TailscaleState.FAILED -> telemetry.critical
         }
         Triple(summary, st.state.label, stateTone)
     }
@@ -507,7 +708,7 @@ private fun TailscaleCard(overview: TailscaleOverview?, onClick: () -> Unit, mod
             modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, top = 14.dp, bottom = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(modifier = Modifier.weight(1f)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text("Tailscale", style = MaterialTheme.typography.titleSmall)
                 Text(
                     text = subtitle,
@@ -518,13 +719,24 @@ private fun TailscaleCard(overview: TailscaleOverview?, onClick: () -> Unit, mod
                 )
             }
             Spacer(Modifier.width(12.dp))
-            Text(badge, style = MaterialTheme.typography.labelLarge, color = tone)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(tone.copy(alpha = SurgeAlpha.Tint))
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+            ) {
+                Box(Modifier.size(6.dp).background(tone, CircleShape))
+                Text(badge, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = tone)
+            }
+            Spacer(Modifier.width(4.dp))
             SurgeChevron()
         }
     }
 }
 
-/** How the traffic was divided: one bar, three shares, and what needs attention beside the title. */
+/** Animated 3-segment proportional ribbon (`flow` Proxy / `direct` Direct / `critical` Reject). */
 @Composable
 private fun PolicyShareCard(
     policyStatsFlow: StateFlow<PolicyStatsSnapshot>,
@@ -534,16 +746,24 @@ private fun PolicyShareCard(
     modifier: Modifier = Modifier,
 ) {
     val stats by policyStatsFlow.collectAsStateWithLifecycle()
+    val telemetry = MaterialTheme.telemetryColors
+    val reducedMotion = LocalReducedMotion.current
     val stormMatcher = remember(rulesOverview.yamlRules, rulesOverview.temporaryRules, perAppConfig) {
         StormRuleMatcher.from(rulesOverview, perAppConfig)
     }
     val visibleStorms = remember(stats.storms, stormMatcher) { stormMatcher.visibleRejectStorms(stats) }
     val activeStorm = visibleStorms.firstOrNull { it.severity == "high" || it.severity == "medium" }
-    val shares = listOf(
-        Triple("代理", stats.proxyHits, MaterialTheme.colorScheme.secondary),
-        Triple("直连", stats.directHits, MaterialTheme.extraColors.direct),
-        Triple("拒绝", stats.rejectHits, MaterialTheme.colorScheme.error),
-    )
+
+    val total = stats.totalHits.coerceAtLeast(1L).toFloat()
+    val targetProxy = if (stats.totalHits > 0L) stats.proxyHits / total else 0f
+    val targetDirect = if (stats.totalHits > 0L) stats.directHits / total else 0f
+    val targetReject = if (stats.totalHits > 0L) stats.rejectHits / total else 0f
+
+    val spec = if (reducedMotion) tween<Float>(0) else tween(SurgeMotion.StandardMs, easing = SurgeMotion.SnappyOutCurve)
+    val animProxy = animateFloatAsState(targetProxy, spec, label = "shareProxy")
+    val animDirect = animateFloatAsState(targetDirect, spec, label = "shareDirect")
+    val animReject = animateFloatAsState(targetReject, spec, label = "shareReject")
+    val trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
 
     HomeCard(modifier = modifier, onClick = onClick) {
         Column(
@@ -555,27 +775,50 @@ private fun PolicyShareCard(
                 SurgeChevron()
                 Spacer(Modifier.weight(1f))
                 when {
-                    activeStorm != null -> MiniTag("REJECT 风暴 ${activeStorm.recentMinuteHits}/分", MaterialTheme.colorScheme.error)
+                    activeStorm != null -> MiniTag("REJECT 风暴 ${activeStorm.recentMinuteHits}/分", telemetry.critical)
                     visibleStorms.isNotEmpty() && stats.rejectPeakPerMinute >= 30 ->
-                        ShareNote("REJECT 峰值 ${stats.rejectPeakPerMinute}/分", MaterialTheme.colorScheme.tertiary)
+                        ShareNote("REJECT 峰值 ${stats.rejectPeakPerMinute}/分", telemetry.caution)
                     stats.totalHits > 0L ->
                         ShareNote("累计 ${formatCompactCount(stats.totalHits)} 次", MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-            if (stats.totalHits > 0L) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().height(10.dp).clip(ConcordShapes.tag),
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    shares.filter { it.second > 0L }.forEach { (_, hits, color) ->
-                        // A sliver of a share still has to be visible.
-                        val weight = (hits.toFloat() / stats.totalHits).coerceAtLeast(0.02f)
-                        Box(Modifier.weight(weight).fillMaxHeight().background(color))
+
+            // Single draw-phase proportional ribbon with animated shares and 2dp gaps.
+            Canvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(10.dp)
+                    .clip(CircleShape),
+            ) {
+                val radius = CornerRadius(size.height / 2f, size.height / 2f)
+                drawRoundRect(color = trackColor, cornerRadius = radius)
+                val p = animProxy.value
+                val d = animDirect.value
+                val r = animReject.value
+                val sum = p + d + r
+                if (sum > 0.001f) {
+                    val gap = 2.dp.toPx()
+                    val activeSegments = (if (p > 0.001f) 1 else 0) + (if (d > 0.001f) 1 else 0) + (if (r > 0.001f) 1 else 0)
+                    val usableW = (size.width - gap * (activeSegments - 1).coerceAtLeast(0)).coerceAtLeast(0f)
+                    var cursor = 0f
+                    fun drawSeg(frac: Float, color: Color) {
+                        if (frac <= 0.001f) return
+                        val w = (usableW * (frac / sum)).coerceAtLeast(4.dp.toPx()).coerceAtMost(size.width - cursor)
+                        if (w > 0f) {
+                            drawRect(color = color, topLeft = Offset(cursor, 0f), size = Size(w, size.height))
+                            cursor += w + gap
+                        }
                     }
+                    drawSeg(p, telemetry.flow)
+                    drawSeg(d, telemetry.direct)
+                    drawSeg(r, telemetry.critical)
                 }
             }
+
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                shares.forEach { (label, hits, color) -> ShareLegend(label, hits, color, Modifier.weight(1f)) }
+                ShareLegend("代理", stats.proxyHits, telemetry.flow, Modifier.weight(1f))
+                ShareLegend("直连", stats.directHits, telemetry.direct, Modifier.weight(1f))
+                ShareLegend("拒绝", stats.rejectHits, telemetry.critical, Modifier.weight(1f))
             }
         }
     }

@@ -3,10 +3,9 @@ package io.concordsurge.ui
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -57,26 +56,29 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
@@ -88,10 +90,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.lerp
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
@@ -99,7 +100,6 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -114,22 +114,24 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.constrainHeight
 import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.sp
 import io.concordsurge.ui.theme.ConcordShapes
+import io.concordsurge.ui.theme.LocalReducedMotion
+import io.concordsurge.ui.theme.SurgeAlpha
 import io.concordsurge.ui.theme.SurgeCardBounds
 import io.concordsurge.ui.theme.SurgeElevation
 import io.concordsurge.ui.theme.SurgeHaptics.tick
+import io.concordsurge.ui.theme.SurgeIcon
 import io.concordsurge.ui.theme.SurgeInteraction
 import io.concordsurge.ui.theme.SurgeMotion
-import io.concordsurge.ui.theme.SurgeAlpha
-import io.concordsurge.ui.theme.SurgeIcon
 import io.concordsurge.ui.theme.SurgeRadius
 import io.concordsurge.ui.theme.SurgeSans
 import io.concordsurge.ui.theme.SurgeShadowRoom
 import io.concordsurge.ui.theme.extraColors
 import io.concordsurge.ui.theme.lerpFloat
+import io.concordsurge.ui.theme.surgeCardMaterial
 import io.concordsurge.ui.theme.surgeFloat
+import io.concordsurge.ui.theme.surgeSpecularRim
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -164,10 +166,6 @@ fun SurgeRowGlyph(icon: ImageVector, tint: Color = Color.Unspecified, modifier: 
 
 // ---- Theme and pages ----
 
-/** The theme of the app decides, which may differ from the one of the system. */
-private val isDark: Boolean
-    @Composable get() = MaterialTheme.colorScheme.background.luminance() < 0.5f
-
 /** A page inside the tabs, or one that brings its own bars. The space of the system bars is up to the caller. */
 @Composable
 fun SurgeTabPage(modifier: Modifier = Modifier, content: @Composable BoxScope.() -> Unit) =
@@ -192,26 +190,38 @@ fun SurgeSecondaryPage(
 
 /**
  * Scrim of a header that floats over scrolling content: solid canvas behind the controls, so no row
- * ghosts through between them, and a fade only in the last [HeaderFade] below them.
+ * ghosts through between them, and a soft fade only in the last [HeaderFade] below them.
+ * Caches the fade [Brush] inside `drawWithCache` for zero per-frame allocation.
  */
 @Composable
 fun Modifier.surgeHeaderScrim(): Modifier {
     val canvas = MaterialTheme.colorScheme.background
-    return drawBehind {
+    return drawWithCache {
         val fade = HeaderFade.toPx().coerceAtMost(size.height)
-        val solid = size.height - fade
-        drawRect(canvas, size = Size(size.width, solid))
-        drawRect(
-            brush = Brush.verticalGradient(listOf(canvas, canvas.copy(alpha = 0f)), startY = solid, endY = size.height),
-            topLeft = Offset(0f, solid),
-            size = Size(size.width, fade),
+        val solid = (size.height - fade).coerceAtLeast(0f)
+        val fadeBrush = Brush.verticalGradient(
+            colors = listOf(canvas, canvas.copy(alpha = 0f)),
+            startY = solid,
+            endY = size.height,
         )
+        onDrawBehind {
+            if (solid > 0f) {
+                drawRect(canvas, size = Size(size.width, solid))
+            }
+            if (fade > 0f) {
+                drawRect(
+                    brush = fadeBrush,
+                    topLeft = Offset(0f, solid),
+                    size = Size(size.width, fade),
+                )
+            }
+        }
     }
 }
 
 private val HeaderFade = 8.dp
 
-/** Back arrow, title and the actions of the page, on a soft scrim of the canvas. */
+/** Back arrow, title and the actions of the page, on a cached canvas scrim (DESIGN.md §5). */
 @Composable
 fun SurgePageHeader(
     title: String,
@@ -220,17 +230,10 @@ fun SurgePageHeader(
     subtitle: String? = null,
     actions: @Composable RowScope.() -> Unit = {},
 ) {
-    val canvas = MaterialTheme.colorScheme.background
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .background(
-                Brush.verticalGradient(
-                    0f to canvas,
-                    0.82f to canvas.copy(alpha = 0.96f),
-                    1f to canvas.copy(alpha = 0.85f),
-                ),
-            )
+            .surgeHeaderScrim()
             .heightIn(min = 60.dp)
             .padding(horizontal = 6.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -269,21 +272,25 @@ fun SurgePageHeader(
 
 /** A bar for the action of a page. */
 @Composable
-fun SurgeBottomBar(modifier: Modifier = Modifier, content: @Composable RowScope.() -> Unit) = Surface(
-    color = MaterialTheme.colorScheme.surfaceContainer,
-    contentColor = MaterialTheme.colorScheme.onSurface,
-    shape = RoundedCornerShape(topStart = SurgeRadius.card, topEnd = SurgeRadius.card),
+fun SurgeBottomBar(modifier: Modifier = Modifier, content: @Composable RowScope.() -> Unit) {
+    val barShape = RoundedCornerShape(topStart = SurgeRadius.card, topEnd = SurgeRadius.card)
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        shape = barShape,
+        modifier = Modifier.surgeSpecularRim(barShape),
     ) {
-    Row(
-        modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        content = content,
-    )
+        Row(
+            modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            content = content,
+        )
+    }
 }
 
 // ---- Cards ----
 
-/** The card every grouped form and list lies on (DESIGN.md §1). */
+/** The Tide 2.0 specular elevated card every grouped form and list lies on (DESIGN.md §1). */
 @Composable
 fun SurgeCardSurface(
     modifier: Modifier = Modifier,
@@ -291,14 +298,11 @@ fun SurgeCardSurface(
     enabled: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    Surface(
-        shape = CardShape,
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        modifier = modifier.fillMaxWidth().surgeFloat(CardShape),
-    ) {
+    CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
         Column(
-            modifier = Modifier
+            modifier = modifier
+                .fillMaxWidth()
+                .surgeCardMaterial(CardShape)
                 .then(if (onClick != null) Modifier.clickable(enabled = enabled, onClick = onClick) else Modifier),
             content = content,
         )
@@ -306,24 +310,83 @@ fun SurgeCardSurface(
 }
 
 /**
- * Makes the rows of a lazy list look like one card, floating on one continuous shadow.
+ * Makes the rows of a lazy list look like one Tide 2.0 specular card, floating on one continuous
+ * shadow with seamless top/side/bottom specular edges and zero inter-row seams.
  *
- * A shadow of its own per row would lie across the neighbours and taper at every joint. So each row
- * casts the shadow of a card that runs on past every edge where the group continues, far enough that
- * its rounded end cannot reach the joint ([GroupShadowReach]), and then cuts that shadow exactly at its
- * own top and bottom where the group continues; where the group ends, and at the sides, it leaves
- * [SurgeShadowRoom]. The slices meet without gap or overlap. All of it is read in draw from the
- * current size, so rows whose height animates keep up without recomposing.
+ * Prefer passing [isFirst] and [isLast] directly in newest-first live lists so middle rows
+ * `(false, false)` never invalidate when items prepend at index 0.
  */
 @Composable
-fun Modifier.surgeGroupedRow(index: Int, count: Int): Modifier {
-    val slice = GroupSlices[(if (index == 0) GroupFirst else 0) or (if (index == count - 1) GroupLast else 0)]
+fun Modifier.surgeGroupedRow(isFirst: Boolean, isLast: Boolean): Modifier {
+    val slice = GroupSlices[(if (isFirst) GroupFirst else 0) or (if (isLast) GroupLast else 0)]
+    val extras = MaterialTheme.extraColors
+    val surface = MaterialTheme.colorScheme.surfaceContainer
     return fillMaxWidth()
         .then(slice.cut)
         .surgeFloat(slice.outline)
         .clip(slice.shape)
-        .background(MaterialTheme.colorScheme.surfaceContainer)
+        .drawWithCache {
+            val strokePx = maxOf(1f, 0.75.dp.toPx())
+            val half = strokePx / 2f
+            val sideColor = extras.specularBottom
+            val topColor = extras.specularTop
+            val cornerPx = SurgeRadius.card.toPx()
+            val edgeBrush = if (isFirst && isLast) {
+                Brush.verticalGradient(listOf(topColor, sideColor), 0f, size.height)
+            } else if (isFirst) {
+                Brush.verticalGradient(listOf(topColor, sideColor), 0f, (cornerPx * 1.5f).coerceAtMost(size.height))
+            } else {
+                null
+            }
+            val stroke = Stroke(width = strokePx)
+            onDrawWithContent {
+                drawRect(surface)
+                drawContent()
+                if (isFirst && isLast && edgeBrush != null) {
+                    clipRect(0f, 0f, size.width, size.height) {
+                        drawRoundRect(
+                            brush = edgeBrush,
+                            topLeft = Offset(half, half),
+                            size = Size((size.width - strokePx).coerceAtLeast(0f), (size.height - strokePx).coerceAtLeast(0f)),
+                            cornerRadius = CornerRadius(cornerPx, cornerPx),
+                            style = stroke,
+                        )
+                    }
+                } else if (isFirst && edgeBrush != null) {
+                    // Clip off the bottom stroke so there is never a seam into the next row.
+                    clipRect(0f, 0f, size.width, size.height) {
+                        drawRoundRect(
+                            brush = edgeBrush,
+                            topLeft = Offset(half, half),
+                            size = Size((size.width - strokePx).coerceAtLeast(0f), size.height + cornerPx),
+                            cornerRadius = CornerRadius(cornerPx, cornerPx),
+                            style = stroke,
+                        )
+                    }
+                } else if (isLast) {
+                    // Clip off the top stroke so there is never a seam from the row above.
+                    clipRect(0f, 0f, size.width, size.height) {
+                        drawRoundRect(
+                            color = sideColor,
+                            topLeft = Offset(half, -cornerPx),
+                            size = Size((size.width - strokePx).coerceAtLeast(0f), size.height + cornerPx - half),
+                            cornerRadius = CornerRadius(cornerPx, cornerPx),
+                            style = stroke,
+                        )
+                    }
+                } else {
+                    // Middle slice: subtle left and right vertical rims only.
+                    drawLine(sideColor, Offset(half, 0f), Offset(half, size.height), strokeWidth = strokePx)
+                    drawLine(sideColor, Offset(size.width - half, 0f), Offset(size.width - half, size.height), strokeWidth = strokePx)
+                }
+            }
+        }
 }
+
+/** Forwarding overload for indexed callers; delegates to [surgeGroupedRow(isFirst, isLast)]. */
+@Composable
+fun Modifier.surgeGroupedRow(index: Int, count: Int): Modifier =
+    surgeGroupedRow(isFirst = index == 0, isLast = index == count - 1)
 
 private const val GroupFirst = 1
 private const val GroupLast = 2
@@ -431,6 +494,13 @@ fun SurgeListRow(
     onClick: (() -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
 ) {
+    val fontScale = LocalDensity.current.fontScale
+    val stackValue = shouldStackGroupedRowValue(
+        title = title,
+        value = value,
+        fontScale = fontScale,
+        hasSubtitle = !summary.isNullOrEmpty(),
+    )
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -449,8 +519,18 @@ fun SurgeListRow(
             if (!summary.isNullOrEmpty()) {
                 Text(summary, style = MaterialTheme.typography.bodySmall, color = summaryColor)
             }
+            if (stackValue) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = value,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
-        if (value.isNotEmpty()) {
+        if (value.isNotEmpty() && !stackValue) {
             Spacer(Modifier.width(12.dp))
             Text(
                 text = value,
@@ -458,7 +538,7 @@ fun SurgeListRow(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = 160.dp),
+                modifier = Modifier.widthIn(max = 220.dp),
             )
         }
         if (trailing != null) {
@@ -489,6 +569,13 @@ fun SurgeCheckRow(
     value: String = "",
     onClick: () -> Unit,
 ) {
+    val fontScale = LocalDensity.current.fontScale
+    val stackValue = shouldStackGroupedRowValue(
+        title = title,
+        value = value,
+        fontScale = fontScale,
+        hasSubtitle = summary.isNotEmpty(),
+    )
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -500,8 +587,18 @@ fun SurgeCheckRow(
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.bodyLarge)
             Text(summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (stackValue) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = value,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
-        if (value.isNotEmpty()) {
+        if (value.isNotEmpty() && !stackValue) {
             Spacer(Modifier.width(12.dp))
             Text(
                 text = value,
@@ -509,7 +606,7 @@ fun SurgeCheckRow(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = 160.dp),
+                modifier = Modifier.widthIn(max = 220.dp),
             )
         }
         Spacer(Modifier.width(12.dp))
@@ -616,7 +713,11 @@ fun SurgePillButton(
     }
 }
 
-/** A choice between a few short labels. The ink thumb slides to the chosen one. */
+/**
+ * A choice between a few short labels with Emil Kowalski's clipped-layer ink glide:
+ * the sliding specular ink thumb cleanly inverts label contrast pixel-by-pixel right at its edge
+ * (zero mid-transition low-contrast overlap) and supports 1:1 horizontal drag-to-scrub with haptics.
+ */
 @Composable
 fun <T> SurgePillSegments(
     options: List<T>,
@@ -628,39 +729,114 @@ fun <T> SurgePillSegments(
 ) {
     if (options.isEmpty()) return
     val haptics = LocalHapticFeedback.current
+    val reducedMotion = LocalReducedMotion.current
+    val scope = rememberCoroutineScope()
     val selectedIndex = options.indexOf(selected)
+    val count = options.size
 
-    BoxWithConstraints(
+    val thumbPos = remember { Animatable(selectedIndex.coerceAtLeast(0).toFloat()) }
+    var hadSelection by remember { mutableStateOf(selectedIndex >= 0) }
+    var dragging by remember { mutableStateOf(false) }
+
+    LaunchedEffect(selectedIndex, reducedMotion) {
+        if (selectedIndex < 0) {
+            hadSelection = false
+            return@LaunchedEffect
+        }
+        val target = selectedIndex.toFloat()
+        if (!hadSelection || reducedMotion) {
+            thumbPos.snapTo(target)
+        } else if (!dragging) {
+            thumbPos.animateTo(target, SurgeMotion.snappySpring())
+        }
+        hadSelection = true
+    }
+
+    val trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
+    val thumbColor = MaterialTheme.colorScheme.primary
+    val onThumbColor = MaterialTheme.colorScheme.onPrimary
+    val idleTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+    val extras = MaterialTheme.extraColors
+    val latestOptions by rememberUpdatedState(options)
+    val latestSelectedIndex by rememberUpdatedState(selectedIndex)
+    val latestOnSelect by rememberUpdatedState(onSelect)
+
+    Box(
         modifier = modifier
             .fillMaxWidth()
             .alpha(if (enabled) 1f else SurgeAlpha.Disabled)
             .height(44.dp)
             .clip(CircleShape)
-            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-            .padding(4.dp),
-    ) {
-        val segWidth = maxWidth / options.size
-        if (selectedIndex >= 0) {
-            val offset by animateDpAsState(
-                targetValue = segWidth * selectedIndex,
-                animationSpec = SurgeMotion.snappySpring(),
-                label = "segmentThumb",
+            .background(trackColor)
+            .surgeSpecularRim(
+                shape = CircleShape,
+                specularTop = extras.cardBorder,
+                specularBottom = extras.specularBottom,
             )
-            Box(
-                modifier = Modifier
-                    .offset { IntOffset(offset.roundToPx(), 0) }
-                    .width(segWidth)
-                    .fillMaxHeight()
-                    .background(MaterialTheme.colorScheme.primary, CircleShape),
-            )
-        }
-        Row(modifier = Modifier.fillMaxSize()) {
-            options.forEach { option ->
-                val chosen = option == selected
-                val textColor by animateColorAsState(
-                    if (chosen) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    label = "segmentText",
+            .padding(4.dp)
+            .pointerInput(count, enabled) {
+                if (!enabled || count <= 1) return@pointerInput
+                var lastScrubbedIndex = latestSelectedIndex
+                detectHorizontalDragGestures(
+                    onDragStart = { offset ->
+                        dragging = true
+                        val segW = size.width.toFloat() / count
+                        if (segW > 0f) {
+                            val idx = (offset.x / segW).toInt().coerceIn(0, count - 1)
+                            lastScrubbedIndex = idx
+                            scope.launch { thumbPos.snapTo((offset.x / segW - 0.5f).coerceIn(0f, (count - 1).toFloat())) }
+                        }
+                    },
+                    onHorizontalDrag = { change, _ ->
+                        change.consume()
+                        val segW = size.width.toFloat() / count
+                        if (segW > 0f) {
+                            val pos = (change.position.x / segW - 0.5f).coerceIn(0f, (count - 1).toFloat())
+                            val idx = pos.roundToInt().coerceIn(0, count - 1)
+                            scope.launch { thumbPos.snapTo(pos) }
+                            val opts = latestOptions
+                            if (idx != lastScrubbedIndex && idx in opts.indices) {
+                                lastScrubbedIndex = idx
+                                haptics.tick()
+                                latestOnSelect(opts[idx])
+                            }
+                        }
+                    },
+                    onDragEnd = {
+                        dragging = false
+                        val targetIdx = lastScrubbedIndex.coerceIn(0, count - 1)
+                        scope.launch {
+                            if (reducedMotion) {
+                                thumbPos.snapTo(targetIdx.toFloat())
+                            } else {
+                                thumbPos.animateTo(targetIdx.toFloat(), SurgeMotion.snappySpring())
+                            }
+                        }
+                    },
+                    onDragCancel = {
+                        dragging = false
+                        val targetIdx = latestSelectedIndex.coerceIn(0, count - 1)
+                        scope.launch { thumbPos.animateTo(targetIdx.toFloat(), SurgeMotion.snappySpring()) }
+                    },
                 )
+            }
+            .drawBehind {
+                if (selectedIndex < 0 && !dragging) return@drawBehind
+                val segW = size.width / count
+                val left = (thumbPos.value.coerceIn(0f, (count - 1).toFloat())) * segW
+                val radius = CornerRadius(size.height / 2f, size.height / 2f)
+                drawRoundRect(
+                    color = thumbColor,
+                    topLeft = Offset(left, 0f),
+                    size = Size(segW, size.height),
+                    cornerRadius = radius,
+                )
+            },
+    ) {
+        // Layer 1: Idle labels + hit targets
+        Row(modifier = Modifier.fillMaxSize()) {
+            options.forEachIndexed { index, option ->
+                val chosen = index == selectedIndex
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
@@ -684,11 +860,45 @@ fun <T> SurgePillSegments(
                     Text(
                         text = label(option),
                         style = MaterialTheme.typography.labelLarge,
-                        fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Medium,
-                        color = textColor,
+                        fontWeight = FontWeight.Medium,
+                        color = idleTextColor,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                }
+            }
+        }
+
+        // Layer 2: Active inverted labels clipped strictly to the animated pill bounds (draw-phase only)
+        if (selectedIndex >= 0 || dragging) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .drawWithContent {
+                        val segW = size.width / count
+                        val left = (thumbPos.value.coerceIn(0f, (count - 1).toFloat())) * segW
+                        clipRect(left = left, top = 0f, right = left + segW, bottom = size.height) {
+                            this@drawWithContent.drawContent()
+                        }
+                    },
+            ) {
+                options.forEach { option ->
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .padding(horizontal = 6.dp),
+                    ) {
+                        Text(
+                            text = label(option),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = onThumbColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }
@@ -1003,9 +1213,15 @@ fun SurgeSearchBar(
             Row(
                 modifier = Modifier
                     .height(44.dp)
-                    .then(if (onCard) Modifier else Modifier.surgeFloat(ConcordShapes.tile))
-                    .clip(ConcordShapes.tile)
-                    .background(MaterialTheme.colorScheme.surfaceContainer)
+                    .then(
+                        if (onCard) {
+                            Modifier
+                                .clip(ConcordShapes.tile)
+                                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                        } else {
+                            Modifier.surgeCardMaterial(ConcordShapes.tile)
+                        },
+                    )
                     .padding(start = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -1100,43 +1316,105 @@ fun SurgeExpandableCardOverlay(
     collapsedCorner: Dp = SurgeRadius.policyCard,
     expandedCorner: Dp = SurgeRadius.card,
     horizontalMargin: Dp = 16.dp,
+    onMorphProgress: ((Float) -> Unit)? = null,
     collapsedContent: @Composable () -> Unit,
     expandedContent: @Composable (dragModifier: Modifier, onDismiss: () -> Unit) -> Unit,
 ) {
-    val dark = isDark
+    val extras = MaterialTheme.extraColors
+    val reducedMotion = LocalReducedMotion.current
     val progress = remember { Animatable(0f) }
     val dragOffsetY = remember { Animatable(0f) }
+    var pendingCollapseVelY by remember { mutableFloatStateOf(0f) }
+    var lastTargetHeightPx by remember { mutableFloatStateOf(600f) }
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
 
     BackHandler(enabled = expanded) {
+        pendingCollapseVelY = 0f
         onDismissRequest()
     }
 
-    LaunchedEffect(expanded) {
+    LaunchedEffect(expanded, reducedMotion) {
         if (expanded) {
-            coroutineScope {
-                launch { dragOffsetY.animateTo(0f, SurgeMotion.tactileSpring()) }
-                launch { progress.animateTo(1f, SurgeMotion.ContainerMorphSpring) }
+            pendingCollapseVelY = 0f
+            if (reducedMotion) {
+                dragOffsetY.snapTo(0f)
+                progress.snapTo(1f)
+                onMorphProgress?.invoke(1f)
+            } else {
+                coroutineScope {
+                    launch { dragOffsetY.animateTo(0f, SurgeMotion.tactileSpring()) }
+                    launch {
+                        progress.animateTo(1f, SurgeMotion.ContainerMorphSpring) {
+                            onMorphProgress?.invoke(value)
+                        }
+                    }
+                }
             }
         } else {
-            // Wait for BOTH progress and dragOffsetY to finish settling at 0 before unmounting,
-            // using critically-damped spring with tight threshold so handoff to the grid card is exact.
-            coroutineScope {
-                launch { dragOffsetY.animateTo(0f, SurgeMotion.ContainerCollapseSpring) }
-                launch { progress.animateTo(0f, SurgeMotion.ContainerCollapseSpring) }
+            val releaseVelY = pendingCollapseVelY
+            pendingCollapseVelY = 0f
+            if (reducedMotion) {
+                dragOffsetY.snapTo(0f)
+                progress.snapTo(0f)
+                onMorphProgress?.invoke(0f)
+            } else {
+                val progressInitVel = SurgeMotion.normalizedDismissVelocity(
+                    velocityPxPerSec = releaseVelY,
+                    travelDistancePx = lastTargetHeightPx.coerceAtLeast(240f),
+                )
+                // Wait for BOTH progress and dragOffsetY to finish settling at 0 before unmounting,
+                // handing off finger release velocity cleanly into the collapse spring (Apple WWDC §5).
+                coroutineScope {
+                    launch {
+                        dragOffsetY.animateTo(
+                            targetValue = 0f,
+                            animationSpec = SurgeMotion.ContainerCollapseSpring,
+                            initialVelocity = releaseVelY * 0.35f,
+                        )
+                    }
+                    launch {
+                        progress.animateTo(
+                            targetValue = 0f,
+                            animationSpec = SurgeMotion.ContainerCollapseSpring,
+                            initialVelocity = progressInitVel,
+                        ) {
+                            onMorphProgress?.invoke(value)
+                        }
+                    }
+                }
             }
             onCollapsed()
         }
     }
 
     val bottomClearanceDp = ListBottomPadding + 8.dp
-    val maxScrimAlpha = if (dark) 0.56f else 0.32f
+    val maxScrimAlpha = extras.scrimAlpha
     val restingShadowPx = with(density) { SurgeElevation.card.toPx() }
     val maxShadowPx = with(density) { 20.dp.toPx() }
-    val shadowTint = MaterialTheme.extraColors.cardShadow
+    val shadowTint = extras.cardShadow
     val scrimOverhang = WindowInsets.statusBars.getTop(density).toFloat()
     val dismissThresholdPx = with(density) { 96.dp.toPx() }
+    val collapsedCornerPx = with(density) { collapsedCorner.toPx() }
+    val expandedCornerPx = with(density) { expandedCorner.toPx() }
+
+    // Reusable dynamic-corner shape — zero RoundedCornerShape allocations per animation frame!
+    val morphShape = remember(collapsedCornerPx, expandedCornerPx) {
+        object : Shape {
+            override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
+                val r = lerpFloat(collapsedCornerPx, expandedCornerPx, progress.value.coerceIn(0f, 1f))
+                return Outline.Rounded(
+                    RoundRect(
+                        left = 0f,
+                        top = 0f,
+                        right = size.width,
+                        bottom = size.height,
+                        cornerRadius = CornerRadius(r, r),
+                    ),
+                )
+            }
+        }
+    }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val viewportW = with(density) { maxWidth.toPx() }
@@ -1160,6 +1438,7 @@ fun SurgeExpandableCardOverlay(
             origin.height.coerceAtMost(usableH),
             usableH,
         )
+        lastTargetHeightPx = targetH
         val targetLeft = marginX
         // Anchor directly at the tapped card's row; slide upward smoothly only if needed to clear bottom bar.
         val maxTop = (viewportH - bottomClearance - targetH).coerceAtLeast(topClearance)
@@ -1184,41 +1463,54 @@ fun SurgeExpandableCardOverlay(
                 }
                 .pointerInput(expanded) {
                     if (expanded) {
-                        detectTapGestures { onDismissRequest() }
+                        detectTapGestures {
+                            pendingCollapseVelY = 0f
+                            onDismissRequest()
+                        }
                     }
                 },
         )
 
         val velocityTracker = remember { VelocityTracker() }
-        var currentDrag by remember { mutableFloatStateOf(0f) }
-        val headerDragModifier = Modifier.pointerInput(expanded) {
+        var rawDragY by remember { mutableFloatStateOf(0f) }
+        val rubberDim = (targetH * 0.45f).coerceAtLeast(120f)
+        val headerDragModifier = Modifier.pointerInput(expanded, rubberDim) {
             if (!expanded) return@pointerInput
             detectVerticalDragGestures(
                 onDragStart = {
                     velocityTracker.resetTracking()
-                    currentDrag = dragOffsetY.value
+                    rawDragY = dragOffsetY.value
                 },
                 onVerticalDrag = { change, dragAmount ->
                     change.consume()
                     velocityTracker.addPosition(change.uptimeMillis, change.position)
-                    val next = currentDrag + dragAmount
-                    // Rubber-band upward drag; track downward drag 1:1
-                    currentDrag = if (next < 0f) next * 0.22f else next
-                    scope.launch { dragOffsetY.snapTo(currentDrag) }
+                    rawDragY += dragAmount
+                    // True Apple asymptotic rubber-banding upward; 1:1 tracking downward.
+                    val visualY = if (rawDragY < 0f) {
+                        SurgeMotion.rubberband(rawDragY, rubberDim)
+                    } else {
+                        rawDragY
+                    }
+                    scope.launch { dragOffsetY.snapTo(visualY) }
                 },
                 onDragEnd = {
                     val velY = velocityTracker.calculateVelocity().y
                     val projected = dragOffsetY.value + SurgeMotion.projectDrag(velY)
                     if (projected > dismissThresholdPx || velY > 900f) {
+                        pendingCollapseVelY = velY.coerceAtLeast(0f)
                         onDismissRequest()
                     } else {
                         scope.launch {
-                            dragOffsetY.animateTo(0f, SurgeMotion.tactileSpring())
+                            dragOffsetY.animateTo(
+                                targetValue = 0f,
+                                animationSpec = SurgeMotion.tactileSpring(),
+                                initialVelocity = velY,
+                            )
                         }
                     }
                 },
                 onDragCancel = {
-                    currentDrag = 0f
+                    rawDragY = 0f
                     scope.launch { dragOffsetY.animateTo(0f, SurgeMotion.tactileSpring()) }
                 },
             )
@@ -1256,7 +1548,7 @@ fun SurgeExpandableCardOverlay(
                     }
                 },
         ) {
-            // Single unified morphing card surface: offset + fixed integer-pixel bounds + GPU clip/shadow.
+            // Single unified morphing card surface: offset + fixed integer-pixel bounds + GPU clip/shadow + specular rim.
             Box(
                 modifier = Modifier
                     .offset {
@@ -1266,28 +1558,28 @@ fun SurgeExpandableCardOverlay(
                             (lerpFloat(origin.top, targetTop, p) + dragOffsetY.value).roundToInt(),
                         )
                     }
-                .layout { measurable, _ ->
-                    val p = progress.value.coerceIn(0f, 1f)
-                    val curW = lerpFloat(origin.width, targetW, p).roundToInt().coerceAtLeast(1)
-                    val curH = lerpFloat(origin.height, targetH, p).roundToInt().coerceAtLeast(1)
-                    val placeable = measurable.measure(Constraints.fixed(curW, curH))
-                    layout(curW, curH) { placeable.place(0, 0) }
-                }
-                .graphicsLayer {
-                    val p = progress.value.coerceIn(0f, 1f)
-                    val corner = lerp(collapsedCorner, expandedCorner, p)
-                    shape = RoundedCornerShape(corner)
-                    clip = true
-                    // The slot hides itself (and its shadow) and hands over its pixels on one frame, so at
-                    // p = 0 this must be the resting card's own shadow; it rises from there as the card lifts.
-                    shadowElevation = lerpFloat(restingShadowPx, maxShadowPx, p)
-                    ambientShadowColor = shadowTint
-                    spotShadowColor = shadowTint
-                }
-                .then(cardBackground)
-                // Consume unconsumed taps on dead space inside the card so they don't hit the scrim
-                .pointerInput(Unit) { detectTapGestures { } },
-        ) {
+                    .layout { measurable, _ ->
+                        val p = progress.value.coerceIn(0f, 1f)
+                        val curW = lerpFloat(origin.width, targetW, p).roundToInt().coerceAtLeast(1)
+                        val curH = lerpFloat(origin.height, targetH, p).roundToInt().coerceAtLeast(1)
+                        val placeable = measurable.measure(Constraints.fixed(curW, curH))
+                        layout(curW, curH) { placeable.place(0, 0) }
+                    }
+                    .graphicsLayer {
+                        val p = progress.value.coerceIn(0f, 1f)
+                        shape = morphShape
+                        clip = true
+                        // The slot hides itself (and its shadow) and hands over its pixels on one frame, so at
+                        // p = 0 this must be the resting card's own shadow; it rises from there as the card lifts.
+                        shadowElevation = lerpFloat(restingShadowPx, maxShadowPx, p)
+                        ambientShadowColor = shadowTint
+                        spotShadowColor = shadowTint
+                    }
+                    .then(cardBackground)
+                    .surgeSpecularRim(morphShape)
+                    // Consume unconsumed taps on dead space inside the card so they don't hit the scrim
+                    .pointerInput(Unit) { detectTapGestures { } },
+            ) {
             // Layer 1: Pixel-identical collapsed card content pinned at origin size (fades out on expand, back in on collapse)
             Box(
                 modifier = Modifier

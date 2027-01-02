@@ -1,209 +1,112 @@
-# Concord Surge 设计规范：潮（Tide）
+# Concord Surge 设计规范：潮 2.0（Luminous Precision / 光潮）
 
-> 视觉、动效、交互的唯一依据。运行时的值在 [ConcordTheme.kt](android/app/src/main/java/io/concordsurge/ui/theme/ConcordTheme.kt) 和 [SurgeDesignSystem.kt](android/app/src/main/java/io/concordsurge/ui/theme/SurgeDesignSystem.kt)，共用组件在 `SurgeSurfaceKit.kt` 和 `Components.kt`。本文与代码不一致时，先确认哪边是对的，再两边一起改。
+> 视觉、材质、动效与交互规范。运行时 Token 在 [ConcordTheme.kt](android/app/src/main/java/io/concordsurge/ui/theme/ConcordTheme.kt)、[MorandiPalettes.kt](android/app/src/main/java/io/concordsurge/ui/theme/MorandiPalettes.kt) 与 [SurgeDesignSystem.kt](android/app/src/main/java/io/concordsurge/ui/theme/SurgeDesignSystem.kt)，共用组件在 `SurgeSurfaceKit.kt` 和 `Components.kt`。文档与代码同步演进。
 
-Surge 是涌浪，流量是水。界面平时是墨色的，只有水在流的地方才有颜色。
+Surge 是涌浪，网络是精密仪器。深色如曜石映光，浅色如素瓷含影；常规界面克制清朗，语义遥测色一眼辨明快慢、加密与故障。
 
 ---
 
-## 1. 视觉
+## 1. 视觉与材质系统
 
-### 1.1 三条颜色规则
+### 1.1 分层材质与高光描边（Specular Depth）
 
-每一个有颜色的像素都要能归到其中一条，归不进去就去掉颜色。
+卡片不再依赖在深色底上不可见的纯黑阴影，而是通过单 pass `Modifier.surgeCardMaterial`（`drawWithCache`，零重组）建立清晰物理层次：
 
-| 规则 | Token | 用在哪 |
-| :--- | :--- | :--- |
-| **控件是墨** | `primary` / `onPrimary` | 主按钮、选中的分段、筛选、节点、勾选、导航坞。选中就是墨色实底加反白字，不用淡色底加彩色描边。莫兰迪配色里，墨是染了主题色的墨（见 1.3） |
-| **活的是潮** | `secondary` | VPN 在跑、开关打开、流量、走代理的占比、进行中的连接 |
-| **出事是暖** | `tertiary` / `error` | 琥珀：慢、要留意。朱红：断了、被拒绝、不可撤销 |
+- **微幅顶光渐变面**（`cardSheenTop -> cardSheenBottom`）：3–5% 垂直明度渐变，赋予卡片阳极氧化/素瓷质感。
+- **定向 1px 顶光高光边**（`specularTop -> specularBottom`）：顶部承接柔光、底部淡出；在深色曜石画布上自然浮起，不靠粗硬边框。
+- **染色投影**（`cardShadow`）：浅色下携带主题色相，深色下为柔和暗影。
+- **分组懒列表**（`Modifier.surgeGroupedRow(isFirst, isLast)`）：首行承接顶光边、中段仅留极细侧边、尾行闭合底边，多行合为一张无缝卡片，且新行插入顶部时中段行不触发无效重组。
+- **液态玻璃浮层**（`glassFill` + `surgeSpecularRim`）：仅用于悬浮导航胶囊坞（`SurgeDock`）与悬浮轻提示（`ConcordSnackbarHost`），透出滚动呼吸感，绝不置于密集正文或表格之后。
 
-- **正常状态不上色。** 延迟健康、请求已完成、HTTP 2xx/3xx 都是中性。列表里每行都亮，等于都没亮。
-- **类别不上色。** 协议、记录类型、规则类型、MITM、REWRITE、来源都是中性标签。
-- **直连是中性灰**（`extraColors.direct`）：没有绕路的流量，不需要颜色。它只用于圆点和色条，不用于小字。
-- **延迟分级**（唯一来源）：`< 150 ms` 中性，`150–400 ms` 琥珀，`> 400 ms`、超时、失败朱红。慢和断靠数字与文字区分，不增加颜色。
-- 用户内容（旗帜 emoji、应用图标、模块图标）不受限制。
+### 1.2 默认配色：潮汐 2.0（Obsidian / Porcelain Alabaster）
 
-### 1.2 默认配色：潮汐
-
-中性色统一带一点海水色相（OKLCH H ≈ 195）。深色不用纯黑，浅色不用纯白。
-
-| 层 | Token | 深 | 浅 |
+| 层 | Token | 深（曜石） | 浅（素瓷） |
 | :--- | :--- | :--- | :--- |
-| 画布 | `background` | `#091111` | `#ECF1F1` |
-| 弹层底 | `sheetBackground` | `#101919` | `#ECF1F1` |
-| 卡片 | `surfaceContainer` | `#16201F` | `#FCFEFE` |
-| 内嵌 | `surfaceContainerHigh` | `#222D2C` | `#E4EBEB` |
-| 轨道 | `surfaceContainerHighest` | `#313D3D` | `#D2DBDA` |
-| 墨 | `onSurface` / `primary` | `#ECF1F1` | `#0F1C1D` |
-| 次墨 | `onSurfaceVariant` | `#A0ACAB` | `#556262` |
-| 潮 | `secondary` | `#63D4C6` | `#00736C` |
-| 琥珀 | `tertiary` | `#F0B758` | `#955B0E` |
-| 朱红 | `error` | `#F67A6E` | `#BA312A` |
-| 海 | `extraColors.sea` | `#003634` | `#004746` |
+| 画布 | `background` | `#070B10` | `#EFF3F7` |
+| 弹层底 | `sheetBackground` | `#0C1219` | `#EAF0F5` |
+| 卡片 | `surfaceContainer` | `#10161E` | `#FFFFFF` |
+| 内嵌 | `surfaceContainerHigh` | `#17202B` | `#E8EEF4` |
+| 轨道 | `surfaceContainerHighest` | `#222E3C` | `#D5DFEA` |
+| 墨 | `onSurface` / `primary` | `#EDF3F8` | `#0E1822` |
+| 次墨 | `onSurfaceVariant` | `#9AA9B9` | `#4C5C6C` |
+| 潮 | `secondary` | `#45DFD4` | `#006E68` |
+| 琥珀 | `tertiary` | `#F5BA55` | `#8C5200` |
+| 珊瑚红 | `error` | `#F87670` | `#BA2A24` |
+| 海 / 光晕 | `sea` / `seaAura` | `#06292E` / `#136870` | `#073A40` / `#187C82` |
 
-- 正文和标签与所在底色的对比度 ≥ 4.5:1，图形标记 ≥ 3:1。改色值要重新算。
-- `ui/theme/` 之外不写 `Color(0x…)`，不按 `isDark` 挑色。
+### 1.3 语义遥测色与语法高亮（`TelemetryColors` & `SyntaxColors`）
 
-### 1.3 莫兰迪配色
+打破“全部信息一律灰白”的单调限制，在所有 5 套配色下统一使用经过 WCAG AA 校验的克制语义遥测色，让延迟、状态码、建连阶段与协议一眼可读：
 
-除了潮汐，还有四套低饱和配色：豆沙、苔绿、雾蓝、藕荷。深浅各一份，值在 [MorandiPalettes.kt](android/app/src/main/java/io/concordsurge/ui/theme/MorandiPalettes.kt)。下表是「浅 / 深」。
+| 语义 | Token (`MaterialTheme.telemetryColors`) | 深 | 浅 | 典型用途 |
+| :--- | :--- | :--- | :--- | :--- |
+| **健康 / 快** | `healthy` | `#34D8A4` | `#086E4D` | `< 150 ms`、HTTP `2xx`、运行中、监听中、TCP 阶段 |
+| **留意 / 慢** | `caution` | `#F5BA55` | `#8A5000` | `150–400 ms`、HTTP `4xx`、`PUT/PATCH`、证书未信任、MITM 阶段 |
+| **异常 / 断** | `critical` | `#F87670` | `#B42722` | `> 400 ms`、超时/失败、HTTP `5xx`、`REJECT`、`DELETE` |
+| **代理 / 流量** | `flow` | `#45DFD4` | `#006964` | 代理转发、下载波形、`GET`、Proxy 阶段 |
+| **加密 / 改写** | `encrypted` | `#AC9CFF` | `#523BBD` | MITM / TLS / QUIC、上传倒影、`POST`、TLS 阶段 |
+| **解析 / 跳转** | `dns` | `#66BEFA` | `#145CA6` | DNS 查询、HTTP `3xx`、DNS 阶段 |
+| **直连 / 中性** | `direct` | `#96A5B5` | `#52606E` | `DIRECT` 流量与中性指标 |
 
-| 用途 | Token | 豆沙 | 苔绿 | 雾蓝 | 藕荷 |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| 画布 | `background` | `#EEE5E4` / `#1A1514` | `#E5E8E2` / `#151713` | `#E2E8ED` / `#131719` | `#EBE5EA` / `#181517` |
-| 卡片 | `surfaceContainer` | `#FDF9F8` / `#292322` | `#F9FAF7` / `#232520` | `#F7FAFC` / `#202529` | `#FBF9FB` / `#272326` |
-| 墨 | `primary` | `#5F4545` / `#DEC3C2` | `#48513D` / `#C5CEBB` | `#3D505D` / `#BBCDDA` | `#584754` / `#D6C5D1` |
-| 活 | `secondary` | `#835757` / `#D2A6A5` | `#5C6B4A` / `#AAB999` | `#49697F` / `#98B8CD` | `#775A70` / `#C5A8BE` |
-| 水窗 | `sea` | `#CBAEAD` / `#533D3D` | `#B0BAA5` / `#3F4737` | `#A5B9C7` / `#374650` | `#C2AFBD` / `#4D3F49` |
-| 投影 | `cardShadow` | `#4E3636` / `#000000` | `#38402F` / `#000000` | `#2E404B` / `#000000` | `#473743` / `#000000` |
+语法色（`MaterialTheme.syntaxColors`：`key`、`string`、`number`、`bool`、`punct`）专用于 HTTP/JSON/YAML 正文与头检查器。
 
-- **一套只有一个色相**（OKLCH H：豆沙 20，苔绿 128，雾蓝 238，藕荷 335）。画布、卡片、控件、水窗都是它的不同明度。
-- **灰是底线。** 主题色的彩度不超过 0.06。看上去像糖果或马卡龙，就是彩度高了。
-- **含义不跟着主题变。** 活、慢、断、直连各用各的 token，三条颜色规则照旧。`error` 是全套最艳的一个，因为它要和豆沙自己的红区分开。
-- **水窗在浅色下是浅的**：一片灰彩底，配深色字和深色浪尖，和潮汐的深海相反。画在水上的东西只用 `onSea`、`onSeaVariant`、`seaCrest`，不要假定水是深的。
-- 新增一套配色：选一个色相，其余明度和彩度照抄，再跑 `PaletteContrastTest`。
+- 所有正文与遥测标签在 `surfaceContainer` 与 `surfaceContainerHigh` 上对比度均 ≥ 4.5:1（主正文 ≥ 7.0:1，图形标记 ≥ 3.0:1），由 `PaletteContrastTest` 强制覆盖全部 10 套主题变体。
+- `ui/theme/` 之外禁止硬编码 `Color(0x…)`，禁止通过 `isDark` 挑色（弹层遮罩透明度统一读 `extraColors.scrimAlpha`）。
 
-### 1.4 卡片是浮着的
+### 1.4 莫兰迪配色（豆沙 / 苔绿 / 雾蓝 / 藕荷）
 
-- 卡片下面有一层柔和的投影（`Modifier.surgeFloat`，`SurgeElevation.card`），浅色下带主题自己的色相，深色下是黑（`extraColors.cardShadow`）。没有描边、玻璃模糊和渐变。
-- **只有卡片浮。** 卡片上的内嵌块、分段轨道、按钮、筛选、标签都不投影；一层东西只浮一次。
-- 用一行行拼成的长列表（`surgeGroupedRow`）仍然是一张卡片，合起来只投一个影子，行与行之间不能有接缝。
-- 高度只有两级：卡片 6 dp，导航坞 10 dp。坞离屏幕底边近、又比卡片宽，同样的投影颜色会糊成一片，所以只用六成浓度（`strength = 0.6f`）。策略组卡片展开时，从 6 dp 连续升到浮层高度，收回时原路落下。
-- 投影要有地方落。滚动区域以卡片结尾时，在滚动内容里面留 24 dp 底边距；会裁切的展开动画用 `surgeDisclosureClip()`。影子被切平比没有影子更难看。
-- 不是每样东西都要盒子。首页的总量、出站模式，以及各处的分组标题和脚注，直接放在画布上。
+四套 OKLCH 单色相莫兰迪配色（值在 [MorandiPalettes.kt](android/app/src/main/java/io/concordsurge/ui/theme/MorandiPalettes.kt)）完整继承 Tide 2.0 的顶光高光边、微幅渐变面、液态玻璃浮层与统一遥测/语法色，兼顾柔和气质与专业可读性。
 
-### 1.5 字
+### 1.5 字与尺寸
 
-- **Sofia Sans**（SIL OFL 1.1，许可在 `assets/licenses/`），只含拉丁字母和数字；中文落到系统字体。
-- 声明的字重比实际字形轻一档：`Medium` 用 SemiBold 字形，`SemiBold` 用 Bold 字形，这样和系统中文并排时浓淡一致。最重到 `SemiBold`。
-- 字号只有：`48` 首页实时速率，`28` 页标题与大数字，`22` 二级标题与卡片数字，`17` 行标题与正文，`15` 次级，`13` 说明，`12` 最小。emoji 除外。
-- 全局等宽数字（`tnum`），调用处不必再写。数值用大字，单位小两级、次墨、同基线。
-- 等宽字体只给代码：YAML、日志、HTTP 头与正文、规则预览、逐字符核对的输入框。地址、域名、时间、耗时用正文字体。
-
-### 1.6 尺寸
-
-| 项 | 值 |
-| :--- | :--- |
-| 圆角 `SurgeRadius` | `6` 标签，`10` 图标底，`12` 内嵌与输入框，`16` 小卡片与菜单，`20` 卡片，`24` 弹层与首页水窗，胶囊 |
-| 间距 `SurgeSpacing` | `4 8 12 16 20 24`。页边距与卡片内边距 16，组内小于组间 |
-| 线 `SurgeStroke` | `0.5` 分隔，`1.5` 数据，`2` 焦点与浪尖 |
-| 不透明度 `SurgeAlpha` | `1 / 0.72 / 0.48 / 0.24 / 0.12 / 0.08` |
-| 触控 | ≥ 48dp，与看上去多大无关；密集列表里的次要按钮不小于 34dp |
-
-### 1.7 图标
-
-- 线性图标（`Icons.Outlined`）。实心（`Rounded`）只用于导航坞的当前项，以及勾、加号、箭头这类几何符号。
-- 单行条目用裸图标，22dp，文字从 54dp 起。
-- 34dp 容器只给实体（配置、设备、订阅、模块）和带说明的创建选项，文字从 66dp 起。
-- 同一功能在各页用同一个图标。
-- 应用标志是两道浪。桌面图标、状态栏、首页标题用同一个形状；桌面图标上，两道浪正好是两层水的水面。
+- **Sofia Sans**（SIL OFL 1.1）配系统中文回退，全局等宽数字（`tnum`）。
+- 字号：`48` 首页实时速率，`28` 页标题与大数字，`22` 二级标题与卡片主值，`17` 行标题与正文，`15` 次级，`13` 说明，`12` 最小。
+- 圆角 `SurgeRadius`：`6` 标签，`10` 图标底，`12` 内嵌，`16` 紧凑卡片/网格/轻提示，`20` 卡片，`24` 弹层/水窗，胶囊 `CircleShape`。
+- 间距 `SurgeSpacing`：`4 8 12 16 20 24`。触控目标 ≥ 48dp（密集列表次要按钮 ≥ 34dp，推荐 40dp）。
 
 ---
 
-## 2. 页面与首页
+## 2. 核心页面与仪表面板
 
-### 2.1 页面分工
+### 2.1 首页与「光潮信号窗」（`TideHero` 2.0）
 
-导航坞共 4 项，各管一事：
+- **大气光晕**：运行中整张水窗灌入深海色（`sea`）与柔和径向光晕（`seaAura`），画布顶部同步泛起低饱和潮光；停止时退回顶光素面卡片。
+- **双通道发光波形**：下载为青色垂直渐层 + 双 pass 柔光浪尖 + 实时前端信标点；上传为基准线下的淡紫倒影；320 ms 液态阻尼平滑缩放 Y 轴，避免每秒跳变。
+- **60 秒横向擦洗**：左右拖动波形区域即可逐秒定位历史速率（十字准线 + 触感反馈），松手回到实时；轻触水窗打开最近请求。
+- **实时出口徽标**：运行时在标题下方展示当前主出口节点与延迟语义色点。
+- **性能隔离**：`trafficFlow` 与 `historyFlow` 下沉至独立子组合，每秒速率刷新零重组水窗头部与电源键。
 
-| 页面 | 职责 |
-| :--- | :--- |
-| **首页** | 看状态和即时切换 |
-| **配置** | 改当前配置 |
-| **代理** | 选节点和策略组 |
-| **更多** | 诊断、网络、后台与内存、历史与维护、应用 |
+### 2.2 Bento 遥测首页（`DashboardScreen`）
 
-- **每个功能只有一个主入口。** 其他地方只允许与当前内容直接相关的跳转（例如水窗与总量跳请求、远程控制与 Tailscale 互跳）。
-- **出站模式、释放内存、DNS、Tailscale 只在首页。** 配置页和更多页不重复放置。
-
-### 2.2 首页与水窗
-
-`TideHero` 是全应用唯一的大面积彩色。隔着一臂远，看它就知道开没开。
-
-- **开着**：整张卡片灌满水色（`sea`）。**关着**：退成普通卡片，一条静水线。**异常**：不灌水，状态字用朱红。
-- **涨潮**：启动后水从底部漫到顶（`SurgeMotion.TideMs`，1.1 s）。水面只在上涨时起伏，满了就不动。这是全应用唯一编排过的长动画。
-- **水位图**：最近 60 秒。下载在基准线以上，上传是它在水下的倒影。两者共用一个平方根比例尺，可以直接比高低。深浅按等深线分层，不用渐变。涓流不能画成洪水，比例尺下限为 8 KB/s。
-- 停止时电源键是墨色实底（该按的），运行时退成水里的淡圆（不该误按）。
-
-水窗之下是 6 项可隐藏、可排序的卡片，默认依次为：总量（无卡片）、出站模式（无卡片）、内存、DNS、Tailscale、策略命中。
-
-- **固定与可变**：标题栏、水窗、按需出现的告警位置固定；「编辑首页」始终在最底部。
-- **半宽配对**：半宽卡片（内存、DNS）在可见序列里相邻时并排成一行，落单时占满整行。
-- **持久化**：布局按稳定字符串 `id`（`HomeCardId`）保存；新增首页卡片时分配稳定字符串 `id`，不用序号。
+- **总量三联 Bento 舱**：请求数、活跃连接（活跃时亮起健康绿点与潮色数字）、总流量各成紧凑高光舱。
+- **出站模式与本机状态**：裁切层无缝反色分段条（支持横向拖选）+ 本机端口监听/MITM 实时语义指示点。
+- **均衡双半宽仪表瓦片**：内存瓦片内置预算占用进度条（健康/留意/危险三级变色），DNS 瓦片内置缓存占比条；采用均衡定高布局（不使用 `IntrinsicSize.Min`），消除计数刷新触发的双重测量。
+- **策略命中占比带**：单 pass 绘制定滑动画三段占比带（代理 `flow` / 直连 `direct` / 拒绝 `critical`），配合 `animateItem` 支持卡片排序平滑补位。
 
 ---
 
-## 3. 组件
+## 3. 核心交互组件
 
-### 操作
-
-| 级别 | 组件 | 样子 |
-| :--- | :--- | :--- |
-| 主要 | `SurgePillButton(filled = true)`、`SurgeCircleButton(isPrimary = true)` | 墨色实底，一屏一个 |
-| 并列 | `SurgeTonalAction` | 内嵌色块，可带一个语义圆点 |
-| 次要 | `SurgeQuietAction` | 小的内嵌色胶囊 |
-| 图标 | `SurgeCircleButton` | 裸图标，按下才显出圆底 |
-| 危险 | `SurgeFormActionRow` | 朱红文字独占一行；不可撤销的要确认 |
-
-### 选择
-
-- `SurgePillSegments`：2–3 个短标签，互斥，不截断。
-- `SurgeFilterPill`：只用于列表顶部筛选。
-- `SurgeChoiceChip`：表单里数量或长度不定的单选。
-- `SurgeCheckRow` / `SurgeFormCheckRow`：选项较长，或需要说明。
-- `SurgeSwitch`：立即生效的设置，打开是 `switchOn`。
-- `PalettePicker`：选配色。每一格是那套配色下的一张小首页，点了立即生效，不关弹层，方便来回比较。
-
-### 行尾符号
-
-`›` 进入下一层；复制图标只复制；`✓` 当前选中；`⌄` 就地展开；开关立即生效；只读的行什么都不放。密集的实时列表（请求）整行可点，省去 `›`。
-
-### 策略组卡片
-
-- 自上而下：组名，当前节点，速度。速度是这张卡片的主角，因为它是整个网格里唯一要横向比较的东西。
-- 走代理是常态，不标注；只标直连和拒绝。有延迟时不再显示路由标记，一张卡片最多一处颜色。
-- 点开在原位展开。使用中的节点是墨色实底。
-- 节点和策略组是同级对象：代理页与「配置 → 代理节点与策略组」两处都能新增、编辑、删除。
-
-### 数据
-
-- 一张图一个比例尺，不各自归一化。
-- 没有数据就是中性。
-- 占比条：代理潮色、直连中性、拒绝朱红，色块间留 2dp。
-- 建连耗时：各阶段中性，只突出最长的一段；超过 150 / 400 ms 才转琥珀 / 朱红。
+- **悬浮液态玻璃胶囊坞（`SurgeDock`）**：`62dp` 居中浮起胶囊，顶光高光边，激活胶囊随滑动速度微幅弹性拉伸（纯绘制阶段零重组），支持手指横向滑选 4 个标签并附带边界触感。
+- **裁切层无缝分段器（`SurgePillSegments`）**：激活层文字按滑动墨色胶囊边界实时像素级裁切反色，彻底消除滑过瞬间的灰底灰字过渡，并支持 1:1 横向拖选。
+- **纯绘制触感开关（`SurgeSwitch`）**：轨道与按压拉长滑块完全在绘制阶段完成（零重组零重排），同时支持点击与横向滑动切换。
+- **悬浮轻提示（`ConcordSnackbarHost`）**：带语义状态点的高光胶囊轻提示，支持横向惯性滑走关闭。
+- **全域大字体自适应行（`SurgeGroupedRow` / `SurgeListRow` / `SurgeCheckRow`）**：通过 `shouldStackGroupedRowValue` 在系统字体 ≥ 1.2x 或超长值时自动将右侧值折落至标题下方全宽展示，根治 1.3x 字体下的截断问题（如「保留条数」）。
 
 ---
 
-## 4. 动效
+## 4. 动效物理与无障碍
 
-时长和曲线只从 `SurgeMotion` 取。
+时长与物理参数统一从 `SurgeMotion` 获取：
 
 | 类型 | 用途 |
 | :--- | :--- |
-| 容器变形 `ContainerMorphSpring` / `ContainerCollapseSpring` | 策略组卡片原位展开与收回，可拖拽，跟手并接续速度 |
-| 推入推出 `pushPopTransition` | 所有二级页面，270 ms，底层视差 25% |
-| 按压 `pressScale` | 按下即响应，只动 `graphicsLayer` |
-| 展开与淡变 `disclosureEnter` / `sectionCrossfade` | 折叠区、子页切换 |
-| 涨潮 `TideMs` / `TideCurve` | 只在首页水窗 |
+| `surgePressScale`（`Modifier.Node`） | 零重组纯 GPU 按压压缩：按下 `85ms SnappyOutCurve`，松手 `PressReleaseSpring`（0.88 / 600） |
+| `ContainerMorphSpring` / `ContainerCollapseSpring` | 策略组原位展开与收回，支持 Apple 渐近橡皮筋阻力（`rubberband`）与松手初速度无缝交接（`normalizedDismissVelocity`） |
+| `pushPopTransition` | 二级页面推入推出，270 ms，底层 25% 视差 |
+| `sectionCrossfade` / `disclosureEnter` | 子页切换与折叠展开（退出比进入快 ~20%） |
+| `TideMs` / `TideCurve` | 首页水窗涨潮动画（1.1 s） |
 
-1. 从哪里展开就收回哪里，从右边进就从右边出。
-2. 实时数据（请求、DNS、日志、计数）直接更新，不做入场动画。
-3. 不从 `scale(0)` 开始，最小 0.94。
-4. 不做循环的装饰动画。
-
----
-
-## 5. 用哪种界面
-
-- **原位展开**（`SurgeExpandableCardOverlay`）：在网格里切换选项。
-- **二级页面**（`SurgeSecondaryPage` + `SurgePageHeader`）：编辑对象，或查看详情。
-- **浮动标题栏**（`Modifier.surgeHeaderScrim()`）：内容从栏下滚过时，按钮和标题背后的画布完全不透明，只在最底下 8 dp 淡出。半透明会让列表文字从按钮之间透出来。
-- **弹层**（`ConcordSheet` + `SheetRow`）：选创建方式，或一步完成的操作。
-- **对话框**（`ConcordDialog` / `ConfirmDialog`）：一两个输入框，或不可撤销的确认。
-
-不直接用 Material 的 `OutlinedTextField`、`Switch`、`RadioButton`、`TopAppBar`。
-
-触感：`tick()` 用于切换标签、开关、分段、节点；`longPress()` 用于长按。滚动和后台更新不震动。
-
-系统保证：边到边、系统返回、动态字体（放大到 1.3 倍不裁切；首页大数字最多放大 1.15 倍，以免撑破水窗）。
+- **减弱动态效果（`LocalReducedMotion`）**：自动读取系统 `ANIMATOR_DURATION_SCALE == 0f`，将位移动画、容器变形、按压缩放与涨潮平滑降级为 150 ms 静默淡变。
+- 不从 `scale(0)` 出现（最小 `0.94`）；不做无意义的循环装饰动画。
+- 触感：`tick()` 用于电源开关、标签切换、分段/滑块边界、节点选择；`longPress()` 用于长按操作菜单。

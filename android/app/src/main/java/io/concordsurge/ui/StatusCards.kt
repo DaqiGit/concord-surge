@@ -2,7 +2,6 @@ package io.concordsurge.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.material3.Surface
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -23,10 +22,12 @@ import androidx.compose.material.icons.outlined.NotificationsOff
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,9 +46,13 @@ import io.concordsurge.shared.model.SUGGESTED_LOCAL_PORT
 import io.concordsurge.shared.model.WarningLevel
 import io.concordsurge.ui.theme.ConcordShapes
 import io.concordsurge.ui.theme.SurgeIcon
-import io.concordsurge.ui.theme.surgeFloat
+import io.concordsurge.ui.theme.surgeCardMaterial
+import io.concordsurge.ui.theme.surgeSpecularRim
 
-/** [color] is reserved for real problems (a 12% tint of the whole card). Without one, the card stays neutral. */
+/**
+ * Tide 2.0 notice card: floats with specular material depth; when [color] is provided for real
+ * warnings/errors, pairs a subtle 10% tint wash with a harmonized specular rim.
+ */
 @Composable
 fun NoticeCard(
     icon: ImageVector,
@@ -59,15 +64,23 @@ fun NoticeCard(
     content: (@Composable () -> Unit)? = null,
 ) {
     val cardShape = ConcordShapes.card
-    Surface(
-        shape = cardShape,
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        modifier = modifier.fillMaxWidth().surgeFloat(cardShape),
-    ) {
+    CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
         Column(
-            modifier = Modifier
-                .then(if (color != null) Modifier.background(color.copy(alpha = 0.12f)) else Modifier)
+            modifier = modifier
+                .fillMaxWidth()
+                .surgeCardMaterial(shape = cardShape, showSpecularRim = color == null)
+                .then(if (color != null) Modifier.background(color.copy(alpha = 0.10f)) else Modifier)
+                .then(
+                    if (color != null) {
+                        Modifier.surgeSpecularRim(
+                            shape = cardShape,
+                            specularTop = color.copy(alpha = 0.36f),
+                            specularBottom = color.copy(alpha = 0.10f),
+                        )
+                    } else {
+                        Modifier
+                    },
+                )
                 .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -186,6 +199,7 @@ fun NotificationsOffCard(onOpenSettings: () -> Unit) {
     NoticeCard(
         icon = Icons.Outlined.NotificationsOff,
         title = "通知已关闭，看不到运行状态",
+        color = MaterialTheme.colorScheme.tertiary,
         onClick = onOpenSettings,
         trailing = { Text("去开启", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary) },
     )

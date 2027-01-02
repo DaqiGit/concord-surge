@@ -1,5 +1,6 @@
 package io.concordsurge.ui.theme
 
+import android.provider.Settings
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -12,9 +13,13 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
@@ -27,127 +32,203 @@ import io.concordsurge.shared.model.ThemeMode
 import io.concordsurge.shared.model.ThemePalette
 
 /*
- * The "Tide" palette (DESIGN.md §1) and the four Morandi themes (MorandiPalettes.kt). Three rules
- * decide every colour:
+ * Tide 2.0 ("Luminous Precision") design tokens (DESIGN.md §1) + 4 upgraded Morandi palettes.
  *
- *  - Controls stay quiet. In Tide, `primary` is ink (the text colour itself) so buttons, selection,
- *    links and focus carry no hue; in the Morandi themes `primary` is the theme hue at its deepest
- *    (light) or palest (dark) instead of pure ink. A filled control is `primary` with `onPrimary`.
- *  - What is alive is the theme accent. `secondary` carries running, switched on, traffic, proxied.
- *  - Trouble is warm. `tertiary` (amber) is slow or in need of attention, `error` (vermilion) is
- *    broken or rejected.
- *
- * Tide neutrals share the hue of the sea (OKLCH H 195) at very low chroma. Elevation is stepped in
- * tone: background < surfaceContainerLow (sheet) < surfaceContainer (card) < High (on a card) <
- * Highest (track, highlight). Cards have no border and float on a soft shadow tinted with
- * `cardShadow`.
+ * - Default Tide 2.0 dark uses deep Obsidian (`#070B10`) with anodized stepped surfaces
+ *   (`#10161E` / `#17202B`) lifted by top-lit directional specular rims and subtle surface sheen.
+ * - Default Tide 2.0 light uses crisp Porcelain Alabaster (`#EFF3F7`) with pure porcelain cards
+ *   (`#FFFFFF`), inner specular bevels, and cool ocean-tinted shadows.
+ * - Semantic telemetry colors (healthy / caution / critical / flow / encrypted / dns / direct)
+ *   and code syntax colors are harmonized across every theme and WCAG AA verified on both
+ *   `surfaceContainer` and `surfaceContainerHigh`.
  */
 
+/** Disciplined semantic telemetry palette (WCAG AA verified across all 10 theme variants). */
+@Immutable
+data class TelemetryColors(
+    /** Fast (<150 ms), HTTP 2xx, connected, listening. */
+    val healthy: Color,
+    /** Slow (150–400 ms), HTTP 4xx, PUT/PATCH, caution. */
+    val caution: Color,
+    /** Critical (>400 ms), HTTP 5xx, REJECT, DELETE, error. */
+    val critical: Color,
+    /** Active proxy flow, download trace, GET. */
+    val flow: Color,
+    /** Encrypted / MITM / TLS / QUIC / upload reflection / POST. */
+    val encrypted: Color,
+    /** DNS resolution, HTTP 3xx redirect, lookup stage. */
+    val dns: Color,
+    /** Direct / neutral traffic. */
+    val direct: Color,
+)
+
+/** Syntax highlighting tokens for HTTP / JSON / YAML inspection. */
+@Immutable
+data class SyntaxColors(
+    val key: Color,
+    val string: Color,
+    val number: Color,
+    val bool: Color,
+    val punct: Color,
+)
+
+internal val DarkTelemetryColors = TelemetryColors(
+    healthy = Color(0xFF34D8A4),
+    caution = Color(0xFFF5BA55),
+    critical = Color(0xFFF87670),
+    flow = Color(0xFF45DFD4),
+    encrypted = Color(0xFFAC9CFF),
+    dns = Color(0xFF66BEFA),
+    direct = Color(0xFF96A5B5),
+)
+
+internal val LightTelemetryColors = TelemetryColors(
+    healthy = Color(0xFF086E4D),
+    caution = Color(0xFF8A5000),
+    critical = Color(0xFFB42722),
+    flow = Color(0xFF006964),
+    encrypted = Color(0xFF523BBD),
+    dns = Color(0xFF145CA6),
+    direct = Color(0xFF52606E),
+)
+
+internal val DarkSyntaxColors = SyntaxColors(
+    key = Color(0xFF63C7F8),
+    string = Color(0xFF4CD9A4),
+    number = Color(0xFFF5BE62),
+    bool = Color(0xFFB8A6FF),
+    punct = Color(0xFF9BA8B8),
+)
+
+internal val LightSyntaxColors = SyntaxColors(
+    key = Color(0xFF145CA6),
+    string = Color(0xFF086E4D),
+    number = Color(0xFF8A5000),
+    bool = Color(0xFF5B3FC4),
+    punct = Color(0xFF52606E),
+)
+
 private val DeepWater = darkColorScheme(
-    primary = Color(0xFFECF1F1),
-    onPrimary = Color(0xFF091111),
-    primaryContainer = Color(0xFF313D3D),
-    onPrimaryContainer = Color(0xFFECF1F1),
-    secondary = Color(0xFF63D4C6),
-    onSecondary = Color(0xFF091111),
-    secondaryContainer = Color(0xFF003634),
-    onSecondaryContainer = Color(0xFFECF1F1),
-    tertiary = Color(0xFFF0B758),
-    onTertiary = Color(0xFF091111),
-    tertiaryContainer = Color(0xFF362812),
-    onTertiaryContainer = Color(0xFFFFE3B8),
-    background = Color(0xFF091111),
-    onBackground = Color(0xFFECF1F1),
-    surface = Color(0xFF091111),
-    onSurface = Color(0xFFECF1F1),
+    primary = Color(0xFFEDF3F8),
+    onPrimary = Color(0xFF070B10),
+    primaryContainer = Color(0xFF222E3C),
+    onPrimaryContainer = Color(0xFFEDF3F8),
+    secondary = Color(0xFF45DFD4),
+    onSecondary = Color(0xFF070B10),
+    secondaryContainer = Color(0xFF06292E),
+    onSecondaryContainer = Color(0xFFF0FAF9),
+    tertiary = Color(0xFFF5BA55),
+    onTertiary = Color(0xFF070B10),
+    tertiaryContainer = Color(0xFF332410),
+    onTertiaryContainer = Color(0xFFFFE4B5),
+    background = Color(0xFF070B10),
+    onBackground = Color(0xFFEDF3F8),
+    surface = Color(0xFF070B10),
+    onSurface = Color(0xFFEDF3F8),
     // Must differ from every surfaceContainer: Material looks content colours up by value, and an
     // equal surfaceVariant would turn all text on cards into the dimmed onSurfaceVariant.
-    surfaceVariant = Color(0xFF263030),
-    onSurfaceVariant = Color(0xFFA0ACAB),
-    surfaceTint = Color(0xFFECF1F1),
-    surfaceContainerLowest = Color(0xFF091112),
-    surfaceContainerLow = Color(0xFF101919),
-    surfaceContainer = Color(0xFF16201F),
-    surfaceContainerHigh = Color(0xFF222D2C),
-    surfaceContainerHighest = Color(0xFF313D3D),
-    inverseSurface = Color(0xFFECF1F1),
-    inverseOnSurface = Color(0xFF091111),
-    inversePrimary = Color(0xFF0F1C1D),
-    outline = Color(0xFF7C8989),
-    outlineVariant = Color(0x1AECF1F1),
-    error = Color(0xFFF67A6E),
-    onError = Color(0xFF091111),
-    errorContainer = Color(0xFF3B1917),
-    onErrorContainer = Color(0xFFFFDAD5),
+    surfaceVariant = Color(0xFF1D2733),
+    onSurfaceVariant = Color(0xFF9AA9B9),
+    surfaceTint = Color(0xFFEDF3F8),
+    surfaceContainerLowest = Color(0xFF05080C),
+    surfaceContainerLow = Color(0xFF0C1219),
+    surfaceContainer = Color(0xFF10161E),
+    surfaceContainerHigh = Color(0xFF17202B),
+    surfaceContainerHighest = Color(0xFF222E3C),
+    inverseSurface = Color(0xFFEDF3F8),
+    inverseOnSurface = Color(0xFF070B10),
+    inversePrimary = Color(0xFF0E1822),
+    outline = Color(0xFF6B7B8C),
+    outlineVariant = Color(0x1CEDF3F8),
+    error = Color(0xFFF87670),
+    onError = Color(0xFF070B10),
+    errorContainer = Color(0xFF3B1817),
+    onErrorContainer = Color(0xFFFFDAD6),
 )
 
 private val ShallowWater = lightColorScheme(
-    primary = Color(0xFF0F1C1D),
-    onPrimary = Color(0xFFFCFEFE),
-    primaryContainer = Color(0xFFD2DBDA),
-    onPrimaryContainer = Color(0xFF0F1C1D),
-    secondary = Color(0xFF00736C),
-    onSecondary = Color(0xFFFCFEFE),
-    secondaryContainer = Color(0xFF004746),
-    onSecondaryContainer = Color(0xFFF1F9F8),
-    tertiary = Color(0xFF955B0E),
-    onTertiary = Color(0xFFFCFEFE),
-    tertiaryContainer = Color(0xFFFAEFDC),
-    onTertiaryContainer = Color(0xFF4A2F07),
-    background = Color(0xFFECF1F1),
-    onBackground = Color(0xFF0F1C1D),
-    surface = Color(0xFFECF1F1),
-    onSurface = Color(0xFF0F1C1D),
-    surfaceVariant = Color(0xFFDFE7E6),
-    onSurfaceVariant = Color(0xFF556262),
-    surfaceTint = Color(0xFF0F1C1D),
+    primary = Color(0xFF0E1822),
+    onPrimary = Color(0xFFFFFFFF),
+    primaryContainer = Color(0xFFD5DFEA),
+    onPrimaryContainer = Color(0xFF0E1822),
+    secondary = Color(0xFF006E68),
+    onSecondary = Color(0xFFFFFFFF),
+    secondaryContainer = Color(0xFF073A40),
+    onSecondaryContainer = Color(0xFFF2FAF9),
+    tertiary = Color(0xFF8C5200),
+    onTertiary = Color(0xFFFFFFFF),
+    tertiaryContainer = Color(0xFFFBEDD6),
+    onTertiaryContainer = Color(0xFF472A00),
+    background = Color(0xFFEFF3F7),
+    onBackground = Color(0xFF0E1822),
+    surface = Color(0xFFEFF3F7),
+    onSurface = Color(0xFF0E1822),
+    surfaceVariant = Color(0xFFDFE7F0),
+    onSurfaceVariant = Color(0xFF4C5C6C),
+    surfaceTint = Color(0xFF0E1822),
     surfaceContainerLowest = Color(0xFFFFFFFF),
-    surfaceContainerLow = Color(0xFFECF1F2),
-    surfaceContainer = Color(0xFFFCFEFE),
-    surfaceContainerHigh = Color(0xFFE4EBEB),
-    surfaceContainerHighest = Color(0xFFD2DBDA),
-    inverseSurface = Color(0xFF0F1C1D),
-    inverseOnSurface = Color(0xFFFCFEFE),
-    inversePrimary = Color(0xFFECF1F1),
-    outline = Color(0xFF748483),
-    outlineVariant = Color(0x1A0F1C1D),
-    error = Color(0xFFBA312A),
-    onError = Color(0xFFFCFEFE),
-    errorContainer = Color(0xFFFCE3E2),
-    onErrorContainer = Color(0xFF631716),
+    surfaceContainerLow = Color(0xFFEAF0F5),
+    surfaceContainer = Color(0xFFFFFFFF),
+    surfaceContainerHigh = Color(0xFFE8EEF4),
+    surfaceContainerHighest = Color(0xFFD5DFEA),
+    inverseSurface = Color(0xFF0E1822),
+    inverseOnSurface = Color(0xFFFFFFFF),
+    inversePrimary = Color(0xFFEDF3F8),
+    outline = Color(0xFF6E7E8E),
+    outlineVariant = Color(0x1A0E1822),
+    error = Color(0xFFBA2A24),
+    onError = Color(0xFFFFFFFF),
+    errorContainer = Color(0xFFFCE2E0),
+    onErrorContainer = Color(0xFF5F1412),
 )
 
-/** Colours Material has no role for. */
+/** Colours Material has no role for, including Tide 2.0 specular/glass/telemetry/syntax tokens. */
 @Immutable
 data class ExtraColors(
-    /** 直连: traffic that takes no detour is a plain neutral, next to tide (代理) and vermilion (拒绝). */
+    /** Direct traffic neutral token (dot, bar, pill). */
     val direct: Color,
     /**
-     * The field of the home hero while the VPN runs. The only large coloured surface in the app:
-     * deep with light text in Tide and dark themes, pale with dark text in the light Morandi themes.
+     * The atmospheric field of the home hero while the VPN runs: deep luminous teal in Tide 2.0
+     * and dark Morandi themes, soft tinted mineral field in light Morandi themes.
      */
     val sea: Color,
     val onSea: Color,
     val onSeaVariant: Color,
-    /** Bodies of water inside [sea], laid over each other at low alpha. */
+    /** Bodies of water inside [sea], layered in the signal canvas. */
     val seaWater: Color,
-    /** The line where water meets air: the live download trace. */
+    /** The glowing line where water meets air: the live download trace. */
     val seaCrest: Color,
     val switchOn: Color,
     val switchThumbOn: Color,
     val switchOff: Color,
     val switchThumbOff: Color,
-    /** Hairline for inputs and other small outlined things; cards have none. */
+    /** Hairline for inputs and small outlined elements. */
     val cardBorder: Color,
     /** Backdrop of modal sheets, one step below the cards on them. */
     val sheetBackground: Color,
-    /** Between the rows of a card. */
+    /** Hairline divider between rows of a card. */
     val separator: Color,
-    /** The floating navigation dock: solid, one step above every card that scrolls below it. */
+    /** Solid tonal surface of floating chrome (menus, reduced-transparency dock fallback). */
     val dock: Color,
     val dockEdge: Color,
-    /** Tint of the soft shadow under every floating card. */
+    /** Tint of the soft shadow under floating cards. */
     val cardShadow: Color,
+    /** Atmospheric radial aura tint inside TideHero & top ambient wash. */
+    val seaAura: Color,
+    /** Subtle top-to-bottom vertical luminance sheen across cards. */
+    val cardSheenTop: Color,
+    val cardSheenBottom: Color,
+    /** Directional top-lit 1px specular rim gradient on cards & floating chrome. */
+    val specularTop: Color,
+    val specularBottom: Color,
+    /** Translucent frosted glass fill for floating capsule dock & pill toasts. */
+    val glassFill: Color,
+    /** Modal/overlay backdrop scrim alpha (avoids `isDark` checks outside `ui/theme/`). */
+    val scrimAlpha: Float,
+    /** Disciplined semantic telemetry palette. */
+    val telemetry: TelemetryColors,
+    /** Syntax highlighting tokens for JSON/HTTP/YAML inspection. */
+    val syntax: SyntaxColors,
 )
 
 /** Paired Material [ColorScheme] and [ExtraColors] for one theme palette and brightness mode. */
@@ -158,41 +239,59 @@ data class PaletteColors(
 )
 
 private val DarkExtras = ExtraColors(
-    direct = Color(0xFF7C8989),
-    sea = Color(0xFF003634),
-    onSea = Color(0xFFECF1F1),
-    onSeaVariant = Color(0xFFA5C5C3),
-    seaWater = Color(0xFF53C7BD),
-    seaCrest = Color(0xFF8FEBE0),
-    switchOn = Color(0xFF63D4C6),
-    switchThumbOn = Color(0xFF091111),
-    switchOff = Color(0xFF313D3D),
-    switchThumbOff = Color(0xFFA0ACAB),
-    cardBorder = Color(0x14ECF1F1),
-    sheetBackground = Color(0xFF101919),
-    separator = Color(0x1AECF1F1),
-    dock = Color(0xFF222D2C),
-    dockEdge = Color(0x14ECF1F1),
+    direct = DarkTelemetryColors.direct,
+    sea = Color(0xFF06292E),
+    onSea = Color(0xFFF0FAF9),
+    onSeaVariant = Color(0xFF9ECAC8),
+    seaWater = Color(0xFF38D9CE),
+    seaCrest = Color(0xFF7FF3EA),
+    switchOn = Color(0xFF34D8A4),
+    switchThumbOn = Color(0xFF070B10),
+    switchOff = Color(0xFF222E3C),
+    switchThumbOff = Color(0xFF9AA9B9),
+    cardBorder = Color(0x1CEDF3F8),
+    sheetBackground = Color(0xFF0C1219),
+    separator = Color(0x18EDF3F8),
+    dock = Color(0xFF141C26),
+    dockEdge = Color(0x24FFFFFF),
     cardShadow = Color(0xFF000000),
+    seaAura = Color(0xFF136870),
+    cardSheenTop = Color(0xFF161F2A),
+    cardSheenBottom = Color(0xFF0E141C),
+    specularTop = Color(0x26FFFFFF),
+    specularBottom = Color(0x0AFFFFFF),
+    glassFill = Color(0xE0141C26),
+    scrimAlpha = 0.58f,
+    telemetry = DarkTelemetryColors,
+    syntax = DarkSyntaxColors,
 )
 
 private val LightExtras = ExtraColors(
-    direct = Color(0xFF748483),
-    sea = Color(0xFF004746),
-    onSea = Color(0xFFF1F9F8),
-    onSeaVariant = Color(0xFFB1D3D0),
-    seaWater = Color(0xFF61CCC3),
-    seaCrest = Color(0xFF9FF0E6),
-    switchOn = Color(0xFF00736C),
+    direct = LightTelemetryColors.direct,
+    sea = Color(0xFF073A40),
+    onSea = Color(0xFFF2FAF9),
+    onSeaVariant = Color(0xFFAAD4D1),
+    seaWater = Color(0xFF46CFC5),
+    seaCrest = Color(0xFF8FF6EE),
+    switchOn = Color(0xFF086E4D),
     switchThumbOn = Color(0xFFFFFFFF),
-    switchOff = Color(0xFFD2DBDA),
+    switchOff = Color(0xFFD5DFEA),
     switchThumbOff = Color(0xFFFFFFFF),
-    cardBorder = Color(0x140F1C1D),
-    sheetBackground = Color(0xFFECF1F1),
-    separator = Color(0x1A0F1C1D),
+    cardBorder = Color(0x160E1822),
+    sheetBackground = Color(0xFFEAF0F5),
+    separator = Color(0x160E1822),
     dock = Color(0xFFFFFFFF),
-    dockEdge = Color(0x0F0F1C1D),
-    cardShadow = Color(0xFF12403F),
+    dockEdge = Color(0x180E1822),
+    cardShadow = Color(0xFF153344),
+    seaAura = Color(0xFF187C82),
+    cardSheenTop = Color(0xFFFFFFFF),
+    cardSheenBottom = Color(0xFFF8FBFD),
+    specularTop = Color(0xE6FFFFFF),
+    specularBottom = Color(0x140E1822),
+    glassFill = Color(0xE8FFFFFF),
+    scrimAlpha = 0.34f,
+    telemetry = LightTelemetryColors,
+    syntax = LightSyntaxColors,
 )
 
 private val TideDark = PaletteColors(scheme = DeepWater, extras = DarkExtras)
@@ -208,12 +307,21 @@ fun ThemePalette.colors(dark: Boolean): PaletteColors = when (this) {
 
 private val LocalExtraColors = staticCompositionLocalOf { DarkExtras }
 
+/** True when system animations are disabled (`ANIMATOR_DURATION_SCALE == 0f`). */
+val LocalReducedMotion = staticCompositionLocalOf { false }
+
 val MaterialTheme.extraColors: ExtraColors
-    @Composable get() = LocalExtraColors.current
+    @Composable @ReadOnlyComposable get() = LocalExtraColors.current
+
+val MaterialTheme.telemetryColors: TelemetryColors
+    @Composable @ReadOnlyComposable get() = LocalExtraColors.current.telemetry
+
+val MaterialTheme.syntaxColors: SyntaxColors
+    @Composable @ReadOnlyComposable get() = LocalExtraColors.current.syntax
 
 /**
- * The opacity ladder (DESIGN.md §1). Content alphas come from here only; the scrims below
- * headers (≥ 0.85) are not content.
+ * The opacity ladder (DESIGN.md §1). Content alphas come from here; floating chrome scrims and
+ * specular rims come from [ExtraColors].
  */
 object SurgeAlpha {
     const val Full = 1f
@@ -229,7 +337,7 @@ object SurgeAlpha {
     const val Subtle = 0.08f
 }
 
-/** The only corner sizes in the app (DESIGN.md §1): 6 / 10 / 12 / 16 / 20 / 24 / pill. */
+/** The canonical corner scale (DESIGN.md §1): 6 / 10 / 12 / 16 / 20 / 24 / pill. */
 object ConcordShapes {
     val card: Shape = RoundedCornerShape(SurgeRadius.card)
     /** Grid cards, menus and popovers. */
@@ -309,7 +417,25 @@ fun ConcordSurgeTheme(
     content: @Composable () -> Unit,
 ) {
     val colors = palette.colors(dark)
-    CompositionLocalProvider(LocalExtraColors provides colors.extras) {
+    val context = LocalContext.current
+    val inspecting = LocalInspectionMode.current
+    val reducedMotion = remember(context, inspecting) {
+        if (inspecting) {
+            false
+        } else {
+            runCatching {
+                Settings.Global.getFloat(
+                    context.contentResolver,
+                    Settings.Global.ANIMATOR_DURATION_SCALE,
+                    1f,
+                ) == 0f
+            }.getOrDefault(false)
+        }
+    }
+    CompositionLocalProvider(
+        LocalExtraColors provides colors.extras,
+        LocalReducedMotion provides reducedMotion,
+    ) {
         MaterialTheme(
             colorScheme = colors.scheme,
             shapes = MaterialShapes,
